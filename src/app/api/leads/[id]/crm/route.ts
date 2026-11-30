@@ -21,6 +21,45 @@ function isMissingColumnError(err: { code?: string; message?: string } | null | 
   );
 }
 
+function parseProposalValue(raw: unknown): { ok: true; value: number | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined || raw === "") {
+    return { ok: true, value: null };
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0 || raw > 100_000_000) {
+      return { ok: false, error: "Valor da proposta inválido." };
+    }
+    return { ok: true, value: Number(raw.toFixed(2)) };
+  }
+  if (typeof raw === "string") {
+    const cleaned = raw.trim().replace(/[R$\s]/g, "");
+    if (!cleaned) return { ok: true, value: null };
+    const normalized =
+      cleaned.includes(",") && cleaned.includes(".")
+        ? cleaned.replace(/\./g, "").replace(",", ".")
+        : cleaned.includes(",")
+          ? cleaned.replace(",", ".")
+          : cleaned;
+    const num = Number(normalized);
+    if (!Number.isFinite(num) || num < 0 || num > 100_000_000) {
+      return { ok: false, error: "Valor da proposta inválido." };
+    }
+    return { ok: true, value: Number(num.toFixed(2)) };
+  }
+  return { ok: false, error: "Valor da proposta deve ser numérico." };
+}
+
+function resolveLeadProposalValue(lead: Record<string, unknown>): number | null {
+  const direct = parseProposalValue(lead.valor_proposta);
+  if (direct.ok && direct.value !== null) return direct.value;
+  const bd =
+    lead.business_details && typeof lead.business_details === "object" && !Array.isArray(lead.business_details)
+      ? (lead.business_details as Record<string, unknown>)
+      : null;
+  const fromBd = parseProposalValue(bd?.valor_proposta);
+  return fromBd.ok ? fromBd.value : null;
+}
+
 /**
  * GET /api/leads/[id]/crm
  * Retorna dados detalhados do lead + dossiê enriquecido para a Ficha / CRM
@@ -64,15 +103,18 @@ export async function GET(
 
     const crm_summary = extractLeadCrmSummary(lead as Record<string, unknown>);
     const crm_dossier = extractFullLeadCrmDossier(lead as Record<string, unknown>);
+    const valorProposta = resolveLeadProposalValue(lead as Record<string, unknown>);
 
     return NextResponse.json({
       lead: {
         ...lead,
+        valor_proposta: valorProposta,
         lembrete_texto: lembreteTexto,
         crm_summary,
       },
       profilePicUrl,
       lembrete_texto: lembreteTexto,
+      valor_proposta: valorProposta,
       crm_summary,
       crm_dossier,
     });
@@ -107,7 +149,7 @@ export async function PATCH(
     }
     const input = body as Record<string, unknown>;
     if (
-      !["observacoes", "next_follow_up", "lembrete_texto", "crm_profile"].some(
+      !["observacoes", "next_follow_up", "lembrete_texto", "crm_profile", "valor_proposta"].some(
         (key) => key in input,
       )
     ) {
@@ -167,10 +209,21 @@ export async function PATCH(
       }
     }
 
+    let parsedValorProposta: number | null | undefined = undefined;
+    if ("valor_proposta" in input) {
+      const checkVal = parseProposalValue(input.valor_proposta);
+      if (!checkVal.ok) {
+        return NextResponse.json({ error: checkVal.error }, { status: 400 });
+      }
+      parsedValorProposta = checkVal.value;
+      patch.valor_proposta = checkVal.value;
+    }
+
     const needsCurrentRead =
       "lembrete_texto" in input ||
       ("next_follow_up" in input && input.next_follow_up !== null) ||
-      validatedProfile !== null;
+      validatedProfile !== null ||
+      parsedValorProposta !== undefined;
 
     if (needsCurrentRead) {
       const cleanLembrete =
@@ -245,6 +298,13 @@ export async function PATCH(
         };
       }
 
+      if (parsedValorProposta !== undefined) {
+        nextBd = {
+          ...(nextBd ?? currentBd),
+          valor_proposta: parsedValorProposta,
+        };
+      }
+
       if (nextBd !== null) {
         patch.business_details = nextBd;
       }
@@ -262,10 +322,11 @@ export async function PATCH(
       .select(selectCols)
       .maybeSingle();
 
-    if (updateRes.error && validatedProfile && isMissingColumnError(updateRes.error)) {
+    if (updateRes.error && (validatedProfile || parsedValorProposta !== undefined) && isMissingColumnError(updateRes.error)) {
       const fallbackPatch = { ...patch };
       delete fallbackPatch.owner_name;
       delete fallbackPatch.email;
+      delete fallbackPatch.valor_proposta;
       updateRes = await supabaseAdmin
         .from("leads_extraidos")
         .update(fallbackPatch)
@@ -298,6 +359,8 @@ export async function PATCH(
         null)
       : null;
 
+    const resolvedValorProposta = resolveLeadProposalValue(updatedRec);
+
     if (validatedProfile) {
       const crm_summary = extractLeadCrmSummary(updatedRec);
       const crm_dossier = extractFullLeadCrmDossier(updatedRec);
@@ -305,9 +368,11 @@ export async function PATCH(
         success: true,
         lead: {
           ...updatedRec,
+          valor_proposta: resolvedValorProposta,
           lembrete_texto: lembreteTexto,
           crm_summary,
         },
+        valor_proposta: resolvedValorProposta,
         crm_summary,
         crm_dossier,
       });
@@ -317,8 +382,10 @@ export async function PATCH(
       success: true,
       lead: {
         ...updatedRec,
+        valor_proposta: resolvedValorProposta,
         lembrete_texto: lembreteTexto,
       },
+      valor_proposta: resolvedValorProposta,
     });
   } catch (err: unknown) {
     return NextResponse.json(

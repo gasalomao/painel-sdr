@@ -99,6 +99,7 @@ export function MessageComposer({
 }: MessageComposerProps) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [suggestingX1, setSuggestingX1] = useState(false);
   const [draft, setDraft] = useState<MediaDraft | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -129,6 +130,35 @@ export function MessageComposer({
     },
     [adjustHeight]
   );
+
+  const handleSuggestX1 = useCallback(async () => {
+    if (!conversationId || suggestingX1 || sessionExpired) return;
+    setSuggestingX1(true);
+    try {
+      const res = await fetch("/api/inbox/x1-copilot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          remoteJid: conversationId,
+          draft: text.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data?.suggestion) {
+        throw new Error(data?.error || "Não foi possível gerar sugestão X1.");
+      }
+      setText(String(data.suggestion));
+      requestAnimationFrame(() => {
+        adjustHeight();
+        textareaRef.current?.focus();
+      });
+      toast.success("Sugestão X1 pronta — revise e envie!");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Erro ao gerar sugestão X1.");
+    } finally {
+      setSuggestingX1(false);
+    }
+  }, [conversationId, suggestingX1, sessionExpired, text, adjustHeight]);
 
   // Enviar mensagem de texto
   const handleSend = useCallback(async () => {
@@ -514,6 +544,24 @@ export function MessageComposer({
           preview={replyTo.preview}
           onDismiss={onClearReply}
         />
+      )}
+
+      {conversationId && !sessionExpired && (
+        <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-0.5">
+          <button
+            type="button"
+            onClick={handleSuggestX1}
+            disabled={suggestingX1 || inputsDisabled}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {suggestingX1 ? (
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            ) : (
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+            )}
+            <span>{suggestingX1 ? "Gerando sugestão X1..." : "Sugerir resposta X1"}</span>
+          </button>
+        </div>
       )}
 
       <div className={`${styles.composerRow} flex items-end`}>

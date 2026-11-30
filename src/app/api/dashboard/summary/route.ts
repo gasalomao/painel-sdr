@@ -36,18 +36,23 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   try {
     const { startIso, endIso } = resolveDayWindowIso();
+    const twentyFourHoursAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const clientId = auth.clientId;
 
     const [
       totalLeadsRes,
       leadsTodayRes,
-      conversationsTodayRes,
+      sessionsActiveTodayRes,
       appointmentsTodayRes,
       onlineInstancesRes,
       campaignsRes,
       followUpsRes,
       aiTodayRes,
       recentLeadsRes,
+      errorInstancesRes,
+      failedCampaignsRes,
+      x1QueueRes,
+      datacenterChipsRes,
     ] = await Promise.all([
       supabaseAdmin
         .from("leads_extraidos")
@@ -59,11 +64,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .eq("client_id", clientId)
         .gte("created_at", startIso),
       supabaseAdmin
-        .from("chats_dashboard")
-        .select("remote_jid")
+        .from("sessions")
+        .select("*", { count: "exact", head: true })
         .eq("client_id", clientId)
-        .gte("created_at", startIso)
-        .limit(2000),
+        .gte("last_message_at", startIso),
       supabaseAdmin
         .from("appointments")
         .select("*", { count: "exact", head: true })
@@ -99,13 +103,55 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
         .limit(6),
+      supabaseAdmin
+        .from("channel_connections")
+        .select("*", { count: "exact", head: true })
+        .eq("client_id", clientId)
+        .neq("status", "open"),
+      supabaseAdmin
+        .from("campaigns")
+        .select("*", { count: "exact", head: true })
+        .eq("client_id", clientId)
+        .or("status.eq.failed,last_error.not.is.null")
+        .gte("updated_at", twentyFourHoursAgoIso),
+      supabaseAdmin
+        .from("sessions")
+        .select("*", { count: "exact", head: true })
+        .eq("client_id", clientId)
+        .eq("bot_status", "paused_manual"),
+      supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("*", { count: "exact", head: true })
+        .eq("client_id", clientId)
+        .or("proxy_is_datacenter.eq.true,proxy_geo_warning.ilike.%datacenter%"),
     ]);
 
-    const conversasHoje = new Set(
-      ((conversationsTodayRes.data || []) as Array<{ remote_jid?: string }>)
-        .map((c) => c.remote_jid)
-        .filter(Boolean),
-    ).size;
+    let conversasHoje = 0;
+    if (!sessionsActiveTodayRes.error && typeof sessionsActiveTodayRes.count === "number") {
+      conversasHoje = sessionsActiveTodayRes.count;
+    } else {
+      // Fallback seguro caso sessions falhe
+      try {
+        const fallbackRes = await supabaseAdmin
+          .from("chats_dashboard")
+          .select("remote_jid")
+          .eq("client_id", clientId)
+          .gte("created_at", startIso)
+          .limit(2000);
+        conversasHoje = new Set(
+          ((fallbackRes.data || []) as Array<{ remote_jid?: string }>)
+            .map((c) => c.remote_jid)
+            .filter(Boolean),
+        ).size;
+      } catch {
+        conversasHoje = 0;
+      }
+    }
+
+    const instanciasComErro = errorInstancesRes?.error ? 0 : (errorInstancesRes?.count || 0);
+    const campanhasComFalha = failedCampaignsRes?.error ? 0 : (failedCampaignsRes?.count || 0);
+    const leadsFilaX1Pendentes = x1QueueRes?.error ? 0 : (x1QueueRes?.count || 0);
+    const chipsComAvisoDatacenter = datacenterChipsRes?.error ? 0 : (datacenterChipsRes?.count || 0);
 
     return NextResponse.json({
       success: true,
@@ -118,6 +164,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         disparosAtivos: campaignsRes.count || 0,
         followUpCampanhas: followUpsRes.count || 0,
         iaInteracoesHoje: aiTodayRes.count || 0,
+        instanciasComErro,
+        campanhasComFalha,
+        leadsFilaX1Pendentes,
+        chipsComAvisoDatacenter,
       },
       recentLeads: recentLeadsRes.data || [],
     });

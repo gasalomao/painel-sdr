@@ -16,6 +16,8 @@ vi.mock("@/lib/supabase_admin", () => ({
         gte: () => chain,
         lt: () => chain,
         in: () => chain,
+        neq: () => chain,
+        or: () => chain,
         order: () => chain,
         limit: () => chain,
         eq: (col: string, val: string) => {
@@ -38,16 +40,20 @@ vi.mock("@/lib/supabase_admin", () => ({
 }));
 
 describe("GET /api/dashboard/summary", () => {
-  it("escopa todas as 9 consultas por client_id e agrega métricas corretamente", async () => {
+  it("escopa todas as 13 consultas por client_id e agrega métricas corretamente", async () => {
     const { GET } = await import("../route");
     const res = await GET(new NextRequest("http://localhost/api/dashboard/summary"));
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.success).toBe(true);
-    expect(json.metrics.conversasHoje).toBe(2);
+    expect(json.metrics.conversasHoje).toBe(3);
     expect(json.metrics.totalLeads).toBe(3);
+    expect(json.metrics.instanciasComErro).toBe(3);
+    expect(json.metrics.campanhasComFalha).toBe(3);
+    expect(json.metrics.leadsFilaX1Pendentes).toBe(3);
+    expect(json.metrics.chipsComAvisoDatacenter).toBe(3);
     expect(json.recentLeads).toHaveLength(1);
-    expect(scopedClientIds).toHaveLength(9);
+    expect(scopedClientIds).toHaveLength(13);
     expect(scopedClientIds.every((s) => s.value === "tenant-dash-1")).toBe(true);
   });
 });

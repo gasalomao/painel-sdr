@@ -307,10 +307,21 @@ export async function register() {
       return;
     }
     globalThis.campaignTicking = true;
+    let lockOwner: string | null = null;
     try {
-      const { tickRunningCampaigns } = await import("@/lib/campaign-worker");
-      const n = await tickRunningCampaigns();
-      if (n > 0) console.log(`[CAMPAIGN] tick reativou ${n} campanha(s) órfã(s).`);
+      const { acquireDistributedTickLock, releaseDistributedTickLock } = await import("@/lib/tick-lock");
+      const lock = await acquireDistributedTickLock("campaigns:running", 85_000);
+      if (!lock.acquired) {
+        return;
+      }
+      lockOwner = lock.ownerId;
+      try {
+        const { tickRunningCampaigns } = await import("@/lib/campaign-worker");
+        const n = await tickRunningCampaigns();
+        if (n > 0) console.log(`[CAMPAIGN] tick reativou ${n} campanha(s) órfã(s).`);
+      } finally {
+        await releaseDistributedTickLock("campaigns:running", lockOwner);
+      }
     } catch (e) {
       console.error("[CAMPAIGN] tick falhou:", (e as Error).message);
     } finally {
@@ -334,19 +345,28 @@ export async function register() {
     }
     globalThis.followupTicking = true;
     try {
-      // 1) Promove quem está há >24h em primeiro_contato (vindo de disparo) para follow-up
-      try {
-        const promoted = await promoteStalePrimeiroContato();
-        if (promoted > 0) console.log(`[AUTO-PROMOTER] ${promoted} lead(s) promovidos para follow-up.`);
-      } catch (e) {
-        console.error("[AUTO-PROMOTER] falhou:", (e as Error).message);
+      const { acquireDistributedTickLock, releaseDistributedTickLock } = await import("@/lib/tick-lock");
+      const lock = await acquireDistributedTickLock("followup:auto_campaigns", 115_000);
+      if (!lock.acquired) {
+        return;
       }
-      // 2) Processa campanhas de follow-up ativas+auto
       try {
-        const processed = await tickAllAutoCampaigns();
-        if (processed > 0) console.log(`[FOLLOWUP] tick processou ${processed} target(s).`);
-      } catch (e) {
-        console.error("[FOLLOWUP] tick falhou:", (e as Error).message);
+        // 1) Promove quem está há >24h em primeiro_contato (vindo de disparo) para follow-up
+        try {
+          const promoted = await promoteStalePrimeiroContato();
+          if (promoted > 0) console.log(`[AUTO-PROMOTER] ${promoted} lead(s) promovidos para follow-up.`);
+        } catch (e) {
+          console.error("[AUTO-PROMOTER] falhou:", (e as Error).message);
+        }
+        // 2) Processa campanhas de follow-up ativas+auto
+        try {
+          const processed = await tickAllAutoCampaigns();
+          if (processed > 0) console.log(`[FOLLOWUP] tick processou ${processed} target(s).`);
+        } catch (e) {
+          console.error("[FOLLOWUP] tick falhou:", (e as Error).message);
+        }
+      } finally {
+        await releaseDistributedTickLock("followup:auto_campaigns", lock.ownerId);
       }
     } finally {
       globalThis.followupTicking = false;

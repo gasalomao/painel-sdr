@@ -10,6 +10,7 @@
  */
 
 import axios from "axios";
+import http from "http";
 import https from "https";
 import { createClient } from "@supabase/supabase-js";
 import { isPrivateOrLocalHost } from "@/lib/url-guard";
@@ -73,6 +74,7 @@ async function autoDiscoverInstance(): Promise<string> {
       method: "GET",
       headers: { apikey: EVO_KEY, "Content-Type": "application/json" },
       timeout: 10000,
+      httpAgent,
       httpsAgent,
       transformResponse: [(d) => d],
     });
@@ -150,10 +152,25 @@ const allowInsecureEvolutionTls =
   process.env.EVOLUTION_ALLOW_INSECURE_TLS === "true" ||
   process.env.EVOLUTION_ALLOW_INSECURE_TLS === "1";
 
-const httpsAgent = new https.Agent({
-  rejectUnauthorized: !allowInsecureEvolutionTls,
+export const evolutionHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  keepAliveMsecs: 30_000,
   family: 4,
 });
+
+export const evolutionHttpsAgent = new https.Agent({
+  rejectUnauthorized: !allowInsecureEvolutionTls,
+  keepAlive: true,
+  maxSockets: 50,
+  maxFreeSockets: 10,
+  keepAliveMsecs: 30_000,
+  family: 4,
+});
+
+const httpAgent = evolutionHttpAgent;
+const httpsAgent = evolutionHttpsAgent;
 
 async function evoFetch(path: string, method: string = "GET", body?: unknown, timeoutMs: number = 30000) {
   await loadEvoCfg();
@@ -173,6 +190,7 @@ async function evoFetch(path: string, method: string = "GET", body?: unknown, ti
       },
       data: body,
       timeout: timeoutMs, // 30s default; presence usa curto (cosmético, não pode travar envio)
+      httpAgent,
       httpsAgent,
       // Pede ao axios pra não lançar pelo content-type; queremos inspecionar a resposta bruta
       transformResponse: [(data) => data],

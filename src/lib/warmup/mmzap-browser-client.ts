@@ -1,4 +1,5 @@
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
+import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export interface MmzapWorkerProxyInput {
   server: string;
@@ -62,15 +63,25 @@ export interface MmzapWorkerLogoutResult {
   usedFallbackDelete?: boolean;
 }
 
-function getWorkerBaseUrl(): string | null {
-  const raw = String(
-    process.env.MMZAP_WORKER_URL || process.env.MMZAP_BROWSER_WORKER_URL || ""
-  ).trim();
-  if (!raw) return null;
-  return raw.replace(/\/+$/, "");
+const MMZAP_CFG_TTL_MS = 15_000;
+let _dbWorkerUrl: string | null = null;
+let _dbWorkerSecret: string | null = null;
+let _cfgLoadedAt = 0;
+let _cfgInFlight: Promise<void> | null = null;
+
+function normalizeWorkerUrl(raw: string | null | undefined): string | null {
+  const clean = String(raw || "").trim();
+  if (!clean) return null;
+  return clean.replace(/\/+$/, "");
 }
 
-function getWorkerSecret(): string {
+function getEnvWorkerBaseUrl(): string | null {
+  return normalizeWorkerUrl(
+    process.env.MMZAP_WORKER_URL || process.env.MMZAP_BROWSER_WORKER_URL || ""
+  );
+}
+
+function getEnvWorkerSecret(): string {
   const explicit = String(
     process.env.MMZAP_WORKER_SECRET || process.env.MMZAP_BROWSER_WORKER_SECRET || ""
   ).trim();
@@ -78,8 +89,85 @@ function getWorkerSecret(): string {
   return getInternalSecret() || "";
 }
 
+/**
+ * Invalida o cache em memória de `mmzap_worker_url` e `mmzap_worker_secret`
+ * (ex: após o Admin atualizar as configurações sem rebuild).
+ */
+export function invalidateMmzapWorkerConfigCache(): void {
+  _dbWorkerUrl = null;
+  _dbWorkerSecret = null;
+  _cfgLoadedAt = 0;
+  _cfgInFlight = null;
+}
+
+async function loadMmzapWorkerCfg(force = false): Promise<void> {
+  if (!force && _cfgLoadedAt > 0 && Date.now() - _cfgLoadedAt < MMZAP_CFG_TTL_MS) {
+    return;
+  }
+  if (!force && _cfgInFlight) {
+    return _cfgInFlight;
+  }
+
+  const run = async (): Promise<void> => {
+    try {
+      if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
+        const res = await supabaseAdmin
+          .from("app_settings")
+          .select("key,value")
+          .in("key", ["mmzap_worker_url", "mmzap_worker_secret"]);
+        const rows = Array.isArray(res?.data) ? res.data : [];
+        let nextUrl: string | null = null;
+        let nextSecret: string | null = null;
+        for (const r of rows as Array<{ key?: string; value?: string | null }>) {
+          const val = String(r?.value ?? "").trim();
+          if (!val) continue;
+          if (r.key === "mmzap_worker_url") nextUrl = normalizeWorkerUrl(val);
+          if (r.key === "mmzap_worker_secret") nextSecret = val;
+        }
+        _dbWorkerUrl = nextUrl;
+        _dbWorkerSecret = nextSecret;
+      }
+    } catch {
+      /* mantém fallback de variáveis de ambiente */
+    } finally {
+      _cfgLoadedAt = Date.now();
+      _cfgInFlight = null;
+    }
+  };
+
+  _cfgInFlight = run();
+  return _cfgInFlight;
+}
+
+/**
+ * Lê configuração dinâmica do MMZap Browser Worker (`app_settings` com TTL 15s + fallback env).
+ */
+export async function getMmzapWorkerConfig(
+  force = false
+): Promise<{ url: string | null; secret: string; source: "db" | "env" | "none" }> {
+  await loadMmzapWorkerCfg(force);
+  const envUrl = getEnvWorkerBaseUrl();
+  const url = _dbWorkerUrl || envUrl;
+  const secret = _dbWorkerSecret || getEnvWorkerSecret();
+  const source: "db" | "env" | "none" = _dbWorkerUrl ? "db" : envUrl ? "env" : "none";
+  return { url, secret, source };
+}
+
+function getWorkerBaseUrl(): string | null {
+  return _dbWorkerUrl || getEnvWorkerBaseUrl();
+}
+
+function getWorkerSecret(): string {
+  return _dbWorkerSecret || getEnvWorkerSecret();
+}
+
 export function isMmzapWorkerConfigured(): boolean {
   return Boolean(getWorkerBaseUrl());
+}
+
+export async function isMmzapWorkerConfiguredAsync(force = false): Promise<boolean> {
+  const cfg = await getMmzapWorkerConfig(force);
+  return Boolean(cfg.url);
 }
 
 async function callMmzapWorker<T>(
@@ -88,7 +176,7 @@ async function callMmzapWorker<T>(
   body?: Record<string, unknown>,
   timeoutMs = 15_000
 ): Promise<MmzapWorkerCallResult<T>> {
-  const baseUrl = getWorkerBaseUrl();
+  const { url: baseUrl, secret } = await getMmzapWorkerConfig();
   if (!baseUrl) {
     return { configured: false, ok: false, error: "MMZAP_WORKER_URL não configurada" };
   }
@@ -97,7 +185,6 @@ async function callMmzapWorker<T>(
     Accept: "application/json",
   };
   if (body) headers["Content-Type"] = "application/json";
-  const secret = getWorkerSecret();
   if (secret) headers[INTERNAL_SECRET_HEADER] = secret;
 
   try {
@@ -140,7 +227,8 @@ async function callMmzapWorker<T>(
 }
 
 export async function getMmzapWorkerHealth(): Promise<MmzapWorkerHealth> {
-  if (!isMmzapWorkerConfigured()) {
+  const cfg = await getMmzapWorkerConfig();
+  if (!cfg.url) {
     return {
       configured: false,
       reachable: false,

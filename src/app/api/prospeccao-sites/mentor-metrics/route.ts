@@ -28,5 +28,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     /* non-fatal */
   }
 
-  return NextResponse.json({ ok: true, metrics: summary, ab_campaigns: abCampaigns });
+  return NextResponse.json({
+    ok: true,
+    metrics: summary,
+    totals: {
+      preview_opened: summary.overall.preview_opened,
+      taxa_abertura_previa: summary.overall.taxa_abertura_previa,
+      revenue_brl: summary.overall.revenue_brl,
+    },
+    ab_campaigns: abCampaigns,
+  });
 }

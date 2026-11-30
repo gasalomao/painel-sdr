@@ -247,6 +247,10 @@ describe("Auditoria IA — history-summary, owner-summary e appointment-worker",
         remote_jid: "5511933333333@s.whatsapp.net",
         status: "confirmed",
         end_at: endedAgo,
+        metadata: {
+          attendance_status: "confirmed_by_lead",
+          attendance_confirmed_at: endedAgo,
+        },
       },
     ];
     state.rows.agent_settings = {

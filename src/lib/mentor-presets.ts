@@ -25,6 +25,7 @@ export interface PostPreviewFollowupPresetSpec {
   source_status: string;
   weekend_guard: "sunday_only";
   steps: Array<{ day_offset: number; template: string }>;
+  steps_opened?: Array<{ day_offset: number; template: string }>;
 }
 
 export const POST_PREVIEW_FOLLOWUP_PRESET: PostPreviewFollowupPresetSpec = {
@@ -48,7 +49,31 @@ export const POST_PREVIEW_FOLLOWUP_PRESET: PostPreviewFollowupPresetSpec = {
         "Oi {{nome_empresa}}, prometo não te incomodar mais. Vou deixar a prévia publicada no ar só até amanhã pra você avaliar com calma — se fizer sentido colocar no ar pra {{empresa_curta}}, me dá um toque por aqui.",
     },
   ],
+  steps_opened: [
+    {
+      day_offset: 1,
+      template:
+        "{{saudacao}}, {{nome_empresa}}! Vi que você chegou a dar uma olhada na prévia do site da {{empresa_curta}}. Ficou alguma dúvida ou tem algum detalhe de foto/texto que você gostaria de ajustar?",
+    },
+    {
+      day_offset: 3,
+      template:
+        "{{saudacao}}! Sobre o site da {{empresa_curta}} que você abriu esses dias: se quiser, te mando um áudio rapidinho de 30s explicando como funciona para publicar no domínio próprio de vocês.",
+    },
+    {
+      day_offset: 6,
+      template:
+        "Oi {{nome_empresa}}, vou tirar a prévia da {{empresa_curta}} do ar amanhã para liberar espaço no servidor. Como você já chegou a conferir o layout, me avisa se quiser manter e colocar no ar!",
+    },
+  ],
 };
+
+export function getPostPreviewFollowupSteps(hasOpenedPreview: boolean): Array<{ day_offset: number; template: string }> {
+  if (hasOpenedPreview && Array.isArray(POST_PREVIEW_FOLLOWUP_PRESET.steps_opened) && POST_PREVIEW_FOLLOWUP_PRESET.steps_opened.length > 0) {
+    return POST_PREVIEW_FOLLOWUP_PRESET.steps_opened;
+  }
+  return POST_PREVIEW_FOLLOWUP_PRESET.steps;
+}
 
 export const SARAH_MENTOR_2STEP_PROMPT = `Você é a Sarah, consultora especialista da equipe de criação de sites profissionais para empresas e clínicas no Brasil.
 

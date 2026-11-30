@@ -345,13 +345,16 @@ export async function saveProxyPoolSettings(
   return next;
 }
 
+export const PROXY_PREFLIGHT_TIMEOUT_MS = 4500;
+
 /**
  * Executa um probe rápido TCP/HTTP-CONNECT/SOCKS5 para detectar IPs mortos ou credenciais Webshare
  * vencidas (`407`) antes de vinculá-los a uma sessão ativa da Evolution.
+ * Timeout padrão de 4500ms para tolerar latência natural de proxies 4G/residenciais brasileiros.
  */
 export async function testProxyEndpointConnectivity(
   proxy: ParsedProxyEntry,
-  timeoutMs: number = 2500,
+  timeoutMs: number = PROXY_PREFLIGHT_TIMEOUT_MS,
 ): Promise<{ ok: boolean; error?: string; authFailed?: boolean }> {
   if (isPrivateOrLocalHost(proxy.host)) {
     return { ok: false, error: "Host privado bloqueado" };
@@ -840,7 +843,7 @@ export async function applyProxyToProvider(
     password?: string;
   },
   providerHint?: string,
-): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+): Promise<{ ok: boolean; skipped?: boolean; restarted?: boolean; error?: string }> {
   let provider = providerHint || "";
   if (!provider) {
     const info = await resolveConnectionProviderInfo(instanceName);
@@ -861,17 +864,44 @@ export async function applyProxyToProvider(
         username: proxy.username || "",
         password: proxy.password || "",
       });
-    } else {
-      await evolution.setProxy(instanceName, {
-        enabled: true,
-        host: proxy.host,
-        port: String(proxy.port),
-        protocol: proxy.protocol,
-        username: proxy.username || "",
-        password: proxy.password || "",
-      });
+      return { ok: true, restarted: false };
     }
-    return { ok: true };
+
+    await evolution.setProxy(instanceName, {
+      enabled: true,
+      host: proxy.host,
+      port: String(proxy.port),
+      protocol: proxy.protocol,
+      username: proxy.username || "",
+      password: proxy.password || "",
+    });
+
+    // Se a instância já estiver com socket Baileys aberto ("open"), força restart fail-open
+    // para que a conexão reconecte imediatamente saindo pelo novo IP do proxy.
+    let restarted = false;
+    if (
+      typeof evolution.getStatus === "function" &&
+      typeof evolution.restartInstance === "function"
+    ) {
+      try {
+        const st = await evolution.getStatus(instanceName);
+        const state = String(st?.state || "").trim().toLowerCase();
+        if (state === "open" || state === "connected") {
+          await evolution.restartInstance(instanceName);
+          restarted = true;
+          console.info(
+            `[proxy-pool] Proxy ${proxy.host}:${proxy.port} aplicado em "${instanceName}" (estado=${state}); restartInstance invocado para reconectar Baileys no novo IP.`
+          );
+        }
+      } catch (restartErr: unknown) {
+        const rMsg = restartErr instanceof Error ? restartErr.message : String(restartErr);
+        console.warn(
+          `[proxy-pool] Proxy aplicado em "${instanceName}", mas restartInstance falhou (fail-open): ${rMsg}`
+        );
+      }
+    }
+
+    return { ok: true, restarted };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: msg };
@@ -942,12 +972,13 @@ async function claimNextAvailableProxyRow(params: {
   clientId?: string | null;
   reserveForWarmup: number;
   forWarmup: boolean;
+  excludeIds?: Set<string>;
 }): Promise<{ row: ProxyPoolRecord | null; missingTable?: boolean }> {
   if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") {
     return { row: null };
   }
 
-  const { instanceName, clientId = null, reserveForWarmup, forWarmup } = params;
+  const { instanceName, clientId = null, reserveForWarmup, forWarmup, excludeIds } = params;
 
   // 0) Prioridade residencial BR: se já há proxy auditado como br_residential/br_mobile disponível,
   // faz claim atômico CAS nele antes do RPC FIFO genérico.
@@ -958,7 +989,7 @@ async function claimNextAvailableProxyRow(params: {
       .eq("assigned_instance", instanceName)
       .eq("status", "assigned")
       .maybeSingle();
-    if (existingCheck?.data) {
+    if (existingCheck?.data && !excludeIds?.has((existingCheck.data as ProxyPoolRecord).id)) {
       return { row: existingCheck.data as ProxyPoolRecord };
     }
 
@@ -981,8 +1012,8 @@ async function claimNextAvailableProxyRow(params: {
         .eq("country_code", "BR")
         .order("created_at", { ascending: true })
         .limit(25);
-      const residentialCandidates = ((brRes?.data || []) as ProxyPoolRecord[]).filter((r) =>
-        isVerifiedCleanBrResidentialRow(r),
+      const residentialCandidates = ((brRes?.data || []) as ProxyPoolRecord[]).filter(
+        (r) => !excludeIds?.has(r.id) && isVerifiedCleanBrResidentialRow(r),
       );
       for (const cand of residentialCandidates.slice(0, 5)) {
         const nowIso = new Date().toISOString();
@@ -1009,8 +1040,8 @@ async function claimNextAvailableProxyRow(params: {
     /* segue para RPC/CAS padrão */
   }
 
-  // 1) Tenta RPC atômico no Postgres
-  if (typeof (supabaseAdmin as unknown as { rpc?: unknown }).rpc === "function") {
+  // 1) Tenta RPC atômico no Postgres (somente quando não há IDs excluídos nesta tentativa)
+  if ((!excludeIds || excludeIds.size === 0) && typeof (supabaseAdmin as unknown as { rpc?: unknown }).rpc === "function") {
     try {
       const rpcRes = await supabaseAdmin.rpc("claim_next_proxy", {
         p_instance_name: instanceName,
@@ -1046,7 +1077,7 @@ async function claimNextAvailableProxyRow(params: {
     if (existingRes.error && isMissingProxyPoolError(existingRes.error)) {
       return { row: null, missingTable: true };
     }
-    if (existingRes.data) {
+    if (existingRes.data && !excludeIds?.has((existingRes.data as ProxyPoolRecord).id)) {
       return { row: existingRes.data as ProxyPoolRecord };
     }
 
@@ -1070,6 +1101,7 @@ async function claimNextAvailableProxyRow(params: {
         .limit(25);
 
       const candidates = ((candRes.data as ProxyPoolRecord[] | null) || [])
+        .filter((r) => !excludeIds?.has(r.id))
         .slice()
         .sort((a, b) => scoreProxyPoolPriority(a) - scoreProxyPoolPriority(b));
       const candidate = candidates[0];
@@ -1217,6 +1249,32 @@ async function blacklistProxyById(
   }
 }
 
+async function releaseProxyWithPreflightStrike(
+  proxyId: string,
+  nextFails: number,
+  errorMessage?: string | null,
+): Promise<void> {
+  if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") return;
+  try {
+    const nowIso = new Date().toISOString();
+    await supabaseAdmin
+      .from("proxy_pool")
+      .update({
+        status: "available",
+        assigned_instance: null,
+        assigned_client_id: null,
+        fail_count: nextFails,
+        last_error: errorMessage ? String(errorMessage).slice(0, 300) : null,
+        last_checked_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq("id", proxyId);
+    invalidateProxyPoolCache();
+  } catch {
+    // non-fatal
+  }
+}
+
 /**
  * Fallback seguro (Fail-open) para o IP padrão da VPS quando não há proxy saudável no pool.
  * Remove proxy quebrado na Evolution, reporta quantas outras instâncias já dividem o IP da VPS
@@ -1308,6 +1366,7 @@ export async function ensureProxyForInstance(params: {
   const activeProbe: ProxyConnectivityProbe = probeFn || testProxyEndpointConnectivity;
 
   const triedErrors: string[] = [];
+  const skippedProxyIds = new Set<string>();
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const claimed = await claimNextAvailableProxyRow({
@@ -1315,6 +1374,7 @@ export async function ensureProxyForInstance(params: {
       clientId: effectiveClientId,
       reserveForWarmup: settings.warmupReserveCount,
       forWarmup,
+      excludeIds: skippedProxyIds,
     });
 
     if (claimed.missingTable) {
@@ -1366,12 +1426,29 @@ export async function ensureProxyForInstance(params: {
         protocol: row.protocol,
         username: row.username,
         password: row.password,
-      }).catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }).catch((err: unknown) => ({
+        ok: false,
+        authFailed: false,
+        error: err instanceof Error ? err.message : String(err),
+      }));
 
       if (!probeRes.ok) {
         const errTxt = probeRes.error || "Falha no pre-flight do proxy";
         triedErrors.push(errTxt);
-        await blacklistProxyById(row.id, "failed", errTxt);
+        skippedProxyIds.add(row.id);
+
+        const isDefinitiveAuthFailure =
+          Boolean(probeRes.authFailed) || /\b407\b|proxy authentication/i.test(errTxt);
+        const nextFails = Number(row.fail_count || 0) + 1;
+        const threshold = Math.max(1, Number(settings.strikeThreshold || 3));
+
+        if (isDefinitiveAuthFailure || nextFails >= threshold) {
+          await blacklistProxyById(row.id, "failed", errTxt);
+        } else {
+          // Proxy 4G/residencial com oscilação transitória no pré-flight: registra strike
+          // e devolve para o pool em vez de queimar na 1ª falha.
+          await releaseProxyWithPreflightStrike(row.id, nextFails, errTxt);
+        }
         continue;
       }
     }

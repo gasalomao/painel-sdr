@@ -18,7 +18,7 @@ import {
   CheckCircle2, XCircle, Star, Ban, RefreshCw,
   Rocket, Terminal, Filter, TrendingUp, Building2, Link2, Link2Off, Trash2, MapPin, ExternalLink,
   Clock, MessageSquare, ChevronRight, Bot, Smartphone, Zap, Repeat, Plus, Sparkles, Info,
-  ShieldCheck, Workflow,
+  ShieldCheck, Workflow, Paintbrush,
 } from "lucide-react";
 import { renderTemplate, type TemplateContext } from "@/lib/template-vars";
 import {
@@ -77,6 +77,7 @@ type Lead = {
   resumo_avaliacoes?: string | null;
   previa_status?: string | null;
   link_previa?: string | null;
+  site_project_id?: string | null;
   previa_qa_score?: number | null;
   previa_error?: string | null;
   reuniao_horario_confirmado?: string | null;
@@ -796,8 +797,18 @@ export default function ProspeccaoSitesPage() {
 
   useEffect(() => {
     if (tab !== "automacao") return;
-    const timer = setInterval(loadAutomations, 3000);
-    return () => clearInterval(timer);
+    const tick = () => {
+      if (!document.hidden) loadAutomations();
+    };
+    const timer = setInterval(tick, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) loadAutomations();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [tab, loadAutomations]);
 
   const loadAutoLogs = useCallback(async (id: string) => {
@@ -972,16 +983,34 @@ export default function ProspeccaoSitesPage() {
     loadTargets(activeTargetsCampaignId);
     const camp = campaigns.find(c => c.id === activeTargetsCampaignId);
     if (camp?.status !== "running") return;
-    const t = setInterval(() => loadTargets(activeTargetsCampaignId), 5000);
-    return () => clearInterval(t);
+    const t = setInterval(() => {
+      if (!document.hidden) loadTargets(activeTargetsCampaignId);
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) loadTargets(activeTargetsCampaignId);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [activeTargetsCampaignId, campaigns]);
 
   // Fast polling when any campaign is running (no loading=true = no flicker)
   useEffect(() => {
     const anyRunning = campaigns.some(c => c.status === "running");
     if (!anyRunning) return;
-    const t = setInterval(() => loadCampaigns(false), 3000);
-    return () => clearInterval(t);
+    const t = setInterval(() => {
+      if (!document.hidden) loadCampaigns(false);
+    }, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) loadCampaigns(false);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [campaigns]);
 
   // Real-time log subscription for the selected campaign
@@ -990,15 +1019,26 @@ export default function ProspeccaoSitesPage() {
       setCampLogs([]);
       return;
     }
+    let realtimeConnected = false;
+    let lastPollAt = Date.now();
     async function fetchInitialLogs() {
+      lastPollAt = Date.now();
       const r = await fetch(`/api/campaigns/logs?campaign_id=${encodeURIComponent(activeLogCampaignId!)}&limit=200`, { cache: "no-store" });
       const d = await r.json().catch(() => null);
       if (r.ok && d?.success) setCampLogs(Array.isArray(d.logs) ? d.logs : []);
     }
     fetchInitialLogs();
     const campLogPoll = setInterval(() => {
-      if (!document.hidden) fetchInitialLogs();
+      if (document.hidden) return;
+      const minIntervalMs = realtimeConnected ? 30_000 : 4_000;
+      if (Date.now() - lastPollAt < minIntervalMs) return;
+      fetchInitialLogs();
     }, 4000);
+
+    const onVisibility = () => {
+      if (!document.hidden) fetchInitialLogs();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     const channel = typeof supabase?.channel === "function"
       ? supabase
@@ -1012,10 +1052,16 @@ export default function ProspeccaoSitesPage() {
               setCampLogs((prev) => mergeRealtimeLog(prev, incoming, 200));
             }
           )
-          .subscribe()
+          .subscribe((status) => {
+            realtimeConnected = status === "SUBSCRIBED";
+          })
       : null;
 
-    return () => { clearInterval(campLogPoll); if (channel) supabase.removeChannel(channel); };
+    return () => {
+      clearInterval(campLogPoll);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (channel) supabase.removeChannel(channel);
+    };
   }, [activeLogCampaignId, clientId]);
 
   useEffect(() => {
@@ -1046,7 +1092,10 @@ export default function ProspeccaoSitesPage() {
     }
 
     let cancelled = false;
+    let realtimeConnected = false;
+    let lastPollAt = Date.now();
     async function fetchLatest() {
+      lastPollAt = Date.now();
       const r = await fetch(`/api/campaigns/logs?latest_ids=${encodeURIComponent(runningIds.join(","))}`, { cache: "no-store" });
       const d = await r.json().catch(() => null);
       if (cancelled || !r.ok || !d?.latestById) return;
@@ -1073,7 +1122,17 @@ export default function ProspeccaoSitesPage() {
       });
     }
     fetchLatest();
-    const t = setInterval(fetchLatest, 3000);
+    const t = setInterval(() => {
+      if (document.hidden) return;
+      const minIntervalMs = realtimeConnected ? 30_000 : 3_000;
+      if (Date.now() - lastPollAt < minIntervalMs) return;
+      fetchLatest();
+    }, 3000);
+
+    const onVisibility = () => {
+      if (!document.hidden) fetchLatest();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     const channel = clientId && typeof supabase?.channel === "function"
       ? supabase
@@ -1093,12 +1152,15 @@ export default function ProspeccaoSitesPage() {
               }
             }
           )
-          .subscribe()
+          .subscribe((status) => {
+            realtimeConnected = status === "SUBSCRIBED";
+          })
       : null;
 
     return () => {
       cancelled = true;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (channel) supabase.removeChannel(channel);
     };
   }, [campaigns, clientId]);
@@ -2204,6 +2266,16 @@ export default function ProspeccaoSitesPage() {
                             </td>
                             <td className="p-2">
                               <div className="flex items-center gap-1">
+                                {(l.site_project_id || l.link_previa) && (
+                                  <a
+                                    href={l.site_project_id ? `/sites/${l.site_project_id}` : `/sites?leadId=${l.id}`}
+                                    aria-label={`Editar ${l.nome_negocio || "site"} no Site Studio`}
+                                    title="Editar no Site Studio"
+                                    className={styles.rowLink}
+                                  >
+                                    <Paintbrush className="w-3.5 h-3.5 text-[#6ee7b7]" />
+                                  </a>
+                                )}
                                 <a href={mUrl} target="_blank" rel="noopener noreferrer" aria-label={`Ver ${l.nome_negocio || "empresa"} no Google Maps`} className={styles.rowLink}>
                                   <ExternalLink className="w-3.5 h-3.5" />
                                 </a>
@@ -2399,9 +2471,21 @@ export default function ProspeccaoSitesPage() {
                             {lead.ramo_negocio} · {lead.telefone || lead.remoteJid.split("@")[0]} · {lead.rating || "—"} ★ ({lead.reviews || "0"})
                           </div>
                         </div>
-                        <Button variant="ghost" size="sm" onClick={() => toggleSelect(lead)} aria-label={`Remover ${lead.nome_negocio || "lead"} da seleção`}>
-                          <XCircle className="w-3.5 h-3.5 text-red-400" />
-                        </Button>
+                        <div className="flex items-center gap-1.5">
+                          {(lead.site_project_id || lead.link_previa) && (
+                            <a
+                              href={lead.site_project_id ? `/sites/${lead.site_project_id}` : `/sites?leadId=${lead.id}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#355844] bg-[#18281f] px-2 py-1 text-xs font-medium text-[#c5f0d8] hover:bg-[#243d30] transition-colors"
+                              title="Editar no Site Studio"
+                            >
+                              <Paintbrush className="w-3 h-3 text-[#6ee7b7]" />
+                              <span>Editar no Site Studio</span>
+                            </a>
+                          )}
+                          <Button variant="ghost" size="sm" onClick={() => toggleSelect(lead)} aria-label={`Remover ${lead.nome_negocio || "lead"} da seleção`}>
+                            <XCircle className="w-3.5 h-3.5 text-red-400" />
+                          </Button>
+                        </div>
                       </div>
                       <div className="text-xs bg-black/40 p-2 rounded font-mono whitespace-pre-wrap text-white/80">
                         {previewFor(lead)}

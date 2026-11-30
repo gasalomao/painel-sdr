@@ -70,20 +70,35 @@ function parseSignalFilter(raw: string | null): LeadSignalFilter {
     : "all";
 }
 
+function parseOptionalValorProposta(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = typeof raw === "number" ? raw : Number(String(raw).replace(",", "."));
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
 function projectLightweightLeadRow(rawRow: Record<string, unknown>): Record<string, unknown> {
   const crm_summary = extractLeadCrmSummary(rawRow);
-  const bd = rawRow.business_details;
-  const lembreteTexto =
-    bd && typeof bd === "object" && !Array.isArray(bd)
-      ? (bd as Record<string, unknown>).lembrete_texto
-      : undefined;
+  const bd =
+    rawRow.business_details && typeof rawRow.business_details === "object" && !Array.isArray(rawRow.business_details)
+      ? (rawRow.business_details as Record<string, unknown>)
+      : null;
+  const lembreteTexto = bd?.lembrete_texto;
+  const valorProposta =
+    parseOptionalValorProposta(rawRow.valor_proposta) ??
+    parseOptionalValorProposta(bd?.valor_proposta);
+
+  const lightweightBd: Record<string, unknown> = {};
+  if (typeof lembreteTexto === "string" && lembreteTexto.length > 0) {
+    lightweightBd.lembrete_texto = lembreteTexto;
+  }
+  if (valorProposta !== null) {
+    lightweightBd.valor_proposta = valorProposta;
+  }
 
   return {
     ...rawRow,
-    business_details:
-      typeof lembreteTexto === "string" && lembreteTexto.length > 0
-        ? { lembrete_texto: lembreteTexto }
-        : null,
+    valor_proposta: valorProposta,
+    business_details: Object.keys(lightweightBd).length > 0 ? lightweightBd : null,
     crm_summary,
   };
 }

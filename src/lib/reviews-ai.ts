@@ -349,6 +349,26 @@ async function processLead(
   const resumo = (gen.text || "").trim();
   if (!resumo) return { error: "IA retornou resposta vazia" };
 
+  // Débito no consumo de tokens do tenant
+  try {
+    const { logTokenUsage } = await import("@/lib/token-usage");
+    const { providerDisplayName } = await import("@/lib/ai-provider");
+    await logTokenUsage({
+      source: "other",
+      sourceLabel: "Resumo Avaliações",
+      sourceId: lead.id,
+      clientId: opts.clientId || lead.client_id || undefined,
+      model: gen.modelUsed || modelRef,
+      provider: providerDisplayName(provider),
+      promptTokens: gen.usage?.promptTokens,
+      completionTokens: gen.usage?.completionTokens,
+      totalTokens: gen.usage?.totalTokens,
+      metadata: { estimated: gen.usage?.estimated || undefined },
+    });
+  } catch {
+    // logTokenUsage é safe e trata falhas internamente
+  }
+
   // Persistência: tenta coluna nova, se falhar salva dentro de intelligence.resumo_avaliacoes
   let persisted = false;
   try {

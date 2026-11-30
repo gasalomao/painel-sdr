@@ -48,6 +48,10 @@ export async function proxy(req: NextRequest) {
     // Site Studio: endpoint público de formulários dos sites publicados —
     // validação real (origem, schema, rate limit, idempotência) é do handler.
     pathname.startsWith("/api/sites/forms/") ||
+    // Tracking de prévia: links curtos /p/[token] e beacon de dwellMs são
+    // acessados pelo lead sem cookie de sessão (handlers validam token e anti-open-redirect).
+    pathname.startsWith("/p/") ||
+    pathname === "/api/prospeccao-sites/preview-track" ||
     pathname === "/login" ||
     pathname === "/favicon.ico" ||
     pathname.match(/\.(png|jpg|svg|ico|webp)$/i)

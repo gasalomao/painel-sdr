@@ -1224,6 +1224,40 @@ export async function POST(req: NextRequest) {
             }
           }
         }
+        let appointmentReplyHandled = false;
+        if (!fromMe && !optedOutInTurn && msgType !== "reaction" && agentText && !groupDisabled && remoteJid) {
+          try {
+            const { handleInboundAppointmentReply } = await import("@/lib/appointment-worker");
+            const apptReply = await handleInboundAppointmentReply({
+              clientId,
+              remoteJid,
+              alternateJid: altWhatsappJid || null,
+              instanceName,
+              text: agentText,
+              sessionId: session?.id || null,
+            });
+            if (apptReply.handled) {
+              appointmentReplyHandled = true;
+              await supabase.from("webhook_logs").insert({
+                instance_name: instanceName,
+                client_id: clientId,
+                event: "APPOINTMENT_REPLY_HANDLED",
+                payload: {
+                  remote_jid: maskJid(remoteJid),
+                  action: apptReply.action || null,
+                  appointment_id: apptReply.appointmentId || null,
+                },
+                created_at: new Date().toISOString(),
+              }).then(() => { }, () => { });
+            }
+          } catch (apptErr: unknown) {
+            console.warn(
+              "[Webhook] Falha ao processar resposta anti-no-show de agendamento:",
+              apptErr instanceof Error ? apptErr.message : String(apptErr),
+            );
+          }
+        }
+
         if (!fromMe && msgType === "reaction" && session?.id) {
           console.log(`[Webhook] Reação de emoji (${truncForLog(agentText, 24)}) salva no chat sem acionar IA:`, maskJid(remoteJid));
           supabase.from("webhook_logs").insert({
@@ -1246,6 +1280,8 @@ export async function POST(req: NextRequest) {
               .then((m) => m.scheduleRealtimeLeadEvaluation(clientId, remoteJid))
               .catch(() => { });
           }
+        } else if (!fromMe && appointmentReplyHandled) {
+          console.log(`[Webhook] Resposta de confirmação/remarcação de agendamento tratada diretamente para ${maskJid(remoteJid)}.`);
         } else if (!fromMe && msgType !== "reaction" && agentText && session?.id && !groupDisabled) {
           if (!clientActive) {
             if (shouldLogOnce("inactive", clientId)) {
@@ -1314,6 +1350,7 @@ export async function POST(req: NextRequest) {
                     remoteJid,
                     ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
                     text: agentText,
+                    inboundMessageType: msgType,
                     messageId: finalId || null,
                     sessionId: session.id,
                   }),

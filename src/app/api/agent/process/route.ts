@@ -37,6 +37,11 @@ import {
   executeScheduleGoogleCalendar,
 } from "@/lib/agent/calendar-tools";
 import { createWhatsAppDeliveryHelpers, loadRecentlySentMediaUrls } from "@/lib/agent/delivery";
+import {
+  resolveMirrorAudioPttConfig,
+  synthesizePttAudioOggOpus,
+  wasLastInboundMessageAudio,
+} from "@/lib/agent/tts-mirror";
 
 export const dynamic = 'force-dynamic';
 
@@ -121,7 +126,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const payloadBody = await req.json();
-    const { remoteJid, alternateJid, isStatusUpdate, instanceName: reqInstanceName, text, messageId = null, isTestMode = false, testHistory = [], sessionId, testState, testLeadData, forceActive = false } = payloadBody;
+    const { remoteJid, alternateJid, isStatusUpdate, instanceName: reqInstanceName, text, messageId = null, inboundMessageType = null, isTestMode = false, testHistory = [], sessionId, testState, testLeadData, forceActive = false } = payloadBody;
     const currentMessageId = typeof messageId === "string" && messageId.trim() ? messageId.trim() : null;
     const leadJidCandidates = typeof remoteJid === "string"
       ? buildLeadJidCandidates(remoteJid, typeof alternateJid === "string" ? alternateJid : null)
@@ -300,7 +305,7 @@ export async function POST(req: NextRequest) {
       !isTestMode ? supabase.from("leads_extraidos")
         .select("*")
         .in("remoteJid", leadJidCandidates).eq("client_id", clientId).limit(1).maybeSingle() : Promise.resolve({ data: null }),
-      !isTestMode ? supabase.from("contacts").select("push_name, phone_number").eq("remote_jid", remoteJid).eq("client_id", clientId).maybeSingle() : Promise.resolve({ data: null }),
+      !isTestMode ? supabase.from("contacts").select("id, push_name, phone_number").eq("remote_jid", remoteJid).eq("client_id", clientId).maybeSingle() : Promise.resolve({ data: null }),
     ]);
 
     const agentConfig = staticBundle.agentConfig;
@@ -309,12 +314,23 @@ export async function POST(req: NextRequest) {
     leadRow = (leadRes as any).data || null;
     contactRow = (contactRes as any).data || null;
 
-    // Política de prévia de site: a opção do agente só vale se o lead NÃO vier
-    // de um fluxo que é somente disparo (ex.: Prospecção de Sites).
+    // Política de prévia de site desacoplada em 2 flags independentes:
+    // 1. effectiveSitePreviewAutoGenerate: controlada por isSitePreviewAllowedForLead()
+    //    (mantém bloqueada a geração automática de site para leads de prospeccao_sites).
+    // 2. effectivePreviewAcceptanceDetect: permanece ATIVA mesmo para prospeccao_sites
+    //    (respeitando opt-in/config do agente), para rodar evaluatePreviewAgreement(),
+    //    carimbar contacts.preview_accepted_at, pausar em paused_manual, mover para
+    //    previa_aceita e disparar notifyOwnerPreviewAccepted() no WhatsApp do dono.
     const sitePreviewConfigured = Boolean(agentConfig?.options?.site_preview_auto_detect);
-    const effectiveSitePreviewAutoDetect = sitePreviewConfigured
+    const explicitAcceptanceDetect = agentConfig?.options?.site_preview_acceptance_detect;
+    const sitePreviewAutoGenerateAllowed = sitePreviewConfigured
       ? await isSitePreviewAllowedForLead(clientId, remoteJid).catch(() => true)
       : false;
+    const effectiveSitePreviewAutoGenerate = sitePreviewConfigured && sitePreviewAutoGenerateAllowed;
+    const effectivePreviewAcceptanceDetect =
+      explicitAcceptanceDetect !== undefined
+        ? Boolean(explicitAcceptanceDetect)
+        : sitePreviewConfigured;
 
     let previaSiteRequestedInTurn = false;
     let meetingScheduledInTurn = false;
@@ -979,7 +995,7 @@ export async function POST(req: NextRequest) {
             const dias = Math.floor((Date.now() - new Date(lead.primeiro_contato_at).getTime()) / 86400000);
             lines.push(`Primeiro contato: ${new Date(lead.primeiro_contato_at).toLocaleDateString("pt-BR")} (há ${dias} dia${dias === 1 ? "" : "s"})`);
           }
-          appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoDetect);
+          appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoGenerate);
 
           const effectiveDossierMode = resolveEffectiveAiDossierMode(
             lead as Record<string, unknown>,
@@ -1045,7 +1061,7 @@ export async function POST(req: NextRequest) {
       if (testLeadData.endereco) lines.push(`Endereço: ${testLeadData.endereco}`);
       if (testLeadData.website) lines.push(`Website: ${testLeadData.website}`);
       if (testLeadData.telefone) lines.push(`Telefone: ${testLeadData.telefone}`);
-      appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoDetect);
+      appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoGenerate);
       const testEffectiveMode = resolveEffectiveAiDossierMode(
         (leadRow || testLeadData) as Record<string, unknown>,
         agentConfig?.options as Record<string, unknown> | undefined,
@@ -1106,7 +1122,7 @@ export async function POST(req: NextRequest) {
     const functionDeclarations = buildAgentFunctionDeclarations({
       knowledgeTopics,
       hasCatalogOrPhotoKb,
-      sitePreviewAutoDetect: effectiveSitePreviewAutoDetect,
+      sitePreviewAutoDetect: effectiveSitePreviewAutoGenerate,
       hasPreviaOrLink: leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa),
       webSearchEnabled,
       calendarEnabled,
@@ -1358,7 +1374,7 @@ export async function POST(req: NextRequest) {
             callLogs.push({ role: "system", content: `[Web Fetch] ${u} | FALHA: ${e.message}` });
           }
         } else if (call.name === "solicitar_previa_site") {
-          if (!effectiveSitePreviewAutoDetect) {
+          if (!effectiveSitePreviewAutoGenerate) {
             functionResultRes = {
               success: false,
               error: "Geração de prévia desativada para este lead (fluxo somente disparo).",
@@ -1857,10 +1873,15 @@ export async function POST(req: NextRequest) {
     }
 
     const effectiveCustomerText = String(finalProcessText || text || "");
-    const autoDetectEnabled = effectiveSitePreviewAutoDetect;
+    const autoDetectEnabled = effectivePreviewAcceptanceDetect;
+    const alreadyAcceptedPreview =
+      leadRow?.status === "previa_aceita" ||
+      leadRow?.previa_status === "PREVIA_ACEITA_X1" ||
+      Boolean(leadRow?.previa_solicitada_em);
     const needsPreviewEval =
       autoDetectEnabled &&
       !previaSiteRequestedInTurn &&
+      !alreadyAcceptedPreview &&
       (!leadRow?.previa_status || leadRow?.previa_status === "PREVIA_FALHOU" || leadRow?.previa_status === "novo");
     const customGoalCfg = normalizeCustomGoalConfig(agentConfig?.options);
     const needsCustomGoalEval = Boolean(customGoalCfg.enabled && customGoalCfg.goalText);
@@ -1965,31 +1986,88 @@ export async function POST(req: NextRequest) {
 
       if (evalResult.agreed) {
         previaSiteRequestedInTurn = true;
-        if (!leadRow) {
-          leadRow = { previa_status: "PREVIA_SOLICITADA" };
-        } else {
-          leadRow.previa_status = "PREVIA_SOLICITADA";
-        }
-        callLogs.push({
-          role: "system",
-          content: `[IA Avaliadora de Aceite] Aceite de prévia confirmado (${evalResult.confidence}, ${evalResult.evaluatorMethod}). Motivo: ${evalResult.reason}. Acionando pipeline do OpenCode.`,
-        });
-        if (!isTestMode) {
-          await supabase
-            .from("leads_extraidos")
-            .update({
-              previa_status: "PREVIA_SOLICITADA",
-              previa_solicitada_em: new Date().toISOString(),
-            })
-            .eq("client_id", clientId)
-            .eq("remoteJid", remoteJid);
-          await promoteLeadBySystemSignal({
-            clientId,
-            remoteJid,
-            signal: "site_preview_requested",
-            reason: `Aceite de prévia confirmado (${evalResult.reason}).`,
-            summary: `Cliente autorizou envio da prévia gratuita do site.`,
+        const acceptedAtIso = new Date().toISOString();
+        if (effectiveSitePreviewAutoGenerate) {
+          if (!leadRow) {
+            leadRow = { previa_status: "PREVIA_SOLICITADA", previa_solicitada_em: acceptedAtIso };
+          } else {
+            leadRow.previa_status = "PREVIA_SOLICITADA";
+            leadRow.previa_solicitada_em = acceptedAtIso;
+          }
+          callLogs.push({
+            role: "system",
+            content: `[IA Avaliadora de Aceite] Aceite de prévia confirmado (${evalResult.confidence}, ${evalResult.evaluatorMethod}). Motivo: ${evalResult.reason}. Acionando pipeline do OpenCode.`,
           });
+          if (!isTestMode) {
+            await supabase
+              .from("leads_extraidos")
+              .update({
+                previa_status: "PREVIA_SOLICITADA",
+                previa_solicitada_em: acceptedAtIso,
+              })
+              .eq("client_id", clientId)
+              .eq("remoteJid", remoteJid);
+            await promoteLeadBySystemSignal({
+              clientId,
+              remoteJid,
+              signal: "site_preview_requested",
+              reason: `Aceite de prévia confirmado (${evalResult.reason}).`,
+              summary: `Cliente autorizou envio da prévia gratuita do site.`,
+            });
+          }
+        } else {
+          // Fluxo prospeccao_sites / X1 manual: NÃO dispara geração automática (previa_status != PREVIA_SOLICITADA),
+          // mas registra aceite, move lead para previa_aceita e aciona handoff X1 (pausa IA + alerta dono).
+          const oldStatus = String(leadRow?.status || "novo");
+          if (!leadRow) {
+            leadRow = { status: "previa_aceita", previa_status: "PREVIA_ACEITA_X1", previa_solicitada_em: acceptedAtIso };
+          } else {
+            leadRow.status = "previa_aceita";
+            leadRow.previa_status = "PREVIA_ACEITA_X1";
+            leadRow.previa_solicitada_em = acceptedAtIso;
+          }
+          callLogs.push({
+            role: "system",
+            content: `[IA Avaliadora de Aceite] Aceite de prévia confirmado (${evalResult.confidence}, ${evalResult.evaluatorMethod}). Motivo: ${evalResult.reason}. Geração automática bloqueada pela política; movendo para previa_aceita e acionando handoff X1.`,
+          });
+          if (!isTestMode) {
+            const jidFilter = leadJidCandidates.length > 0 ? leadJidCandidates : [remoteJid];
+            const leadUpd = await supabase
+              .from("leads_extraidos")
+              .update({
+                status: "previa_aceita",
+                previa_solicitada_em: acceptedAtIso,
+                updated_at: acceptedAtIso,
+              })
+              .eq("client_id", clientId)
+              .in("remoteJid", jidFilter);
+            if (leadUpd.error) {
+              // Fallback seguro caso previa_solicitada_em ainda não exista
+              await supabase
+                .from("leads_extraidos")
+                .update({
+                  status: "previa_aceita",
+                  updated_at: acceptedAtIso,
+                })
+                .eq("client_id", clientId)
+                .in("remoteJid", jidFilter);
+            }
+            if (oldStatus !== "previa_aceita") {
+              await supabase
+                .from("historico_ia_leads")
+                .insert({
+                  client_id: clientId,
+                  remote_jid: remoteJid,
+                  nome_negocio: leadRow?.nome_negocio || null,
+                  status_antigo: oldStatus,
+                  status_novo: "previa_aceita",
+                  razao: `Aceite de prévia confirmado no X1 (${evalResult.reason}).`,
+                  resumo: "Cliente autorizou envio da prévia gratuita. IA pausada para handoff humano X1.",
+                  batch_id: `preview-accepted-x1-${Date.now()}`,
+                })
+                .then(() => { }, () => { });
+            }
+          }
         }
       }
     }
@@ -2237,50 +2315,98 @@ export async function POST(req: NextRequest) {
       sentMediaRecently,
     });
 
-    for (let i = 0; i < messageChunks.length; i++) {
-      const chunkText = messageChunks[i];
-      const { segments, hasImages } = splitChunkSegmentsWithCaptions(chunkText);
+    let sentAsAudioPtt = false;
+    const answerHasAnyImages = messageChunks.some((chunk) => splitChunkSegmentsWithCaptions(chunk).hasImages);
+    if (!isTestMode && !answerHasAnyImages) {
+      try {
+        const mirrorPttCfg = await resolveMirrorAudioPttConfig(
+          clientId,
+          (agentConfig?.options || null) as Record<string, unknown> | null,
+        );
+        const inboundWasAudio = wasLastInboundMessageAudio({
+          inboundMessageType: typeof inboundMessageType === "string" ? inboundMessageType : null,
+          inboundText: effectiveCustomerText,
+          historico: Array.isArray(historico)
+            ? (historico as Array<{ sender_type?: string | null; content?: string | null }>)
+            : [],
+        });
 
-      if (!hasImages) {
-        if (i > 0) {
-          const chunkDelayMs = calculateChunkTypingMs(chunkText.length);
-          await new Promise((r) => setTimeout(r, chunkDelayMs));
-          await delivery.sendAndPersistText(chunkText, 1000);
-        } else {
-          await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
+        if (mirrorPttCfg.enabled && inboundWasAudio) {
+          const tts = await synthesizePttAudioOggOpus({
+            clientId,
+            text: finalAnswer,
+            maxChars: mirrorPttCfg.maxChars,
+            dailyCap: mirrorPttCfg.dailyCap,
+            voice: mirrorPttCfg.voice,
+            model: mirrorPttCfg.model,
+          });
+          if (tts.ok) {
+            const pttMsgId = await delivery.sendAndPersistAudioPtt({
+              base64: tts.base64,
+              mimetype: tts.mimetype,
+              fileName: tts.fileName,
+              transcriptText: finalAnswer,
+              customDelayMs: Math.max(1, Math.round(typingDelaySeconds * 1000)),
+            });
+            if (pttMsgId) {
+              sentAsAudioPtt = true;
+              console.log(`[AGENT] Resposta espelhada em áudio PTT (${tts.chars} chars, uso diário ${tts.dailyCount}/${tts.dailyCap}) para ${maskJid(remoteJid)}.`);
+            }
+          } else {
+            console.log(`[AGENT] Espelhamento PTT ignorado (${tts.reason}) — enviando resposta em texto.`);
+          }
         }
-        continue;
+      } catch (pttErr: unknown) {
+        console.warn("[AGENT] Falha inesperada no espelhamento PTT (fallback para texto):", pttErr instanceof Error ? pttErr.message : String(pttErr));
       }
+    }
 
-      let photosSent = 0;
-      const MAX_PHOTOS_PER_TURN = 10;
-      for (const s of segments) {
-        if (s.kind === "text") {
-          if (s.consumed || !s.content.trim()) continue;
-          const chunkDelayMs = calculateChunkTypingMs(s.content.length);
-          await new Promise((r) => setTimeout(r, chunkDelayMs));
-          await delivery.sendAndPersistText(s.content, 1000);
-        } else {
-          if (photosSent >= MAX_PHOTOS_PER_TURN) {
-            console.warn(`[AGENT] Limite de ${MAX_PHOTOS_PER_TURN} fotos/turno atingido — pulando FOTO; textos restantes ainda são enviados.`);
-            continue;
+    if (!sentAsAudioPtt) {
+      for (let i = 0; i < messageChunks.length; i++) {
+        const chunkText = messageChunks[i];
+        const { segments, hasImages } = splitChunkSegmentsWithCaptions(chunkText);
+
+        if (!hasImages) {
+          if (i > 0) {
+            const chunkDelayMs = calculateChunkTypingMs(chunkText.length);
+            await new Promise((r) => setTimeout(r, chunkDelayMs));
+            await delivery.sendAndPersistText(chunkText, 1000);
+          } else {
+            await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
           }
-          const lastSentTs = sentMediaRecently.get(s.url);
-          const recent = lastSentTs && (Date.now() - lastSentTs < dedupWindowMs);
-          if (dedupProductMedia && recent) {
-            console.log(`[AGENT] Mídia ${s.url} enviada há ${Math.round((Date.now() - (lastSentTs || 0)) / 1000)}s - suprimindo duplicação imediata.`);
-            continue;
-          }
-          if (photosSent > 0) {
-            await new Promise((r) => setTimeout(r, 2000));
-          }
-          console.log(`[AGENT] Enviando foto ${photosSent + 1}: ${s.url}${s.caption ? ` (caption: "${s.caption.slice(0, 50)}...")` : ""}`);
-          const sentOk = await delivery.sendProductPhoto(s.url, s.caption);
-          if (sentOk) {
-            photosSent++;
-          } else if (s.caption) {
-            console.warn("[AGENT] Foto falhou — enviando caption como texto.");
-            await delivery.sendAndPersistText(s.caption);
+          continue;
+        }
+
+        let photosSent = 0;
+        const MAX_PHOTOS_PER_TURN = 10;
+        for (const s of segments) {
+          if (s.kind === "text") {
+            if (s.consumed || !s.content.trim()) continue;
+            const chunkDelayMs = calculateChunkTypingMs(s.content.length);
+            await new Promise((r) => setTimeout(r, chunkDelayMs));
+            await delivery.sendAndPersistText(s.content, 1000);
+          } else {
+            if (photosSent >= MAX_PHOTOS_PER_TURN) {
+              console.warn(`[AGENT] Limite de ${MAX_PHOTOS_PER_TURN} fotos/turno atingido — pulando FOTO; textos restantes ainda são enviados.`);
+              continue;
+            }
+            const lastSentTs = sentMediaRecently.get(s.url);
+            const recent = lastSentTs && (Date.now() - lastSentTs < dedupWindowMs);
+            if (dedupProductMedia && recent) {
+              console.log(`[AGENT] Mídia ${s.url} enviada há ${Math.round((Date.now() - (lastSentTs || 0)) / 1000)}s - suprimindo duplicação imediata.`);
+              continue;
+            }
+            if (photosSent > 0) {
+              await new Promise((r) => setTimeout(r, 2000));
+            }
+            console.log(`[AGENT] Enviando foto ${photosSent + 1}: ${s.url}${s.caption ? ` (caption: "${s.caption.slice(0, 50)}...")` : ""}`);
+            const sentOk = await delivery.sendProductPhoto(s.url, s.caption);
+            if (sentOk) {
+              photosSent++;
+            } else if (s.caption) {
+              console.warn("[AGENT] Foto falhou — enviando caption como texto.");
+              await delivery.sendAndPersistText(s.caption);
+            }
           }
         }
       }
@@ -2353,19 +2479,20 @@ export async function POST(req: NextRequest) {
 
     // Handoff Método Mentor: notifica o dono via WhatsApp e marca aceite de prévia + pausa X1
     if (!isTestMode && !anySendError && previaSiteRequestedInTurn && clientId && remoteJid) {
-      import("@/lib/mentor-handoff")
-        .then(({ notifyOwnerPreviewAccepted }) =>
-          notifyOwnerPreviewAccepted({
-            clientId,
-            contactId: contactRow?.id ?? null,
-            remoteJid,
-            companyName: leadRow?.nome_negocio ?? contactRow?.nome_negocio ?? contactRow?.push_name ?? null,
-            instanceName,
-            summary: `Prévia aceita durante atendimento (${agentConfig?.name || "Sarah"}).`,
-            sessionId: sessionId ?? null,
-          })
-        )
-        .catch(() => {});
+      try {
+        const { notifyOwnerPreviewAccepted } = await import("@/lib/mentor-handoff");
+        await notifyOwnerPreviewAccepted({
+          clientId,
+          contactId: contactRow?.id ?? null,
+          remoteJid,
+          companyName: leadRow?.nome_negocio ?? contactRow?.nome_negocio ?? contactRow?.push_name ?? null,
+          instanceName,
+          summary: `Prévia aceita durante atendimento (${agentConfig?.name || "Sarah"}).`,
+          sessionId: sessionId ?? null,
+        });
+      } catch {
+        // Handoff best-effort — não derruba a resposta do agente
+      }
     }
 
     // Avaliação automática em tempo real (debounce de 45s após a conversa estabilizar)

@@ -21,6 +21,7 @@ function ChatPageContent() {
   const deepLinkConvId = searchParams.get("c");
   const deepLinkName = searchParams.get("n") || "";
   const deepLinkInstance = searchParams.get("i") || "";
+  const deepLinkFilter = searchParams.get("filter") === "x1" ? "x1_queue" : "all";
 
   const { clientId, loading: sessionLoading } = useClientSession();
 
@@ -711,6 +712,7 @@ function ChatPageContent() {
             activeInstance={activeInstance}
             activeAgentId={activeAgentId}
             instances={instances}
+            initialFilter={deepLinkFilter}
           />
         </div>
 

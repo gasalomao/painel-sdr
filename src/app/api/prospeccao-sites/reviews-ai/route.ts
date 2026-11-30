@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { requireFeatureAccess } from "@/lib/saas-limits";
+import { requireFeatureAccess, checkTenantAiQuota, checkTenantRateLimit } from "@/lib/saas-limits";
 import { resolveModelForClient } from "@/lib/ai-default-model";
 import { summarizeReviewsForLead } from "@/lib/reviews-ai";
 
@@ -32,6 +32,23 @@ export async function POST(req: NextRequest) {
     const model = ctx.isAdmin ? requestedModel : await resolveModelForClient(ctx.clientId);
     if (!leadIds.length) return NextResponse.json({ success: false, error: "lead_ids é obrigatório (máx 50)" }, { status: 400 });
     if (!model) return NextResponse.json({ success: false, error: "model é obrigatório" }, { status: 400 });
+
+    if (!ctx.isAdmin) {
+      const rl = checkTenantRateLimit(`reviews-ai:${ctx.clientId}`, 10, 60_000);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { success: false, error: `Muitas requisições de resumo IA. Aguarde ${rl.retryAfterSec ?? 1}s.` },
+          { status: 429, headers: rl.retryAfterSec ? { "Retry-After": String(rl.retryAfterSec) } : undefined },
+        );
+      }
+      const quota = await checkTenantAiQuota(ctx.clientId, false);
+      if (!quota.allowed) {
+        return NextResponse.json(
+          { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },
+          { status: 402 },
+        );
+      }
+    }
 
     const results: any[] = [];
     for (const id of leadIds) {

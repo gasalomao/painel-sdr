@@ -237,8 +237,36 @@ export default function DisparoPage() {
     loadTargets(activeTargetsCampaignId);
     const camp = campaigns.find(c => c.id === activeTargetsCampaignId);
     if (camp?.status !== "running") return;
-    const t = setInterval(() => loadTargets(activeTargetsCampaignId), 5000);
-    return () => clearInterval(t);
+
+    let t: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (t === null) {
+        t = setInterval(() => {
+          if (!document.hidden) loadTargets(activeTargetsCampaignId);
+        }, 5000);
+      }
+    };
+    const stop = () => {
+      if (t !== null) {
+        clearInterval(t);
+        t = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        loadTargets(activeTargetsCampaignId);
+        start();
+      }
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [activeTargetsCampaignId, campaigns]);
 
   // initial = true só no primeiro carregamento pra mostrar skeleton.
@@ -344,8 +372,36 @@ export default function DisparoPage() {
     loadInstances();
     loadLeads();
     loadAiModels();
-    const t = setInterval(() => loadCampaigns(false), 8000);
-    return () => clearInterval(t);
+
+    let t: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (t === null) {
+        t = setInterval(() => {
+          if (!document.hidden) loadCampaigns(false);
+        }, 8000);
+      }
+    };
+    const stop = () => {
+      if (t !== null) {
+        clearInterval(t);
+        t = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        loadCampaigns(false);
+        start();
+      }
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [clientId, loadInstances]);
 
   // Ao ligar "personalizar com IA" sem prompt preenchido, sugere o default
@@ -389,9 +445,36 @@ export default function DisparoPage() {
       if (r.ok && d?.success) setLogs(Array.isArray(d.logs) ? d.logs : []);
     }
     fetchInitialLogs();
-    const logPoll = setInterval(() => {
-      if (!document.hidden) fetchInitialLogs();
-    }, 4000);
+
+    let isRealtimeSubscribed = false;
+    let logPoll: ReturnType<typeof setInterval> | null = null;
+
+    const setupLogPoll = (ms: number) => {
+      if (logPoll !== null) {
+        clearInterval(logPoll);
+        logPoll = null;
+      }
+      if (!document.hidden) {
+        logPoll = setInterval(() => {
+          if (!document.hidden) fetchInitialLogs();
+        }, ms);
+      }
+    };
+
+    setupLogPoll(4000);
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (logPoll !== null) {
+          clearInterval(logPoll);
+          logPoll = null;
+        }
+      } else {
+        fetchInitialLogs();
+        setupLogPoll(isRealtimeSubscribed ? 30000 : 4000);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     // Inscrição Realtime
     const channel = typeof supabase?.channel === "function"
@@ -406,11 +489,20 @@ export default function DisparoPage() {
               setLogs((prev) => mergeRealtimeLog(prev, incoming, 100));
             }
           )
-          .subscribe()
+          .subscribe((status) => {
+            if (status === "SUBSCRIBED") {
+              isRealtimeSubscribed = true;
+              setupLogPoll(30000);
+            } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
+              isRealtimeSubscribed = false;
+              setupLogPoll(4000);
+            }
+          })
       : null;
 
     return () => {
-      clearInterval(logPoll);
+      if (logPoll !== null) clearInterval(logPoll);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (channel) supabase.removeChannel(channel);
     };
   }, [activeLogCampaignId, clientId]);
@@ -431,8 +523,36 @@ export default function DisparoPage() {
   useEffect(() => {
     const anyRunning = campaigns.some(c => c.status === "running");
     if (!anyRunning) return;
-    const t = setInterval(() => loadCampaigns(false), 3000);
-    return () => clearInterval(t);
+
+    let t: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (t === null) {
+        t = setInterval(() => {
+          if (!document.hidden) loadCampaigns(false);
+        }, 3000);
+      }
+    };
+    const stop = () => {
+      if (t !== null) {
+        clearInterval(t);
+        t = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        loadCampaigns(false);
+        start();
+      }
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [campaigns]);
 
   // Puxa o ÚLTIMO log de cada campanha visível (pra mostrar atividade em tempo
@@ -449,7 +569,32 @@ export default function DisparoPage() {
       setLatestLogByCampaign(prev => ({ ...prev, ...d.latestById }));
     }
     fetchLatest();
-    const t = setInterval(fetchLatest, 4000);
+
+    let t: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (t === null) {
+        t = setInterval(() => {
+          if (!document.hidden) fetchLatest();
+        }, 4000);
+      }
+    };
+    const stop = () => {
+      if (t !== null) {
+        clearInterval(t);
+        t = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        fetchLatest();
+        start();
+      }
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", onVisibility);
 
     // Também escuta realtime de INSERT pra cada campanha rodando (fica instantâneo).
     const channel = clientId && typeof supabase?.channel === "function"
@@ -469,7 +614,8 @@ export default function DisparoPage() {
 
     return () => {
       cancelled = true;
-      clearInterval(t);
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
       if (channel) supabase.removeChannel(channel);
     };
   }, [campaigns, clientId]);

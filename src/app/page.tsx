@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
+  AlertCircle,
+  AlertTriangle,
   ArrowRight,
   CalendarDays,
   CheckCircle2,
@@ -35,6 +37,10 @@ interface Metrics {
   disparosAtivos: number;
   followUpCampanhas: number;
   iaInteracoesHoje: number;
+  instanciasComErro?: number;
+  campanhasComFalha?: number;
+  leadsFilaX1Pendentes?: number;
+  chipsComAvisoDatacenter?: number;
 }
 
 interface RecentLead {
@@ -99,6 +105,10 @@ export default function DashboardPage(): React.JSX.Element {
     disparosAtivos: 0,
     followUpCampanhas: 0,
     iaInteracoesHoje: 0,
+    instanciasComErro: 0,
+    campanhasComFalha: 0,
+    leadsFilaX1Pendentes: 0,
+    chipsComAvisoDatacenter: 0,
   });
   const [recentLeads, setRecentLeads] = useState<RecentLead[]>([]);
   const [loading, setLoading] = useState(true);
@@ -149,8 +159,41 @@ export default function DashboardPage(): React.JSX.Element {
     }
 
     loadDashboard();
-    const interval = window.setInterval(loadDashboard, 30000);
-    return () => window.clearInterval(interval);
+
+    let intervalId: number | null = null;
+    const startPolling = () => {
+      if (intervalId === null) {
+        intervalId = window.setInterval(() => {
+          if (!document.hidden) {
+            void loadDashboard();
+          }
+        }, 30000);
+      }
+    };
+    const stopPolling = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        void loadDashboard();
+        startPolling();
+      }
+    };
+
+    if (!document.hidden) {
+      startPolling();
+    }
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, []);
 
   const hasFeature = (key: string) =>
@@ -165,7 +208,47 @@ export default function DashboardPage(): React.JSX.Element {
   ].filter((metric) => hasFeature(metric.feature));
 
   const attentionItems = [
-    metrics.instanciasOnline === 0 && hasFeature("whatsapp")
+    metrics.instanciasComErro && metrics.instanciasComErro > 0 && hasFeature("whatsapp")
+      ? {
+          title: `${metrics.instanciasComErro} WhatsApp desconectado${metrics.instanciasComErro > 1 ? "s" : ""}`,
+          description: "Número perdeu conexão e precisa ser reconectado para atender.",
+          href: "/whatsapp",
+          action: "Reconectar",
+          icon: Smartphone,
+          tone: "text-red-300 bg-red-500/10",
+        }
+      : null,
+    metrics.campanhasComFalha && metrics.campanhasComFalha > 0 && hasFeature("disparo")
+      ? {
+          title: `${metrics.campanhasComFalha} disparo${metrics.campanhasComFalha > 1 ? "s" : ""} com falha`,
+          description: "Campanhas com erro ou interrompidas nas últimas 24h.",
+          href: "/disparo",
+          action: "Ver disparos",
+          icon: AlertTriangle,
+          tone: "text-red-300 bg-red-500/10",
+        }
+      : null,
+    metrics.leadsFilaX1Pendentes && metrics.leadsFilaX1Pendentes > 0 && hasFeature("chat")
+      ? {
+          title: `${metrics.leadsFilaX1Pendentes} lead${metrics.leadsFilaX1Pendentes > 1 ? "s" : ""} na fila do X1`,
+          description: "Conversas pausadas aguardando atendimento humano.",
+          href: "/chat",
+          action: "Atender no Chat",
+          icon: MessageSquare,
+          tone: "text-amber-300 bg-amber-500/10",
+        }
+      : null,
+    metrics.chipsComAvisoDatacenter && metrics.chipsComAvisoDatacenter > 0 && hasFeature("whatsapp")
+      ? {
+          title: `${metrics.chipsComAvisoDatacenter} chip${metrics.chipsComAvisoDatacenter > 1 ? "s" : ""} em proxy de datacenter`,
+          description: "Risco elevado de desconexão. Prefira proxy residencial/4G.",
+          href: "/whatsapp",
+          action: "Verificar chips",
+          icon: AlertCircle,
+          tone: "text-amber-300 bg-amber-500/10",
+        }
+      : null,
+    metrics.instanciasOnline === 0 && (!metrics.instanciasComErro || metrics.instanciasComErro === 0) && hasFeature("whatsapp")
       ? { title: "Conecte seu WhatsApp", description: "Nenhum número está conectado para atender os contatos.", href: "/whatsapp", action: "Conectar", icon: Smartphone, tone: "text-amber-300 bg-amber-500/10" }
       : null,
     metrics.agendamentosHoje > 0 && hasFeature("calendario")

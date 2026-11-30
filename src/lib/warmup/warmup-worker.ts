@@ -1136,8 +1136,9 @@ export async function tickWarmupWorker(): Promise<{
               });
               if (turnRes.success) {
                 exchangesCount++;
-                task.senderCfg.sent_today = (task.senderCfg.sent_today || 0) + 1;
-                task.receiverCfg.received_today = (task.receiverCfg.received_today || 0) + 1;
+                task.senderCfg.sent_today = turnRes.senderSentToday ?? (task.senderCfg.sent_today || 0) + 1;
+                task.receiverCfg.received_today =
+                  turnRes.receiverReceivedToday ?? (task.receiverCfg.received_today || 0) + 1;
                 recordChipHourSend(task.senderCfg.instance_name, nowMs);
 
                 if ((task.activeConv.turn_count || 0) + 1 >= (task.activeConv.max_turns || 6)) {
@@ -1208,8 +1209,8 @@ export async function tickWarmupWorker(): Promise<{
               });
               if (turnRes.success) {
                 exchangesCount++;
-                initiator.sent_today = (initiator.sent_today || 0) + 1;
-                partner.received_today = (partner.received_today || 0) + 1;
+                initiator.sent_today = turnRes.senderSentToday ?? (initiator.sent_today || 0) + 1;
+                partner.received_today = turnRes.receiverReceivedToday ?? (partner.received_today || 0) + 1;
                 sentThisTick.set(initiator.instance_name, 1);
                 recordChipHourSend(initiator.instance_name, nowMs);
               }

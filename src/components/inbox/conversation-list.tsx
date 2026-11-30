@@ -10,7 +10,7 @@ import {
 } from "@/lib/inbox/conversations";
 import { cn } from "@/lib/utils";
 import type { Conversation, ConversationStatus, Tag } from "@/types";
-import { Search, ChevronDown, X, RefreshCw, Trash2, MoreVertical, Bot, UserRound, MessageSquare } from "lucide-react";
+import { Search, ChevronDown, X, RefreshCw, Trash2, MoreVertical, Bot, UserRound, MessageSquare, Clock } from "lucide-react";
 import styles from "./inbox.module.css";
 import { formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -45,6 +45,7 @@ interface ConversationListProps {
   activeInstance?: string;
   activeAgentId?: string;
   instances?: any[];
+  initialFilter?: InboxFilter;
 }
 
 const STATUS_COLORS: Record<ConversationStatus, string> = {
@@ -115,7 +116,28 @@ function getCanonicalPhoneKey(raw?: string | null): string {
   return digits;
 }
 
-type InboxFilter = ConversationStatus | "all" | "unread";
+type InboxFilter = ConversationStatus | "all" | "unread" | "x1_queue";
+
+function isX1PausedManual(conv: Conversation): boolean {
+  if (conv.is_synthetic) return false;
+  return conv.bot_status === "paused_manual";
+}
+
+function getWaitingMinutes(conv: Conversation, nowMs: number): number | null {
+  const refIso = conv.last_message_at || conv.updated_at || conv.created_at;
+  if (!refIso) return null;
+  const ts = Date.parse(refIso);
+  if (!Number.isFinite(ts)) return null;
+  return Math.max(0, Math.floor((nowMs - ts) / 60_000));
+}
+
+function formatSlaLabel(minutes: number): string {
+  if (minutes < 1) return "Aguardando há <1 min";
+  if (minutes < 60) return `Aguardando há ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem > 0 ? `Aguardando há ${hours}h ${rem}m` : `Aguardando há ${hours}h`;
+}
 
 export function ConversationList({
   activeConversationId,
@@ -128,10 +150,12 @@ export function ConversationList({
   activeInstance = "__all__",
   activeAgentId = "__all__",
   instances = [],
+  initialFilter = "all",
 }: ConversationListProps) {
   
   const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
     { label: "Todos", value: "all" },
+    { label: "Fila X1 (IA Pausada)", value: "x1_queue" },
     { label: "Não lidos", value: "unread" },
     { label: "Humano (Pausados)", value: "open" },
     { label: "Robô (Ativos)", value: "pending" },
@@ -139,10 +163,23 @@ export function ConversationList({
   ], []);
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<InboxFilter>("all");
+  const [filter, setFilter] = useState<InboxFilter>(initialFilter);
+  const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [deletingConversation, setDeletingConversation] = useState<Conversation | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden) setSlaNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const x1QueueCount = useMemo(
+    () => conversations.filter((c) => isX1PausedManual(c)).length,
+    [conversations]
+  );
 
   const handleConfirmDelete = useCallback(async () => {
     if (!deletingConversation || !onDeleteConversation) return;
@@ -643,7 +680,15 @@ export function ConversationList({
       });
     }
 
-    if (filter === "unread") {
+    if (filter === "x1_queue") {
+      result = result
+        .filter((c) => isX1PausedManual(c))
+        .sort((a, b) => {
+          const timeA = new Date(a.last_message_at || a.updated_at || a.created_at || 0).getTime();
+          const timeB = new Date(b.last_message_at || b.updated_at || b.created_at || 0).getTime();
+          return timeA - timeB;
+        });
+    } else if (filter === "unread") {
       result = result.filter((c) => c.unread_count > 0);
     } else if (filter !== "all") {
       result = result.filter((c) => c.status === filter && !c.is_synthetic);
@@ -804,6 +849,33 @@ export function ConversationList({
             aria-label="Buscar contatos ou mensagens"
             className="h-10 border-input bg-background pl-9 text-sm text-foreground placeholder-muted-foreground focus:border-primary/50"
           />
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setFilter((prev) => (prev === "x1_queue" ? "all" : "x1_queue"))}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
+              filter === "x1_queue"
+                ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
+                : "border-border bg-background/60 text-muted-foreground hover:text-foreground hover:bg-muted"
+            )}
+            aria-pressed={filter === "x1_queue"}
+          >
+            <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Fila X1 (IA Pausada)</span>
+            <span
+              className={cn(
+                "rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums",
+                x1QueueCount > 0
+                  ? "bg-amber-500/25 text-amber-200"
+                  : "bg-muted text-muted-foreground"
+              )}
+            >
+              {x1QueueCount}
+            </span>
+          </button>
         </div>
 
         <div className={styles.listTools}>
@@ -1078,6 +1150,8 @@ export function ConversationList({
                 isActive={conv.id === activeConversationId}
                 onSelect={handleSelect}
                 onDeleteRequest={(conversation) => setDeletingConversation(conversation)}
+                showSlaBadge={filter === "x1_queue" || isX1PausedManual(conv)}
+                slaNowMs={slaNowMs}
               />
             ))}
           </div>
@@ -1145,6 +1219,8 @@ interface ConversationItemProps {
   isActive: boolean;
   onSelect: (conversation: Conversation) => void;
   onDeleteRequest?: (conversation: Conversation) => void;
+  showSlaBadge?: boolean;
+  slaNowMs?: number;
 }
 
 function ConversationItem({
@@ -1152,6 +1228,8 @@ function ConversationItem({
   isActive,
   onSelect,
   onDeleteRequest,
+  showSlaBadge = false,
+  slaNowMs = 0,
 }: ConversationItemProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
@@ -1160,6 +1238,9 @@ function ConversationItem({
   const displayName = contact?.name || contact?.phone || "Desconhecido";
   const initials = displayName.charAt(0).toUpperCase();
   const isHumanTakeover = conversation.status === "open"; // bot_paused
+  const waitingMinutes = showSlaBadge && slaNowMs > 0 && isX1PausedManual(conversation)
+    ? getWaitingMinutes(conversation, slaNowMs)
+    : null;
 
   // Reset imgError quando o avatar muda — ajuste no render, sem effect.
   const [prevAvatar, setPrevAvatar] = useState(contact?.avatar_url);
@@ -1314,6 +1395,24 @@ function ConversationItem({
             </span>
           )}
         </div>
+
+        {waitingMinutes !== null && (
+          <div className="mt-1.5 flex items-center">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums",
+                waitingMinutes > 30
+                  ? "border-red-500/40 bg-red-500/15 text-red-300"
+                  : waitingMinutes > 10
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                    : "border-border/70 bg-muted/60 text-muted-foreground"
+              )}
+            >
+              <Clock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              {formatSlaLabel(waitingMinutes)}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

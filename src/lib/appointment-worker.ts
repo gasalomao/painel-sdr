@@ -28,8 +28,25 @@ import * as channel from "@/lib/channel";
 import { renderTemplate } from "@/lib/template-vars";
 import { findOrCreateContactSession, persistOutgoingMessage } from "@/lib/campaign-worker";
 import { registerPendingAutomatedSend } from "@/lib/manual-send-registry";
-import { shouldSendReminder, reminderKey } from "@/lib/agenda-logic";
+
+async function safeRegisterAiSend(msgId: string): Promise<void> {
+  try {
+    const mod = await import("@/lib/manual-send-registry");
+    if (typeof mod.registerAiSend === "function") {
+      mod.registerAiSend(msgId);
+    }
+  } catch {
+    // best-effort anti-eco
+  }
+}
+import {
+  calculateFreeSlots,
+  reminderKey,
+  resolveDayScheduleForDate,
+  shouldSendReminder,
+} from "@/lib/agenda-logic";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
+import { buildLeadJidCandidates } from "@/lib/jid-utils";
 
 type ReminderSpec = {
   offset_minutes: number;
@@ -42,10 +59,22 @@ type SchedulerConfig = {
   owner_phone?: string | null;
   auto_promote_kanban_after_minutes?: number;
   auto_promote_disabled?: boolean;
+  auto_promote_to_status?: string | null;
+  auto_promote_from_status?: string | null;
   business_hours?: { tz?: string };
 };
 
-type AppointmentRow = {
+interface ConferenceEntryPoint {
+  entryPointType?: string;
+  uri?: string;
+}
+
+interface ConferenceDataLike {
+  entryPoints?: ConferenceEntryPoint[];
+  hangoutLink?: string;
+}
+
+export type AppointmentRow = {
   id: string;
   client_id: string;
   agent_id: number | null;
@@ -59,14 +88,553 @@ type AppointmentRow = {
   status: string;
   reminders_sent: string[]; // ["1440min", "60min"]
   google_event_id: string | null;
-  metadata: Record<string, any>;
+  metadata: Record<string, unknown> | null;
+  description?: string | null;
+  location?: string | null;
+  html_link?: string | null;
+  conference_data?: ConferenceDataLike | null;
+  attendance_confirmed_at?: string | null;
+  attendance_status?: string | null;
+  notes?: string | null;
 };
 
-function fmtTimeBR(iso: string, tz = "America/Sao_Paulo") {
+export interface SuggestedSlot {
+  date: string;
+  time: string;
+  label: string;
+}
+
+export interface InboundAppointmentReplyResult {
+  handled: boolean;
+  action?: "confirmed" | "reschedule_offered";
+  appointmentId?: string;
+  replyText?: string;
+  slots?: SuggestedSlot[];
+}
+
+export const CONFIRMATION_PROMPT_LINE =
+  "Responda 1 para confirmar presença ou 2 para remarcar.";
+
+const OWNER_UNCONFIRMED_2H_KEY = "owner_unconfirmed_2h";
+const CONFIRMATION_WINDOW_MIN_MINUTES = 120; // cobre lembretes de 3h (180min) e 24h (1440min)
+const CONFIRMATION_WINDOW_MAX_MINUTES = 1500;
+
+function fmtTimeBR(iso: string, tz = "America/Sao_Paulo"): string {
   return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone: tz });
 }
-function fmtDateBR(iso: string, tz = "America/Sao_Paulo") {
+
+function fmtDateBR(iso: string, tz = "America/Sao_Paulo"): string {
   return new Date(iso).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: tz });
+}
+
+function fmtShortDateBR(ymd: string): string {
+  const parts = ymd.split("-");
+  if (parts.length !== 3) return ymd;
+  return `${parts[2]}/${parts[1]}`;
+}
+
+function toBrtDateYmd(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function normalizeOwnerJid(raw?: string | null): string | null {
+  const digits = String(raw || "").replace(/@.*$/, "").replace(/\D/g, "");
+  if (digits.length < 10) return null;
+  const full = digits.startsWith("55") || digits.length > 11 ? digits : `55${digits}`;
+  return `${full}@s.whatsapp.net`;
+}
+
+/**
+ * Garante que lembretes de 24h e 3h peçam confirmação ativa anti-no-show
+ * ("Responda 1 para confirmar presença ou 2 para remarcar").
+ */
+export function ensureReminderConfirmationPrompt(message: string, offsetMinutes: number): string {
+  const clean = String(message || "").trim();
+  if (!clean) return CONFIRMATION_PROMPT_LINE;
+  if (offsetMinutes < CONFIRMATION_WINDOW_MIN_MINUTES || offsetMinutes > CONFIRMATION_WINDOW_MAX_MINUTES) {
+    return clean;
+  }
+  if (/responda\s*1|confirmar\s+presen[cç]a|2\s+para\s+remarcar/i.test(clean)) {
+    return clean;
+  }
+  return `${clean}\n\n${CONFIRMATION_PROMPT_LINE}`;
+}
+
+/**
+ * Verifica se o lead confirmou presença (suporta colunas dedicadas, fallback em
+ * `metadata` JSONB ou marcador em `notes`/`description`, sem exigir migration).
+ */
+export function isAppointmentConfirmedByLead(appt: {
+  attendance_confirmed_at?: string | null;
+  attendance_status?: string | null;
+  metadata?: Record<string, unknown> | null;
+  notes?: string | null;
+  description?: string | null;
+}): boolean {
+  if (appt.attendance_confirmed_at) return true;
+  if (appt.attendance_status === "confirmed_by_lead") return true;
+  const meta = appt.metadata && typeof appt.metadata === "object" ? appt.metadata : null;
+  if (meta?.attendance_confirmed_at) return true;
+  if (meta?.attendance_status === "confirmed_by_lead") return true;
+  const noteText = `${String(appt.notes || "")} ${String(appt.description || "")}`;
+  return /\[CONFIRMADO_LEAD/i.test(noteText);
+}
+
+export function isAppointmentPendingReview(appt: {
+  attendance_status?: string | null;
+  metadata?: Record<string, unknown> | null;
+  notes?: string | null;
+}): boolean {
+  if (appt.attendance_status === "pending_review") return true;
+  const meta = appt.metadata && typeof appt.metadata === "object" ? appt.metadata : null;
+  if (meta?.attendance_status === "pending_review") return true;
+  return /\[PENDING_REVIEW/i.test(String(appt.notes || ""));
+}
+
+/**
+ * Classifica respostas curtas do lead aos lembretes anti-no-show.
+ */
+export function classifyAppointmentReplyIntent(rawText: string): "confirm" | "reschedule" | null {
+  const normalized = String(rawText || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[!?.:,;]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!normalized || normalized.length > 48) return null;
+
+  if (
+    /^(?:1|sim|s|confirmo|confirmado|confirmada|confirmar|ok confirmo|pode confirmar|estarei la|vou sim|presenca confirmada|1 - confirmar|1 confirmar)$/.test(
+      normalized,
+    )
+  ) {
+    return "confirm";
+  }
+
+  if (
+    /^(?:2|remarcar|reagendar|quero remarcar|preciso remarcar|mudar horario|trocar horario|outro horario|nao consigo|nao vou conseguir|2 - remarcar|2 remarcar)$/.test(
+      normalized,
+    )
+  ) {
+    return "reschedule";
+  }
+
+  return null;
+}
+
+async function persistAppointmentAttendanceState(params: {
+  appointmentId: string;
+  clientId: string;
+  existingMetadata?: Record<string, unknown> | null;
+  existingNotes?: string | null;
+  attendanceStatus: string;
+  attendanceConfirmedAt?: string | null;
+  noteTag: string;
+}): Promise<void> {
+  if (!supabase) return;
+  const nowIso = new Date().toISOString();
+  const baseMeta =
+    params.existingMetadata && typeof params.existingMetadata === "object"
+      ? { ...params.existingMetadata }
+      : {};
+  const mergedMeta: Record<string, unknown> = {
+    ...baseMeta,
+    attendance_status: params.attendanceStatus,
+    attendance_updated_at: nowIso,
+    ...(params.attendanceConfirmedAt
+      ? { attendance_confirmed_at: params.attendanceConfirmedAt }
+      : {}),
+  };
+
+  const fullPayload: Record<string, unknown> = {
+    attendance_status: params.attendanceStatus,
+    metadata: mergedMeta,
+    updated_at: nowIso,
+    ...(params.attendanceConfirmedAt
+      ? { attendance_confirmed_at: params.attendanceConfirmedAt }
+      : {}),
+  };
+
+  const first = await supabase
+    .from("appointments")
+    .update(fullPayload)
+    .eq("id", params.appointmentId)
+    .eq("client_id", params.clientId);
+
+  if (!first.error) return;
+
+  // Fallback 1: colunas attendance_* ainda não existem -> tenta `notes` + `metadata`
+  const prevNotes = String(params.existingNotes || "").trim();
+  const noteEntry = `${params.noteTag} ${nowIso}`;
+  const mergedNotes = prevNotes ? `${prevNotes}\n${noteEntry}` : noteEntry;
+  const second = await supabase
+    .from("appointments")
+    .update({
+      notes: mergedNotes,
+      metadata: mergedMeta,
+      updated_at: nowIso,
+    })
+    .eq("id", params.appointmentId)
+    .eq("client_id", params.clientId);
+
+  if (!second.error) return;
+
+  // Fallback 2: `notes` também não existe -> persiste apenas em `metadata` JSONB
+  await supabase
+    .from("appointments")
+    .update({
+      metadata: mergedMeta,
+      updated_at: nowIso,
+    })
+    .eq("id", params.appointmentId)
+    .eq("client_id", params.clientId);
+}
+
+/**
+ * Calcula até 2 próximos horários livres usando `agenda-logic.ts` e os agendamentos
+ * ativos do tenant/agente (sem depender de chamada obrigatória ao Google).
+ */
+export async function suggestTwoFreeSlotsForAppointment(params: {
+  clientId: string;
+  agentId?: number | null;
+  durationMinutes?: number;
+  schedules?: unknown;
+  is24h?: boolean;
+  nowDate?: Date;
+}): Promise<SuggestedSlot[]> {
+  const nowDate = params.nowDate ?? new Date();
+  let schedules = params.schedules;
+  let is24h = params.is24h;
+  let durationMinutes = params.durationMinutes ?? 30;
+
+  if (supabase && params.agentId && schedules === undefined) {
+    try {
+      const { data: ag } = await supabase
+        .from("agent_settings")
+        .select("schedules, is_24h, options")
+        .eq("id", params.agentId)
+        .eq("client_id", params.clientId)
+        .maybeSingle();
+      if (ag) {
+        const typedAg = ag as {
+          schedules?: unknown;
+          is_24h?: boolean | null;
+          options?: Record<string, unknown> | null;
+        };
+        schedules = typedAg.schedules;
+        is24h = typedAg.is_24h ?? undefined;
+        const cfgDur = Number(typedAg.options?.calendar_default_duration);
+        if (Number.isFinite(cfgDur) && cfgDur >= 15) {
+          durationMinutes = cfgDur;
+        }
+      }
+    } catch {
+      // mantém defaults
+    }
+  }
+
+  const busyRanges: Array<{ start: string; end: string }> = [];
+  if (supabase) {
+    try {
+      const horizonEnd = new Date(nowDate.getTime() + 7 * 24 * 3600_000).toISOString();
+      let query = supabase
+        .from("appointments")
+        .select("start_at, end_at, status")
+        .eq("client_id", params.clientId)
+        .in("status", ["confirmed", "tentative"])
+        .gte("end_at", nowDate.toISOString())
+        .lte("start_at", horizonEnd);
+      if (params.agentId) {
+        query = query.eq("agent_id", params.agentId);
+      }
+      const { data: busyRows } = await query;
+      for (const row of (busyRows || []) as Array<{ start_at?: string; end_at?: string }>) {
+        if (row.start_at && row.end_at) {
+          busyRanges.push({ start: row.start_at, end: row.end_at });
+        }
+      }
+    } catch {
+      // sem busyRows continua com expediente padrão
+    }
+  }
+
+  const suggested: SuggestedSlot[] = [];
+  const todayYmd = toBrtDateYmd(nowDate);
+
+  for (let dayOffset = 0; dayOffset <= 6 && suggested.length < 2; dayOffset++) {
+    const refDate = new Date(nowDate.getTime() + dayOffset * 24 * 3600_000);
+    const targetDate = toBrtDateYmd(refDate);
+    const daySched = resolveDayScheduleForDate(targetDate, schedules, is24h);
+    if (daySched.closed) continue;
+
+    const slots = calculateFreeSlots({
+      targetDate,
+      busyRanges,
+      durationMinutes,
+      startTime: daySched.startTime,
+      endTime: daySched.endTime,
+      stepMinutes: 30,
+      nowDate,
+      minBufferMinutes: 60,
+    });
+    if (slots.length === 0) continue;
+
+    const dayPrefix =
+      targetDate === todayYmd
+        ? `Hoje (${fmtShortDateBR(targetDate)})`
+        : dayOffset === 1
+          ? `Amanhã (${fmtShortDateBR(targetDate)})`
+          : `${daySched.weekdayName ? `${daySched.weekdayName}, ` : ""}${fmtShortDateBR(targetDate)}`;
+
+    // Escolhe o primeiro horário livre do dia; se ainda precisar do 2º no mesmo dia, tenta um com >= 2h de distância
+    const firstTime = slots[0];
+    suggested.push({
+      date: targetDate,
+      time: firstTime,
+      label: `${dayPrefix} às ${firstTime}`,
+    });
+
+    if (suggested.length < 2 && slots.length > 1) {
+      const firstMinutes = Number(firstTime.slice(0, 2)) * 60 + Number(firstTime.slice(3, 5));
+      const spaced =
+        slots.find((t) => {
+          const m = Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+          return m - firstMinutes >= 120;
+        }) || slots[1];
+      if (spaced && spaced !== firstTime) {
+        suggested.push({
+          date: targetDate,
+          time: spaced,
+          label: `${dayPrefix} às ${spaced}`,
+        });
+      }
+    }
+  }
+
+  return suggested.slice(0, 2);
+}
+
+async function resolveOwnerPhoneForAppointment(
+  clientId: string,
+  schedulerCfg: SchedulerConfig,
+): Promise<string | null> {
+  if (schedulerCfg.owner_phone) {
+    const normalized = normalizeOwnerJid(schedulerCfg.owner_phone);
+    if (normalized) return normalized;
+  }
+  if (!supabase) return null;
+
+  try {
+    const { data: cfgRow } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", `mentor_handoff_config_${clientId}`)
+      .maybeSingle();
+    if (typeof cfgRow?.value === "string" && cfgRow.value.trim()) {
+      const parsed = JSON.parse(cfgRow.value) as { owner_phone?: string; enabled?: boolean };
+      if (parsed.enabled !== false && parsed.owner_phone) {
+        const normalized = normalizeOwnerJid(parsed.owner_phone);
+        if (normalized) return normalized;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    const { data: conns } = await supabase
+      .from("channel_connections")
+      .select("provider_config")
+      .eq("client_id", clientId);
+    for (const c of (conns || []) as Array<{ provider_config?: Record<string, unknown> | null }>) {
+      const raw = c.provider_config?.owner_alert_phone || c.provider_config?.alert_phone;
+      if (typeof raw === "string" && raw.trim()) {
+        const normalized = normalizeOwnerJid(raw);
+        if (normalized) return normalized;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return null;
+}
+
+/**
+ * Intercepta respostas curtas do lead ("1"/"sim"/"confirmo" ou "2"/"remarcar")
+ * quando existe agendamento `confirmed` nas próximas 36h para este tenant.
+ */
+export async function handleInboundAppointmentReply(params: {
+  clientId: string;
+  remoteJid: string;
+  alternateJid?: string | null;
+  instanceName: string;
+  text: string;
+  sessionId?: string | null;
+  nowDate?: Date;
+}): Promise<InboundAppointmentReplyResult> {
+  const intent = classifyAppointmentReplyIntent(params.text);
+  if (!intent || !supabase || !params.clientId || !params.remoteJid) {
+    return { handled: false };
+  }
+
+  const nowDate = params.nowDate ?? new Date();
+  const nowMs = nowDate.getTime();
+  const minStartIso = new Date(nowMs - 15 * 60_000).toISOString();
+  const maxStartIso = new Date(nowMs + 36 * 3600_000).toISOString();
+  const jidCandidates = buildLeadJidCandidates(params.remoteJid, params.alternateJid);
+
+  let appt: AppointmentRow | null = null;
+  const fullSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, reminders_sent, google_event_id, metadata, description, attendance_confirmed_at, attendance_status, notes";
+  const baseSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, reminders_sent, google_event_id, metadata, description";
+
+  const firstQuery = await supabase
+    .from("appointments")
+    .select(fullSelect)
+    .eq("client_id", params.clientId)
+    .in("remote_jid", jidCandidates)
+    .eq("status", "confirmed")
+    .gte("start_at", minStartIso)
+    .lte("start_at", maxStartIso)
+    .order("start_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (firstQuery.error) {
+    const fallbackQuery = await supabase
+      .from("appointments")
+      .select(baseSelect)
+      .eq("client_id", params.clientId)
+      .in("remote_jid", jidCandidates)
+      .eq("status", "confirmed")
+      .gte("start_at", minStartIso)
+      .lte("start_at", maxStartIso)
+      .order("start_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    appt = (fallbackQuery.data as AppointmentRow | null) || null;
+  } else {
+    appt = (firstQuery.data as AppointmentRow | null) || null;
+  }
+
+  if (!appt) {
+    return { handled: false };
+  }
+
+  const targetInstance = params.instanceName || appt.instance_name || "";
+  const nowIso = nowDate.toISOString();
+
+  if (intent === "confirm") {
+    await persistAppointmentAttendanceState({
+      appointmentId: appt.id,
+      clientId: params.clientId,
+      existingMetadata: appt.metadata,
+      existingNotes: appt.notes,
+      attendanceStatus: "confirmed_by_lead",
+      attendanceConfirmedAt: nowIso,
+      noteTag: "[CONFIRMADO_LEAD]",
+    });
+
+    const dataBr = fmtDateBR(appt.start_at);
+    const horaBr = fmtTimeBR(appt.start_at);
+    const replyText = `Perfeito! Presença confirmada para ${dataBr} às ${horaBr}. Te esperamos lá!`;
+
+    if (targetInstance) {
+      try {
+        registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
+        const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
+        const msgId =
+          sendRes?.messageId ||
+          `appt-confirm-${appt.id}-${Date.now()}`;
+        await safeRegisterAiSend(msgId);
+        const sess = params.sessionId
+          ? { sessionId: params.sessionId }
+          : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
+        await persistOutgoingMessage({
+          sessionId: sess?.sessionId || null,
+          remoteJid: params.remoteJid,
+          instanceName: targetInstance,
+          msgId,
+          text: replyText,
+          clientId: params.clientId,
+        });
+      } catch (err: unknown) {
+        console.warn("[appointment-worker] falha ao responder confirmação:", err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    return {
+      handled: true,
+      action: "confirmed",
+      appointmentId: appt.id,
+      replyText,
+    };
+  }
+
+  // intent === "reschedule"
+  await persistAppointmentAttendanceState({
+    appointmentId: appt.id,
+    clientId: params.clientId,
+    existingMetadata: appt.metadata,
+    existingNotes: appt.notes,
+    attendanceStatus: "reschedule_requested",
+    noteTag: "[REMARCAR_SOLICITADO]",
+  });
+
+  const slots = await suggestTwoFreeSlotsForAppointment({
+    clientId: params.clientId,
+    agentId: appt.agent_id,
+    nowDate,
+  });
+
+  const replyText =
+    slots.length >= 2
+      ? `Sem problemas, vamos remarcar! Tenho estes 2 horários livres:\n1) ${slots[0].label}\n2) ${slots[1].label}\n\nQual deles fica melhor pra você? (Ou me fale outro dia e horário de preferência.)`
+      : slots.length === 1
+        ? `Sem problemas, vamos remarcar! Tenho este horário livre:\n1) ${slots[0].label}\n\nFica bom pra você ou prefere outro dia/horário?`
+        : "Sem problemas, vamos remarcar! Qual dia e horário ficam melhores pra você?";
+
+  if (targetInstance) {
+    try {
+      registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
+      const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
+      const msgId =
+        sendRes?.messageId ||
+        `appt-reschedule-${appt.id}-${Date.now()}`;
+      await safeRegisterAiSend(msgId);
+      const sess = params.sessionId
+        ? { sessionId: params.sessionId }
+        : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
+      await persistOutgoingMessage({
+        sessionId: sess?.sessionId || null,
+        remoteJid: params.remoteJid,
+        instanceName: targetInstance,
+        msgId,
+        text: replyText,
+        clientId: params.clientId,
+      });
+    } catch (err: unknown) {
+      console.warn("[appointment-worker] falha ao responder remarcação:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return {
+    handled: true,
+    action: "reschedule_offered",
+    appointmentId: appt.id,
+    replyText,
+    slots,
+  };
 }
 
 /**
@@ -74,15 +642,12 @@ function fmtDateBR(iso: string, tz = "America/Sao_Paulo") {
  * template-vars (renderTemplate suporta `{nome}`, etc se passado em vars).
  */
 async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Record<string, string>> {
-  // Extrai meet link do conference_data se existir (Google injeta no insert
-  // quando createMeet=true). Suporta formato novo (entryPoints) e legado
-  // (hangoutLink).
-  const conf = (appt as any).conference_data || {};
+  const conf = appt.conference_data || {};
+  const meta = (appt.metadata || {}) as Record<string, unknown>;
   const meetLink: string =
-    conf?.entryPoints?.find((e: any) => e?.entryPointType === "video")?.uri ||
-    conf?.hangoutLink ||
-    // Agendamentos criados pela IA guardam o link em metadata.meet_link.
-    (appt.metadata as any)?.meet_link ||
+    conf.entryPoints?.find((e) => e?.entryPointType === "video")?.uri ||
+    conf.hangoutLink ||
+    (typeof meta.meet_link === "string" ? meta.meet_link : "") ||
     "";
 
   const vars: Record<string, string> = {
@@ -91,18 +656,13 @@ async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Reco
     servico: appt.service_name || appt.title || "seu atendimento",
     titulo: appt.title,
     meet_link: meetLink,
-    local: (appt as any).location || "",
-    google_link: (appt as any).html_link || "",
+    local: appt.location || "",
+    google_link: appt.html_link || "",
   };
 
-  // {nome} = nome da PESSOA capturado pelo agente no agendamento ("nome completo"),
-  // salvo em metadata.attendee_name no momento do schedule. É a fonte mais correta
-  // pro tratamento no lembrete. Só cai pro nome_negocio/push_name se não houver.
-  const attendeeName = String((appt.metadata as any)?.attendee_name || "").trim();
+  const attendeeName = typeof meta.attendee_name === "string" ? meta.attendee_name.trim() : "";
   if (attendeeName) vars["nome"] = attendeeName;
 
-  // Enriquecimento com dados do lead vinculado — inclui email/observacoes
-  // se a migration 008 tiver rodado; retry sem essas colunas se falhar.
   if (appt.lead_id) {
     let r = await supabase
       .from("leads_extraidos")
@@ -111,7 +671,6 @@ async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Reco
       .eq("client_id", appt.client_id)
       .maybeSingle();
     if (r.error) {
-      // Migration 008 não aplicada — query reduzida
       r = await supabase
         .from("leads_extraidos")
         .select("nome_negocio, ramo_negocio, telefone")
@@ -119,9 +678,8 @@ async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Reco
         .eq("client_id", appt.client_id)
         .maybeSingle();
     }
-    const lead = r.data as any;
+    const lead = r.data as Record<string, string | null> | null;
     if (lead) {
-      // Não sobrescreve o {nome} se já veio do agendamento (attendee_name).
       if (!vars["nome"]) vars["nome"] = lead.nome_negocio || "";
       vars["nome_negocio"] = lead.nome_negocio || "";
       vars["ramo_negocio"] = lead.ramo_negocio || "";
@@ -151,20 +709,40 @@ async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Reco
 /**
  * Tick principal de lembretes. Roda em loop a cada 60s.
  */
-export async function tickReminders(): Promise<{ checked: number; sent: number; errors: number }> {
+export async function tickReminders(): Promise<{ checked: number; sent: number; ownerAlerts?: number; errors: number }> {
   if (!supabase) return { checked: 0, sent: 0, errors: 0 };
 
   const nowMs = Date.now();
-  // Lê appointments que podem ter algum lembrete disparável nas próximas
-  // ~25h (cobre reminders default de até 24h antes + folga).
   const lookahead = new Date(nowMs + 25 * 3600 * 1000).toISOString();
+  const minStart = new Date(nowMs - 60_000).toISOString();
 
-  const { data: appts, error } = await supabase
+  const fullSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, reminders_sent, google_event_id, metadata, description, attendance_confirmed_at, attendance_status, notes";
+  const baseSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, reminders_sent, google_event_id, metadata, description";
+
+  let appts: AppointmentRow[] | null = null;
+  let error: { message: string } | null = null;
+
+  const firstRes = await supabase
     .from("appointments")
-    .select("id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, reminders_sent, google_event_id, metadata")
+    .select(fullSelect)
     .eq("status", "confirmed")
-    .gt("start_at", new Date(nowMs - 60_000).toISOString()) // ainda no futuro (toler. 1min de relógio)
+    .gt("start_at", minStart)
     .lt("start_at", lookahead);
+
+  if (firstRes.error) {
+    const fallbackRes = await supabase
+      .from("appointments")
+      .select(baseSelect)
+      .eq("status", "confirmed")
+      .gt("start_at", minStart)
+      .lt("start_at", lookahead);
+    appts = (fallbackRes.data as AppointmentRow[] | null) || null;
+    error = fallbackRes.error;
+  } else {
+    appts = (firstRes.data as AppointmentRow[] | null) || null;
+  }
 
   if (error) {
     console.error("[appointment-worker] erro lendo appointments:", error.message);
@@ -172,12 +750,12 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
   }
 
   let sent = 0;
+  let ownerAlerts = 0;
   let errors = 0;
   const checked = appts?.length || 0;
   const agentCfgCache = new Map<number, SchedulerConfig>();
 
-  for (const appt of (appts || []) as AppointmentRow[]) {
-    // Pula shadow rows do google_sync (não têm remote_jid real)
+  for (const appt of appts || []) {
     if (!appt.remote_jid || appt.remote_jid.startsWith("google:")) continue;
     if (!appt.instance_name) continue;
     if (!(await isInstanceOwnedByClient(appt.instance_name, appt.client_id))) {
@@ -186,7 +764,6 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
       continue;
     }
 
-    // Lê config de reminders do agente (cacheada por agent_id dentro do tick)
     let cfg: SchedulerConfig = {};
     if (appt.agent_id) {
       if (agentCfgCache.has(appt.agent_id)) {
@@ -203,16 +780,10 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
       }
     }
 
-    // Reminders: prioriza CUSTOM do appointment (override por sessão — quando
-    // o dono define "esse agendamento aqui tem lembrete 2h antes + 10min"),
-    // depois cai pro default do agente (scheduler_config). Custom vazio
-    // (array []) também sobrescreve — usuário pode desativar lembretes pra
-    // um agendamento específico.
-    const customReminders = (appt.metadata as any)?.custom_reminders;
+    const customReminders = appt.metadata?.custom_reminders;
     const reminders: ReminderSpec[] = Array.isArray(customReminders)
-      ? customReminders
+      ? (customReminders as ReminderSpec[])
       : (cfg.reminders || []);
-    if (reminders.length === 0) continue;
 
     const tz = cfg.business_hours?.tz || "America/Sao_Paulo";
     const sentAlready = new Set(appt.reminders_sent || []);
@@ -220,9 +791,6 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
 
     for (const rem of reminders) {
       const key = reminderKey(rem.offset_minutes);
-      // Gate de elegibilidade (lógica pura testada em agenda-logic.test.ts):
-      // status confirmed + offset ainda não enviado + passou da hora do lembrete
-      // + reunião ainda não começou.
       if (!shouldSendReminder({
         status: appt.status,
         startMs,
@@ -231,9 +799,6 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
         alreadySent: sentAlready.has(key),
       })) continue;
 
-      // Compare-and-swap atômico: além de exigir que a key não exista, o WHERE
-      // exige o snapshot completo lido por este worker. Claims simultâneos de
-      // offsets diferentes não podem sobrescrever o array um do outro.
       const previousSent = [...(appt.reminders_sent || [])];
       const newSent = [...previousSent, key];
       const { data: claimed, error: claimErr } = await supabase
@@ -248,22 +813,16 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
         .maybeSingle();
 
       if (claimErr || !claimed) {
-        // Outro worker pegou, lembrete já saiu ou o agendamento mudou — pula.
         continue;
       }
 
-      // Renderiza + envia
       try {
         const vars = await buildReminderVars(appt, tz);
-        // renderTemplate resolve QUALQUER chave passada em `variables` (mapa
-        // dinâmico, prioridade máxima). Sem isso, {servico}/{meet_link}/etc
-        // saíam literais e {nome} vinha vazio (o worker passava o objeto plano,
-        // que o renderTemplate não reconhecia pras vars de agendamento).
-        const message = renderTemplate(
+        const renderedBase = renderTemplate(
           rem.message || "{nome}, lembrete do seu agendamento às {hora_agendamento}.",
           { variables: vars, nome_negocio: vars.nome_negocio, telefone: vars.telefone, push_name: vars.nome }
         );
-        // Registra o envio pendente antes de disparar o sendMessage para evitar race conditions com o webhook echo
+        const message = ensureReminderConfirmationPrompt(renderedBase, rem.offset_minutes);
         registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, message);
 
         const result = await channel.sendMessage(appt.remote_jid, message, appt.instance_name);
@@ -275,20 +834,11 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
         sent++;
         console.log(`[REMINDER] enviado ${key} pra ${appt.remote_jid} (appt ${appt.id})`);
 
-        // Persiste no histórico (sessions/messages/chats_dashboard) pra que o
-        // lembrete apareça no /chat e a IA tenha o contexto — sem isso, se o
-        // cliente respondesse ao lembrete a IA não saberia que ele foi enviado.
-        // Best-effort: a mensagem JÁ saiu no WhatsApp, então falha aqui não
-        // reverte o claim nem conta como erro de envio.
         try {
           const msgId =
-            (result as any)?.messageId ||
-            (result as any)?.key?.id ||
-            (result as any)?.data?.key?.id ||
+            result.messageId ||
             `reminder-${appt.id}-${key}-${Date.now()}`;
-          import("@/lib/manual-send-registry")
-            .then((m: any) => m.registerAiSend?.(msgId))
-            .catch(() => {});
+          await safeRegisterAiSend(msgId);
           const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
           await persistOutgoingMessage({
             sessionId: sess?.sessionId || null,
@@ -298,15 +848,15 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
             text: message,
             clientId: appt.client_id,
           });
-        } catch (persistErr: any) {
-          console.warn(`[REMINDER] enviado mas falhou ao salvar no histórico (appt ${appt.id}):`, persistErr?.message);
+        } catch (persistErr: unknown) {
+          console.warn(
+            `[REMINDER] enviado mas falhou ao salvar no histórico (appt ${appt.id}):`,
+            persistErr instanceof Error ? persistErr.message : String(persistErr),
+          );
         }
-      } catch (e: any) {
+      } catch (e: unknown) {
         errors++;
-        console.error(`[REMINDER] falha enviando ${key} pra ${appt.id}:`, e?.message);
-        // Só reverte o claim se a linha ainda contém EXATAMENTE o snapshot que
-        // este worker escreveu. Evita apagar um claim criado por outro worker
-        // ou por um recovery entre a falha e o rollback.
+        console.error(`[REMINDER] falha enviando ${key} pra ${appt.id}:`, e instanceof Error ? e.message : String(e));
         const { data: rolledBack } = await supabase
           .from("appointments")
           .update({ reminders_sent: previousSent })
@@ -320,43 +870,126 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
         }
       }
     }
+
+    // Alerta anti-no-show no WhatsApp do dono se faltam <= 2h e o lead ainda não confirmou presença
+    const msUntilStart = startMs - nowMs;
+    if (
+      msUntilStart > 0 &&
+      msUntilStart <= 2 * 3600_000 &&
+      !isAppointmentConfirmedByLead(appt) &&
+      !sentAlready.has(OWNER_UNCONFIRMED_2H_KEY)
+    ) {
+      const ownerJid = await resolveOwnerPhoneForAppointment(appt.client_id, cfg);
+      if (ownerJid) {
+        const prevSentOwner = [...(appt.reminders_sent || [])];
+        const nextSentOwner = [...prevSentOwner, OWNER_UNCONFIRMED_2H_KEY];
+        const { data: claimedOwner } = await supabase
+          .from("appointments")
+          .update({ reminders_sent: nextSentOwner })
+          .eq("id", appt.id)
+          .eq("client_id", appt.client_id)
+          .eq("status", "confirmed")
+          .eq("reminders_sent", JSON.stringify(prevSentOwner))
+          .not("reminders_sent", "cs", JSON.stringify([OWNER_UNCONFIRMED_2H_KEY]))
+          .select("id")
+          .maybeSingle();
+
+        if (claimedOwner) {
+          try {
+            const vars = await buildReminderVars(appt, tz);
+            const leadLabel = vars.nome || vars.nome_negocio || vars.telefone;
+            const alertText = [
+              `⚠️ *AGENDAMENTO SEM CONFIRMAÇÃO (menos de 2h)*`,
+              `👤 Lead: *${leadLabel}*`,
+              `📱 WhatsApp: ${vars.telefone}`,
+              `📅 Horário: ${vars.data_agendamento} às ${vars.hora_agendamento}`,
+              `👉 O lead ainda não respondeu confirmando presença. Vale um toque rápido para evitar no-show!`,
+            ].join("\n");
+
+            registerPendingAutomatedSend(appt.instance_name, ownerJid, alertText);
+            const alertRes = await channel.sendMessage(ownerJid, alertText, appt.instance_name);
+            if (!alertRes || alertRes.ok === false) {
+              throw new Error(alertRes?.error || "Falha ao alertar dono");
+            }
+            if (alertRes.messageId) await safeRegisterAiSend(alertRes.messageId);
+            appt.reminders_sent = nextSentOwner;
+            sentAlready.add(OWNER_UNCONFIRMED_2H_KEY);
+            ownerAlerts++;
+          } catch (ownerErr: unknown) {
+            errors++;
+            console.warn(
+              `[REMINDER] falha ao alertar dono sobre no-show iminente (appt ${appt.id}):`,
+              ownerErr instanceof Error ? ownerErr.message : String(ownerErr),
+            );
+            await supabase
+              .from("appointments")
+              .update({ reminders_sent: prevSentOwner })
+              .eq("id", appt.id)
+              .eq("client_id", appt.client_id)
+              .eq("reminders_sent", JSON.stringify(nextSentOwner));
+          }
+        }
+      }
+    }
   }
 
-  return { checked, sent, errors };
+  return ownerAlerts > 0
+    ? { checked, sent, ownerAlerts, errors }
+    : { checked, sent, errors };
 }
 
 /**
  * Tick de auto-promote do kanban. Roda a cada 5min.
- * Move leads pra estágio terminal positivo quando o end_at já passou.
+ * - Agendamentos CONFIRMADOS pelo lead: promove para estágio terminal positivo normalmente.
+ * - Agendamentos NÃO CONFIRMADOS: NÃO promove para "Fechado/Ganho"; marca `pending_review`
+ *   e envia mensagem amigável de recuperação de no-show oferecendo 2 horários livres.
  */
-export async function tickAutoPromote(): Promise<{ promoted: number; errors: number }> {
-  if (!supabase) return { promoted: 0, errors: 0 };
+export async function tickAutoPromote(): Promise<{ promoted: number; pendingReview: number; errors: number }> {
+  if (!supabase) return { promoted: 0, pendingReview: 0, errors: 0 };
 
   const nowMs = Date.now();
-  // Janela: appointments cujo end_at já passou há pelo menos 30min mas no
-  // máximo 24h (evita re-processar histórico antigo).
   const minPast = new Date(nowMs - 24 * 3600 * 1000).toISOString();
   const maxPast = new Date(nowMs - 30 * 60_000).toISOString();
 
-  const { data: appts } = await supabase
+  const fullSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, metadata, description, attendance_confirmed_at, attendance_status, notes";
+  const baseSelect =
+    "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, metadata, description";
+
+  let appts: AppointmentRow[] | null = null;
+  const firstRes = await supabase
     .from("appointments")
-    .select("id, client_id, agent_id, lead_id, remote_jid, status, end_at")
+    .select(fullSelect)
     .eq("status", "confirmed")
     .gte("end_at", minPast)
     .lte("end_at", maxPast);
 
+  if (firstRes.error) {
+    const fallbackRes = await supabase
+      .from("appointments")
+      .select(baseSelect)
+      .eq("status", "confirmed")
+      .gte("end_at", minPast)
+      .lte("end_at", maxPast);
+    appts = (fallbackRes.data as AppointmentRow[] | null) || null;
+  } else {
+    appts = (firstRes.data as AppointmentRow[] | null) || null;
+  }
+
   let promoted = 0;
+  let pendingReview = 0;
   let errors = 0;
-  const schedCache = new Map<number, any>();
+  const schedCache = new Map<number, SchedulerConfig>();
   const colsCache = new Map<string, Array<{ status_key: string; label: string; order_index: number }>>();
 
   for (const appt of appts || []) {
     try {
-      // Lê config do agente (cacheada por agent_id dentro do tick)
-      let sched: any = {};
+      if (isAppointmentPendingReview(appt)) continue;
+
+      let sched: SchedulerConfig = {};
       if (appt.agent_id) {
         if (schedCache.has(appt.agent_id)) {
-          sched = schedCache.get(appt.agent_id);
+          sched = schedCache.get(appt.agent_id)!;
         } else {
           const { data: ag } = await supabase
             .from("agent_settings")
@@ -364,17 +997,73 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
             .eq("id", appt.agent_id)
             .eq("client_id", appt.client_id)
             .maybeSingle();
-          sched = (ag?.scheduler_config || {}) as any;
+          sched = (ag?.scheduler_config || {}) as SchedulerConfig;
           schedCache.set(appt.agent_id, sched);
         }
       }
       const promoteAfterMin = sched.auto_promote_kanban_after_minutes ?? 30;
-      // Dono da conta pode desativar o auto-mover totalmente (toggle no painel).
       if (sched.auto_promote_disabled) continue;
       const dueAt = new Date(appt.end_at).getTime() + promoteAfterMin * 60_000;
       if (nowMs < dueAt) continue;
 
-      // Marca appointment como completed (claim atômico escopado por tenant)
+      // Proteção Anti-No-Show: NÃO promove cegamente agendamentos não confirmados para "Fechado/Ganho"
+      if (!isAppointmentConfirmedByLead(appt)) {
+        await persistAppointmentAttendanceState({
+          appointmentId: appt.id,
+          clientId: appt.client_id,
+          existingMetadata: appt.metadata,
+          existingNotes: appt.notes,
+          attendanceStatus: "pending_review",
+          noteTag: "[PENDING_REVIEW]",
+        });
+
+        if (appt.remote_jid && !appt.remote_jid.startsWith("google:") && appt.instance_name) {
+          const owned = await isInstanceOwnedByClient(appt.instance_name, appt.client_id);
+          if (owned) {
+            const slots = await suggestTwoFreeSlotsForAppointment({
+              clientId: appt.client_id,
+              agentId: appt.agent_id,
+              nowDate: new Date(nowMs),
+            });
+            const tz = sched.business_hours?.tz || "America/Sao_Paulo";
+            const horaOriginal = fmtTimeBR(appt.start_at, tz);
+            const recoveryMsg =
+              slots.length >= 2
+                ? `Oi! Vi que não conseguimos confirmar nosso horário de ${horaOriginal}. Sem problemas — se quiser reagendar, separei estes 2 horários livres:\n1) ${slots[0].label}\n2) ${slots[1].label}\n\nQual funciona melhor pra você?`
+                : slots.length === 1
+                  ? `Oi! Vi que não conseguimos confirmar nosso horário de ${horaOriginal}. Sem problemas — tenho este horário livre: ${slots[0].label}. Quer remarcar ou prefere outro dia?`
+                  : `Oi! Vi que não conseguimos confirmar nosso horário de ${horaOriginal}. Sem problemas — quer escolher um novo dia e horário para reagendarmos?`;
+
+            try {
+              registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, recoveryMsg);
+              const sendRes = await channel.sendMessage(appt.remote_jid, recoveryMsg, appt.instance_name);
+              if (sendRes && sendRes.ok !== false) {
+                const msgId = sendRes.messageId || `noshow-recovery-${appt.id}-${Date.now()}`;
+                await safeRegisterAiSend(msgId);
+                const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
+                await persistOutgoingMessage({
+                  sessionId: sess?.sessionId || null,
+                  remoteJid: appt.remote_jid,
+                  instanceName: appt.instance_name,
+                  msgId,
+                  text: recoveryMsg,
+                  clientId: appt.client_id,
+                });
+              }
+            } catch (recErr: unknown) {
+              console.warn(
+                `[auto-promote] falha ao enviar recuperação de no-show (appt ${appt.id}):`,
+                recErr instanceof Error ? recErr.message : String(recErr),
+              );
+            }
+          }
+        }
+
+        pendingReview++;
+        continue;
+      }
+
+      // Agendamento confirmado pelo lead -> promove normalmente
       const { data: claimedAppt } = await supabase
         .from("appointments")
         .update({ status: "completed", completed_at: new Date().toISOString() })
@@ -385,13 +1074,6 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
         .maybeSingle();
       if (!claimedAppt) continue;
 
-      // Move o lead no kanban. Dois modos:
-      //  1. CONFIGURADO — o dono escolheu De [coluna] → Para [coluna] no
-      //     painel (scheduler_config.auto_promote_to_status / _from_status).
-      //     Cada nicho tem nomes de coluna próprios (comercial ≠ clínica),
-      //     por isso é escolha explícita, não nome fixo.
-      //  2. AUTOMÁTICO — sem config, cai na heurística: estágio terminal
-      //     positivo (atendido/fechado/concluído...).
       if (appt.lead_id) {
         let cols = colsCache.get(appt.client_id);
         if (!cols) {
@@ -405,16 +1087,14 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
         }
 
         let targetKey: string | null = null;
-        const configuredTo   = String(sched.auto_promote_to_status   || "").trim();
+        const configuredTo = String(sched.auto_promote_to_status || "").trim();
         const configuredFrom = String(sched.auto_promote_from_status || "").trim();
 
         if (configuredTo) {
-          // Modo configurado — valida que a coluna destino existe no tenant.
-          const toCol = (cols || []).find(c => c.status_key === configuredTo);
+          const toCol = (cols || []).find((c) => c.status_key === configuredTo);
           if (!toCol) {
             console.warn(`[auto-promote] coluna destino "${configuredTo}" não existe no kanban do cliente ${appt.client_id}`);
           } else if (configuredFrom) {
-            // Dono fixou a coluna de ORIGEM → só move se o lead estiver nela.
             const { data: leadNow } = await supabase
               .from("leads_extraidos")
               .select("status")
@@ -426,11 +1106,10 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
             targetKey = configuredTo;
           }
         } else {
-          // Modo automático — heurística do estágio terminal positivo.
           const positiveRegex = /atendido|fechado|concluido|realizado|comprou|completed|contratado|ganho/i;
           const negativeRegex = /sem_interesse|descartado|perdido|cancelado|recusou|no_show/i;
-          const positives = (cols || []).filter(c =>
-            positiveRegex.test(c.status_key) && !negativeRegex.test(c.status_key)
+          const positives = (cols || []).filter((c) =>
+            positiveRegex.test(c.status_key) && !negativeRegex.test(c.status_key),
           );
           const target = positives.sort((a, b) => b.order_index - a.order_index)[0];
           targetKey = target?.status_key || null;
@@ -443,7 +1122,7 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
             .eq("id", appt.lead_id)
             .eq("client_id", appt.client_id);
 
-          const reasonText = `Auto-movido pós-atendimento (appointment ${appt.id} concluído ${promoteAfterMin}min após end_at).`;
+          const reasonText = `Auto-movido pós-atendimento confirmado (appointment ${appt.id} concluído ${promoteAfterMin}min após end_at).`;
           await supabase.from("historico_ia_leads").insert({
             client_id: appt.client_id,
             remote_jid: appt.remote_jid || null,
@@ -452,18 +1131,18 @@ export async function tickAutoPromote(): Promise<{ promoted: number; errors: num
             razao: reasonText,
             resumo: reasonText,
             batch_id: `appt-promote-${appt.id}`,
-          }).then(({ error }) => {
-            if (error) console.warn("[auto-promote] hist insert falhou:", error.message);
+          }).then(({ error: histErr }) => {
+            if (histErr) console.warn("[auto-promote] hist insert falhou:", histErr.message);
           });
         }
       }
 
       promoted++;
-    } catch (e: any) {
+    } catch (e: unknown) {
       errors++;
-      console.error(`[auto-promote] falha em appt ${appt.id}:`, e?.message);
+      console.error(`[auto-promote] falha em appt ${appt.id}:`, e instanceof Error ? e.message : String(e));
     }
   }
 
-  return { promoted, errors };
+  return { promoted, pendingReview, errors };
 }

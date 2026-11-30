@@ -1832,6 +1832,184 @@ export async function findRecentCrossCampaignSend(params: {
   }
 }
 
+export interface AlternativePhoneCandidate {
+  digits: string;
+  label: string;
+}
+
+function normalizeBrCandidateDigits(raw: unknown): string | null {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const digits = String(raw).replace(/@.*$/, "").replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) return null;
+  if (digits.length === 10 || digits.length === 11) {
+    return `55${digits}`;
+  }
+  return digits;
+}
+
+/**
+ * Extrai telefones alternativos enriquecidos (`enrichment.telefoneSocio`,
+ * `enrichment.telefonesAlternativos` e override CRM) de `leads_extraidos.business_details`,
+ * normalizando para padrão BR e removendo duplicatas do número primário.
+ */
+export function extractAlternativePhoneCandidatesFromLead(
+  lead: Record<string, unknown> | null | undefined,
+  excludeDigits: string,
+): AlternativePhoneCandidate[] {
+  if (!lead || typeof lead !== "object") return [];
+  const bd =
+    lead.business_details && typeof lead.business_details === "object"
+      ? (lead.business_details as Record<string, unknown>)
+      : null;
+  if (!bd) return [];
+
+  const enr =
+    bd.enrichment && typeof bd.enrichment === "object"
+      ? (bd.enrichment as Record<string, unknown>)
+      : null;
+  const overrides =
+    bd.crm_overrides && typeof bd.crm_overrides === "object"
+      ? (bd.crm_overrides as Record<string, unknown>)
+      : null;
+
+  const excluded = new Set<string>();
+  const normalizedPrimary = normalizeBrCandidateDigits(excludeDigits);
+  if (normalizedPrimary) {
+    excluded.add(normalizedPrimary);
+    for (const v of getBrazilPhoneVariants(normalizedPrimary)) excluded.add(v);
+  }
+  if (excludeDigits) {
+    const cleanEx = excludeDigits.replace(/\D/g, "");
+    if (cleanEx) excluded.add(cleanEx);
+  }
+
+  const seen = new Set<string>();
+  const out: AlternativePhoneCandidate[] = [];
+
+  const pushCandidate = (rawPhone: unknown, label: string): void => {
+    const norm = normalizeBrCandidateDigits(rawPhone);
+    if (!norm) return;
+    if (excluded.has(norm) || seen.has(norm)) return;
+    const variants = getBrazilPhoneVariants(norm);
+    if (variants.some((v) => excluded.has(v) || seen.has(v))) return;
+    seen.add(norm);
+    for (const v of variants) seen.add(v);
+    out.push({ digits: norm, label });
+  };
+
+  // Prioridade 1: WhatsApp direto do sócio
+  if (enr?.telefoneSocio) {
+    if (typeof enr.telefoneSocio === "string" || typeof enr.telefoneSocio === "number") {
+      pushCandidate(enr.telefoneSocio, "sócio");
+    } else if (typeof enr.telefoneSocio === "object") {
+      const obj = enr.telefoneSocio as Record<string, unknown>;
+      pushCandidate(obj.telefone ?? obj.phone ?? obj.numero, String(obj.label || "sócio"));
+    }
+  }
+
+  // Prioridade 2: telefonesAlternativos (aceita array de strings ou objetos)
+  if (Array.isArray(enr?.telefonesAlternativos)) {
+    for (const item of enr.telefonesAlternativos) {
+      if (typeof item === "string" || typeof item === "number") {
+        pushCandidate(item, "alternativo");
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        pushCandidate(
+          obj.telefone ?? obj.phone ?? obj.numero,
+          typeof obj.label === "string" && obj.label.trim() ? obj.label.trim() : "alternativo",
+        );
+      }
+    }
+  }
+
+  // Prioridade 3: override manual do CRM (se preenchido)
+  if (overrides?.telefoneAlternativo) {
+    pushCandidate(
+      overrides.telefoneAlternativo,
+      typeof overrides.telefoneAlternativoLabel === "string" && overrides.telefoneAlternativoLabel.trim()
+        ? overrides.telefoneAlternativoLabel.trim()
+        : "alternativo CRM",
+    );
+  }
+
+  return out;
+}
+
+export interface AlternativePhoneFailoverResult {
+  found: boolean;
+  jid?: string;
+  digits?: string;
+  label?: string;
+}
+
+/**
+ * Tenta failover para `telefoneSocio` / `telefonesAlternativos` de `leads_extraidos.business_details`
+ * quando o número primário não possui WhatsApp no pré-check.
+ */
+export async function tryAlternativePhoneFailover(params: {
+  clientId: string;
+  targetRemoteJid: string;
+  primaryPhone: string;
+  instanceName: string;
+  leadId?: number | null;
+}): Promise<AlternativePhoneFailoverResult> {
+  const { clientId, targetRemoteJid, primaryPhone, instanceName, leadId } = params;
+  try {
+    let lead: Record<string, unknown> | null = null;
+    if (leadId) {
+      const { data } = await supabase
+        .from("leads_extraidos")
+        .select("id, remoteJid, business_details")
+        .eq("id", leadId)
+        .eq("client_id", clientId)
+        .maybeSingle();
+      lead = (data as Record<string, unknown> | null) || null;
+    }
+    if (!lead) {
+      lead = (await fetchLeadFullForCampaign(targetRemoteJid, clientId)) as Record<string, unknown> | null;
+    }
+
+    const candidates = extractAlternativePhoneCandidatesFromLead(lead, primaryPhone);
+    if (candidates.length === 0) return { found: false };
+
+    const candidateDigits = candidates.map((c) => c.digits);
+    const checkMap = await channel.checkWhatsAppNumbersDetailed(candidateDigits, instanceName);
+
+    for (const cand of candidates) {
+      const variants = getBrazilPhoneVariants(cand.digits);
+      let matched = checkMap[cand.digits];
+      if (!matched) {
+        for (const v of variants) {
+          if (checkMap[v]) {
+            matched = checkMap[v];
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        // Alguns providers devolvem chave com @s.whatsapp.net ou somente últimos dígitos
+        const suffix = cand.digits.slice(-8);
+        const byKey = Object.entries(checkMap).find(([k]) => k.replace(/\D/g, "").endsWith(suffix));
+        if (byKey) matched = byKey[1];
+      }
+
+      if (matched && matched.exists === true) {
+        const resolvedJid = matched.jid || `${cand.digits}@s.whatsapp.net`;
+        return {
+          found: true,
+          jid: resolvedJid,
+          digits: resolvedJid.replace(/@.*$/, "").replace(/\D/g, "") || cand.digits,
+          label: cand.label,
+        };
+      }
+    }
+
+    return { found: false };
+  } catch {
+    return { found: false };
+  }
+}
+
 async function fetchLeadFullForCampaign(remoteJid: string, clientId: string): Promise<any | null> {
   const cols =
     "nome_negocio, ramo_negocio, telefone, endereco, website, instagram, facebook, avaliacao, reviews, status, categoria, resumo_avaliacoes";
@@ -2243,17 +2421,41 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
       }
 
       if (entry && entry.exists === false) {
-        await supabase.from("campaign_targets").update({
-          status: "skipped",
-          error_message: "Número não existe no WhatsApp (pré-check)",
-          attempts: (target.attempts || 0) + 1,
-        }).eq("id", target.id);
-        await supabase.from("campaigns").update({
-          skipped_count: (c.skipped_count || 0) + 1,
-          updated_at: new Date().toISOString(),
-        }).eq("id", campaignId);
-        await addCampaignLog(campaignId, `⊘ Pulado ${target.remote_jid} — número não tem WhatsApp`, "warning");
-        return "continue";
+        const failover = await tryAlternativePhoneFailover({
+          clientId,
+          targetRemoteJid: target.remote_jid,
+          primaryPhone: phone,
+          instanceName: effectiveInstanceName,
+          leadId: typeof target.lead_id === "number" ? target.lead_id : null,
+        });
+
+        if (failover.found && failover.jid && failover.digits) {
+          cacheVerifiedCanonicalJid(effectiveInstanceName, failover.digits, {
+            exists: true,
+            jid: failover.jid,
+          });
+          entry = { exists: true, jid: failover.jid };
+          if ("phone" in target) {
+            (target as Record<string, unknown>).phone = failover.digits;
+          }
+          await addCampaignLog(
+            campaignId,
+            `📱 Failover automático para telefone alternativo/sócio (${failover.label || "alternativo"}): ${target.remote_jid} → ${failover.jid}`,
+            "info",
+          );
+        } else {
+          await supabase.from("campaign_targets").update({
+            status: "skipped",
+            error_message: "Número não existe no WhatsApp (pré-check)",
+            attempts: (target.attempts || 0) + 1,
+          }).eq("id", target.id);
+          await supabase.from("campaigns").update({
+            skipped_count: (c.skipped_count || 0) + 1,
+            updated_at: new Date().toISOString(),
+          }).eq("id", campaignId);
+          await addCampaignLog(campaignId, `⊘ Pulado ${target.remote_jid} — número não tem WhatsApp`, "warning");
+          return "continue";
+        }
       }
 
       // Se consultou a existência ao vivo agora (e não veio do cache pré-validado),

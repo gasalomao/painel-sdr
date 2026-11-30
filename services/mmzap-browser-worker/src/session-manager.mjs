@@ -39,6 +39,81 @@ const WATCHDOG_INTERVAL_MS = Math.max(
 );
 const WATCHDOG_RECOVERY_COOLDOWN_MS = 15 * 60 * 1000;
 
+export const MMZAP_DESKTOP_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+export const MMZAP_DESKTOP_VIEWPORT = Object.freeze({ width: 1280, height: 720 });
+
+export const MMZAP_STEALTH_LANGUAGES = Object.freeze(["pt-BR", "pt", "en-US", "en"]);
+
+export function buildBrowserLaunchArgs(extStatus) {
+  const launchArgs = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--mute-audio",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-features=TranslateUI",
+    "--disk-cache-size=33554432",
+    "--media-cache-size=16777216",
+    "--lang=pt-BR",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--js-flags=--max-old-space-size=256",
+  ];
+
+  if (extStatus?.installed && extStatus?.dir) {
+    launchArgs.push(`--disable-extensions-except=${extStatus.dir}`);
+    launchArgs.push(`--load-extension=${extStatus.dir}`);
+  }
+
+  return launchArgs;
+}
+
+export function applyStealthFingerprintInPage() {
+  try {
+    Object.defineProperty(navigator, "webdriver", {
+      get: () => undefined,
+      configurable: true,
+    });
+  } catch {}
+
+  try {
+    if (!window.chrome) {
+      Object.defineProperty(window, "chrome", {
+        value: { runtime: {} },
+        writable: true,
+        configurable: true,
+      });
+    } else if (!window.chrome.runtime) {
+      window.chrome.runtime = {};
+    }
+  } catch {}
+
+  try {
+    Object.defineProperty(navigator, "languages", {
+      get: () => ["pt-BR", "pt", "en-US", "en"],
+      configurable: true,
+    });
+  } catch {}
+
+  try {
+    const fakePlugins = [
+      { name: "Chrome PDF Plugin", filename: "internal-pdf-viewer", description: "Portable Document Format" },
+      { name: "Chrome PDF Viewer", filename: "mhjfbmdgcfjbbpaeojofohoefgiehjai", description: "" },
+      { name: "Native Client", filename: "internal-nacl-plugin", description: "" },
+    ];
+    Object.defineProperty(navigator, "plugins", {
+      get: () => fakePlugins,
+      configurable: true,
+    });
+  } catch {}
+}
+
 const sessions = new Map();
 let lastNightlyRecycleDayKey = null;
 let lastNightlyRecycleAt = null;
@@ -719,43 +794,28 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     tunnel = await createAuthenticatedProxyTunnel(proxy);
   }
 
-  const launchArgs = [
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
-    "--disable-dev-shm-usage",
-    "--disable-gpu",
-    "--mute-audio",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-features=TranslateUI",
-    "--disk-cache-size=33554432",
-    "--media-cache-size=16777216",
-    "--lang=pt-BR",
-    "--disable-background-timer-throttling",
-    "--disable-renderer-backgrounding",
-    "--disable-backgrounding-occluded-windows",
-    "--js-flags=--max-old-space-size=256",
-  ];
-
-  if (extStatus.installed && extStatus.dir) {
-    launchArgs.push(`--disable-extensions-except=${extStatus.dir}`);
-    launchArgs.push(`--load-extension=${extStatus.dir}`);
-  }
+  const launchArgs = buildBrowserLaunchArgs(extStatus);
 
   let context;
   try {
     context = await chromium.launchPersistentContext(profileDir, {
       headless: false,
       args: launchArgs,
-      viewport: { width: 1024, height: 720 },
+      userAgent: MMZAP_DESKTOP_USER_AGENT,
+      viewport: { ...MMZAP_DESKTOP_VIEWPORT },
       locale: "pt-BR",
       timezoneId: "America/Sao_Paulo",
       proxy: tunnel ? { server: tunnel.localUrl } : undefined,
-      ignoreDefaultArgs: ["--disable-extensions"],
+      ignoreDefaultArgs: ["--disable-extensions", "--enable-automation"],
     });
   } catch (err) {
     if (tunnel) await tunnel.close().catch(() => {});
     throw err;
+  }
+
+  // Hardening anti-detecção: mascara webdriver, expõe window.chrome, idiomas pt-BR e plugins realistas
+  if (typeof context.addInitScript === "function") {
+    await context.addInitScript(applyStealthFingerprintInPage);
   }
 
   // Economia agressiva de RAM (VPS 4 GB): bloqueia vídeo/áudio pesado mantendo DOM 100% íntegro

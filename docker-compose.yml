@@ -21,6 +21,8 @@ services:
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - MMZAP_WORKER_URL=${MMZAP_WORKER_URL:-http://mmzap-browser-worker:3099}
+      - MMZAP_WORKER_SECRET=${MMZAP_WORKER_SECRET:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/api/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
@@ -28,3 +30,31 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  mmzap-browser-worker:
+    build:
+      context: ./services/mmzap-browser-worker
+      dockerfile: Dockerfile
+    expose:
+      - "3099"
+    environment:
+      - NODE_ENV=production
+      - PORT=3099
+      - DATA_DIR=/data
+      - MAX_CONCURRENT_BROWSERS=${MMZAP_MAX_CONCURRENT_BROWSERS:-2}
+      - MAX_RSS_MB=${MMZAP_MAX_RSS_MB:-550}
+      - INTERNAL_API_SECRET=${INTERNAL_API_SECRET:-}
+      - MMZAP_WORKER_SECRET=${MMZAP_WORKER_SECRET:-}
+    volumes:
+      - mmzap_profiles:/data
+    shm_size: "512m"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3099/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  mmzap_profiles:

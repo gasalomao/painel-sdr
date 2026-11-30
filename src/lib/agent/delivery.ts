@@ -10,9 +10,17 @@ export interface ChannelSenderModule {
   sendMedia: (
     remoteJid: string,
     caption: string,
-    media: { mediaUrl: string; url: string; type: string; mimetype: string; fileName: string },
+    media: {
+      mediaUrl?: string;
+      url?: string;
+      base64?: string;
+      type: "image" | "audio" | "video" | "document";
+      mimetype: string;
+      fileName: string;
+    },
     instanceName: string,
-  ) => Promise<{ ok?: boolean; error?: string; messageId?: string; key?: { id?: string } } | null>;
+    options?: { delay?: number },
+  ) => Promise<{ ok?: boolean; error?: string; messageId?: string; key?: { id?: string }; data?: { key?: { id?: string } } } | null>;
 }
 
 /**
@@ -127,8 +135,24 @@ export function createWhatsAppDeliveryHelpers(params: {
     return altInstance;
   }
 
-  async function persistOutboundMessage(msgId: string, text: string, ok: boolean, mediaUrl?: string): Promise<void> {
+  async function persistOutboundMessage(
+    msgId: string,
+    text: string,
+    ok: boolean,
+    mediaUrl?: string,
+    mediaKind?: "image" | "audio",
+  ): Promise<void> {
     const nowIso = new Date().toISOString();
+    const effectiveMediaKind = mediaKind || (mediaUrl ? "image" : undefined);
+    const persistedContent =
+      effectiveMediaKind === "audio"
+        ? text
+          ? `🎤 ${text}`
+          : "[🎤 Áudio enviado]"
+        : mediaUrl
+          ? text || `[Imagem] ${mediaUrl}`
+          : text;
+
     if (sessionId && supabase) {
       await supabase
         .from("messages")
@@ -139,8 +163,9 @@ export function createWhatsAppDeliveryHelpers(params: {
           instance_name: instanceName,
           message_id: msgId,
           sender: "ai",
-          content: mediaUrl ? text || mediaUrl : text,
-          ...(mediaUrl ? { media_category: "image", media_url: mediaUrl } : {}),
+          content: mediaUrl ? text || mediaUrl : persistedContent,
+          ...(effectiveMediaKind ? { media_category: effectiveMediaKind } : {}),
+          ...(mediaUrl ? { media_url: mediaUrl } : {}),
           delivery_status: ok ? "sent" : "error",
           created_at: nowIso,
         })
@@ -153,11 +178,12 @@ export function createWhatsAppDeliveryHelpers(params: {
           message_id: msgId,
           remote_jid: remoteJid,
           sender_type: "ai",
-          content: mediaUrl ? text || `[Imagem] ${mediaUrl}` : text,
+          content: persistedContent,
           status_envio: ok ? "sent" : "error",
           instance_name: instanceName,
           client_id: clientId,
-          ...(mediaUrl ? { media_url: mediaUrl, media_type: "image" } : {}),
+          ...(mediaUrl ? { media_url: mediaUrl } : {}),
+          ...(effectiveMediaKind ? { media_type: effectiveMediaKind } : {}),
           created_at: nowIso,
         })
         .then(() => {}, () => {});
@@ -285,9 +311,91 @@ export function createWhatsAppDeliveryHelpers(params: {
     }
   };
 
+  const sendAndPersistAudioPtt = async (audioParams: {
+    base64: string;
+    mimetype?: string;
+    fileName?: string;
+    transcriptText: string;
+    customDelayMs?: number;
+  }): Promise<string | null> => {
+    const cleanBase64 = String(audioParams.base64 || "").trim();
+    if (!cleanBase64) return null;
+    const mimetype = audioParams.mimetype || "audio/ogg; codecs=opus";
+    const fileName = audioParams.fileName || `ptt-${Date.now()}.ogg`;
+    const effectiveDelayMs = Math.max(1, Math.round(audioParams.customDelayMs ?? typingDelaySeconds * 1000));
+
+    try {
+      try {
+        const { registerPendingAutomatedMedia } = await import("@/lib/manual-send-registry");
+        registerPendingAutomatedMedia(instanceName, remoteJid);
+      } catch { /* ignore */ }
+
+      const mediaPayload = {
+        type: "audio" as const,
+        base64: cleanBase64,
+        mimetype,
+        fileName,
+      };
+
+      let mediaRes = await channelMod.sendMedia(
+        remoteJid,
+        "",
+        mediaPayload,
+        instanceName,
+        { delay: effectiveDelayMs },
+      );
+
+      if (mediaRes && mediaRes.ok === false && isInstanceNotFoundError(mediaRes.error)) {
+        const migrated = await tryMigrateActiveInstance(audioParams.transcriptText);
+        if (migrated) {
+          try {
+            const { registerPendingAutomatedMedia } = await import("@/lib/manual-send-registry");
+            registerPendingAutomatedMedia(instanceName, remoteJid);
+          } catch { /* ignore */ }
+          mediaRes = await channelMod.sendMedia(
+            remoteJid,
+            "",
+            mediaPayload,
+            instanceName,
+            { delay: effectiveDelayMs },
+          );
+        }
+      }
+
+      if (!mediaRes || mediaRes.ok === false) {
+        const errText = mediaRes?.error || "Provider rejeitou envio de áudio PTT";
+        console.warn(`[AGENT] Falha no envio de áudio PTT (${errText}). Fazendo fallback para texto.`);
+        reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errText);
+        return null;
+      }
+
+      const msgId =
+        mediaRes.key?.id ||
+        mediaRes.data?.key?.id ||
+        mediaRes.messageId ||
+        `agent-ptt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      try {
+        const { registerAiSend } = await import("@/lib/manual-send-registry");
+        registerAiSend(msgId);
+      } catch { /* ignore */ }
+
+      lastSendResult = mediaRes;
+      await persistOutboundMessage(msgId, audioParams.transcriptText, true, undefined, "audio");
+      reportAgentSendOutcome(clientId, instanceName, isTestMode, true);
+      return msgId;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn("[AGENT] Exceção ao enviar áudio PTT (fallback para texto):", errMsg);
+      reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errMsg);
+      return null;
+    }
+  };
+
   return {
     sendProductPhoto,
     sendAndPersistText,
+    sendAndPersistAudioPtt,
     getState: () => ({ instanceName, lastSendResult, anySendError }),
   };
 }

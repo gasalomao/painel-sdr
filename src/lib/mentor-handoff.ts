@@ -171,3 +171,76 @@ export async function notifyOwnerPreviewAccepted(
     };
   }
 }
+
+export interface NotifyOwnerPreviewOpenedParams {
+  clientId: string;
+  remoteJid: string;
+  companyName?: string | null;
+  instanceName?: string | null;
+  previewUrl?: string | null;
+  openCount?: number;
+  isReopen?: boolean;
+  ownerPhone?: string | null;
+}
+
+export interface NotifyOwnerPreviewOpenedResult {
+  notified: boolean;
+  ownerJid?: string | null;
+  viaInstance?: string | null;
+  reason?: string;
+}
+
+/**
+ * Envia alerta imediato no WhatsApp do dono quando um lead abre (ou reabre) o link da prévia.
+ */
+export async function notifyOwnerPreviewOpened(
+  params: NotifyOwnerPreviewOpenedParams
+): Promise<NotifyOwnerPreviewOpenedResult> {
+  const {
+    clientId,
+    remoteJid,
+    companyName,
+    instanceName = "",
+    previewUrl,
+    openCount = 1,
+    isReopen = false,
+    ownerPhone,
+  } = params;
+
+  const target = await resolveOwnerNotificationTarget(clientId, String(instanceName || ""), ownerPhone);
+  if (!target.ownerJid || !target.viaInstance) {
+    return { notified: false, reason: "owner_phone_not_configured" };
+  }
+
+  const leadPhone = String(remoteJid || "").replace(/@.*$/, "");
+  const labelEmpresa = String(companyName || "").trim() || leadPhone || "Lead";
+  const headline = isReopen
+    ? `👀 *LEAD REABRIU A PRÉVIA (${openCount}ª vez)!*`
+    : `🔥 *LEAD ABRIU A PRÉVIA AGORA!*`;
+
+  const alertLines = [
+    headline,
+    `🏢 Empresa: *${labelEmpresa}*`,
+    leadPhone ? `📱 WhatsApp do Lead: ${leadPhone}` : "",
+    previewUrl ? `🔗 Prévia: ${previewUrl}` : "",
+    `👉 Momento quente! Chame agora no X1 enquanto o lead está vendo o site.`,
+  ].filter(Boolean);
+
+  const message = alertLines.join("\n");
+  try {
+    registerPendingAutomatedSend(target.viaInstance, target.ownerJid, message);
+    await channel.sendMessage(target.ownerJid, message, target.viaInstance);
+    return {
+      notified: true,
+      ownerJid: target.ownerJid,
+      viaInstance: target.viaInstance,
+    };
+  } catch (err: unknown) {
+    return {
+      notified: false,
+      ownerJid: target.ownerJid,
+      viaInstance: target.viaInstance,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

@@ -100,11 +100,29 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ ok: false, error: "Falha ao carregar conversas" }, { status: 500 });
   }
 
-  const trimmedLeads = ((leadsRes.data || []) as Array<Record<string, unknown>>).map((lead) =>
-    Array.isArray(lead.photos) && lead.photos.length > 1
-      ? { ...lead, photos: [lead.photos[0]] }
-      : lead,
-  );
+  const trimmedLeads = ((leadsRes.data || []) as Array<Record<string, unknown>>).map((lead) => {
+    let photosThumb: string[] = [];
+    if (Array.isArray(lead.photos) && lead.photos.length > 0 && typeof lead.photos[0] === "string") {
+      photosThumb = [lead.photos[0]];
+    } else if (typeof lead.photos === "string" && lead.photos.trim()) {
+      try {
+        const parsed = JSON.parse(lead.photos);
+        if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "string") {
+          photosThumb = [parsed[0]];
+        } else if (typeof parsed === "string" && parsed.trim()) {
+          photosThumb = [parsed];
+        }
+      } catch {
+        if (lead.photos.startsWith("http")) {
+          photosThumb = [lead.photos];
+        }
+      }
+    }
+    return {
+      ...lead,
+      photos: photosThumb,
+    };
+  });
   const dedupedMsgs = dedupeLatestMessages(
     (msgsRes.data || []) as Array<{ remote_jid?: string | null; content?: string | null; created_at?: string | null; media_type?: string | null; media_url?: string | null }>,
   );

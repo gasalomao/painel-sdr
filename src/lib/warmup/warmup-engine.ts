@@ -1539,6 +1539,110 @@ export async function runIsolatedStatusPost(opts: {
 }
 
 /**
+ * Incrementa de forma atômica os contadores diários (`sent_today` / `received_today`) e `health_score`
+ * usando a RPC `public.increment_warmup_daily_counters` (migration 033) com fallback seguro
+ * (re-leitura + update) caso a RPC ainda não exista no banco de produção.
+ */
+export async function incrementWarmupDailyCountersAtomic(params: {
+  clientId: string;
+  instanceName: string;
+  sentDelta?: number;
+  receivedDelta?: number;
+  nowIso?: string;
+  fallbackConfig?: Pick<WarmupConfig, "sent_today" | "received_today" | "health_score" | "last_activity_at">;
+}): Promise<{ sentToday: number; receivedToday: number; healthScore: number; usedRpc: boolean }> {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const dayKey = getBrazilDayKey(nowIso);
+  const sentDelta = Math.max(0, Math.round(Number(params.sentDelta || 0)));
+  const receivedDelta = Math.max(0, Math.round(Number(params.receivedDelta || 0)));
+
+  // 1) Tenta RPC atômica no Postgres (evita race condition entre processos/turnos simultâneos)
+  if (typeof (supabaseAdmin as unknown as { rpc?: unknown })?.rpc === "function") {
+    try {
+      const rpcRes = await supabaseAdmin.rpc("increment_warmup_daily_counters", {
+        p_instance_name: params.instanceName,
+        p_sent_delta: sentDelta,
+        p_received_delta: receivedDelta,
+        p_day_key: dayKey,
+      });
+      if (!rpcRes?.error && rpcRes?.data) {
+        const row = (Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data) as
+          | { sent_today?: number; received_today?: number; health_score?: number }
+          | undefined;
+        if (row && typeof row === "object") {
+          return {
+            sentToday: Number(row.sent_today ?? 0),
+            receivedToday: Number(row.received_today ?? 0),
+            healthScore: Number(row.health_score ?? 100),
+            usedRpc: true,
+          };
+        }
+      }
+    } catch {
+      /* fallback gracioso caso a RPC 033 ainda não tenha sido aplicada */
+    }
+  }
+
+  // 2) Fallback seguro: re-lê valores mais recentes antes de gravar (minimiza perda de incrementos)
+  let baseSent = Number(params.fallbackConfig?.sent_today || 0);
+  let baseReceived = Number(params.fallbackConfig?.received_today || 0);
+  let baseHealth = Number(params.fallbackConfig?.health_score ?? 100);
+  let baseLastActivity: string | null | undefined = params.fallbackConfig?.last_activity_at;
+
+  try {
+    const freshRes = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .select("sent_today, received_today, health_score, last_activity_at")
+      .eq("instance_name", params.instanceName)
+      .eq("client_id", params.clientId)
+      .maybeSingle();
+    const fresh = freshRes?.data as
+      | {
+          sent_today?: number | null;
+          received_today?: number | null;
+          health_score?: number | null;
+          last_activity_at?: string | null;
+        }
+      | null
+      | undefined;
+    if (fresh && typeof fresh === "object") {
+      if (typeof fresh.sent_today === "number") baseSent = fresh.sent_today;
+      if (typeof fresh.received_today === "number") baseReceived = fresh.received_today;
+      if (typeof fresh.health_score === "number") baseHealth = fresh.health_score;
+      if (fresh.last_activity_at !== undefined) baseLastActivity = fresh.last_activity_at;
+    }
+  } catch {
+    /* segue com snapshot em memória se a leitura falhar */
+  }
+
+  const sameDay = baseLastActivity ? isSameBrazilDay(baseLastActivity, nowIso) : true;
+  const nextSent = (sameDay ? baseSent : 0) + sentDelta;
+  const nextReceived = (sameDay ? baseReceived : 0) + receivedDelta;
+  const nextHealth = Math.min(100, baseHealth + (sentDelta + receivedDelta > 0 ? 1 : 0));
+
+  const patch: Record<string, unknown> = {
+    health_score: nextHealth,
+    last_activity_at: nowIso,
+    updated_at: nowIso,
+  };
+  if (sentDelta > 0 || !sameDay) patch.sent_today = nextSent;
+  if (receivedDelta > 0 || !sameDay) patch.received_today = nextReceived;
+
+  await supabaseAdmin
+    .from("whatsapp_warmup_configs")
+    .update(patch)
+    .eq("instance_name", params.instanceName)
+    .eq("client_id", params.clientId);
+
+  return {
+    sentToday: nextSent,
+    receivedToday: nextReceived,
+    healthScore: nextHealth,
+    usedRpc: false,
+  };
+}
+
+/**
  * Executa um turno avançado de aquecimento com toda a gama de comportamentos humanos:
  * vCard, Digitação, Texto ou Áudio Opus PTT recodificado, Tiques Azuis variáveis,
  * Reações variáveis e Status.
@@ -1551,7 +1655,13 @@ export async function executeWarmupTurn(opts: {
   isManualTrigger?: boolean;
   forceStatusPost?: boolean;
   forceVCard?: boolean;
-}): Promise<{ success: boolean; messageText: string; error?: string }> {
+}): Promise<{
+  success: boolean;
+  messageText: string;
+  error?: string;
+  senderSentToday?: number;
+  receiverReceivedToday?: number;
+}> {
   const {
     clientId,
     senderConfig,
@@ -2010,41 +2120,29 @@ export async function executeWarmupTurn(opts: {
     }
   }
 
-  // 11. Atualização dos contadores diários e pontuação de saúde
+  // 11. Atualização atômica dos contadores diários e pontuação de saúde (RPC 033 + fallback)
   const nowIso = new Date().toISOString();
-  const sameDay = senderConfig.last_activity_at
-    ? isSameBrazilDay(senderConfig.last_activity_at, nowIso)
-    : true;
+  const senderCounter = await incrementWarmupDailyCountersAtomic({
+    clientId,
+    instanceName: senderConfig.instance_name,
+    sentDelta: 1,
+    receivedDelta: 0,
+    nowIso,
+    fallbackConfig: senderConfig,
+  });
+  const newSent = senderCounter.sentToday;
+  const newHealth = senderCounter.healthScore;
 
-  const newSent = sameDay ? (senderConfig.sent_today || 0) + 1 : 1;
-  const newHealth = Math.min(100, (senderConfig.health_score ?? 100) + 1);
-
-  await supabaseAdmin
-    .from("whatsapp_warmup_configs")
-    .update({
-      sent_today: newSent,
-      health_score: newHealth,
-      last_activity_at: nowIso,
-      updated_at: nowIso,
-    })
-    .eq("instance_name", senderConfig.instance_name)
-    .eq("client_id", clientId);
-
-  const receiverSameDay = receiverConfig.last_activity_at
-    ? isSameBrazilDay(receiverConfig.last_activity_at, nowIso)
-    : true;
-  const newReceived = receiverSameDay ? (receiverConfig.received_today || 0) + 1 : 1;
-
-  await supabaseAdmin
-    .from("whatsapp_warmup_configs")
-    .update({
-      received_today: newReceived,
-      health_score: Math.min(100, (receiverConfig.health_score ?? 100) + 1),
-      last_activity_at: nowIso,
-      updated_at: nowIso,
-    })
-    .eq("instance_name", receiverConfig.instance_name)
-    .eq("client_id", clientId);
+  const receiverCounter = await incrementWarmupDailyCountersAtomic({
+    clientId,
+    instanceName: receiverConfig.instance_name,
+    sentDelta: 0,
+    receivedDelta: 1,
+    nowIso,
+    fallbackConfig: receiverConfig,
+  });
+  const newReceived = receiverCounter.receivedToday;
+  const newReceiverHealth = receiverCounter.healthScore;
 
   // Atualiza snapshot persistente no Passaporte do Número (sem impactar performance do turno)
   if (senderPhone) {
@@ -2061,7 +2159,7 @@ export async function executeWarmupTurn(opts: {
       ...receiverConfig,
       phone_number: receiverConfig.phone_number || receiverPhone,
       received_today: newReceived,
-      health_score: Math.min(100, (receiverConfig.health_score ?? 100) + 1),
+      health_score: newReceiverHealth,
       last_activity_at: nowIso,
     }).catch(() => { });
   }
@@ -2101,5 +2199,10 @@ export async function executeWarmupTurn(opts: {
     })
     .eq("id", conversation.id);
 
-  return { success: true, messageText };
+  return {
+    success: true,
+    messageText,
+    senderSentToday: newSent,
+    receiverReceivedToday: newReceived,
+  };
 }

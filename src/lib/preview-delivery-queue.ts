@@ -2,6 +2,8 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
 import { registerAiSend, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import { findOrCreateContactSession, persistOutgoingMessage } from "@/lib/campaign-worker";
+import { createTrackedPreviewUrl } from "@/lib/preview-tracking";
+import { getPostPreviewFollowupSteps, POST_PREVIEW_FOLLOWUP_PRESET } from "@/lib/mentor-presets";
 
 export type NaturalDeliverySlot = "now" | "plus_3h" | "evening_18h" | "next_morning_09h" | "custom";
 
@@ -246,10 +248,185 @@ export async function cancelScheduledPreviewDelivery(clientId: string, id: strin
   return { ok: true };
 }
 
-async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, nowIso: string): Promise<boolean> {
+const POST_PREVIEW_FOLLOWUP_FALLBACK_PREFIX = "post_preview_followup:";
+
+async function markLeadPreviewSent(
+  clientId: string,
+  remoteJid: string,
+  nowIso: string
+): Promise<number | null> {
   try {
-    registerPendingAutomatedSend(item.instance_name, item.remote_jid, item.message_text);
-    const sendRes = await channel.sendMessage(item.remote_jid, item.message_text, item.instance_name);
+    const { data: leadRow } = await supabaseAdmin
+      .from("leads_extraidos")
+      .select("id")
+      .eq("client_id", clientId)
+      .eq("remoteJid", remoteJid)
+      .maybeSingle();
+
+    const updateRes = await supabaseAdmin
+      .from("leads_extraidos")
+      .update({
+        status: "previa_enviada",
+        previa_status: "ENVIADA",
+        updated_at: nowIso,
+      })
+      .eq("client_id", clientId)
+      .eq("remoteJid", remoteJid);
+
+    if (updateRes.error) {
+      await supabaseAdmin
+        .from("leads_extraidos")
+        .update({
+          status: "previa_enviada",
+          updated_at: nowIso,
+        })
+        .eq("client_id", clientId)
+        .eq("remoteJid", remoteJid);
+    }
+
+    return leadRow?.id ? Number(leadRow.id) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function autoEnrollPostPreviewFollowup(params: {
+  clientId: string;
+  remoteJid: string;
+  instanceName: string;
+  companyName?: string | null;
+  leadId?: number | null;
+  trackToken?: string | null;
+  nowIso: string;
+}): Promise<void> {
+  const { clientId, remoteJid, instanceName, companyName, leadId, trackToken, nowIso } = params;
+  const nextSendAt = new Date(Date.parse(nowIso) + 24 * 60 * 60 * 1000).toISOString();
+  const stepsUnopened = getPostPreviewFollowupSteps(false);
+  const stepsOpened = getPostPreviewFollowupSteps(true);
+
+  let enrolledInDb = false;
+  try {
+    const { data: existingCamp } = await supabaseAdmin
+      .from("followup_campaigns")
+      .select("id")
+      .eq("client_id", clientId)
+      .eq("name", POST_PREVIEW_FOLLOWUP_PRESET.name)
+      .maybeSingle();
+
+    let campaignId: string | null = existingCamp?.id ? String(existingCamp.id) : null;
+
+    if (!campaignId) {
+      const { data: createdCamp } = await supabaseAdmin
+        .from("followup_campaigns")
+        .insert({
+          client_id: clientId,
+          name: POST_PREVIEW_FOLLOWUP_PRESET.name,
+          instance_name: instanceName,
+          steps: stepsUnopened,
+          min_interval_seconds: 45,
+          max_interval_seconds: 120,
+          allowed_start_hour: 8,
+          allowed_end_hour: 20,
+          auto_execute: true,
+          status: "active",
+        })
+        .select("id")
+        .maybeSingle();
+      if (createdCamp?.id) campaignId = String(createdCamp.id);
+    }
+
+    if (campaignId) {
+      const { data: existingTarget } = await supabaseAdmin
+        .from("followup_targets")
+        .select("id")
+        .eq("client_id", clientId)
+        .eq("followup_campaign_id", campaignId)
+        .eq("remote_jid", remoteJid)
+        .maybeSingle();
+
+      if (!existingTarget?.id) {
+        const { error: targetErr } = await supabaseAdmin.from("followup_targets").insert({
+          client_id: clientId,
+          followup_campaign_id: campaignId,
+          lead_id: leadId ?? null,
+          remote_jid: remoteJid,
+          nome_negocio: companyName ?? null,
+          current_step: 0,
+          next_send_at: nextSendAt,
+          status: "pending",
+        });
+        if (!targetErr) enrolledInDb = true;
+      } else {
+        enrolledInDb = true;
+      }
+    }
+  } catch {
+    /* fallback app_settings abaixo */
+  }
+
+  // Persiste metadados da cadência bifurcada (não abriu vs abriu e silenciou) em app_settings
+  try {
+    const key = `${POST_PREVIEW_FOLLOWUP_FALLBACK_PREFIX}${clientId}`;
+    const { data: existingRow } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", key)
+      .maybeSingle();
+    const list: Array<Record<string, unknown>> = existingRow?.value
+      ? (JSON.parse(String(existingRow.value)) as Array<Record<string, unknown>>)
+      : [];
+    const filtered = Array.isArray(list)
+      ? list.filter((entry) => entry.remote_jid !== remoteJid)
+      : [];
+    filtered.push({
+      remote_jid: remoteJid,
+      lead_id: leadId ?? null,
+      company_name: companyName ?? null,
+      instance_name: instanceName,
+      track_token: trackToken ?? null,
+      enrolled_in_db: enrolledInDb,
+      enrolled_at: nowIso,
+      next_send_at: nextSendAt,
+      preset_name: POST_PREVIEW_FOLLOWUP_PRESET.name,
+      weekend_guard: POST_PREVIEW_FOLLOWUP_PRESET.weekend_guard,
+      branches: {
+        unopened: stepsUnopened,
+        opened_silent: stepsOpened,
+      },
+    });
+    await supabaseAdmin.from("app_settings").upsert(
+      {
+        key,
+        value: JSON.stringify(filtered.slice(-300)),
+        updated_at: nowIso,
+      },
+      { onConflict: "key" }
+    );
+  } catch {
+    /* non-fatal */
+  }
+}
+
+export async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, nowIso: string): Promise<boolean> {
+  try {
+    const tracked = await createTrackedPreviewUrl({
+      clientId: item.client_id,
+      targetUrl: item.preview_url,
+      remoteJid: item.remote_jid,
+      contactId: item.contact_id ?? null,
+      instanceName: item.instance_name,
+      leadName: item.company_name ?? null,
+    });
+
+    const finalMessageText =
+      tracked.tracked && tracked.trackedUrl && item.preview_url
+        ? item.message_text.includes(item.preview_url)
+          ? item.message_text.split(item.preview_url).join(tracked.trackedUrl)
+          : `${item.message_text}\n${tracked.trackedUrl}`
+        : item.message_text;
+
+    registerPendingAutomatedSend(item.instance_name, item.remote_jid, finalMessageText);
+    const sendRes = await channel.sendMessage(item.remote_jid, finalMessageText, item.instance_name);
     if (!sendRes?.ok) {
       throw new Error(sendRes?.error || "Falha no envio da prévia via WhatsApp");
     }
@@ -283,7 +460,7 @@ async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, nowIso: 
         remoteJid: item.remote_jid,
         instanceName: item.instance_name,
         msgId: sentId,
-        text: item.message_text,
+        text: finalMessageText,
         clientId: item.client_id,
       }).catch(() => {});
     }
@@ -302,6 +479,18 @@ async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, nowIso: 
           .eq("client_id", item.client_id);
       } catch { /* col opcional sem 031 */ }
     }
+
+    // Atualiza status do lead para previa_enviada e auto-inscreve na cadência pós-prévia bifurcada
+    const leadId = await markLeadPreviewSent(item.client_id, item.remote_jid, nowIso);
+    await autoEnrollPostPreviewFollowup({
+      clientId: item.client_id,
+      remoteJid: item.remote_jid,
+      instanceName: item.instance_name,
+      companyName: item.company_name ?? null,
+      leadId,
+      trackToken: tracked.token,
+      nowIso,
+    });
 
     return true;
   } catch (err: unknown) {

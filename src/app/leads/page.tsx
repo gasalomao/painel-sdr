@@ -82,8 +82,29 @@ interface Lead {
   primeiro_contato_at: string | null;
   email?: string | null;
   owner_name?: string | null;
+  valor_proposta?: number | null;
   crm_summary?: LeadCrmSummary | null;
   business_details?: Record<string, unknown> | null;
+}
+
+function getLeadProposalValue(lead: Pick<Lead, "valor_proposta" | "business_details">): number {
+  if (typeof lead.valor_proposta === "number" && Number.isFinite(lead.valor_proposta) && lead.valor_proposta > 0) {
+    return lead.valor_proposta;
+  }
+  const bdVal =
+    lead.business_details && typeof lead.business_details === "object"
+      ? Number((lead.business_details as Record<string, unknown>).valor_proposta)
+      : NaN;
+  return Number.isFinite(bdVal) && bdVal > 0 ? bdVal : 0;
+}
+
+function formatBrlCurrency(value: number): string {
+  return value.toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
 }
 
 type SignalFilterValue = "all" | "partner_direct" | "site_opportunity" | "paid_traffic" | "high_icp";
@@ -1130,6 +1151,30 @@ export default function LeadsPage() {
                 </span>
               </div>
             )}
+            <div
+              aria-label="Totalizadores em reais por coluna do Kanban"
+              className="flex items-center gap-2 overflow-x-auto pb-1"
+            >
+              {columns.map((col) => {
+                const colLeads = leads.filter((l) => (l.status || "novo") === col.id);
+                const colTotal = colLeads.reduce((acc, l) => acc + getLeadProposalValue(l), 0);
+                return (
+                  <div
+                    key={col.id}
+                    className="flex shrink-0 items-center gap-2 rounded-xl border border-border/70 bg-card/80 px-3 py-2 text-xs"
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: col.color.startsWith("#") ? col.color : "#3b82f6" }}
+                    />
+                    <span className="font-medium text-foreground truncate max-w-[140px]">{col.label}</span>
+                    <span className="font-semibold tabular-nums text-emerald-400">
+                      {formatBrlCurrency(colTotal)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
             <KanbanBoard
               leads={leads}
               columns={columns}

@@ -437,12 +437,44 @@ export default function WhatsAppPage() {
     loadPublicUrl();
   }, [loadData]);
 
-  // Polling de status: checa a cada 15s usando ref
+  // Polling de status: checa a cada 15s usando ref (pausa em abas ocultas)
   useEffect(() => {
-    const timer = setInterval(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const poll = () => {
       connectionsRef.current.forEach(c => checkStatus(c.instance_name));
-    }, 15000);
-    return () => clearInterval(timer);
+    };
+
+    const start = () => {
+      if (timer === null) {
+        timer = setInterval(() => {
+          if (!document.hidden) poll();
+        }, 15000);
+      }
+    };
+
+    const stop = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        poll();
+        start();
+      }
+    };
+
+    if (!document.hidden) start();
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, []);
 
   // ============================================================

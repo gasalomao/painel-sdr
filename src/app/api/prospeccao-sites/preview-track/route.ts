@@ -1,0 +1,41 @@
+import { NextRequest, NextResponse } from "next/server";
+import { isValidPreviewToken, recordPreviewDwell } from "@/lib/preview-tracking";
+
+export const dynamic = "force-dynamic";
+
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  try {
+    let payload: Record<string, unknown> | null = null;
+    const rawText = await req.text().catch(() => "");
+    if (rawText) {
+      const parsed: unknown = JSON.parse(rawText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      }
+    }
+
+    if (!payload) {
+      return NextResponse.json({ ok: false, error: "Corpo JSON inválido." }, { status: 400 });
+    }
+
+    const token = String(payload.token || "").trim();
+    const dwellMs = Number(payload.dwellMs ?? payload.dwell_ms ?? NaN);
+
+    if (!isValidPreviewToken(token)) {
+      return NextResponse.json({ ok: false, error: "Token inválido." }, { status: 400 });
+    }
+    if (!Number.isFinite(dwellMs) || dwellMs < 0) {
+      return NextResponse.json({ ok: false, error: "dwellMs inválido." }, { status: 400 });
+    }
+
+    const res = await recordPreviewDwell(token, dwellMs);
+    if (!res.ok) {
+      const status = res.reason === "not_found" ? 404 : 400;
+      return NextResponse.json({ ok: false, error: res.reason || "Erro ao registrar tempo." }, { status });
+    }
+
+    return NextResponse.json({ ok: true, dwellMs: res.dwellMs });
+  } catch {
+    return NextResponse.json({ ok: false, error: "Erro ao processar beacon de prévia." }, { status: 400 });
+  }
+}

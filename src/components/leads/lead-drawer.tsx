@@ -80,6 +80,7 @@ export interface LeadDrawerData {
   lembrete_texto?: string | null;
   owner_name?: string | null;
   year_established?: number | string | null;
+  valor_proposta?: number | null;
   business_details?: Record<string, unknown> | null;
   crm_summary?: LeadCrmSummary | null;
   resumo_ia?: string | null;
@@ -168,6 +169,8 @@ export function LeadDrawer({
   const [nextFollowUp, setNextFollowUp] = useState<string>("");
   const [lembreteTexto, setLembreteTexto] = useState<string>("");
   const [savingNotes, setSavingNotes] = useState<boolean>(false);
+  const [valorPropostaInput, setValorPropostaInput] = useState<string>("");
+  const [savingValorProposta, setSavingValorProposta] = useState<boolean>(false);
   const [savingReminder, setSavingReminder] = useState<boolean>(false);
   const [syncingPhoto, setSyncingPhoto] = useState<boolean>(false);
   const [downloadingKit, setDownloadingKit] = useState<boolean>(false);
@@ -192,7 +195,7 @@ export function LeadDrawer({
     facebook: "",
   });
 
-  const edited = useRef({ notes: false, text: false, due: false, profile: false });
+  const edited = useRef({ notes: false, text: false, due: false, profile: false, valor: false });
   const generation = useRef(0);
   const leadRef = useRef(lead);
   const leadId = lead?.id;
@@ -210,8 +213,9 @@ export function LeadDrawer({
   useEffect(() => {
     const currentGeneration = ++generation.current;
     const currentLead = leadRef.current;
-    edited.current = { notes: false, text: false, due: false, profile: false };
+    edited.current = { notes: false, text: false, due: false, profile: false, valor: false };
     setSavingNotes(false);
+    setSavingValorProposta(false);
     setSavingReminder(false);
     setSyncingPhoto(false);
     setDownloadingKit(false);
@@ -231,6 +235,12 @@ export function LeadDrawer({
         currentLead.business_details && typeof currentLead.business_details === "object"
           ? ((currentLead.business_details as Record<string, unknown>).lembrete_texto as string | null | undefined)
           : undefined;
+      const bdValor =
+        currentLead.business_details && typeof currentLead.business_details === "object"
+          ? (currentLead.business_details as Record<string, unknown>).valor_proposta
+          : undefined;
+      const initialValor = currentLead.valor_proposta ?? (typeof bdValor === "number" ? bdValor : null);
+      setValorPropostaInput(initialValor !== null && initialValor !== undefined ? String(initialValor) : "");
       setObservacoes(currentLead.observacoes || "");
       setLembreteTexto(
         currentLead.next_follow_up
@@ -281,6 +291,12 @@ export function LeadDrawer({
               );
             }
             if (!edited.current.notes) setObservacoes(data.lead.observacoes || "");
+            if (!edited.current.valor) {
+              const hydratedValor = data.valor_proposta ?? data.lead.valor_proposta ?? null;
+              setValorPropostaInput(
+                hydratedValor !== null && hydratedValor !== undefined ? String(hydratedValor) : "",
+              );
+            }
             if (!edited.current.due) {
               if (data.lead.next_follow_up) {
                 const d = new Date(data.lead.next_follow_up);
@@ -427,6 +443,51 @@ export function LeadDrawer({
     } finally {
       if (generation.current === currentGeneration) {
         setAuditingLead(false);
+      }
+    }
+  };
+
+  const handleSaveValorProposta = async () => {
+    const currentGeneration = generation.current;
+    setSavingValorProposta(true);
+    try {
+      const trimmed = valorPropostaInput.trim();
+      const res = await fetch(`/api/leads/${lead.id}/crm`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          valor_proposta: trimmed === "" ? null : trimmed,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (generation.current !== currentGeneration) return;
+      if (!res.ok) throw new Error(data.error || "Falha ao salvar valor da proposta");
+
+      const savedValor =
+        typeof data.valor_proposta === "number"
+          ? data.valor_proposta
+          : typeof data.lead?.valor_proposta === "number"
+            ? data.lead.valor_proposta
+            : null;
+      setValorPropostaInput(savedValor !== null ? String(savedValor) : "");
+      edited.current.valor = false;
+      setHydratedLeadFields((prev) => ({ ...prev, valor_proposta: savedValor }));
+      onLeadUpdated?.({
+        id: lead.id,
+        valor_proposta: savedValor,
+        business_details: {
+          ...(effectiveLead.business_details || {}),
+          valor_proposta: savedValor,
+        },
+      });
+      toast.success("Valor da proposta salvo!");
+    } catch (err: unknown) {
+      if (generation.current === currentGeneration) {
+        toast.error(err instanceof Error ? err.message : "Erro ao salvar valor da proposta");
+      }
+    } finally {
+      if (generation.current === currentGeneration) {
+        setSavingValorProposta(false);
       }
     }
   };
@@ -997,6 +1058,58 @@ export function LeadDrawer({
 
             <TabsContent value="overview" className={styles.scrollPane}>
               <div className={styles.flatStack}>
+                <section
+                  aria-label="Valor da proposta comercial"
+                  className="rounded-xl border border-border/70 bg-background/40 p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="lead-valor-proposta"
+                      className="text-xs font-semibold text-foreground"
+                    >
+                      Valor da proposta (R$)
+                    </label>
+                    {valorPropostaInput && Number.isFinite(Number(valorPropostaInput.replace(",", "."))) && Number(valorPropostaInput.replace(",", ".")) > 0 ? (
+                      <span className="text-xs font-semibold tabular-nums text-emerald-400">
+                        {Number(valorPropostaInput.replace(",", ".")).toLocaleString("pt-BR", {
+                          style: "currency",
+                          currency: "BRL",
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="lead-valor-proposta"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      inputMode="decimal"
+                      placeholder="Ex: 1500"
+                      value={valorPropostaInput}
+                      onChange={(e) => {
+                        edited.current.valor = true;
+                        setValorPropostaInput(e.target.value);
+                      }}
+                      className="h-9 text-sm tabular-nums"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleSaveValorProposta}
+                      disabled={savingValorProposta}
+                      className="h-9 px-3 gap-1.5 shrink-0"
+                    >
+                      {savingValorProposta ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      Salvar
+                    </Button>
+                  </div>
+                </section>
+
                 {hasSignalBadges ? (
                   <section aria-label="Sinais rápidos de qualificação">
                     <div className={styles.signalStrip}>
