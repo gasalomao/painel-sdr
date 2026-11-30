@@ -86,6 +86,11 @@ type SessionData = {
 // Hook leve que pega a sessão atual. Cacheia em window pra não bater no
 // endpoint a cada render. Atualiza quando usuário troca de cliente
 // (impersonate / logout) via evento `session-changed`.
+function isPublicStandalonePath(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return pathname === "/login" || pathname.startsWith("/proposta/");
+}
+
 function useSession(): SessionData | null {
   const [session, setSession] = useState<SessionData | null>(null);
   useEffect(() => {
@@ -96,14 +101,14 @@ function useSession(): SessionData | null {
         const d = await r.json();
         if (!cancelled) {
           setSession(d);
-          if (!d.authenticated && window.location.pathname !== "/login") {
+          if (!d.authenticated && !isPublicStandalonePath(window.location.pathname)) {
             window.location.href = "/login";
           }
         }
       } catch {
         if (!cancelled) {
           setSession({ authenticated: false });
-          if (window.location.pathname !== "/login") {
+          if (!isPublicStandalonePath(window.location.pathname)) {
             window.location.href = "/login";
           }
         }
@@ -433,7 +438,7 @@ export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const pathname = usePathname();
 
-  if (pathname === "/login") {
+  if (isPublicStandalonePath(pathname)) {
     return null;
   }
 

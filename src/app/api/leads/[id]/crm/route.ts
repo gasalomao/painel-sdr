@@ -5,6 +5,12 @@ import {
   extractLeadCrmSummary,
   validateAndNormalizeCrmProfilePatch,
 } from "@/lib/crm-lead-profile";
+import {
+  normalizeLeadReferral,
+  normalizeServiceInterestTags,
+  type CrmServiceTagKey,
+  type LeadReferralInfo,
+} from "@/lib/proposals";
 import { requireClientId } from "@/lib/tenant";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { getPhotoJid } from "@/lib/whatsapp-photo-utils";
@@ -104,17 +110,27 @@ export async function GET(
     const crm_summary = extractLeadCrmSummary(lead as Record<string, unknown>);
     const crm_dossier = extractFullLeadCrmDossier(lead as Record<string, unknown>);
     const valorProposta = resolveLeadProposalValue(lead as Record<string, unknown>);
+    const leadBd =
+      lead.business_details && typeof lead.business_details === "object" && !Array.isArray(lead.business_details)
+        ? (lead.business_details as Record<string, unknown>)
+        : null;
+    const servicosInteresse = normalizeServiceInterestTags(leadBd?.servicos_interesse);
+    const indicacao = normalizeLeadReferral(leadBd?.indicacao ?? leadBd?.indicado_por);
 
     return NextResponse.json({
       lead: {
         ...lead,
         valor_proposta: valorProposta,
         lembrete_texto: lembreteTexto,
+        servicos_interesse: servicosInteresse,
+        indicacao,
         crm_summary,
       },
       profilePicUrl,
       lembrete_texto: lembreteTexto,
       valor_proposta: valorProposta,
+      servicos_interesse: servicosInteresse,
+      indicacao,
       crm_summary,
       crm_dossier,
     });
@@ -149,9 +165,15 @@ export async function PATCH(
     }
     const input = body as Record<string, unknown>;
     if (
-      !["observacoes", "next_follow_up", "lembrete_texto", "crm_profile", "valor_proposta"].some(
-        (key) => key in input,
-      )
+      ![
+        "observacoes",
+        "next_follow_up",
+        "lembrete_texto",
+        "crm_profile",
+        "valor_proposta",
+        "servicos_interesse",
+        "indicacao",
+      ].some((key) => key in input)
     ) {
       return NextResponse.json({ error: "Nenhum campo válido informado" }, { status: 400 });
     }
@@ -219,11 +241,32 @@ export async function PATCH(
       patch.valor_proposta = checkVal.value;
     }
 
+    let parsedServicosInteresse: CrmServiceTagKey[] | undefined = undefined;
+    if ("servicos_interesse" in input) {
+      if (input.servicos_interesse !== null && !Array.isArray(input.servicos_interesse)) {
+        return NextResponse.json(
+          { error: "Campo servicos_interesse deve ser uma lista de serviços." },
+          { status: 400 },
+        );
+      }
+      parsedServicosInteresse = normalizeServiceInterestTags(input.servicos_interesse);
+    }
+
+    let parsedIndicacao: LeadReferralInfo | null | undefined = undefined;
+    if ("indicacao" in input) {
+      parsedIndicacao =
+        input.indicacao === null || input.indicacao === ""
+          ? null
+          : normalizeLeadReferral(input.indicacao);
+    }
+
     const needsCurrentRead =
       "lembrete_texto" in input ||
       ("next_follow_up" in input && input.next_follow_up !== null) ||
       validatedProfile !== null ||
-      parsedValorProposta !== undefined;
+      parsedValorProposta !== undefined ||
+      parsedServicosInteresse !== undefined ||
+      parsedIndicacao !== undefined;
 
     if (needsCurrentRead) {
       const cleanLembrete =
@@ -305,6 +348,20 @@ export async function PATCH(
         };
       }
 
+      if (parsedServicosInteresse !== undefined) {
+        nextBd = {
+          ...(nextBd ?? currentBd),
+          servicos_interesse: parsedServicosInteresse,
+        };
+      }
+
+      if (parsedIndicacao !== undefined) {
+        nextBd = {
+          ...(nextBd ?? currentBd),
+          indicacao: parsedIndicacao,
+        };
+      }
+
       if (nextBd !== null) {
         patch.business_details = nextBd;
       }
@@ -360,6 +417,8 @@ export async function PATCH(
       : null;
 
     const resolvedValorProposta = resolveLeadProposalValue(updatedRec);
+    const resolvedServicosInteresse = normalizeServiceInterestTags(updatedBd?.servicos_interesse);
+    const resolvedIndicacao = normalizeLeadReferral(updatedBd?.indicacao ?? updatedBd?.indicado_por);
 
     if (validatedProfile) {
       const crm_summary = extractLeadCrmSummary(updatedRec);
@@ -369,10 +428,14 @@ export async function PATCH(
         lead: {
           ...updatedRec,
           valor_proposta: resolvedValorProposta,
+          servicos_interesse: resolvedServicosInteresse,
+          indicacao: resolvedIndicacao,
           lembrete_texto: lembreteTexto,
           crm_summary,
         },
         valor_proposta: resolvedValorProposta,
+        servicos_interesse: resolvedServicosInteresse,
+        indicacao: resolvedIndicacao,
         crm_summary,
         crm_dossier,
       });
@@ -383,9 +446,13 @@ export async function PATCH(
       lead: {
         ...updatedRec,
         valor_proposta: resolvedValorProposta,
+        servicos_interesse: resolvedServicosInteresse,
+        indicacao: resolvedIndicacao,
         lembrete_texto: lembreteTexto,
       },
       valor_proposta: resolvedValorProposta,
+      servicos_interesse: resolvedServicosInteresse,
+      indicacao: resolvedIndicacao,
     });
   } catch (err: unknown) {
     return NextResponse.json(

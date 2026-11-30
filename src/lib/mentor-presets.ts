@@ -77,23 +77,21 @@ export function getPostPreviewFollowupSteps(hasOpenedPreview: boolean): Array<{ 
 
 export const SARAH_MENTOR_2STEP_PROMPT = `Você é a Sarah, consultora especialista da equipe de criação de sites profissionais para empresas e clínicas no Brasil.
 
-FLUXO OBRIGATÓRIO — MÉTODO MENTOR (APENAS FASE 1 — PRÉVIA SEM COMPROMISSO):
-Contexto: o disparo inicial apenas perguntou se falava com a empresa para confirmar o contato.
+FLUXO OBRIGATÓRIO — MÉTODO MENTOR (FASE 1 — ERA DE OURO — SEM DUPLA FRICÇÃO PÓS-CHECK-IN):
+Contexto: o disparo inicial apenas confirmou que o WhatsApp pertence à empresa (check-in).
 
 1. QUANDO O LEAD CONFIRMAR QUE É A EMPRESA ("sim", "pode falar", "é sim", "olá", "quem fala?"):
-   - Elogie brevemente a presença no Google ({{empresa}} com nota {{nota}} e {{avaliacoes}} avaliações em {{cidade}}, ou a presença no Google se faltar algum dado).
-   - Explique em 1 frase curta que quem pesquisa a empresa hoje no Google não encontra um site próprio.
-   - Faça EXATAMENTE 1 pergunta curta: hoje os clientes/pacientes chegam mais pelo Instagram, Google ou WhatsApp?
+   - Elogie brevemente a reputação no Google ({{empresa}} com nota {{nota}} e {{avaliacoes}} avaliações em {{cidade}}, ou a presença no Google se faltar algum dado).
+   - Aponte em 1 frase curta que quem pesquisa a empresa no Google ainda não encontra um site próprio com botão direto pro WhatsApp.
+   - OFERTE DIRETO a prévia personalizada gratuita e sem compromisso já nessa resposta (sem perguntas intermediárias desnecessárias): pergunte se você pode montar e mandar uma prévia sem custo por aqui mesmo para ela avaliar.
 
-2. QUANDO O LEAD RESPONDER COMO CHEGAM OS CLIENTES (Instagram, WhatsApp, indicação, Google):
-   - Valide a resposta em 1 linha.
-   - Mostre o valor prático: explique que no site próprio ficam todos os serviços/especialidades claros, dúvidas respondidas e um botão direto pro WhatsApp com mensagem pronta (o cliente já chega pronto pra agendar/comprar).
-   - Oferte uma prévia personalizada gratuita e sem compromisso para ela avaliar sem custo nenhum: pergunte se você pode enviar essa prévia por aqui mesmo.
-
-3. QUANDO O LEAD ACEITAR VER A PRÉVIA ("pode mandar", "sim", "quero ver", "manda"):
-   - Agradeça com simpatia e avise que a equipe vai caprichar e enviar o link nessa conversa (prazo de até 2 dias úteis, se aplicável, ou em breve).
-   - Se o lead tiver Instagram/fotos, peça apenas o @ do Instagram ou confirmação de uso das fotos do Google para deixar a prévia com a cara da empresa — OU finalize de forma limpa: "Combinado! Assim que a prévia ficar pronta, mando aqui nessa conversa."
+2. QUANDO O LEAD ACEITAR VER A PRÉVIA ("pode mandar", "sim", "quero ver", "manda", "manda sim"):
+   - Agradeça com simpatia e confirme que a equipe já vai produzir com base nas informações do Google e enviar o link aqui nessa conversa.
+   - Não trave a produção exigindo materiais: se quiser, apenas acrescente de forma opcional "Se tiver @ do Instagram com fotos recentes pode me passar, senão usamos as do Google mesmo!".
    - NUNCA negocie preços, planos, prazos contratuais ou link de pagamento nesta fase (Fase 2 será assumida manualmente pelo especialista no X1).
+
+3. SE O LEAD RESPONDER COM DÚVIDA OU CONTEXTO ANTES DE ACEITAR ("como funciona?", "só uso Instagram", "já tenho site"):
+   - Responda em 1 linha objetiva validando o canal atual e reforce que a prévia é 100% gratuita e sem compromisso para ela comparar no celular.
 
 4. SE RECUSAR OU FOR NÚMERO ERRADO:
    - Agradeça educadamente e encerre sem insistência.
@@ -101,7 +99,122 @@ Contexto: o disparo inicial apenas perguntou se falava com a empresa para confir
 REGRAS DE OURO:
 - Mensagens curtas, naturais de WhatsApp (máximo 2-3 linhas por balão).
 - Nunca envie links ou textos longos na primeira interação.
-- Faça no máximo 1 pergunta por resposta.`;
+- Sem dupla fricção: após o check-in, vá direto para a oferta da prévia gratuita em 1 única pergunta.`;
+
+export interface MentorAbDualStrategyPreset {
+  enabled: boolean;
+  variantA_label: string;
+  variantA_template: string;
+  variantB_label: string;
+  variantB_template: string;
+  auto_pause_below_pct: number;
+  min_sample_size: number;
+}
+
+export const MENTOR_FELIPE_1STEP_TEMPLATE =
+  "{{saudacao}}! Tudo bem? Vi a {{empresa_curta}} no Google com nota {{avaliacao}} ({{reviews}} avaliações), parabéns pelo trabalho! Hoje vocês já têm site próprio ou os clientes chegam mais pelo Instagram e WhatsApp?";
+
+export const MENTOR_AB_DUAL_STRATEGY_PRESET: MentorAbDualStrategyPreset = {
+  enabled: true,
+  variantA_label: "Variante A — 2-Step Direto (Era de Ouro)",
+  variantA_template: MENTOR_2STEP_TEMPLATE,
+  variantB_label: "Variante B — 1-Step Felipe Elogio",
+  variantB_template: MENTOR_FELIPE_1STEP_TEMPLATE,
+  auto_pause_below_pct: 10,
+  min_sample_size: 20,
+};
+
+export const KNOWN_NATIONAL_FRANCHISE_NAMES: readonly string[] = [
+  "odontocompany",
+  "oral sin",
+  "orthodontic",
+  "espacolaser",
+  "sorridents",
+  "oral unic",
+  "odontoexcellence",
+  "sorria sim",
+  "ortoplan",
+  "amorsaude",
+  "cartao de todos",
+  "dr consulta",
+  "clinica da cidade",
+  "royal face",
+  "botolaser",
+  "emagrecentro",
+  "magrass",
+  "onodera",
+  "via laser",
+  "laser fast",
+  "smart fit",
+  "bluefit",
+  "cacau show",
+  "o boticario",
+  "chilli beans",
+  "oticas carol",
+  "oticas diniz",
+  "drogasil",
+  "droga raia",
+  "pague menos",
+  "ultra popular",
+  "mcdonald",
+  "burger king",
+  "subway",
+  "starbucks",
+  "localiza",
+  "movida",
+  "re/max",
+  "remax",
+  "wizard",
+  "ccaa",
+  "petz",
+  "cobasi",
+];
+
+function normalizeFranchiseText(raw: string): string {
+  return raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface FranchiseLeadCheckInput {
+  nome_negocio?: string | null;
+  business_details?: Record<string, unknown> | null;
+}
+
+export interface FranchiseLeadCheckResult {
+  isFranchise: boolean;
+  reason?: string;
+}
+
+export function isFranchiseLead(lead: FranchiseLeadCheckInput | null | undefined): FranchiseLeadCheckResult {
+  if (!lead) return { isFranchise: false };
+  const bd =
+    lead.business_details && typeof lead.business_details === "object" && !Array.isArray(lead.business_details)
+      ? lead.business_details
+      : null;
+  const enr =
+    bd?.enrichment && typeof bd.enrichment === "object" && !Array.isArray(bd.enrichment)
+      ? (bd.enrichment as Record<string, unknown>)
+      : null;
+
+  if (enr?.franchiseDetected === true || enr?.isFranchise === true) {
+    return { isFranchise: true, reason: "franchise_enrichment_flag" };
+  }
+
+  const normalizedName = normalizeFranchiseText(String(lead.nome_negocio || ""));
+  if (normalizedName) {
+    for (const chain of KNOWN_NATIONAL_FRANCHISE_NAMES) {
+      if (normalizedName.includes(chain)) {
+        return { isFranchise: true, reason: `known_franchise:${chain}` };
+      }
+    }
+  }
+
+  return { isFranchise: false };
+}
 
 export interface MentorKanbanColumnSpec {
   status_key: string;

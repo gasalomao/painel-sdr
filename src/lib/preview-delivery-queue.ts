@@ -5,7 +5,43 @@ import { findOrCreateContactSession, persistOutgoingMessage } from "@/lib/campai
 import { createTrackedPreviewUrl } from "@/lib/preview-tracking";
 import { getPostPreviewFollowupSteps, POST_PREVIEW_FOLLOWUP_PRESET } from "@/lib/mentor-presets";
 
-export type NaturalDeliverySlot = "now" | "plus_3h" | "evening_18h" | "next_morning_09h" | "custom";
+export type NaturalDeliverySlot =
+  | "now"
+  | "plus_3h"
+  | "evening_18h"
+  | "next_morning_09h"
+  | "prime_0845"
+  | "prime_1300"
+  | "prime_1800"
+  | "custom";
+
+export interface PrimeTimeDeliverySlotSpec {
+  slot: "prime_0845" | "prime_1300" | "prime_1800";
+  time: "08:45" | "13:00" | "18:00";
+  label: string;
+  description: string;
+}
+
+export const PRIME_TIME_DELIVERY_SLOTS: readonly PrimeTimeDeliverySlotSpec[] = [
+  {
+    slot: "prime_0845",
+    time: "08:45",
+    label: "Manhã Nobre (08h45)",
+    description: "Antes do pico de atendimentos — maior abertura no celular.",
+  },
+  {
+    slot: "prime_1300",
+    time: "13:00",
+    label: "Almoço Nobre (13h00)",
+    description: "Pausa do almoço — dono verifica WhatsApp com calma.",
+  },
+  {
+    slot: "prime_1800",
+    time: "18:00",
+    label: "Fim de Tarde Nobre (18h00)",
+    description: "Fechamento do expediente — ideal para ver o vídeo da prévia.",
+  },
+];
 
 export interface ScheduledPreviewDelivery {
   id: string;
@@ -55,11 +91,53 @@ function makeSaoPauloDate(year: number, month: number, day: number, hour: number
 }
 
 /**
+ * Calcula o próximo horário nobre do vídeo no fuso America/Sao_Paulo (`08:45`, `13:00`, `18:00` ou `HH:MM`).
+ * Se o horário de hoje já passou (ou está a menos de 5 min), agenda para o mesmo horário amanhã.
+ */
+export function computePrimeTimeDeliveryDate(
+  slotOrTime: "prime_0845" | "prime_1300" | "prime_1800" | string,
+  now: Date = new Date()
+): Date {
+  const slotMap: Record<string, [number, number]> = {
+    prime_0845: [8, 45],
+    prime_1300: [13, 0],
+    prime_1800: [18, 0],
+  };
+  let hour = 18;
+  let minute = 0;
+
+  if (slotMap[slotOrTime]) {
+    [hour, minute] = slotMap[slotOrTime];
+  } else {
+    const match = String(slotOrTime || "").trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+    if (match) {
+      hour = Number(match[1]);
+      minute = Number(match[2]);
+    }
+  }
+
+  const sp = getSaoPauloParts(now);
+  const candidate = makeSaoPauloDate(sp.year, sp.month, sp.day, hour, minute);
+  if (candidate.getTime() > now.getTime() + 5 * 60 * 1000) {
+    return candidate;
+  }
+  const tomorrow = new Date(Date.UTC(sp.year, sp.month - 1, sp.day + 1));
+  return makeSaoPauloDate(
+    tomorrow.getUTCFullYear(),
+    tomorrow.getUTCMonth() + 1,
+    tomorrow.getUTCDate(),
+    hour,
+    minute
+  );
+}
+
+/**
  * Calcula a data/hora natural de envio da prévia no fuso America/Sao_Paulo:
  * - `now`: envia imediatamente no próximo tick
  * - `plus_3h`: +3 horas (se cair após 21h SP, avança para 09h15 do próximo dia)
  * - `evening_18h`: hoje às 18h15 SP (se já passou 18h15, amanhã às 18h15)
  * - `next_morning_09h`: amanhã às 09h15 SP (ou hoje se ainda antes das 09h)
+ * - `prime_0845` | `prime_1300` | `prime_1800`: horários nobres do vídeo (08:45, 13:00, 18:00 BRT)
  */
 export function computeNaturalDeliveryDate(
   slot: NaturalDeliverySlot,
@@ -67,6 +145,9 @@ export function computeNaturalDeliveryDate(
   customIso?: string | null
 ): Date {
   if (slot === "now") return now;
+  if (slot === "prime_0845" || slot === "prime_1300" || slot === "prime_1800") {
+    return computePrimeTimeDeliveryDate(slot, now);
+  }
   if (slot === "custom" && customIso) {
     const parsed = new Date(customIso);
     if (Number.isFinite(parsed.getTime())) return parsed;

@@ -17,13 +17,21 @@ import {
     ExternalLink, Star, LayoutGrid, List,
     Trash2, Filter, Bot, X, CheckSquare, Loader2, UserPlus,
     MapPin, Send, CheckCircle2, RotateCw,
-    UserCheck, AlertTriangle, Megaphone, ShieldCheck, Globe, Building2, BookOpen, RefreshCw,
+    UserCheck, AlertTriangle, Megaphone, ShieldCheck, Globe, Building2, BookOpen, RefreshCw, Tag, Gift,
 } from "lucide-react";
 import { toast } from "sonner";
 import { LeadDrawer } from "@/components/leads/lead-drawer";
 import { AddLeadDialog } from "@/components/add-lead-dialog";
 import { LeadAvatar } from "@/components/leads/lead-avatar";
 import { extractFullLeadCrmDossier, type LeadCrmSummary } from "@/lib/crm-lead-profile";
+import {
+  CRM_SERVICE_TAG_OPTIONS,
+  getServiceTagLabel,
+  normalizeLeadReferral,
+  normalizeServiceInterestTags,
+  type CrmServiceTagKey,
+  type LeadReferralInfo,
+} from "@/lib/proposals";
 import { syncLeadPhotosSequentially, type SyncProgressState } from "@/lib/lead-photo-sync";
 import { downloadLeadMapsKit } from "@/lib/lead-maps-kit-client";
 import { getPhotoJid, safePhotoUrl } from "@/lib/whatsapp-photo-utils";
@@ -83,6 +91,8 @@ interface Lead {
   email?: string | null;
   owner_name?: string | null;
   valor_proposta?: number | null;
+  servicos_interesse?: CrmServiceTagKey[] | null;
+  indicacao?: LeadReferralInfo | null;
   crm_summary?: LeadCrmSummary | null;
   business_details?: Record<string, unknown> | null;
 }
@@ -115,6 +125,47 @@ const SIGNAL_FILTER_LABELS: Record<SignalFilterValue, string> = {
   paid_traffic: "Com tráfego pago",
   high_icp: "Score ICP 70+",
 };
+
+type ServiceFilterValue = "all" | CrmServiceTagKey;
+const SERVICE_FILTER_LABELS: Record<ServiceFilterValue, string> = {
+  all: "Todos os serviços",
+  site: "Site",
+  trafego_pago: "Tráfego Pago",
+  instagram_social: "Instagram / Social",
+  google_meu_negocio: "Google Meu Negócio",
+  manutencao_mensal: "Manutenção Mensal",
+};
+
+function renderServiceAndReferralPills(lead: Pick<Lead, "servicos_interesse" | "indicacao" | "business_details">): React.ReactNode {
+  const bd =
+    lead.business_details && typeof lead.business_details === "object"
+      ? (lead.business_details as Record<string, unknown>)
+      : null;
+  const tags = normalizeServiceInterestTags(lead.servicos_interesse ?? bd?.servicos_interesse);
+  const referral = normalizeLeadReferral(lead.indicacao ?? bd?.indicacao ?? bd?.indicado_por);
+
+  if (tags.length === 0 && !referral?.indicatedByName) return null;
+
+  return (
+    <div className={styles.signalRow}>
+      {tags.slice(0, 3).map((tag) => (
+        <span key={tag} className={styles.microMint} title={`Serviço de interesse: ${getServiceTagLabel(tag)}`}>
+          <Tag className="w-2.5 h-2.5" aria-hidden="true" />
+          {getServiceTagLabel(tag)}
+        </span>
+      ))}
+      {referral?.indicatedByName ? (
+        <span
+          className={styles.microSky}
+          title={`Indicado por ${referral.indicatedByName} (${referral.creditPercent}% crédito / ${referral.discountPercent}% desconto)`}
+        >
+          <Gift className="w-2.5 h-2.5" aria-hidden="true" />
+          Indicado: {referral.indicatedByName}
+        </span>
+      ) : null}
+    </div>
+  );
+}
 
 function renderDiscreteLeadPills(summary?: LeadCrmSummary | null): React.ReactNode {
   if (!summary) return null;
@@ -210,6 +261,7 @@ export default function LeadsPage() {
   const [viewMode, setViewMode] = useState<"list" | "kanban">("list");
   const [disparoFilter, setDisparoFilter] = useState<"all" | "pending" | "sent">("all");
   const [signalFilter, setSignalFilter] = useState<SignalFilterValue>("all");
+  const [serviceFilter, setServiceFilter] = useState<ServiceFilterValue>("all");
   const [disparoJids, setDisparoJids] = useState<Set<string>>(new Set());
   const [downloadingKitIds, setDownloadingKitIds] = useState<Set<number>>(new Set());
   const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null);
@@ -416,7 +468,7 @@ export default function LeadsPage() {
   useEffect(() => {
     setSelectedIds(new Set());
     setSelectAllAcrossPages(false);
-  }, [page, search, categoryFilter, clientId, viewMode, disparoFilter, signalFilter]);
+  }, [page, search, categoryFilter, clientId, viewMode, disparoFilter, signalFilter, serviceFilter]);
 
 
 
@@ -433,6 +485,7 @@ export default function LeadsPage() {
         disparo: disparoFilter,
       });
       if (signalFilter !== "all") params.set("signal", signalFilter);
+      if (serviceFilter !== "all") params.set("service", serviceFilter);
       if (search) params.set("search", search);
 
       const res = await fetch(`/api/leads?${params.toString()}`);
@@ -517,7 +570,7 @@ export default function LeadsPage() {
         setLoading(false);
       }
     }
-  }, [page, search, viewMode, categoryFilter, clientId, disparoFilter, signalFilter]);
+  }, [page, search, viewMode, categoryFilter, clientId, disparoFilter, signalFilter, serviceFilter]);
 
   useEffect(() => {
     fetchLeads();
@@ -627,12 +680,13 @@ export default function LeadsPage() {
       }
   };
   const totalPages = Math.ceil(total / PAGE_SIZE);
-  const hasFilters = search !== "" || categoryFilter !== "all" || disparoFilter !== "all" || signalFilter !== "all";
+  const hasFilters = search !== "" || categoryFilter !== "all" || disparoFilter !== "all" || signalFilter !== "all" || serviceFilter !== "all";
   const clearFilters = () => {
     setSearch("");
     setCategoryFilter("all");
     setDisparoFilter("all");
     setSignalFilter("all");
+    setServiceFilter("all");
     setPage(0);
   };
   const statusLabel = (status: string | null | undefined): string => {
@@ -697,6 +751,19 @@ export default function LeadsPage() {
                       <SelectItem value="site_opportunity">Sem site / site falho</SelectItem>
                       <SelectItem value="paid_traffic">Com tráfego pago</SelectItem>
                       <SelectItem value="high_icp">Score ICP 70+</SelectItem>
+                  </SelectContent>
+              </Select>
+
+              <Select value={serviceFilter} onValueChange={(val) => { setServiceFilter((val as ServiceFilterValue) || "all"); setPage(0); }}>
+                  <SelectTrigger className={styles.signalFilter} aria-label="Filtrar por serviço de interesse">
+                      <Tag className="size-4 text-muted-foreground" aria-hidden="true" />
+                      <SelectValue>{SERVICE_FILTER_LABELS[serviceFilter]}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent className="border-[#3b483e] bg-[#181d19] text-[#edf2ee]">
+                      <SelectItem value="all">Todos os serviços</SelectItem>
+                      {CRM_SERVICE_TAG_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.key} value={opt.key}>{opt.label}</SelectItem>
+                      ))}
                   </SelectContent>
               </Select>
               {hasFilters && (
@@ -992,6 +1059,7 @@ export default function LeadsPage() {
                                   </div>
                                   <div className={styles.stage} data-status={lead.status || "novo"}>{statusLabel(lead.status)}</div>
                                   {renderDiscreteLeadPills(lead.crm_summary)}
+                                  {renderServiceAndReferralPills(lead)}
                                 </div>
                               </div>
                           </TableCell>
@@ -1114,6 +1182,7 @@ export default function LeadsPage() {
                         <div className={styles.mobilePhone}><Phone className="size-3" />{lead.telefone || formatPhone(lead.remoteJid)}</div>
                         <div className={styles.stage} data-status={lead.status || "novo"}>{statusLabel(lead.status)}</div>
                         {renderDiscreteLeadPills(lead.crm_summary)}
+                        {renderServiceAndReferralPills(lead)}
                       </div>
                       <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
                     </button>

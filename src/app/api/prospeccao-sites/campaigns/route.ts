@@ -7,6 +7,7 @@ import { enforceClientDefaultModel } from "@/lib/enforce-model";
 import { computePriority, passesFilters, type ProspecOrderBy, type ProspecOrderDir } from "@/lib/prospeccao-priority";
 import { parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
 import { saveCampaignAbConfig } from "@/lib/campaign-ab-testing";
+import { isFranchiseLead } from "@/lib/mentor-presets";
 
 export const dynamic = "force-dynamic";
 
@@ -35,6 +36,7 @@ export async function GET(req: NextRequest) {
       `campaign_weekend_guard:${id}`,
       `campaign_cold_shield:${id}`,
       `campaign_ab_config:${id}`,
+      `campaign_include_franchises:${id}`,
     ]);
     try {
       const { data: cfgRows } = await supabase
@@ -57,6 +59,7 @@ export async function GET(req: NextRequest) {
     const rawWg = flagMap.get(`campaign_weekend_guard:${c.id}`);
     c.weekend_guard = rawWg !== undefined ? parseWeekendB2BGuardMode(rawWg) : false;
     c.cold_shield = readFlag(c.id, "campaign_cold_shield", true);
+    c.include_franchises = readFlag(c.id, "campaign_include_franchises", false);
     const rawAb = flagMap.get(`campaign_ab_config:${c.id}`);
     if (rawAb) {
       try {
@@ -98,6 +101,7 @@ export async function POST(req: NextRequest) {
       order_dir = "desc",
       min_reviews = 0,
       min_rating = 0,
+      include_franchises = false,
     } = body;
 
     const orderBy = (["reviews", "rating", "created_at", "qualification"].includes(order_by) ? order_by : "qualification") as ProspecOrderBy;
@@ -170,6 +174,7 @@ export async function POST(req: NextRequest) {
             value: serializeWeekendB2BGuardMode(weekend_guard),
           },
           { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
+          { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
         ], { onConflict: "key" });
     } catch {}
 
@@ -199,9 +204,19 @@ export async function POST(req: NextRequest) {
 
     const { data: leads } = await leadsQuery;
 
+    const allowFranchises = Boolean(include_franchises);
+    let excludedFranchisesCount = 0;
     const targetsRows = (leads || [])
       .filter((l: any) => !l.opt_out && l.remoteJid)
       .filter((l: any) => passesFilters(l, minReviews, minRating))
+      .filter((l: any) => {
+        if (allowFranchises) return true;
+        if (isFranchiseLead(l).isFranchise) {
+          excludedFranchisesCount += 1;
+          return false;
+        }
+        return true;
+      })
       .map((l: any) => ({
         campaign_id: camp.id,
         remote_jid: l.remoteJid,
@@ -215,7 +230,11 @@ export async function POST(req: NextRequest) {
 
     if (targetsRows.length === 0) {
       await supabase.from("campaigns").delete().eq("id", camp.id).eq("client_id", ctx.clientId);
-      return NextResponse.json({ success: false, error: "Nenhum lead válido (todos opt-out ou sem JID)" }, { status: 400 });
+      const errMsg =
+        excludedFranchisesCount > 0
+          ? `Nenhum lead válido (${excludedFranchisesCount} franquia(s) excluída(s) por padrão; habilite include_franchises para incluir).`
+          : "Nenhum lead válido (todos opt-out ou sem JID)";
+      return NextResponse.json({ success: false, error: errMsg }, { status: 400 });
     }
 
     let tErr: any = null;

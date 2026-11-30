@@ -37,6 +37,15 @@ import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import { isChatRowInbound, isChatRowOutbound } from "@/lib/chat-direction";
 import { calculateChunkTypingMs, calculateTypingDelayMs, DEFAULT_TYPING_DELAY_CONFIG } from "@/lib/agent-delay";
 import { applyFollowupTextVariation, syncGreetingToCurrentHour } from "@/lib/antiban-mixer";
+import {
+  detectExternalInstitutionalBot,
+  evaluateIntelligentFollowupFull,
+  loadScheduledCallbackForLead,
+  normalizeIntelligentFollowupStrategy,
+  readIntelligentFollowupDailyCounters,
+  recordIntelligentFollowupDailySend,
+  type FollowupHistoryMessage,
+} from "@/lib/intelligent-followup";
 
 type FollowupStep = {
   day_offset: number;
@@ -768,6 +777,144 @@ async function processTarget(
     }
   }
 
+  // 1.5. Travas determinísticas globais do Motor de Follow-up Inteligente (sempre ANTES da IA/envio)
+  {
+    const now = new Date();
+    const nowIsoGuard = now.toISOString();
+    const leadStatusLower = String(leadFull?.status || "").trim().toLowerCase();
+    const previaStatusUpper = String(leadFull?.previa_status || "").trim().toUpperCase();
+    const bdObj =
+      leadFull?.business_details && typeof leadFull.business_details === "object"
+        ? (leadFull.business_details as Record<string, unknown>)
+        : null;
+
+    // Trava 2: Status terminal no CRM
+    if (["sem_interesse", "perdido", "descartado", "fechado", "invalid_number", "numero_invalido"].includes(leadStatusLower)) {
+      await supabase
+        .from("followup_targets")
+        .update({
+          status: "skipped",
+          error_message: `Lead em status terminal (${leadStatusLower})`,
+          updated_at: nowIsoGuard,
+        })
+        .eq("id", target.id)
+        .eq("client_id", camp.client_id);
+      await addFollowupLog(camp.id, camp.client_id, `⊘ ${nomeLead} pulado — status terminal "${leadStatusLower}".`, "info");
+      return { outcome: "skipped" };
+    }
+
+    // Trava 10: Callback agendado (agendar_retorno_followup)
+    const scheduledCallback = await loadScheduledCallbackForLead({
+      clientId: camp.client_id,
+      remoteJid: target.remote_jid,
+      leadId: typeof leadFull?.id === "number" ? leadFull.id : target.lead_id,
+      businessDetails: bdObj,
+    }).catch(() => null);
+    const callbackDue = Boolean(
+      scheduledCallback && new Date(scheduledCallback.scheduled_at).getTime() <= now.getTime(),
+    );
+    if (scheduledCallback && !callbackDue) {
+      await supabase
+        .from("followup_targets")
+        .update({
+          status: "waiting",
+          next_send_at: scheduledCallback.scheduled_at,
+          updated_at: nowIsoGuard,
+        })
+        .eq("id", target.id)
+        .eq("client_id", camp.client_id);
+      await addFollowupLog(
+        camp.id,
+        camp.client_id,
+        `📅 ${nomeLead} reagendado para retorno combinado em ${new Date(scheduledCallback.scheduled_at).toLocaleDateString("pt-BR")} (${scheduledCallback.reason}).`,
+        "info",
+      );
+      return { outcome: "rescheduled" };
+    }
+
+    // Trava 11: Nunca cobrar quando NÓS devemos a entrega da prévia ao lead
+    const owesPreview =
+      leadStatusLower === "previa_solicitada" ||
+      leadStatusLower === "previa_aceita" ||
+      previaStatusUpper === "PREVIA_SOLICITADA" ||
+      previaStatusUpper === "PREVIA_ACEITA_X1" ||
+      previaStatusUpper === "GERANDO";
+    if (owesPreview && !leadFull?.previa_link_enviado_em && !callbackDue) {
+      const defer24h = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+      await supabase
+        .from("followup_targets")
+        .update({
+          status: "waiting",
+          next_send_at: defer24h,
+          error_message: "waiting_our_preview_delivery",
+          updated_at: nowIsoGuard,
+        })
+        .eq("id", target.id)
+        .eq("client_id", camp.client_id);
+      await addFollowupLog(
+        camp.id,
+        camp.client_id,
+        `🛡️ ${nomeLead} pausado (waiting_our_preview_delivery) — nós ainda devemos a entrega da prévia aceita.`,
+        "warning",
+      );
+      return { outcome: "rescheduled" };
+    }
+
+    // Trava 3: Reunião futura confirmada (salvo retorno agendado explícito)
+    if (!callbackDue) {
+      try {
+        const { data: appts } = await supabase
+          .from("appointments")
+          .select("id")
+          .eq("client_id", camp.client_id)
+          .in("remote_jid", leadJidVariants)
+          .eq("status", "confirmed")
+          .gt("start_at", nowIsoGuard)
+          .limit(1);
+        if (Array.isArray(appts) && appts.length > 0) {
+          await supabase
+            .from("followup_targets")
+            .update({
+              status: "skipped",
+              error_message: "Lead já possui reunião confirmada futura",
+              updated_at: nowIsoGuard,
+            })
+            .eq("id", target.id)
+            .eq("client_id", camp.client_id);
+          await addFollowupLog(camp.id, camp.client_id, `📅 ${nomeLead} pulado — reunião futura já confirmada.`, "info");
+          return { outcome: "skipped" };
+        }
+      } catch {
+        /* tabela opcional em testes antigos */
+      }
+    }
+
+    // Trava 5: Bot externo bancário/institucional
+    const botCheck = detectExternalInstitutionalBot({
+      remoteJid: target.remote_jid,
+      pushName: target.nome_negocio || leadFull?.nome_negocio || null,
+      isRegisteredActiveLead: Boolean(leadFull?.id),
+    });
+    if (botCheck.isBot) {
+      await supabase
+        .from("followup_targets")
+        .update({
+          status: "skipped",
+          error_message: `Bot externo institucional bloqueado (${botCheck.matchedBrand || botCheck.reason})`,
+          updated_at: nowIsoGuard,
+        })
+        .eq("id", target.id)
+        .eq("client_id", camp.client_id);
+      await addFollowupLog(
+        camp.id,
+        camp.client_id,
+        `🛡️ ${nomeLead} bloqueado — bot externo institucional (${botCheck.matchedBrand || botCheck.reason}).`,
+        "warning",
+      );
+      return { outcome: "skipped" };
+    }
+  }
+
   // 2. Tem próximo step?
   const step = camp.steps[target.current_step];
   if (!step) {
@@ -1031,11 +1178,146 @@ async function processTarget(
   // 3. Renderiza template (+ Spintax)
   let text = renderTemplate(step.template, renderCtx, { spintax: true });
   let aiInputText: string | null = null;
+  let intelligentStrategyHandled = false;
 
-  // 4. Passa pela IA se habilitado. (Não exige mais a chave Gemini aqui — o
-  //    modelo pode ser OpenRouter; personalizeFollowupWithAI resolve a chave
-  //    certa pelo provedor e, se faltar, o catch abaixo cai na mensagem-base.)
-  if (camp.ai_enabled && camp.ai_model) {
+  // 3.5. Estratégia Multi-Agente (12 Travas + Veto IA) quando o agente da instância ativou `options.followup_strategy`
+  try {
+    const { data: connAgent } = await supabase
+      .from("channel_connections")
+      .select("agent_id")
+      .eq("client_id", camp.client_id)
+      .eq("instance_name", sendInstanceName)
+      .maybeSingle();
+    const linkedAgentId = (connAgent as { agent_id?: number | null } | null)?.agent_id;
+    if (linkedAgentId) {
+      const { data: agRow } = await supabase
+        .from("agent_settings")
+        .select("id, name, main_prompt, target_model, options")
+        .eq("id", linkedAgentId)
+        .eq("client_id", camp.client_id)
+        .maybeSingle();
+      const rawStrat = (agRow as { options?: Record<string, unknown> } | null)?.options?.followup_strategy;
+      if (rawStrat && typeof rawStrat === "object" && (rawStrat as { enabled?: unknown }).enabled === true) {
+        const strategy = normalizeIntelligentFollowupStrategy({
+          ...(rawStrat as Record<string, unknown>),
+          ai_contextual_enabled: Boolean(camp.ai_enabled && (camp.ai_model || agRow?.target_model)),
+        });
+        const nowEval = new Date();
+        const recentChatRes = await supabase
+          .from("chats_dashboard")
+          .select("content, sender_type, is_from_me, created_at, message_id")
+          .in("remote_jid", expandBrazilJidVariants(target.remote_jid))
+          .eq("client_id", camp.client_id)
+          .order("created_at", { ascending: false })
+          .limit(12);
+        const recentHistory: FollowupHistoryMessage[] = Array.isArray(recentChatRes.data)
+          ? (recentChatRes.data as FollowupHistoryMessage[]).reverse()
+          : [];
+        const [dailyCounters, scheduledCb] = await Promise.all([
+          readIntelligentFollowupDailyCounters(camp.client_id, sendInstanceName, nowEval),
+          loadScheduledCallbackForLead({
+            clientId: camp.client_id,
+            remoteJid: target.remote_jid,
+            leadId: typeof leadFull?.id === "number" ? leadFull.id : target.lead_id,
+            businessDetails:
+              leadFull?.business_details && typeof leadFull.business_details === "object"
+                ? (leadFull.business_details as Record<string, unknown>)
+                : null,
+          }),
+        ]);
+        const evalRes = await evaluateIntelligentFollowupFull({
+          clientId: camp.client_id,
+          agentName: String(agRow?.name || "Agente"),
+          agentMainPrompt: String(agRow?.main_prompt || ""),
+          agentTargetModel: camp.ai_model || (typeof agRow?.target_model === "string" ? agRow.target_model : null),
+          strategy,
+          now: nowEval,
+          remoteJid: target.remote_jid,
+          pushName,
+          isRegisteredActiveLead: Boolean(leadFull?.id),
+          lead: leadFull
+            ? {
+                id: typeof leadFull.id === "number" ? leadFull.id : null,
+                nome_negocio: leadFull.nome_negocio || target.nome_negocio || null,
+                ramo_negocio: leadFull.ramo_negocio || target.ramo_negocio || null,
+                categoria: leadFull.categoria || null,
+                status: leadFull.status || null,
+                previa_status: leadFull.previa_status || null,
+                link_previa: leadFull.link_previa || null,
+                previa_link_enviado_em: leadFull.previa_link_enviado_em || null,
+                opt_out: Boolean(leadFull.opt_out),
+                business_details:
+                  leadFull.business_details && typeof leadFull.business_details === "object"
+                    ? (leadFull.business_details as Record<string, unknown>)
+                    : null,
+              }
+            : null,
+          messages: recentHistory,
+          attemptsSent: target.current_step,
+          lastFollowupSentAt: target.last_sent_at,
+          scheduledCallback: scheduledCb,
+          dailyInstanceCount: dailyCounters.instanceCount,
+          dailyTenantCount: dailyCounters.tenantCount,
+        });
+
+        if (evalRes.action === "vetoed" || evalRes.action === "cancel") {
+          await supabase
+            .from("followup_targets")
+            .update({
+              status: "skipped",
+              error_message: evalRes.reason.slice(0, 300),
+              updated_at: nowEval.toISOString(),
+            })
+            .eq("id", target.id)
+            .eq("client_id", camp.client_id);
+          await addFollowupLog(
+            camp.id,
+            camp.client_id,
+            `🛡️ ${nomeLead} barrado pelo motor inteligente (${evalRes.action}): ${evalRes.reason}`,
+            "warning",
+          );
+          return { outcome: "skipped" };
+        }
+        if (evalRes.action === "reschedule" && evalRes.rescheduleAtIso) {
+          await supabase
+            .from("followup_targets")
+            .update({
+              status: "waiting",
+              next_send_at: evalRes.rescheduleAtIso,
+              updated_at: nowEval.toISOString(),
+            })
+            .eq("id", target.id)
+            .eq("client_id", camp.client_id);
+          await addFollowupLog(
+            camp.id,
+            camp.client_id,
+            `🕒 ${nomeLead} reagendado pelo motor inteligente: ${evalRes.reason}`,
+            "info",
+          );
+          return { outcome: "rescheduled" };
+        }
+        if (evalRes.action === "defer" || evalRes.action === "block") {
+          const retryAt = new Date(nowEval.getTime() + 30 * 60 * 1000).toISOString();
+          await supabase
+            .from("followup_targets")
+            .update({ status: "waiting", next_send_at: retryAt, updated_at: nowEval.toISOString() })
+            .eq("id", target.id)
+            .eq("client_id", camp.client_id);
+          return { outcome: "deferred" };
+        }
+        if (evalRes.action === "send" && evalRes.message) {
+          aiInputText = text;
+          text = evalRes.message;
+          intelligentStrategyHandled = true;
+        }
+      }
+    }
+  } catch {
+    /* fail-open para campanhas sem agente vinculado */
+  }
+
+  // 4. Passa pela IA se habilitado (quando não resolvido pelo motor inteligente multi-agente).
+  if (!intelligentStrategyHandled && camp.ai_enabled && camp.ai_model) {
     const adminTenant = await isClientAdminCached(camp.client_id);
     const quota: { allowed: boolean; reason?: string } = adminTenant
       ? { allowed: true }
@@ -1219,6 +1501,8 @@ async function processTarget(
         await addFollowupLog(camp.id, camp.client_id, `⚠ Mídia falhou: ${mediaErr?.message}`, "warning");
       }
     }
+
+    recordIntelligentFollowupDailySend(camp.client_id, sendInstanceName).catch(() => {});
 
     try {
       const cw: any = await import("@/lib/campaign-worker");

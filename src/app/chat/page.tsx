@@ -8,6 +8,7 @@ import { normalizeConversation, sortConversationsByLastMessage, isSameJid, forma
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
+import { ProposalGeneratorDrawer } from "@/components/proposals/proposal-generator-drawer";
 import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
 import { cn } from "@/lib/utils";
 import { Wifi, WifiOff, RefreshCw, Layers, Bot } from "lucide-react";
@@ -36,9 +37,19 @@ function ChatPageContent() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   const [activeContact, setActiveContact] = useState<Contact | null>(null);
-  const [activeLead, setActiveLead] = useState<{ maps_url?: string; lat?: number; lng?: number; endereco?: string } | null>(null);
+  const [activeLead, setActiveLead] = useState<{
+    id?: string | number;
+    nome_negocio?: string;
+    telefone?: string;
+    remoteJid?: string;
+    maps_url?: string;
+    lat?: number;
+    lng?: number;
+    endereco?: string;
+  } | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [resyncToken, setResyncToken] = useState(0);
+  const [proposalDrawerOpen, setProposalDrawerOpen] = useState(false);
 
   // ConfiguraÃ§Ãµes do layout desktop/mobile
   const [contactPanelOpen, setContactPanelOpen] = useState(true);
@@ -594,13 +605,58 @@ function ChatPageContent() {
     const handleReload = () => {
       setResyncToken((n) => n + 1);
     };
+    const handleOpenProposal = () => {
+      if (activeConvRef.current) {
+        setProposalDrawerOpen(true);
+      }
+    };
     window.addEventListener("agent-session-snoozed", handleSnoozed);
     window.addEventListener("chat-reload-messages", handleReload);
+    window.addEventListener("open-proposal-studio", handleOpenProposal);
     return () => {
       window.removeEventListener("agent-session-snoozed", handleSnoozed);
       window.removeEventListener("chat-reload-messages", handleReload);
+      window.removeEventListener("open-proposal-studio", handleOpenProposal);
     };
   }, [handleStatusChange]);
+
+  const handleSendProposalInChat = useCallback(
+    async (text: string) => {
+      const conv = activeConvRef.current;
+      if (!conv || !clientId) {
+        throw new Error("Selecione uma conversa antes de enviar a proposta.");
+      }
+      const instanceName =
+        activeInstance && activeInstance !== "__all__"
+          ? activeInstance
+          : conv.last_instance || conv.instance_name || "sdr";
+
+      const res = await fetch("/api/send-message", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          remoteJid: conv.id,
+          text,
+          instanceName,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { msgId?: string; error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || "Falha ao enviar proposta no WhatsApp.");
+      }
+      handleNewMessage({
+        id: data.msgId || `prop-${Date.now()}`,
+        conversation_id: conv.id,
+        sender_type: "agent",
+        content_type: "text",
+        content_text: text,
+        status: "sent",
+        created_at: new Date().toISOString(),
+        message_id: data.msgId,
+      });
+    },
+    [clientId, activeInstance, handleNewMessage],
+  );
 
   const handleContactUpdate = useCallback(
     (updatedContact: Contact) => {
@@ -758,6 +814,25 @@ function ChatPageContent() {
           </div>
         )}
       </div>
+
+      <ProposalGeneratorDrawer
+        open={proposalDrawerOpen && !!activeConversation}
+        onOpenChange={setProposalDrawerOpen}
+        lead={
+          activeConversation
+            ? {
+                leadId: activeLead?.id ?? null,
+                remoteJid: activeConversation.id,
+                contactName: activeContact?.name || "",
+                companyName: activeLead?.nome_negocio || activeContact?.company || activeContact?.name || "",
+                phone: activeContact?.phone || activeLead?.telefone || "",
+                email: activeContact?.email || "",
+                address: activeLead?.endereco || "",
+              }
+            : null
+        }
+        onSendToWhatsApp={handleSendProposalInChat}
+      />
     </div>
   );
 }

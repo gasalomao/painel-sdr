@@ -7,6 +7,7 @@ import { validateCampaignInstanceAccess, validateClientAgentAccess } from "@/lib
 import { computePriority } from "@/lib/prospeccao-priority";
 import { parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
 import { saveCampaignAbConfig } from "@/lib/campaign-ab-testing";
+import { isFranchiseLead } from "@/lib/mentor-presets";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +43,7 @@ export async function GET(req: NextRequest) {
       `campaign_weekend_guard:${id}`,
       `campaign_cold_shield:${id}`,
       `campaign_ab_config:${id}`,
+      `campaign_include_franchises:${id}`,
     ]);
     try {
       const { data: cfgRows } = await supabase
@@ -64,6 +66,7 @@ export async function GET(req: NextRequest) {
     const rawWg = flagMap.get(`campaign_weekend_guard:${c.id}`);
     c.weekend_guard = rawWg !== undefined ? parseWeekendB2BGuardMode(rawWg) : false;
     c.cold_shield = readFlag(c.id, "campaign_cold_shield", true);
+    c.include_franchises = readFlag(c.id, "campaign_include_franchises", false);
     const rawAb = flagMap.get(`campaign_ab_config:${c.id}`);
     if (rawAb) {
       try {
@@ -116,6 +119,7 @@ export async function POST(req: NextRequest) {
       max_daily_previews = 0,
       approach_strategy = "mentor_2step",
       ab_test = null,
+      include_franchises = false,
     } = body;
 
     if (!name || !instance_name || !message_template) {
@@ -228,6 +232,7 @@ export async function POST(req: NextRequest) {
             value: serializeWeekendB2BGuardMode(weekend_guard),
           },
           { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
+          { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
         ], { onConflict: "key" });
     } catch {}
 
@@ -244,9 +249,11 @@ export async function POST(req: NextRequest) {
       } catch {}
     }
 
-    // Resolve leads → targets (priorizados por Score ICP quando habilitado)
+    // Resolve leads → targets (priorizados por Score ICP quando habilitado, excluindo franquias por padrão)
+    const allowFranchises = Boolean(include_franchises);
     const targetsRows: Array<Record<string, unknown>> = selectedLeads
       .filter((lead) => !!lead.remoteJid)
+      .filter((lead) => allowFranchises || !isFranchiseLead(lead).isFranchise)
       .map((lead) => ({
         campaign_id: camp.id,
         client_id: session.clientId,

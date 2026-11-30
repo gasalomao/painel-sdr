@@ -1,0 +1,375 @@
+import { NextRequest, NextResponse } from "next/server";
+import { supabaseAdmin } from "@/lib/supabase_admin";
+import { requireClientId } from "@/lib/tenant";
+import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
+import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import {
+  buildLegacyFollowUpConfigFromStrategy,
+  evaluateIntelligentFollowupFull,
+  FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY,
+  loadScheduledCallbackForLead,
+  normalizeIntelligentFollowupStrategy,
+  readIntelligentFollowupDailyCounters,
+  type FollowupChipHealthSnapshot,
+  type FollowupHistoryMessage,
+} from "@/lib/intelligent-followup";
+
+export const dynamic = "force-dynamic";
+
+const SECRET_OPTION_KEYS = [
+  "google_tokens",
+  "google_credentials",
+  "gemini_api_key",
+  "openrouter_api_key",
+  "nvidia_api_key",
+] as const;
+
+function parseAgentId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function expandJidVariants(remoteJid: string): string[] {
+  if (!remoteJid || remoteJid.includes("@g.us") || remoteJid.includes("@lid")) {
+    return remoteJid ? [remoteJid] : [];
+  }
+  const set = new Set<string>([remoteJid]);
+  for (const digits of getBrazilPhoneVariants(remoteJid)) {
+    if (digits.length >= 10) {
+      set.add(digits);
+      set.add(`${digits}@s.whatsapp.net`);
+    }
+  }
+  return Array.from(set);
+}
+
+/**
+ * POST /api/agent/followup-preview
+ * Simulação (dry-run) 100% segura do motor de Follow-up Inteligente de 12 travas.
+ * NUNCA envia mensagens no WhatsApp (`whatsappDispatchesExecuted: 0`).
+ */
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  const auth = await requireClientId(req);
+  if (!auth.ok) return auth.response;
+  if (!supabaseAdmin) {
+    return NextResponse.json({ error: "Banco de dados indisponível." }, { status: 500 });
+  }
+
+  try {
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Payload JSON inválido." }, { status: 400 });
+    }
+
+    const agentId = parseAgentId(body.agent_id);
+    if (!agentId) {
+      return NextResponse.json({ error: "agent_id é obrigatório e deve ser numérico." }, { status: 400 });
+    }
+
+    const { data: agent, error: agentErr } = await supabaseAdmin
+      .from("agent_settings")
+      .select("id, client_id, name, main_prompt, target_model, options")
+      .eq("id", agentId)
+      .eq("client_id", auth.clientId)
+      .maybeSingle();
+
+    if (agentErr) {
+      return NextResponse.json({ error: agentErr.message }, { status: 500 });
+    }
+    if (!agent) {
+      return NextResponse.json({ error: "Agente não encontrado neste cliente." }, { status: 404 });
+    }
+
+    const agentOpts = (agent.options && typeof agent.options === "object"
+      ? (agent.options as Record<string, unknown>)
+      : {});
+
+    const rawStrategy =
+      body.strategy_override && typeof body.strategy_override === "object"
+        ? body.strategy_override
+        : agentOpts.followup_strategy ?? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY;
+
+    const strategy = normalizeIntelligentFollowupStrategy({
+      ...(rawStrategy as Record<string, unknown>),
+      ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
+    });
+
+    const leadIdNum = Number(body.lead_id);
+    const hasLeadId = Number.isSafeInteger(leadIdNum) && leadIdNum > 0;
+    let remoteJid = typeof body.remote_jid === "string" ? body.remote_jid.trim() : "";
+
+    let leadRow: Record<string, unknown> | null = null;
+    if (hasLeadId) {
+      const { data: ld } = await supabaseAdmin
+        .from("leads_extraidos")
+        .select("*")
+        .eq("id", leadIdNum)
+        .eq("client_id", auth.clientId)
+        .maybeSingle();
+      if (ld) {
+        leadRow = ld as Record<string, unknown>;
+        if (!remoteJid && typeof ld.remoteJid === "string") {
+          remoteJid = ld.remoteJid;
+        }
+      }
+    } else if (remoteJid) {
+      const variants = expandJidVariants(remoteJid);
+      const { data: lds } = await supabaseAdmin
+        .from("leads_extraidos")
+        .select("*")
+        .eq("client_id", auth.clientId)
+        .in("remoteJid", variants)
+        .limit(1);
+      if (Array.isArray(lds) && lds[0]) {
+        leadRow = lds[0] as Record<string, unknown>;
+      }
+    }
+
+    const jidVariants = remoteJid ? expandJidVariants(remoteJid) : [];
+    const now = typeof body.now_iso === "string" && !Number.isNaN(new Date(body.now_iso).getTime())
+      ? new Date(body.now_iso)
+      : new Date();
+
+    let messages: FollowupHistoryMessage[] = Array.isArray(body.messages)
+      ? (body.messages as FollowupHistoryMessage[])
+      : [];
+
+    if (messages.length === 0 && jidVariants.length > 0) {
+      const { data: chatRows } = await supabaseAdmin
+        .from("chats_dashboard")
+        .select("content, sender_type, is_from_me, created_at, message_id")
+        .eq("client_id", auth.clientId)
+        .in("remote_jid", jidVariants)
+        .order("created_at", { ascending: false })
+        .limit(15);
+      if (Array.isArray(chatRows)) {
+        messages = (chatRows as FollowupHistoryMessage[]).reverse();
+      }
+    }
+
+    let pushName: string | null = typeof body.push_name === "string" ? body.push_name : null;
+    let previewOpenedAt: string | null = null;
+    let sessionRow: { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null } | null = null;
+    let hasActiveFutureAppointment = false;
+    let chipHealth: FollowupChipHealthSnapshot | null = null;
+    let instanceName = "";
+
+    const { data: connRow } = await supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, status")
+      .eq("client_id", auth.clientId)
+      .eq("agent_id", agentId)
+      .limit(1)
+      .maybeSingle();
+
+    if (connRow) {
+      instanceName = String((connRow as { instance_name?: string }).instance_name || "");
+      const status = String((connRow as { status?: string }).status || "").toLowerCase();
+      chipHealth = {
+        connected: status === "open" || status === "connected",
+        reason: status === "open" || status === "connected" ? null : `Instância ${instanceName} desconectada (${status || "desconhecido"}).`,
+      };
+    }
+
+    if (jidVariants.length > 0) {
+      const [contactRes, apptRes] = await Promise.all([
+        supabaseAdmin
+          .from("contacts")
+          .select("id, push_name")
+          .eq("client_id", auth.clientId)
+          .in("remote_jid", jidVariants)
+          .limit(1),
+        supabaseAdmin
+          .from("appointments")
+          .select("id, start_at, status")
+          .eq("client_id", auth.clientId)
+          .in("remote_jid", jidVariants)
+          .eq("status", "confirmed")
+          .gt("start_at", now.toISOString())
+          .limit(1),
+      ]);
+
+      const contact = Array.isArray(contactRes.data) ? (contactRes.data[0] as { id?: string; push_name?: string | null } | undefined) : undefined;
+      if (contact?.push_name && !pushName) pushName = contact.push_name;
+      hasActiveFutureAppointment = Array.isArray(apptRes.data) && apptRes.data.length > 0;
+
+      if (contact?.id) {
+        const { data: sess } = await supabaseAdmin
+          .from("sessions")
+          .select("bot_status, paused_by, paused_at, resume_at")
+          .eq("client_id", auth.clientId)
+          .eq("contact_id", contact.id)
+          .order("last_message_at", { ascending: false, nullsFirst: false })
+          .limit(1)
+          .maybeSingle();
+        if (sess) {
+          sessionRow = sess as { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null };
+        }
+      }
+    }
+
+    const bd = leadRow?.business_details && typeof leadRow.business_details === "object"
+      ? (leadRow.business_details as Record<string, unknown>)
+      : null;
+    if (bd?.preview_tracking && typeof bd.preview_tracking === "object") {
+      const pt = bd.preview_tracking as Record<string, unknown>;
+      if (typeof pt.first_opened_at === "string") previewOpenedAt = pt.first_opened_at;
+    }
+
+    const [scheduledCallback, dailyCounters] = await Promise.all([
+      remoteJid
+        ? loadScheduledCallbackForLead({
+            clientId: auth.clientId,
+            remoteJid,
+            leadId: typeof leadRow?.id === "number" ? leadRow.id : null,
+            businessDetails: bd,
+          })
+        : Promise.resolve(null),
+      instanceName
+        ? readIntelligentFollowupDailyCounters(auth.clientId, instanceName, now)
+        : Promise.resolve({ instanceCount: 0, tenantCount: 0 }),
+    ]);
+
+    const attemptsSent = Number.isFinite(Number(body.attempts_sent))
+      ? Math.max(0, Math.floor(Number(body.attempts_sent)))
+      : 0;
+
+    const evaluation = await evaluateIntelligentFollowupFull({
+      clientId: auth.clientId,
+      agentName: String(agent.name || "Agente"),
+      agentMainPrompt: String(agent.main_prompt || ""),
+      agentTargetModel: typeof agent.target_model === "string" ? agent.target_model : null,
+      strategy,
+      now,
+      remoteJid: remoteJid || "5511999990000@s.whatsapp.net",
+      pushName,
+      isRegisteredActiveLead: Boolean(leadRow?.id),
+      lead: leadRow
+        ? {
+            id: typeof leadRow.id === "number" ? leadRow.id : null,
+            nome_negocio: typeof leadRow.nome_negocio === "string" ? leadRow.nome_negocio : null,
+            ramo_negocio: typeof leadRow.ramo_negocio === "string" ? leadRow.ramo_negocio : null,
+            categoria: typeof leadRow.categoria === "string" ? leadRow.categoria : null,
+            status: typeof leadRow.status === "string" ? leadRow.status : null,
+            previa_status: typeof leadRow.previa_status === "string" ? leadRow.previa_status : null,
+            link_previa: typeof leadRow.link_previa === "string" ? leadRow.link_previa : null,
+            previa_link_enviado_em:
+              typeof leadRow.previa_link_enviado_em === "string" ? leadRow.previa_link_enviado_em : null,
+            opt_out: Boolean(leadRow.opt_out),
+            business_details: bd,
+          }
+        : null,
+      session: sessionRow,
+      messages,
+      attemptsSent,
+      hasActiveFutureAppointment,
+      scheduledCallback,
+      dailyInstanceCount: dailyCounters.instanceCount,
+      dailyTenantCount: dailyCounters.tenantCount,
+      chipHealth,
+      previewOpenedAt,
+    });
+
+    return NextResponse.json({
+      success: true,
+      dryRun: true,
+      whatsappDispatchesExecuted: 0,
+      agentId: agent.id,
+      agentName: agent.name,
+      strategy,
+      evaluation,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Erro ao simular follow-up." },
+      { status: 500 },
+    );
+  }
+}
+
+/**
+ * PUT /api/agent/followup-preview
+ * Salva `options.followup_strategy`, sincroniza `options.follow_up` e persiste `options.mirror_audio_ptt`
+ * (default false — somente transcrição) para o agente selecionado no tenant autenticado.
+ */
+export async function PUT(req: NextRequest): Promise<NextResponse> {
+  const auth = await requireClientId(req);
+  if (!auth.ok) return auth.response;
+  if (!supabaseAdmin) {
+    return NextResponse.json({ error: "Banco de dados indisponível." }, { status: 500 });
+  }
+
+  try {
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Payload JSON inválido." }, { status: 400 });
+    }
+
+    const agentId = parseAgentId(body.agent_id);
+    if (!agentId) {
+      return NextResponse.json({ error: "agent_id inválido." }, { status: 400 });
+    }
+
+    const { data: existing, error: findErr } = await supabaseAdmin
+      .from("agent_settings")
+      .select("id, client_id, options")
+      .eq("id", agentId)
+      .eq("client_id", auth.clientId)
+      .maybeSingle();
+
+    if (findErr) {
+      return NextResponse.json({ error: findErr.message }, { status: 500 });
+    }
+    if (!existing) {
+      return NextResponse.json({ error: "Agente não encontrado neste cliente." }, { status: 404 });
+    }
+
+    const existingOpts =
+      existing.options && typeof existing.options === "object"
+        ? ({ ...(existing.options as Record<string, unknown>) } as Record<string, unknown>)
+        : {};
+
+    const nextOpts: Record<string, unknown> = { ...existingOpts };
+
+    if (body.followup_strategy !== undefined) {
+      const normalized = normalizeIntelligentFollowupStrategy(body.followup_strategy);
+      nextOpts.followup_strategy = normalized;
+      nextOpts.follow_up = buildLegacyFollowUpConfigFromStrategy(normalized);
+    }
+
+    if (typeof body.mirror_audio_ptt === "boolean") {
+      nextOpts.mirror_audio_ptt = body.mirror_audio_ptt;
+    }
+
+    // Preserva todos os segredos do agente sem sobrescrever nem expor
+    for (const key of SECRET_OPTION_KEYS) {
+      if (existingOpts[key] !== undefined) {
+        nextOpts[key] = existingOpts[key];
+      }
+    }
+
+    const { error: updateErr } = await supabaseAdmin
+      .from("agent_settings")
+      .update({ options: nextOpts })
+      .eq("id", agentId)
+      .eq("client_id", auth.clientId);
+
+    if (updateErr) {
+      return NextResponse.json({ error: updateErr.message }, { status: 500 });
+    }
+
+    invalidateAgentConfigCache(agentId);
+
+    return NextResponse.json({
+      success: true,
+      agentId,
+      followup_strategy: nextOpts.followup_strategy ?? null,
+      mirror_audio_ptt: nextOpts.mirror_audio_ptt === true,
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Erro ao salvar estratégia de follow-up." },
+      { status: 500 },
+    );
+  }
+}

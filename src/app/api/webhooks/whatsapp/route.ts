@@ -18,6 +18,7 @@ import {
 import { handleIncomingOptOutIfDetected } from "@/lib/opt-out";
 import { detectWarmupPeerTraffic } from "@/lib/warmup/warmup-firewall";
 import { checkExternalWarmupInbound } from "@/lib/warmup/warmup-external-shield";
+import { detectExternalInstitutionalBot } from "@/lib/intelligent-followup";
 
 export const dynamic = 'force-dynamic';
 
@@ -1176,7 +1177,23 @@ export async function POST(req: NextRequest) {
         // === Disparar IA (texto OU áudio transcrito; reações de emoji ficam salvas no chat mas NÃO disparam IA) ===
         const agentText = text || enrichedContent;
         let optedOutInTurn = false;
+        let externalBotBlocked: { reason: string | null; matchedBrand?: string | null } | null = null;
         if (!fromMe && agentText && remoteJid) {
+          const replyVariants = new Set<string>([remoteJid]);
+          if (altWhatsappJid) replyVariants.add(altWhatsappJid);
+          for (const rawJid of [remoteJid, altWhatsappJid].filter(Boolean) as string[]) {
+            if (!rawJid.includes("@g.us") && !rawJid.includes("@lid")) {
+              for (const digits of getBrazilPhoneVariants(rawJid)) {
+                if (digits.length >= 10) {
+                  replyVariants.add(digits);
+                  replyVariants.add(`${digits}@s.whatsapp.net`);
+                }
+              }
+            }
+          }
+          const variantList = Array.from(replyVariants);
+          const replyNowIso = new Date().toISOString();
+
           optedOutInTurn = await handleIncomingOptOutIfDetected({
             clientId,
             remoteJid: altWhatsappJid || remoteJid,
@@ -1187,45 +1204,105 @@ export async function POST(req: NextRequest) {
             .then((m) => m.clearZeroReplyBrakeForInstance?.(instanceName))
             .catch(() => { });
 
-          // Atribuição imediata de resposta (Teste A/B + Métricas Mentor + Stop-on-Reply de Follow-up):
-          // escopado estritamente por client_id + variantes 8/9º dígito BR.
-          if (!optedOutInTurn && msgType !== "reaction") {
+          // Trava Anti-Bot Externo: bloqueia bots bancários/operadoras/institucionais (Bradesco/BIA, Itaú,
+          // Santander, Nubank, BB, Caixa, Claro, Vivo, TIM, Oi, Correios) e contas verificadas fora do CRM.
+          try {
+            const verifiedBizName =
+              typeof data.verifiedBizName === "string"
+                ? data.verifiedBizName
+                : typeof body.verifiedBizName === "string"
+                  ? body.verifiedBizName
+                  : typeof data.verifiedName === "string"
+                    ? data.verifiedName
+                    : typeof (data.key as Record<string, unknown> | undefined)?.verifiedBizName === "string"
+                      ? String((data.key as Record<string, unknown>).verifiedBizName)
+                      : null;
+            const isVerifiedBusiness = Boolean(
+              verifiedBizName ||
+                data.isVerified === true ||
+                body.isVerified === true ||
+                data.businessVerified === true,
+            );
+            let isRegisteredActiveLead: boolean | undefined = undefined;
+            if (isVerifiedBusiness) {
+              const { data: activeLeads } = await supabase
+                .from("leads_extraidos")
+                .select("id, status")
+                .eq("client_id", clientId)
+                .in("remoteJid", variantList)
+                .limit(1);
+              const firstLead = Array.isArray(activeLeads) ? (activeLeads[0] as { id?: number; status?: string | null } | undefined) : undefined;
+              const leadStatus = String(firstLead?.status || "").toLowerCase();
+              isRegisteredActiveLead = Boolean(
+                firstLead?.id && !["sem_interesse", "perdido", "descartado", "invalid_number"].includes(leadStatus),
+              );
+            }
+            const botRes = detectExternalInstitutionalBot({
+              remoteJid,
+              pushName: typeof pushName === "string" ? pushName : null,
+              verifiedName: verifiedBizName,
+              isVerifiedBusiness,
+              isRegisteredActiveLead,
+              messageText: agentText,
+            });
+            if (botRes.isBot) {
+              externalBotBlocked = { reason: botRes.reason, matchedBrand: botRes.matchedBrand };
+            }
+          } catch {
+            /* detecção anti-bot fail-open */
+          }
+
+          // Cancelamento imediato de follow-ups pendentes (`agent_followups` + `followup_targets`)
+          // quando o lead responde de verdade, pede opt-out ou é bot externo institucional.
+          if (msgType !== "reaction") {
             try {
-              const replyVariants = new Set<string>([remoteJid]);
-              if (altWhatsappJid) replyVariants.add(altWhatsappJid);
-              for (const rawJid of [remoteJid, altWhatsappJid].filter(Boolean) as string[]) {
-                if (!rawJid.includes("@g.us") && !rawJid.includes("@lid")) {
-                  for (const digits of getBrazilPhoneVariants(rawJid)) {
-                    if (digits.length >= 10) {
-                      replyVariants.add(digits);
-                      replyVariants.add(`${digits}@s.whatsapp.net`);
-                    }
-                  }
-                }
+              if (optedOutInTurn || externalBotBlocked) {
+                const cancelReason = optedOutInTurn
+                  ? "Lead solicitou opt-out ou recusa."
+                  : `Bot externo institucional (${externalBotBlocked?.matchedBrand || externalBotBlocked?.reason || "bloqueado"}).`;
+                await Promise.all([
+                  supabase
+                    .from("followup_targets")
+                    .update({ status: "skipped", error_message: cancelReason, updated_at: replyNowIso })
+                    .eq("client_id", clientId)
+                    .in("remote_jid", variantList)
+                    .in("status", ["pending", "waiting", "failed"]),
+                  supabase
+                    .from("agent_followups")
+                    .update({ status: "cancelled", error_message: cancelReason, updated_at: replyNowIso })
+                    .eq("client_id", clientId)
+                    .in("remote_jid", variantList)
+                    .in("status", ["pending", "processing"]),
+                ]);
+              } else {
+                await Promise.all([
+                  supabase
+                    .from("campaign_targets")
+                    .update({ status: "replied" })
+                    .eq("client_id", clientId)
+                    .in("remote_jid", variantList)
+                    .in("status", ["sent", "delivered"]),
+                  supabase
+                    .from("followup_targets")
+                    .update({ status: "responded", updated_at: replyNowIso })
+                    .eq("client_id", clientId)
+                    .in("remote_jid", variantList)
+                    .in("status", ["pending", "waiting"]),
+                  supabase
+                    .from("agent_followups")
+                    .update({ status: "cancelled", error_message: "Lead respondeu no WhatsApp.", updated_at: replyNowIso })
+                    .eq("client_id", clientId)
+                    .in("remote_jid", variantList)
+                    .in("status", ["pending", "processing"]),
+                ]);
               }
-              const variantList = Array.from(replyVariants);
-              const replyNowIso = new Date().toISOString();
-              await Promise.all([
-                supabase
-                  .from("campaign_targets")
-                  .update({ status: "replied" })
-                  .eq("client_id", clientId)
-                  .in("remote_jid", variantList)
-                  .in("status", ["sent", "delivered"]),
-                supabase
-                  .from("followup_targets")
-                  .update({ status: "responded", updated_at: replyNowIso })
-                  .eq("client_id", clientId)
-                  .in("remote_jid", variantList)
-                  .in("status", ["pending", "waiting"]),
-              ]);
             } catch {
               /* atribuição best-effort para nunca travar o webhook */
             }
           }
         }
         let appointmentReplyHandled = false;
-        if (!fromMe && !optedOutInTurn && msgType !== "reaction" && agentText && !groupDisabled && remoteJid) {
+        if (!fromMe && !optedOutInTurn && !externalBotBlocked && msgType !== "reaction" && agentText && !groupDisabled && remoteJid) {
           try {
             const { handleInboundAppointmentReply } = await import("@/lib/appointment-worker");
             const apptReply = await handleInboundAppointmentReply({
@@ -1265,6 +1342,21 @@ export async function POST(req: NextRequest) {
             client_id: clientId,
             event: "AGENT_SKIP_REACTION",
             payload: { remote_jid: maskJid(remoteJid), text: truncForLog(agentText, 40) },
+            created_at: new Date().toISOString(),
+          }).then(() => { }, () => { });
+        } else if (!fromMe && externalBotBlocked) {
+          console.log(
+            `[Webhook] 🛡️ Bot externo institucional bloqueado (${externalBotBlocked.matchedBrand || externalBotBlocked.reason}) para ${maskJid(remoteJid)} — IA não acionada.`,
+          );
+          supabase.from("webhook_logs").insert({
+            instance_name: instanceName,
+            client_id: clientId,
+            event: "AGENT_SKIP_EXTERNAL_BOT",
+            payload: {
+              remote_jid: maskJid(remoteJid),
+              reason: externalBotBlocked.reason,
+              brand: externalBotBlocked.matchedBrand || null,
+            },
             created_at: new Date().toISOString(),
           }).then(() => { }, () => { });
         } else if (!fromMe && optedOutInTurn) {

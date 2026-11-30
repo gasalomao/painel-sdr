@@ -37,9 +37,20 @@ import {
   Zap,
   Star,
   Bot,
+  FileText,
+  Gift,
+  Tag,
 } from "lucide-react";
 import { toast } from "sonner";
 import { LeadAvatar } from "@/components/leads/lead-avatar";
+import { ProposalGeneratorDrawer } from "@/components/proposals/proposal-generator-drawer";
+import {
+  CRM_SERVICE_TAG_OPTIONS,
+  normalizeLeadReferral,
+  normalizeServiceInterestTags,
+  type CrmServiceTagKey,
+  type LeadReferralInfo,
+} from "@/lib/proposals";
 import {
   extractFullLeadCrmDossier,
   formatBrPhoneDisplay,
@@ -81,6 +92,8 @@ export interface LeadDrawerData {
   owner_name?: string | null;
   year_established?: number | string | null;
   valor_proposta?: number | null;
+  servicos_interesse?: CrmServiceTagKey[] | null;
+  indicacao?: LeadReferralInfo | null;
   business_details?: Record<string, unknown> | null;
   crm_summary?: LeadCrmSummary | null;
   resumo_ia?: string | null;
@@ -171,6 +184,11 @@ export function LeadDrawer({
   const [savingNotes, setSavingNotes] = useState<boolean>(false);
   const [valorPropostaInput, setValorPropostaInput] = useState<string>("");
   const [savingValorProposta, setSavingValorProposta] = useState<boolean>(false);
+  const [servicosInteresse, setServicosInteresse] = useState<CrmServiceTagKey[]>([]);
+  const [savingServicos, setSavingServicos] = useState<boolean>(false);
+  const [indicadoPorInput, setIndicadoPorInput] = useState<string>("");
+  const [savingIndicacao, setSavingIndicacao] = useState<boolean>(false);
+  const [proposalDrawerOpen, setProposalDrawerOpen] = useState<boolean>(false);
   const [savingReminder, setSavingReminder] = useState<boolean>(false);
   const [syncingPhoto, setSyncingPhoto] = useState<boolean>(false);
   const [downloadingKit, setDownloadingKit] = useState<boolean>(false);
@@ -195,7 +213,7 @@ export function LeadDrawer({
     facebook: "",
   });
 
-  const edited = useRef({ notes: false, text: false, due: false, profile: false, valor: false });
+  const edited = useRef({ notes: false, text: false, due: false, profile: false, valor: false, indicacao: false });
   const generation = useRef(0);
   const leadRef = useRef(lead);
   const leadId = lead?.id;
@@ -213,9 +231,12 @@ export function LeadDrawer({
   useEffect(() => {
     const currentGeneration = ++generation.current;
     const currentLead = leadRef.current;
-    edited.current = { notes: false, text: false, due: false, profile: false, valor: false };
+    edited.current = { notes: false, text: false, due: false, profile: false, valor: false, indicacao: false };
     setSavingNotes(false);
     setSavingValorProposta(false);
+    setSavingServicos(false);
+    setSavingIndicacao(false);
+    setProposalDrawerOpen(false);
     setSavingReminder(false);
     setSyncingPhoto(false);
     setDownloadingKit(false);
@@ -239,8 +260,22 @@ export function LeadDrawer({
         currentLead.business_details && typeof currentLead.business_details === "object"
           ? (currentLead.business_details as Record<string, unknown>).valor_proposta
           : undefined;
+      const bdServicos =
+        currentLead.business_details && typeof currentLead.business_details === "object"
+          ? (currentLead.business_details as Record<string, unknown>).servicos_interesse
+          : undefined;
+      const bdIndicacao =
+        currentLead.business_details && typeof currentLead.business_details === "object"
+          ? ((currentLead.business_details as Record<string, unknown>).indicacao ??
+            (currentLead.business_details as Record<string, unknown>).indicado_por)
+          : undefined;
       const initialValor = currentLead.valor_proposta ?? (typeof bdValor === "number" ? bdValor : null);
       setValorPropostaInput(initialValor !== null && initialValor !== undefined ? String(initialValor) : "");
+      setServicosInteresse(
+        normalizeServiceInterestTags(currentLead.servicos_interesse ?? bdServicos),
+      );
+      const initialRef = normalizeLeadReferral(currentLead.indicacao ?? bdIndicacao);
+      setIndicadoPorInput(initialRef?.indicatedByName || "");
       setObservacoes(currentLead.observacoes || "");
       setLembreteTexto(
         currentLead.next_follow_up
@@ -296,6 +331,14 @@ export function LeadDrawer({
               setValorPropostaInput(
                 hydratedValor !== null && hydratedValor !== undefined ? String(hydratedValor) : "",
               );
+            }
+            const hydratedServicos = normalizeServiceInterestTags(
+              data.servicos_interesse ?? data.lead.servicos_interesse,
+            );
+            setServicosInteresse(hydratedServicos);
+            if (!edited.current.indicacao) {
+              const hydratedRef = normalizeLeadReferral(data.indicacao ?? data.lead.indicacao);
+              setIndicadoPorInput(hydratedRef?.indicatedByName || "");
             }
             if (!edited.current.due) {
               if (data.lead.next_follow_up) {
@@ -489,6 +532,109 @@ export function LeadDrawer({
       if (generation.current === currentGeneration) {
         setSavingValorProposta(false);
       }
+    }
+  };
+
+  const handleToggleServiceTag = async (tagKey: CrmServiceTagKey) => {
+    if (savingServicos) return;
+    const currentGeneration = generation.current;
+    const previous = servicosInteresse;
+    const next = previous.includes(tagKey)
+      ? previous.filter((item) => item !== tagKey)
+      : [...previous, tagKey];
+    setServicosInteresse(next);
+    setSavingServicos(true);
+    try {
+      const res = await fetch(`/api/leads/${lead.id}/crm`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ servicos_interesse: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (generation.current !== currentGeneration) return;
+      if (!res.ok) throw new Error(data.error || "Não foi possível atualizar serviços de interesse");
+      const savedTags = normalizeServiceInterestTags(data.servicos_interesse ?? next);
+      setServicosInteresse(savedTags);
+      onLeadUpdated?.({
+        id: lead.id,
+        servicos_interesse: savedTags,
+        business_details: {
+          ...(effectiveLead.business_details || {}),
+          servicos_interesse: savedTags,
+        },
+      });
+    } catch (err: unknown) {
+      if (generation.current === currentGeneration) {
+        setServicosInteresse(previous);
+        toast.error(err instanceof Error ? err.message : "Erro ao salvar serviço de interesse");
+      }
+    } finally {
+      if (generation.current === currentGeneration) {
+        setSavingServicos(false);
+      }
+    }
+  };
+
+  const handleSaveIndicacao = async (clear = false) => {
+    const currentGeneration = generation.current;
+    setSavingIndicacao(true);
+    try {
+      const cleanName = clear ? "" : indicadoPorInput.trim();
+      const payload = cleanName
+        ? {
+            indicatedByName: cleanName,
+            creditPercent: 20,
+            discountPercent: 10,
+          }
+        : null;
+      const res = await fetch(`/api/leads/${lead.id}/crm`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ indicacao: payload }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (generation.current !== currentGeneration) return;
+      if (!res.ok) throw new Error(data.error || "Falha ao salvar indicação");
+      const savedRef = normalizeLeadReferral(data.indicacao ?? payload);
+      setIndicadoPorInput(savedRef?.indicatedByName || "");
+      edited.current.indicacao = false;
+      onLeadUpdated?.({
+        id: lead.id,
+        indicacao: savedRef,
+        business_details: {
+          ...(effectiveLead.business_details || {}),
+          indicacao: savedRef,
+        },
+      });
+      toast.success(savedRef ? "Indicação vinculada (20% crédito / 10% desconto)." : "Indicação removida.");
+    } catch (err: unknown) {
+      if (generation.current === currentGeneration) {
+        toast.error(err instanceof Error ? err.message : "Erro ao salvar indicação");
+      }
+    } finally {
+      if (generation.current === currentGeneration) {
+        setSavingIndicacao(false);
+      }
+    }
+  };
+
+  const handleSendProposalDirectWhatsApp = async (message: string) => {
+    const targetJid = effectiveLead.remoteJid || getPhotoJid(effectiveLead.telefone);
+    if (!targetJid) {
+      throw new Error("Lead sem WhatsApp válido para envio direto.");
+    }
+    const res = await fetch("/api/send-message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        remoteJid: targetJid,
+        text: message,
+        instanceName: effectiveLead.instance_name || "sdr",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Falha ao enviar proposta pelo WhatsApp.");
     }
   };
 
@@ -1012,6 +1158,16 @@ export function LeadDrawer({
 
               <button
                 type="button"
+                onClick={() => setProposalDrawerOpen(true)}
+                className={styles.ghostActionBtn}
+                title="Abrir estúdio editável de proposta comercial e contrato Gov.br"
+              >
+                <FileText className="h-3.5 w-3.5 text-[#6ee7b7]" aria-hidden="true" />
+                Proposta & Contrato
+              </button>
+
+              <button
+                type="button"
                 disabled={auditingLead}
                 onClick={handleAuditLead}
                 className={styles.ghostActionBtn}
@@ -1107,6 +1263,82 @@ export function LeadDrawer({
                       )}
                       Salvar
                     </Button>
+                  </div>
+                </section>
+
+                {/* Tags Cross-Sell (servicos_interesse) e Atribuição de Indicação */}
+                <section aria-label="Serviços de interesse e indicação" className="space-y-3">
+                  <div className={styles.sectionHeader}>
+                    <h4 className={styles.sectionTitle}>
+                      <Tag className="w-3.5 h-3.5 text-[#6ee7b7]" aria-hidden="true" />
+                      Serviços de interesse (Cross-Sell)
+                    </h4>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="Selecionar serviços de interesse">
+                    {CRM_SERVICE_TAG_OPTIONS.map((opt) => {
+                      const active = servicosInteresse.includes(opt.key);
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          disabled={savingServicos}
+                          aria-pressed={active}
+                          onClick={() => handleToggleServiceTag(opt.key)}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "border-[#274d3c] bg-[#142920] text-[#6ee7b7]"
+                              : "border-[#303a32] bg-[#181d19] text-[#a5b1a8] hover:text-[#edf2ee] hover:border-[#4b5d50]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="pt-2 border-t border-[#29332c] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="lead-indicado-por"
+                        className="text-xs font-medium text-[#d5e0d7] inline-flex items-center gap-1.5"
+                      >
+                        <Gift className="w-3.5 h-3.5 text-[#6ee7b7]" aria-hidden="true" />
+                        Indicado por (Programa 20% crédito / 10% desconto)
+                      </label>
+                      {indicadoPorInput.trim() ? (
+                        <span className="text-[11px] font-medium text-[#6ee7b7] tabular-nums">
+                          Crédito 20% ativo
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="lead-indicado-por"
+                        type="text"
+                        maxLength={140}
+                        placeholder="Nome do cliente ou parceiro que indicou"
+                        value={indicadoPorInput}
+                        onChange={(e) => {
+                          edited.current.indicacao = true;
+                          setIndicadoPorInput(e.target.value);
+                        }}
+                        className="h-8 bg-[#111612] border-[#3b483e] text-xs text-[#edf2ee] placeholder:text-[#a5b1a8]"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={savingIndicacao}
+                        onClick={() => void handleSaveIndicacao(false)}
+                        className="h-8 px-2.5 text-xs border-[#3b483e] bg-[#181d19] text-[#edf2ee] hover:bg-[#242e27] shrink-0"
+                      >
+                        {savingIndicacao ? (
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          "Vincular"
+                        )}
+                      </Button>
+                    </div>
                   </div>
                 </section>
 
@@ -1758,6 +1990,39 @@ export function LeadDrawer({
           </Tabs>
         </div>
       </SheetContent>
+
+      <ProposalGeneratorDrawer
+        open={proposalDrawerOpen}
+        onOpenChange={setProposalDrawerOpen}
+        lead={{
+          leadId: effectiveLead.id,
+          remoteJid: effectiveLead.remoteJid || getPhotoJid(effectiveLead.telefone),
+          contactName: activeDossier.socioDecisor || effectiveLead.owner_name || "",
+          companyName: effectiveLead.nome_negocio,
+          document: activeDossier.cnpj || "",
+          phone: effectiveLead.telefone || "",
+          email: activeDossier.emailValidado || effectiveLead.email || "",
+          address: effectiveLead.endereco || "",
+          niche: effectiveLead.ramo_negocio || effectiveLead.categoria || "",
+          referredByName: indicadoPorInput.trim() || null,
+        }}
+        onSendToWhatsApp={
+          effectiveLead.remoteJid || getPhotoJid(effectiveLead.telefone)
+            ? handleSendProposalDirectWhatsApp
+            : undefined
+        }
+        onProposalSaved={(saved) => {
+          setValorPropostaInput(String(saved.pricing.oneTimeTotal));
+          onLeadUpdated?.({
+            id: lead.id,
+            valor_proposta: saved.pricing.oneTimeTotal,
+            business_details: {
+              ...(effectiveLead.business_details || {}),
+              valor_proposta: saved.pricing.oneTimeTotal,
+            },
+          });
+        }}
+      />
     </Sheet>
   );
 }

@@ -7,6 +7,15 @@ import { isLeadOptedOut } from "@/lib/opt-out";
 import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import { isChatRowOutbound } from "@/lib/chat-direction";
 import { personalizeFollowupWithAI } from "@/lib/followup-worker";
+import {
+  evaluateIntelligentFollowupFull,
+  loadScheduledCallbackForLead,
+  normalizeIntelligentFollowupStrategy,
+  readIntelligentFollowupDailyCounters,
+  recordIntelligentFollowupDailySend,
+  type FollowupChipHealthSnapshot,
+  type FollowupHistoryMessage,
+} from "@/lib/intelligent-followup";
 
 export interface ClaimedFollowUp {
   id: number;
@@ -17,6 +26,8 @@ export interface ClaimedFollowUp {
   current_step: number;
   claim_id: string;
   lead_id: number | null;
+  session_uuid?: string | null;
+  last_sent_at?: string | null;
 }
 
 const CONTEXTUAL_FOLLOWUP_AI_TIMEOUT_MS = 12_000;
@@ -153,26 +164,295 @@ function ownership(row: ClaimedFollowUp): Record<string, unknown> {
   return { p_id: row.id, p_client: row.client_id, p_agent: row.agent_id, p_step: row.current_step, p_claim: row.claim_id };
 }
 
+async function fetchRecentMessagesRaw(
+  clientId: string,
+  remoteJid: string,
+  limit = 12,
+): Promise<FollowupHistoryMessage[]> {
+  if (!supabaseAdmin) return [];
+  const jidVariants = expandJidVariants(remoteJid);
+  if (jidVariants.length === 0) return [];
+  try {
+    const first = await supabaseAdmin
+      .from("chats_dashboard")
+      .select("content, sender_type, is_from_me, created_at, message_id")
+      .eq("client_id", clientId)
+      .in("remote_jid", jidVariants)
+      .order("created_at", { ascending: false })
+      .limit(limit);
+    if (!first.error && Array.isArray(first.data)) {
+      return (first.data as FollowupHistoryMessage[]).reverse();
+    }
+    if (first.error && /is_from_me|column/i.test(String(first.error.message || ""))) {
+      const retry = await supabaseAdmin
+        .from("chats_dashboard")
+        .select("content, sender_type, created_at")
+        .eq("client_id", clientId)
+        .in("remote_jid", jidVariants)
+        .order("created_at", { ascending: false })
+        .limit(limit);
+      return Array.isArray(retry.data) ? (retry.data as FollowupHistoryMessage[]).reverse() : [];
+    }
+  } catch {
+    /* ignore */
+  }
+  return [];
+}
+
+export interface AgentFollowupMessageDecision {
+  text: string;
+  outsideHours?: boolean;
+  schedules?: unknown;
+  is24h?: boolean;
+  contextualAiUsed?: boolean;
+  intelligentFollowupUsed?: boolean;
+  cancelReason?: string;
+  rescheduleAtIso?: string;
+  deferReason?: string;
+}
+
 export async function messageFor(
   row: ClaimedFollowUp,
-): Promise<{ text: string; outsideHours?: boolean; schedules?: unknown; is24h?: boolean; contextualAiUsed?: boolean } | null> {
+): Promise<AgentFollowupMessageDecision | null> {
   if (!supabaseAdmin) throw new Error("Banco de follow-up não configurado.");
   const { data: agent, error } = await supabaseAdmin
     .from("agent_settings")
-    .select("name, target_model, options, schedules, is_24h")
+    .select("name, main_prompt, target_model, options, schedules, is_24h")
     .eq("id", row.agent_id)
     .eq("client_id", row.client_id)
     .maybeSingle();
   if (error || !agent) throw new Error("Configuração de follow-up indisponível.");
 
-  // Respeita expediente do agente (evita disparar follow-up de madrugada quando !is_24h).
   const typedAgent = agent as {
     name?: string | null;
+    main_prompt?: string | null;
     target_model?: string | null;
     options?: Record<string, unknown>;
     schedules?: unknown;
     is_24h?: boolean;
   };
+
+  // === MOTOR MULTI-AGENTE DE 12 TRAVAS (opt-in via options.followup_strategy.enabled) ===
+  const rawStrategy = typedAgent.options?.followup_strategy;
+  if (rawStrategy && typeof rawStrategy === "object" && (rawStrategy as { enabled?: unknown }).enabled === true) {
+    const strategy = normalizeIntelligentFollowupStrategy(rawStrategy);
+    const jidVariants = expandJidVariants(row.remote_jid);
+
+    let lead: Record<string, unknown> | null = null;
+    if (row.lead_id) {
+      const result = await supabaseAdmin
+        .from("leads_extraidos")
+        .select("*")
+        .eq("id", row.lead_id)
+        .eq("client_id", row.client_id)
+        .maybeSingle();
+      if (result.error) throw new Error("Dados de follow-up indisponíveis.");
+      lead = result.data as Record<string, unknown> | null;
+    } else if (jidVariants.length > 0) {
+      try {
+        const res = await supabaseAdmin
+          .from("leads_extraidos")
+          .select("*")
+          .eq("client_id", row.client_id)
+          .in("remoteJid", jidVariants)
+          .limit(1);
+        if (Array.isArray(res.data) && res.data[0]) {
+          lead = res.data[0] as Record<string, unknown>;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const now = new Date();
+    const [messages, dailyCounters, scheduledCallback] = await Promise.all([
+      fetchRecentMessagesRaw(row.client_id, row.remote_jid, 12),
+      readIntelligentFollowupDailyCounters(row.client_id, row.instance_name, now),
+      loadScheduledCallbackForLead({
+        clientId: row.client_id,
+        remoteJid: row.remote_jid,
+        leadId: typeof lead?.id === "number" ? lead.id : row.lead_id,
+        businessDetails:
+          lead?.business_details && typeof lead.business_details === "object"
+            ? (lead.business_details as Record<string, unknown>)
+            : null,
+      }),
+    ]);
+
+    let pushName: string | null = null;
+    let hasActiveFutureAppointment = false;
+    let sessionData: { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null } | null = null;
+    let chipHealth: FollowupChipHealthSnapshot | null = null;
+
+    try {
+      const [contactRes, apptRes, connRes, warmupRes] = await Promise.all([
+        supabaseAdmin
+          .from("contacts")
+          .select("id, push_name")
+          .eq("client_id", row.client_id)
+          .in("remote_jid", jidVariants)
+          .limit(1),
+        supabaseAdmin
+          .from("appointments")
+          .select("id")
+          .eq("client_id", row.client_id)
+          .in("remote_jid", jidVariants)
+          .eq("status", "confirmed")
+          .gt("start_at", now.toISOString())
+          .limit(1),
+        supabaseAdmin
+          .from("channel_connections")
+          .select("status")
+          .eq("client_id", row.client_id)
+          .eq("instance_name", row.instance_name)
+          .maybeSingle(),
+        supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .select("is_quarantined, quarantine_until, health_score, stage, days_active, career_mode, cold_outreach_locked_until")
+          .eq("client_id", row.client_id)
+          .eq("instance_name", row.instance_name)
+          .maybeSingle(),
+      ]);
+
+      const cRow = Array.isArray(contactRes.data) ? (contactRes.data[0] as { id?: string; push_name?: string | null } | undefined) : undefined;
+      if (cRow?.push_name) pushName = cRow.push_name;
+      hasActiveFutureAppointment = Array.isArray(apptRes.data) && apptRes.data.length > 0;
+
+      if (row.session_uuid || cRow?.id) {
+        const sessQuery = row.session_uuid
+          ? supabaseAdmin
+              .from("sessions")
+              .select("bot_status, paused_by, paused_at, resume_at")
+              .eq("id", row.session_uuid)
+              .eq("client_id", row.client_id)
+              .maybeSingle()
+          : supabaseAdmin
+              .from("sessions")
+              .select("bot_status, paused_by, paused_at, resume_at")
+              .eq("contact_id", cRow!.id!)
+              .eq("client_id", row.client_id)
+              .order("last_message_at", { ascending: false, nullsFirst: false })
+              .limit(1)
+              .maybeSingle();
+        const sessRes = await sessQuery;
+        if (sessRes.data) {
+          sessionData = sessRes.data as { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null };
+        }
+      }
+
+      const connStatus = String((connRes.data as { status?: string | null } | null)?.status || "open").toLowerCase();
+      const w = warmupRes.data as Record<string, unknown> | null;
+      const nowMs = now.getTime();
+      const quarantined = Boolean(w?.is_quarantined && w?.quarantine_until && new Date(String(w.quarantine_until)).getTime() > nowMs);
+      const inRehab =
+        w?.career_mode === "rehab" ||
+        Boolean(w?.cold_outreach_locked_until && new Date(String(w.cold_outreach_locked_until)).getTime() > nowMs);
+      const isNursery = Boolean(w && (Number(w.stage ?? 2) <= 1 || (w.days_active != null && Number(w.days_active) < 7)));
+      const lowHealth = Boolean(w && Number(w.health_score ?? 100) < 40);
+      chipHealth = {
+        connected: connStatus === "open" || connStatus === "connected",
+        quarantined,
+        inRehab,
+        isNursery,
+        lowHealth,
+        reason:
+          connStatus !== "open" && connStatus !== "connected"
+            ? `Chip "${row.instance_name}" desconectado (${connStatus}).`
+            : quarantined
+              ? "Chip em quarentena."
+              : inRehab
+                ? "Chip em reabilitação."
+                : isNursery
+                  ? "Chip em berçário."
+                  : lowHealth
+                    ? "Saúde do chip crítica."
+                    : null,
+      };
+    } catch {
+      /* degradação segura se mocks/tabelas opcionais faltarem */
+    }
+
+    const bd = lead?.business_details && typeof lead.business_details === "object"
+      ? (lead.business_details as Record<string, unknown>)
+      : null;
+    const previewTracking = bd?.preview_tracking && typeof bd.preview_tracking === "object"
+      ? (bd.preview_tracking as Record<string, unknown>)
+      : null;
+
+    const evalRes = await evaluateIntelligentFollowupFull({
+      clientId: row.client_id,
+      agentName: typedAgent.name,
+      agentMainPrompt: typedAgent.main_prompt,
+      agentTargetModel: typedAgent.target_model,
+      strategy,
+      now,
+      remoteJid: row.remote_jid,
+      pushName,
+      isRegisteredActiveLead: Boolean(lead?.id),
+      lead: lead
+        ? {
+            id: typeof lead.id === "number" ? lead.id : null,
+            nome_negocio: typeof lead.nome_negocio === "string" ? lead.nome_negocio : null,
+            ramo_negocio: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : null,
+            categoria: typeof lead.categoria === "string" ? lead.categoria : null,
+            status: typeof lead.status === "string" ? lead.status : null,
+            previa_status: typeof lead.previa_status === "string" ? lead.previa_status : null,
+            link_previa: typeof lead.link_previa === "string" ? lead.link_previa : null,
+            previa_link_enviado_em:
+              typeof lead.previa_link_enviado_em === "string" ? lead.previa_link_enviado_em : null,
+            opt_out: Boolean(lead.opt_out),
+            business_details: bd,
+          }
+        : null,
+      session: sessionData,
+      messages,
+      attemptsSent: Math.max(0, row.current_step - 1),
+      lastFollowupSentAt: row.last_sent_at ?? null,
+      hasActiveFutureAppointment,
+      scheduledCallback,
+      dailyInstanceCount: dailyCounters.instanceCount,
+      dailyTenantCount: dailyCounters.tenantCount,
+      chipHealth,
+      previewOpenedAt: typeof previewTracking?.first_opened_at === "string" ? previewTracking.first_opened_at : null,
+    });
+
+    if (evalRes.action === "cancel" || evalRes.action === "vetoed") {
+      return { text: "", cancelReason: evalRes.reason, intelligentFollowupUsed: true };
+    }
+    if (evalRes.action === "reschedule") {
+      return {
+        text: "",
+        outsideHours: true,
+        rescheduleAtIso: evalRes.rescheduleAtIso,
+        deferReason: evalRes.reason,
+        schedules: typedAgent.schedules,
+        is24h: typedAgent.is_24h,
+        intelligentFollowupUsed: true,
+      };
+    }
+    if (evalRes.action === "block" || evalRes.action === "defer") {
+      const deferMs = evalRes.blockingLock?.code === "waiting_our_preview_delivery" || evalRes.blockingLock?.code === "human_handoff_active"
+        ? 24 * 60 * 60 * 1000
+        : 30 * 60 * 1000;
+      return {
+        text: "",
+        outsideHours: true,
+        rescheduleAtIso: new Date(now.getTime() + deferMs).toISOString(),
+        deferReason: evalRes.reason,
+        schedules: typedAgent.schedules,
+        is24h: typedAgent.is_24h,
+        intelligentFollowupUsed: true,
+      };
+    }
+
+    return {
+      text: evalRes.message || "",
+      contextualAiUsed: evalRes.usedAi,
+      intelligentFollowupUsed: true,
+    };
+  }
+
+  // Respeita expediente do agente (evita disparar follow-up de madrugada quando !is_24h).
   if (typedAgent.is_24h === false && Array.isArray(typedAgent.schedules) && typedAgent.schedules.length > 0) {
     if (checkSchedulesSync(typedAgent.schedules)) {
       return {
@@ -272,20 +552,31 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
       await rpc("release_agent_followup", { ...ownership(row), p_status: "cancelled", p_error: "Lead solicitou opt-out." });
       return;
     }
-    if (rendered.outsideHours) {
-      const nextWindow = computeNextBusinessWindowAt(new Date(), rendered.schedules, rendered.is24h);
-      if (nextWindow) {
+    if (rendered.cancelReason) {
+      await rpc("release_agent_followup", { ...ownership(row), p_status: "cancelled", p_error: rendered.cancelReason });
+      return;
+    }
+    if (rendered.outsideHours || rendered.rescheduleAtIso) {
+      const nextWindowIso =
+        rendered.rescheduleAtIso ||
+        computeNextBusinessWindowAt(new Date(), rendered.schedules, rendered.is24h)?.toISOString() ||
+        null;
+      if (nextWindowIso) {
         try {
           await rpc("reschedule_agent_followup", {
             ...ownership(row),
-            p_next_send_at: nextWindow.toISOString(),
+            p_next_send_at: nextWindowIso,
           });
           return;
         } catch {
           // Retrocompatibilidade caso a migration 029 ainda não tenha sido aplicada no banco.
         }
       }
-      await rpc("release_agent_followup", { ...ownership(row), p_status: "pending", p_error: "Fora do horário comercial do agente." });
+      await rpc("release_agent_followup", {
+        ...ownership(row),
+        p_status: "pending",
+        p_error: rendered.deferReason || "Fora do horário comercial do agente.",
+      });
       return;
     }
     const message = rendered.text;
@@ -342,6 +633,9 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
     } catch { /* ignore */ }
     const finalized = await rpc("finish_agent_followup", { ...ownership(row), p_attempt: attempt, p_provider_id: providerId });
     if (!finalized) throw new Error("Conclusão de follow-up não confirmada.");
+    if (rendered.intelligentFollowupUsed) {
+      recordIntelligentFollowupDailySend(row.client_id, row.instance_name).catch(() => {});
+    }
     reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "delivered");
   } catch {
     try {

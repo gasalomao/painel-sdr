@@ -257,6 +257,141 @@ function formatStringList(raw: unknown, separator = ", "): string {
   return "";
 }
 
+const REVIEW_NEGATIVE_RE =
+  /\b(?:p[ée]ssim[oa]|horr[íi]vel|ruim|n[aã]o\s+recomendo|nunca\s+mais|decep[cç][aã]o|reclama[cç][aã]o|reclama[cç][õo]es|demora\w*|atras[ao]\w*|desrespeit\w*|grosseir\w*|mal\s+educad\w*|suj[oa]|caro\s+demais|golpe|fraude|engana[cç][aã]o|pior|odiei|lixo|descaso|falta\s+de\s+respeito)\b/i;
+
+const REVIEW_POSITIVE_QUALITY_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /\b(?:atendimento|atencios[oa]s?|aten[cç][aã]o|acolhimento|receptiv\w+)\b/i, label: "o atendimento" },
+  { pattern: /\b(?:pontual\w*|hor[aá]rio\s+certinho|no\s+hor[aá]rio)\b/i, label: "a pontualidade" },
+  { pattern: /\b(?:profissional\w*|compet[êe]n\w*|qualificad\w*)\b/i, label: "o profissionalismo" },
+  { pattern: /\b(?:agil\w*|r[aá]pid[oa]\w*|rapidez|prontid[aã]o)\b/i, label: "a agilidade" },
+  { pattern: /\b(?:qualidade|impec[aá]vel|caprich\w*|excel[êe]ncia)\b/i, label: "a qualidade do trabalho" },
+  { pattern: /\b(?:limp[oa]\w*|higiene|organiza\w*|ambiente\s+agrad[aá]vel)\b/i, label: "o cuidado e organização" },
+  { pattern: /\b(?:pre[cç]o\s+justo|custo[- ]benef[íi]cio|honest\w*|transpar[êe]n\w*)\b/i, label: "a transparência" },
+  { pattern: /\b(?:equipe|time|funcion[aá]ri[oa]s?|t[ée]cnic[oa]s?)\b/i, label: "a equipe" },
+];
+
+function extractRawTopicLabels(raw: unknown): string[] {
+  const out: string[] = [];
+  const pushClean = (val: string) => {
+    const cleaned = val
+      .replace(/\(\s*\d+\s*\)/g, "")
+      .replace(/[\uE000-\uF8FF]/g, "")
+      .replace(/^[\s•·,;\-–—]+|[\s•·,;\-–—]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || cleaned.length < 3 || cleaned.length > 36) return;
+    if (/^\d+$/.test(cleaned) || REVIEW_NEGATIVE_RE.test(cleaned)) return;
+    if (/^(?:pre[cç]o|valor|local|lugar|empresa|cl[íi]nica|estacionamento)$/i.test(cleaned)) return;
+    if (GOOGLE_MAPS_UI_NOISE_LABEL_RE.test(cleaned)) return;
+    out.push(cleaned.toLowerCase());
+  };
+
+  if (typeof raw === "string") {
+    for (const part of raw.split(/[,;|•\n]+/)) pushClean(part);
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") pushClean(item);
+      else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const label = obj.topic || obj.label || obj.name || obj.tema;
+        if (typeof label === "string") pushClean(label);
+      }
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [k] of Object.entries(raw as Record<string, unknown>)) {
+      if (!k.startsWith("_")) pushClean(k);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function collectReviewTextSnippets(raw: unknown): string[] {
+  const out: string[] = [];
+  if (typeof raw === "string") {
+    if (raw.trim()) out.push(raw.trim());
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) {
+        out.push(item.trim());
+      } else if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        const rating = Number(obj.rating ?? obj.nota ?? obj.stars ?? 5);
+        if (Number.isFinite(rating) && rating < 4) continue;
+        const txt = obj.texto || obj.text || obj.comment || obj.snippet || obj.review;
+        if (typeof txt === "string" && txt.trim()) out.push(txt.trim());
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Deriva uma frase natural curta de elogio a partir das avaliações reais do Google Maps
+ * (`review_topics`, `featured_reviews`, `resumo_avaliacoes`, `reviews_detalhes`).
+ * Retorna string vazia se não houver dado confiável ou positivo.
+ */
+export function buildReviewPraisePhrase(input: {
+  review_topics?: unknown;
+  topicos_avaliacoes?: string | null;
+  featured_reviews?: unknown;
+  avaliacoes_destaque?: string | null;
+  resumo_avaliacoes?: string | null;
+  reviews_detalhes?: unknown;
+}): string {
+  // 1. Tópicos explícitos das avaliações (mais estruturado e confiável)
+  const topics = [
+    ...extractRawTopicLabels(input.review_topics),
+    ...extractRawTopicLabels(input.topicos_avaliacoes),
+  ];
+  const uniqueTopics = Array.from(new Set(topics));
+  if (uniqueTopics.length >= 2) {
+    return `vi os elogios sobre ${uniqueTopics[0]} e ${uniqueTopics[1]} nas avaliações do Google`;
+  }
+  if (uniqueTopics.length === 1) {
+    return `vi os elogios sobre ${uniqueTopics[0]} nas avaliações do Google`;
+  }
+
+  // 2. Avaliações em destaque / detalhes + resumo IA de avaliações (filtrando trechos negativos)
+  const snippets: string[] = [
+    ...collectReviewTextSnippets(input.featured_reviews),
+    ...collectReviewTextSnippets(input.avaliacoes_destaque),
+    ...collectReviewTextSnippets(input.reviews_detalhes),
+  ];
+
+  const resumo = String(input.resumo_avaliacoes || "").trim();
+  if (resumo) {
+    // Isola apenas a parte positiva caso o resumo tenha bloco de reclamações/pontos de atenção
+    const positiveSection = resumo
+      .split(/(?:reclama[cç][õo]es|pontos?\s+de\s+aten[cç][aã]o|cr[íi]ticas|pontos?\s+negativos?)\s*:/i)[0]
+      ?.trim();
+    if (positiveSection) {
+      snippets.push(positiveSection);
+    }
+  }
+
+  const matchedQualities: string[] = [];
+  for (const snippet of snippets) {
+    if (REVIEW_NEGATIVE_RE.test(snippet)) continue;
+    for (const rule of REVIEW_POSITIVE_QUALITY_PATTERNS) {
+      if (rule.pattern.test(snippet) && !matchedQualities.includes(rule.label)) {
+        matchedQualities.push(rule.label);
+        if (matchedQualities.length >= 2) break;
+      }
+    }
+    if (matchedQualities.length >= 2) break;
+  }
+
+  if (matchedQualities.length >= 2) {
+    return `vi o pessoal elogiando bastante ${matchedQualities[0]} e ${matchedQualities[1]} no Google`;
+  }
+  if (matchedQualities.length === 1) {
+    return `vi o pessoal elogiando bastante ${matchedQualities[0]} no Google`;
+  }
+
+  return "";
+}
+
 function formatReviewTopics(raw: unknown): string {
   if (!raw) return "";
   if (typeof raw === "string") return raw.trim();
@@ -679,6 +814,14 @@ export function renderTemplate(
   const categoriasAdicionaisVal = (ctx.categorias_adicionais || formatStringList(ctx.additional_categories)).trim();
   const avaliacoesDestaqueVal = (ctx.avaliacoes_destaque || formatStringList(ctx.featured_reviews, " | ")).trim();
   const distribuicaoEstrelasVal = formatStarDistribution(ctx.distribuicao_estrelas);
+  const elogioReviewsVal = buildReviewPraisePhrase({
+    review_topics: ctx.review_topics,
+    topicos_avaliacoes: ctx.topicos_avaliacoes,
+    featured_reviews: ctx.featured_reviews,
+    avaliacoes_destaque: ctx.avaliacoes_destaque,
+    resumo_avaliacoes: ctx.resumo_avaliacoes,
+    reviews_detalhes: ctx.reviews_detalhes,
+  });
 
   const linkPreviaVal = (ctx.link_previa || ctx.site_previa || "").trim();
   const mapsUrlVal = (ctx.maps_url || "").trim();
@@ -739,6 +882,7 @@ export function renderTemplate(
     quantidade_avaliacoes: reviewsVal,
     resumo_avaliacoes: ctx.resumo_avaliacoes || "",
     resumo_google: ctx.resumo_avaliacoes || "",
+    elogio_reviews: elogioReviewsVal,
     // Ano no Google ("No Google desde")
     ano_google: anoGoogleVal,
     desde_ano: anoGoogleVal,
@@ -881,6 +1025,7 @@ export const PROMPT_VARIABLES = [
   { key: "avaliacoes", label: "Avaliações (qtd)", hint: "Quantidade total de avaliações no Google (alias: {{reviews}})" },
   { key: "reviews", label: "Reviews", hint: "Quantidade total de avaliações no Google (alias: {{avaliacoes}})" },
   { key: "resumo_avaliacoes", label: "Resumo avaliações", hint: "Resumo IA das avaliações do Google (elogios, reclamações e gancho)" },
+  { key: "elogio_reviews", label: "Elogio reviews", hint: "Frase curta natural baseada nos elogios reais das avaliações do Google (vazio sem dado confiável)" },
   { key: "ano_google", label: "No Google desde", hint: "Ano em que a empresa está no Google Maps (alias: {{year_established}})" },
   { key: "endereco", label: "Endereço", hint: "Endereço completo do negócio no Google Maps" },
   { key: "cidade", label: "Cidade", hint: "Cidade do negócio (extraída do Google Maps)" },

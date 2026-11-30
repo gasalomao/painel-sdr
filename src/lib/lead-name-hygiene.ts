@@ -14,28 +14,64 @@ const PT_UF_CODES = new Set([
 const LOWERCASE_CONNECTORS = new Set(["de", "da", "do", "dos", "das", "e", "em", "no", "na", "para", "com", "&"]);
 
 const KNOWN_LOCATIONS = [
-  "franco da rocha",
-  "taboao da serra",
+  "rio grande da serra",
   "sao bernardo do campo",
   "sao caetano do sul",
-  "santo andre",
-  "ribeirao preto",
   "sao jose dos campos",
   "sao jose do rio preto",
+  "sao jose dos pinhais",
   "campos dos goytacazes",
-  "duque de caxias",
-  "juiz de fora",
-  "feira de santana",
-  "aguas claras",
-  "belo horizonte",
-  "porto alegre",
-  "praia grande",
-  "vila velha",
-  "rio de janeiro",
-  "sao paulo",
+  "jaboatao dos guararapes",
+  "aparecida de goiania",
+  "ferraz de vasconcelos",
+  "santa barbara d'oeste",
+  "sao joao de meriti",
+  "balneario camboriu",
+  "braganca paulista",
+  "franco da rocha",
+  "taboao da serra",
   "mogi das cruzes",
   "embu das artes",
-  "santa barbara d'oeste",
+  "duque de caxias",
+  "feira de santana",
+  "ribeirao preto",
+  "belo horizonte",
+  "rio de janeiro",
+  "jaragua do sul",
+  "caxias do sul",
+  "novo hamburgo",
+  "foz do iguacu",
+  "juiz de fora",
+  "aguas claras",
+  "porto alegre",
+  "praia grande",
+  "santo andre",
+  "sao vicente",
+  "sao goncalo",
+  "sao leopoldo",
+  "ponta grossa",
+  "volta redonda",
+  "belford roxo",
+  "nova friburgo",
+  "campo grande",
+  "porto velho",
+  "vila mariana",
+  "barra funda",
+  "mogi guacu",
+  "mogi mirim",
+  "nova iguacu",
+  "joao pessoa",
+  "rio branco",
+  "vila velha",
+  "sao paulo",
+  "cabo frio",
+  "boa vista",
+  "sao luis",
+  "sao jose",
+  "vila sonia",
+  "guaratingueta",
+  "itaquaquecetuba",
+  "florianopolis",
   "guarulhos",
   "diadema",
   "osasco",
@@ -44,14 +80,20 @@ const KNOWN_LOCATIONS = [
   "cotia",
   "carapicuiba",
   "suzano",
-  "itaquaquecetuba",
-  "ferraz de vasconcelos",
   "poa",
   "cubatao",
   "santos",
   "guaruja",
   "bertioga",
+  "itanhaem",
+  "mongagua",
+  "peruibe",
   "campinas",
+  "valinhos",
+  "vinhedo",
+  "hortolandia",
+  "sumare",
+  "paulinia",
   "sorocaba",
   "jundiai",
   "piracicaba",
@@ -63,40 +105,60 @@ const KNOWN_LOCATIONS = [
   "americana",
   "indaiatuba",
   "atibaia",
-  "braganca paulista",
   "taubate",
   "jacarei",
   "curitiba",
   "londrina",
   "maringa",
+  "cascavel",
+  "colombo",
   "joinville",
   "blumenau",
-  "florianopolis",
+  "itajai",
+  "palhoca",
+  "chapeco",
+  "criciuma",
   "niteroi",
-  "nova iguacu",
   "petropolis",
+  "macae",
   "vitoria",
   "cariacica",
   "contagem",
   "betim",
   "uberlandia",
   "uberaba",
+  "teixeiras",
   "salvador",
   "fortaleza",
   "recife",
   "olinda",
-  "jaboatao dos guararapes",
+  "aracaju",
+  "maceio",
+  "natal",
+  "teresina",
   "goiania",
   "anapolis",
-  "aparecida de goiania",
   "brasilia",
   "taguatinga",
+  "cuiaba",
+  "palmas",
   "manaus",
   "belem",
+  "macapa",
   "canoas",
   "pelotas",
+  "gravatai",
+  "viamao",
   "butanta",
-  "vila sonia",
+  "pinheiros",
+  "morumbi",
+  "tatuape",
+  "mooca",
+  "ipiranga",
+  "moema",
+  "perdizes",
+  "itaquera",
+  "carijos",
 ];
 
 const SEO_PREFIX_RE =
@@ -109,16 +171,21 @@ const SECONDARY_SERVICE_CLAUSE_RE =
   /\s+(?:e|&)\s+(?:higieniza[çc][aã]o(?:\s+de\s+ar[\s-]?condicionado)?|instala[çc][õo]es\s+el[ée]tricas|el[ée]trica|radiadores|conforto|manuten[çc][aã]o|reparos?|acess[óo]rios)$/i;
 
 export const NON_PERSON_NOISE_TOKENS = new Set([
-  // Estabelecimentos e termos institucionais
-  "clinica", "centro", "estetica", "saude", "odonto", "odontologia", "odontologico", "odontologica",
-  "consultorio", "instituto", "studio", "espaco", "salao", "salon", "barbearia", "oficina", "pet",
-  "vet", "veterinaria", "ltda", "eireli", "epp", "mei", "sa", "equipe", "atendimento",
-  "recepcao", "direcao", "gerencia", "administracao", "admin", "owner", "proprietario",
-  "responsavel", "dono", "dona", "paciente", "cliente", "implantes", "harmonizacao", "facial",
-  "corporal", "avancada", "integrada", "medico", "medica", "dentista", "fisioterapia",
-  "psicologia", "dermatologia", "unidade", "matriz", "filial", "oficial", "brasil",
-  "dr", "dra", "prof", "beleza", "viva", "vida", "prime", "vip", "concept", "spa",
-  "beauty", "care", "smile", "sorriso", "laser", "clean", "total", "center",
+  // Estabelecimentos, marcas/franquias e termos institucionais
+  "clinica", "clinic", "dental", "odontocompany", "centro", "estetica", "saude", "odonto",
+  "odontologia", "odontologico", "odontologica", "consultorio", "instituto", "studio",
+  "espaco", "salao", "salon", "barbearia", "oficina", "pet", "vet", "veterinaria", "ltda",
+  "eireli", "epp", "mei", "sa", "equipe", "atendimento", "recepcao", "direcao", "gerencia",
+  "administracao", "admin", "owner", "proprietario", "responsavel", "dono", "dona",
+  "paciente", "cliente", "implante", "implantes", "harmonizacao", "facial", "corporal",
+  "avancada", "integrada", "medico", "medica", "dentista", "dentaria", "dentarias",
+  "dentario", "dentarios", "fisioterapia", "psicologia", "dermatologia", "nutricionista",
+  "unidade", "matriz", "filial", "franquia", "franqueado", "oficial", "brasil", "dr", "dra",
+  "prof", "beleza", "viva", "vida", "prime", "vip", "concept", "spa", "beauty", "care",
+  "smile", "sorriso", "laser", "clean", "total", "center", "bronze", "bronzeamento", "luxo",
+  "preenchimento", "labial", "gordura", "localizada", "profissional", "assistente", "virtual",
+  // Bancos, operadoras e bots institucionais
+  "bradesco", "bia", "itau", "santander", "nubank", "caixa", "claro", "vivo", "tim", "oi", "correios",
   // Nichos, serviços e termos comerciais
   "ar", "condicionado", "climatizacao", "refrigeracao", "eletrica", "eletrico", "eletricas",
   "automotivo", "automotiva", "radiadores", "radiador", "higienizacao", "instalacao",
@@ -131,9 +198,9 @@ export const NON_PERSON_NOISE_TOKENS = new Set([
   "tecnica", "tecnico", "solucoes", "solucao", "comercio", "distribuidora", "loja", "shop",
   "store", "house", "club", "group", "grupo", "rede", "express", "fast", "plus", "max", "pro",
   "tech", "digital", "sistemas", "consultoria", "assessoria", "terapia", "pilates", "nutricao",
-  "ortodontia", "implantodontia", "radiologia", "laboratorio", "diagnostico", "hospital",
-  "pronto", "socorro", "rudge", "minami", "alarco", "arken", "dearo", "ocean", "abcd",
-  "climatizar", "gela", "vento", "arcondicionado", "conserto", "calhas",
+  "ortodontia", "ortodontico", "ortodontica", "implantodontia", "radiologia", "laboratorio",
+  "diagnostico", "hospital", "pronto", "socorro", "rudge", "minami", "alarco", "arken",
+  "dearo", "ocean", "abcd", "climatizar", "gela", "vento", "arcondicionado", "conserto", "calhas",
   // Cidades, bairros e termos geográficos comuns
   "sao", "paulo", "curitiba", "belo", "horizonte", "rio", "janeiro", "brasilia", "porto",
   "alegre", "campinas", "santos", "goiania", "recife", "salvador", "fortaleza", "manaus",
@@ -141,14 +208,19 @@ export const NON_PERSON_NOISE_TOKENS = new Set([
   "butanta", "sonia", "vila", "jardim", "parque", "centro", "zona", "norte", "sul", "leste",
   "oeste", "paulista", "abc", "santo", "andre", "bernardo", "caetano", "maua", "barueri",
   "cotia", "carapicuiba", "suzano", "mogi", "cruzes", "itaquaquecetuba", "ferraz", "poa",
-  "cubatao", "guaruja", "bertioga", "sorocaba", "jundiai", "piracicaba", "ribeirao", "preto",
-  "bauru", "marilia", "araraquara", "franca", "limeira", "americana", "indaiatuba", "atibaia",
-  "braganca", "taubate", "jacarei", "niteroi", "duque", "caxias", "iguacu", "petropolis",
-  "vitoria", "velha", "cariacica", "contagem", "betim", "uberlandia", "uberaba", "juiz",
-  "fora", "londrina", "maringa", "joinville", "blumenau", "florianopolis", "canoas",
-  "pelotas", "olinda", "jaboatao", "feira", "santana", "aparecida", "anapolis", "taguatinga",
-  "aguas", "claras", "belem", "nova", "brasil", "sp", "rj", "mg", "es", "pr", "sc", "rs",
-  "ba", "pe", "ce", "df", "go", "am", "pa",
+  "cubatao", "guaruja", "bertioga", "itanhaem", "mongagua", "peruibe", "vicente", "teixeiras",
+  "carijos", "sorocaba", "jundiai", "piracicaba", "ribeirao", "preto", "bauru", "marilia",
+  "araraquara", "franca", "limeira", "americana", "indaiatuba", "atibaia", "braganca",
+  "taubate", "jacarei", "valinhos", "vinhedo", "hortolandia", "sumare", "paulinia",
+  "niteroi", "duque", "caxias", "iguacu", "petropolis", "macae", "goncalo", "vitoria",
+  "velha", "cariacica", "contagem", "betim", "uberlandia", "uberaba", "juiz", "fora",
+  "londrina", "maringa", "cascavel", "colombo", "pinhais", "joinville", "blumenau", "itajai",
+  "florianopolis", "palhoca", "chapeco", "criciuma", "canoas", "pelotas", "gravatai",
+  "viamao", "hamburgo", "leopoldo", "olinda", "jaboatao", "feira", "santana", "aparecida",
+  "anapolis", "taguatinga", "aguas", "claras", "aracaju", "maceio", "natal", "teresina",
+  "cuiaba", "palmas", "belem", "macapa", "nova", "brasil", "sp", "rj", "mg", "es", "pr",
+  "sc", "rs", "ba", "pe", "ce", "df", "go", "am", "pa", "ma", "pb", "rn", "al", "se", "pi",
+  "mt", "ms", "to", "ro", "ac", "ap", "rr",
 ]);
 
 function normAsciiLower(raw: string): string {
@@ -241,8 +313,10 @@ function stripLocationTail(raw: string, cidade?: string | null): string {
     .replace(/\s*[\/,\-]\s*(?:AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO)\s*$/i, "")
     .trim();
 
-  // Remove " em Guarulhos", " em São Paulo", etc. no final quando houver marca antes
-  const emLocMatch = out.match(/\s+(?:em|no|na)\s+([A-Za-zÀ-ÿ]+(?:\s+(?:da|de|do|dos|das)\s+[A-Za-zÀ-ÿ]+)?)$/i);
+  // Remove " em Guarulhos", " em São Paulo", " em Rio Grande da Serra", etc. no final quando houver marca antes
+  const emLocMatch = out.match(
+    /\s+(?:em|no|na)\s+([A-Za-zÀ-ÿ]+(?:\s+(?:(?:da|de|do|dos|das)\s+)?[A-Za-zÀ-ÿ]+){0,3})$/i,
+  );
   if (emLocMatch && emLocMatch.index && emLocMatch.index >= 4) {
     out = out.slice(0, emLocMatch.index).trim();
   }
@@ -330,6 +404,14 @@ export function cleanShortCompanyName(
 
   const segments = splitNameSegments(withoutParens);
   let core = pickBestSegment(segments);
+
+  // Remove sufixo SEO separado por vírgula ("Clínica Sorriso, Implantes e Próteses" -> "Clínica Sorriso")
+  if (core.includes(",")) {
+    const beforeComma = core.split(",")[0]?.trim() || "";
+    if (beforeComma.length >= 3 && !GENERIC_SEO_SEGMENT_RE.test(beforeComma)) {
+      core = beforeComma;
+    }
+  }
 
   // Remove prefixos SEO ("Instalador de ar condicionado Diego luz em Guarulhos" -> "Diego luz em Guarulhos")
   const withoutSeoPrefix = core.replace(SEO_PREFIX_RE, "").trim();
@@ -471,13 +553,23 @@ export function sanitizeHumanFirstName(
   raw: string | null | undefined,
   ctx?: HumanNameSanitizeContext,
 ): string {
-  const input = String(raw || "").replace(HONORIFIC_PREFIX_RE, "").replace(/\s+/g, " ").trim();
+  const input = String(raw || "")
+    .replace(HONORIFIC_PREFIX_RE, "")
+    .replace(/^\s*(?:o|a|os|as)\s+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!input || /\d/.test(input)) return "";
   const firstWord = input.split(/\s+/)[0] || "";
   if (firstWord.length < 2 || /[^A-Za-zÀ-ÿ'\-]/.test(firstWord)) return "";
 
   const norm = normAsciiLower(firstWord);
   if (NON_PERSON_NOISE_TOKENS.has(norm)) return "";
+  const allTokens = input
+    .split(/\s+/)
+    .filter((w) => w.length > 0 && !PT_CONNECTORS_SET.has(w.toLowerCase()));
+  if (allTokens.some((tok) => NON_PERSON_NOISE_TOKENS.has(normAsciiLower(tok)))) {
+    return "";
+  }
   if (ctx) {
     if (matchesContextString(norm, ctx.cidade) || matchesContextString(norm, ctx.bairro) || matchesContextString(norm, ctx.ramo)) {
       return "";

@@ -42,6 +42,13 @@ import {
   synthesizePttAudioOggOpus,
   wasLastInboundMessageAudio,
 } from "@/lib/agent/tts-mirror";
+import { SchemaType } from "@google/generative-ai";
+import {
+  buildScheduledCallbackRecord,
+  detectCrossSellInterestSignals,
+  mergeCrossSellInterests,
+  persistScheduledFollowupCallback,
+} from "@/lib/intelligent-followup";
 
 export const dynamic = 'force-dynamic';
 
@@ -334,6 +341,7 @@ export async function POST(req: NextRequest) {
 
     let previaSiteRequestedInTurn = false;
     let meetingScheduledInTurn = false;
+    let callbackScheduledInTurn = false;
 
     if (isTestMode && testLeadData) {
       leadRow = {
@@ -1133,6 +1141,29 @@ export async function POST(req: NextRequest) {
       customTools,
       activeStage: activeStage as { captured_variables?: Array<{ name?: string; description?: string }> } | null,
     });
+    functionDeclarations.push({
+      name: "agendar_retorno_followup",
+      description:
+        "Agenda um retorno contextual automático quando o cliente pedir para falar outro dia ou em uma data específica (ex: 'me chama semana que vem', 'fala comigo dia 15', 'mês que vem'). Silencia follow-ups genéricos até a data exata combinada.",
+      parameters: {
+        type: SchemaType.OBJECT,
+        properties: {
+          days_from_now: {
+            type: SchemaType.NUMBER,
+            description: "Quantidade de dias a partir de hoje até o retorno combinado (ex: 7 para semana que vem, 15 para quinzena). Obrigatório se target_date_iso não for informada.",
+          },
+          reason: {
+            type: SchemaType.STRING,
+            description: "Motivo curto do retorno combinado para retomar com contexto (ex: 'cliente viaja e pediu contato dia 15', 'vai validar com o sócio na segunda').",
+          },
+          target_date_iso: {
+            type: SchemaType.STRING,
+            description: "Opcional. Data exata combinada em formato YYYY-MM-DD ou ISO8601 quando o cliente mencionar uma data específica.",
+          },
+        },
+        required: ["days_from_now", "reason"],
+      },
+    });
 
     // Inicializa o roteamento de provedor (Gemini ou OpenRouter) pelo modelo.
     const { resolveModel } = await import("@/lib/ai-default-model");
@@ -1576,6 +1607,73 @@ export async function POST(req: NextRequest) {
             instanceName,
             callLogs,
           });
+        } else if (call.name === "agendar_retorno_followup") {
+          const daysFromNow = Number(callArgs.days_from_now);
+          const reason = String(callArgs.reason || "Retorno combinado com o lead").trim();
+          const targetDateIso = typeof callArgs.target_date_iso === "string" ? callArgs.target_date_iso.trim() : null;
+          callbackScheduledInTurn = true;
+
+          if (isTestMode) {
+            const simRec = buildScheduledCallbackRecord({
+              clientId,
+              remoteJid,
+              agentId,
+              daysFromNow: Number.isFinite(daysFromNow) ? daysFromNow : 3,
+              targetDateIso,
+              reason,
+            });
+            functionResultRes = {
+              success: true,
+              scheduled_at: simRec.scheduled_at,
+              reason: simRec.reason,
+              message: `Modo teste: retorno agendado para ${new Date(simRec.scheduled_at).toLocaleDateString("pt-BR")} (${simRec.reason}).`,
+            };
+            callLogs.push({
+              role: "system",
+              content: `[Retorno Follow-up] Simulado para ${simRec.scheduled_at} (${simRec.reason})`,
+            });
+          } else {
+            try {
+              const persisted = await persistScheduledFollowupCallback({
+                clientId,
+                remoteJid,
+                agentId,
+                leadId: leadRow?.id ?? null,
+                existingBusinessDetails:
+                  leadRow?.business_details && typeof leadRow.business_details === "object"
+                    ? (leadRow.business_details as Record<string, unknown>)
+                    : null,
+                daysFromNow: Number.isFinite(daysFromNow) ? daysFromNow : 3,
+                targetDateIso,
+                reason,
+              });
+              if (leadRow) {
+                const existingBd =
+                  leadRow.business_details && typeof leadRow.business_details === "object"
+                    ? (leadRow.business_details as Record<string, unknown>)
+                    : {};
+                leadRow.business_details = {
+                  ...existingBd,
+                  scheduled_callback: persisted,
+                };
+              }
+              functionResultRes = {
+                success: true,
+                scheduled_at: persisted.scheduled_at,
+                reason: persisted.reason,
+                message: `Retorno agendado para ${new Date(persisted.scheduled_at).toLocaleDateString("pt-BR")}. Follow-ups genéricos foram silenciados até essa data.`,
+              };
+              callLogs.push({
+                role: "system",
+                content: `[Retorno Follow-up] Agendado para ${persisted.scheduled_at} (${persisted.reason})`,
+              });
+            } catch (cbErr: unknown) {
+              functionResultRes = {
+                success: false,
+                error: cbErr instanceof Error ? cbErr.message : String(cbErr),
+              };
+            }
+          }
         } else if (call.name === "save_variables") {
           console.log("[MCP] Salvando Variáveis ->", callArgs);
           try {
@@ -1873,6 +1971,33 @@ export async function POST(req: NextRequest) {
     }
 
     const effectiveCustomerText = String(finalProcessText || text || "");
+
+    // Detecção automática de sinais claros de cross-sell/upsell (sem sobrescrever interesses existentes)
+    const detectedCrossSell = detectCrossSellInterestSignals(effectiveCustomerText);
+    if (detectedCrossSell.length > 0 && leadRow) {
+      const prevBd =
+        leadRow.business_details && typeof leadRow.business_details === "object"
+          ? (leadRow.business_details as Record<string, unknown>)
+          : {};
+      const nextInterests = mergeCrossSellInterests(prevBd.servicos_interesse, detectedCrossSell);
+      const prevList = Array.isArray(prevBd.servicos_interesse) ? prevBd.servicos_interesse : [];
+      if (nextInterests.length !== prevList.length || detectedCrossSell.some((t) => !prevList.includes(t))) {
+        const nextBd = { ...prevBd, servicos_interesse: nextInterests };
+        leadRow.business_details = nextBd;
+        callLogs.push({
+          role: "system",
+          content: `[Cross-Sell] Interesses registrados: ${nextInterests.join(", ")}`,
+        });
+        if (!isTestMode && leadRow.id) {
+          supabase
+            .from("leads_extraidos")
+            .update({ business_details: nextBd, updated_at: new Date().toISOString() })
+            .eq("id", leadRow.id)
+            .eq("client_id", clientId)
+            .then(() => { }, () => { });
+        }
+      }
+    }
     const autoDetectEnabled = effectivePreviewAcceptanceDetect;
     const alreadyAcceptedPreview =
       leadRow?.status === "previa_aceita" ||
@@ -2317,7 +2442,10 @@ export async function POST(req: NextRequest) {
 
     let sentAsAudioPtt = false;
     const answerHasAnyImages = messageChunks.some((chunk) => splitChunkSegmentsWithCaptions(chunk).hasImages);
-    if (!isTestMode && !answerHasAnyImages) {
+    // REGRA ESTRITA DE ÁUDIO: por padrão em todo o sistema, áudios são SOMENTE transcritos e
+    // respondidos em texto. Espelhamento TTS só ativa se `options.mirror_audio_ptt === true` explicitamente.
+    const explicitMirrorAudioPtt = agentConfig?.options?.mirror_audio_ptt === true;
+    if (!isTestMode && !answerHasAnyImages && explicitMirrorAudioPtt) {
       try {
         const mirrorPttCfg = await resolveMirrorAudioPttConfig(
           clientId,
@@ -2458,7 +2586,7 @@ export async function POST(req: NextRequest) {
     // 2. Agente tem follow-ups habilitados e objetivo ainda não foi concluído
     // 3. Ainda não existe follow-up ativo para este lead
     // ============================================================
-    if (process.env.AGENT_FOLLOWUP_WORKER_ENABLED === "true" && !isTestMode && !anySendError && !customGoalAchievedInTurn && sessionId && clientId) {
+    if (process.env.AGENT_FOLLOWUP_WORKER_ENABLED === "true" && !isTestMode && !anySendError && !customGoalAchievedInTurn && !callbackScheduledInTurn && sessionId && clientId) {
       try {
         const followUpConfig = agentConfig?.options?.follow_up;
 

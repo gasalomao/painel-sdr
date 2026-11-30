@@ -51,6 +51,8 @@ export async function proxy(req: NextRequest) {
     // Tracking de prévia: links curtos /p/[token] e beacon de dwellMs são
     // acessados pelo lead sem cookie de sessão (handlers validam token e anti-open-redirect).
     pathname.startsWith("/p/") ||
+    // Proposta comercial pública + Contrato Gov.br: acessada pelo lead via token opaco
+    pathname.startsWith("/proposta/") ||
     pathname === "/api/prospeccao-sites/preview-track" ||
     pathname === "/login" ||
     pathname === "/favicon.ico" ||

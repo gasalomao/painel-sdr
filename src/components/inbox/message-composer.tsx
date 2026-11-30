@@ -72,6 +72,7 @@ interface MessageComposerProps {
   sessionExpired?: boolean;
   onSend: (text: string, replyToId?: string) => void;
   onSendMedia?: (payload: SendMediaPayload) => void;
+  onOpenProposal?: () => void;
   sending?: boolean;
   replyTo?: ReplyDraft | null;
   onClearReply?: () => void;
@@ -92,6 +93,7 @@ export function MessageComposer({
   sessionExpired,
   onSend,
   onSendMedia,
+  onOpenProposal,
   sending: externalSending,
   replyTo,
   onClearReply,
@@ -546,21 +548,41 @@ export function MessageComposer({
         />
       )}
 
-      {conversationId && !sessionExpired && (
-        <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-0.5">
-          <button
-            type="button"
-            onClick={handleSuggestX1}
-            disabled={suggestingX1 || inputsDisabled}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            {suggestingX1 ? (
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-            ) : (
-              <Sparkles className="h-3 w-3" aria-hidden="true" />
-            )}
-            <span>{suggestingX1 ? "Gerando sugestão X1..." : "Sugerir resposta X1"}</span>
-          </button>
+      {!sessionExpired && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-2 pb-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {conversationId ? (
+              <button
+                type="button"
+                onClick={handleSuggestX1}
+                disabled={suggestingX1 || inputsDisabled}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {suggestingX1 ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{suggestingX1 ? "Gerando sugestão X1..." : "Sugerir resposta X1"}</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => {
+                if (onOpenProposal) {
+                  onOpenProposal();
+                } else if (typeof window !== "undefined") {
+                  window.dispatchEvent(new CustomEvent("open-proposal-studio"));
+                }
+              }}
+              disabled={inputsDisabled}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#274d3c] bg-[#142920] px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7] hover:bg-[#1d382b] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <FileText className="h-3 w-3" aria-hidden="true" />
+              <span>Proposta & Contrato</span>
+            </button>
+          </div>
         </div>
       )}
 

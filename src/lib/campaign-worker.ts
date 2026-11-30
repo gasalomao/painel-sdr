@@ -51,6 +51,9 @@ import {
   seedAntiBanHistory,
   syncGreetingToCurrentHour,
 } from "@/lib/antiban-mixer";
+import { isFranchiseLead } from "@/lib/mentor-presets";
+
+export { isFranchiseLead };
 
 export type ColdOutreachPolicy = {
   allowed: boolean;
@@ -2122,6 +2125,51 @@ async function resolveCampaignAntiBanContext(c: any): Promise<{
   return { linkedAuto, antibanMixerEnabled };
 }
 
+export async function shouldSkipTargetAsFranchise(
+  campaignId: string,
+  clientId: string,
+  target: { remote_jid: string; nome_negocio?: string | null }
+): Promise<{ skip: boolean; reason?: string }> {
+  try {
+    const { data: optInRow } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", `campaign_include_franchises:${campaignId}`)
+      .maybeSingle();
+    if (optInRow?.value === "true" || optInRow?.value === "1") {
+      return { skip: false };
+    }
+  } catch {
+    /* default: excluir franquias */
+  }
+
+  const byTargetName = isFranchiseLead({ nome_negocio: target.nome_negocio });
+  if (byTargetName.isFranchise) {
+    return { skip: true, reason: byTargetName.reason };
+  }
+
+  try {
+    const variants = buildJidLookupVariants(target.remote_jid);
+    const { data: leadRows } = await supabase
+      .from("leads_extraidos")
+      .select("nome_negocio, business_details")
+      .in("remoteJid", variants)
+      .eq("client_id", clientId)
+      .limit(1);
+    const row = Array.isArray(leadRows) ? (leadRows[0] as { nome_negocio?: string | null; business_details?: Record<string, unknown> | null } | undefined) : undefined;
+    if (row) {
+      const check = isFranchiseLead(row);
+      if (check.isFranchise) {
+        return { skip: true, reason: check.reason };
+      }
+    }
+  } catch {
+    /* fail-open se business_details não existir */
+  }
+
+  return { skip: false };
+}
+
 async function processNextTarget(campaignId: string): Promise<"continue" | "done" | "stopped" | "out_of_hours" | "too_soon" | "cold_cap_rest"> {
   // Re-fetch campaign (status pode ter mudado)
   const { data: c } = await supabase.from("campaigns").select("*").eq("id", campaignId).single();
@@ -2363,6 +2411,29 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
       updated_at: new Date().toISOString(),
     }).eq("id", campaignId);
     await addCampaignLog(campaignId, `⊘ Pulado ${target.remote_jid} — opt-out`, "warning");
+    return "continue";
+  }
+
+  // Filtro Anti-Franquias no dispatch (exclui grandes redes por padrão; opt-in via include_franchises: true)
+  const franchiseCheck = await shouldSkipTargetAsFranchise(campaignId, clientId, {
+    remote_jid: target.remote_jid,
+    nome_negocio: target.nome_negocio,
+  });
+  if (franchiseCheck.skip) {
+    await supabase.from("campaign_targets").update({
+      status: "skipped",
+      error_message: `Franquia/Rede nacional excluída por padrão (${franchiseCheck.reason || "franchise"})`,
+      attempts: (target.attempts || 0) + 1,
+    }).eq("id", target.id);
+    await supabase.from("campaigns").update({
+      skipped_count: (c.skipped_count || 0) + 1,
+      updated_at: new Date().toISOString(),
+    }).eq("id", campaignId);
+    await addCampaignLog(
+      campaignId,
+      `⊘ Pulado ${target.nome_negocio || target.remote_jid} — franquia excluída por padrão`,
+      "warning"
+    );
     return "continue";
   }
 

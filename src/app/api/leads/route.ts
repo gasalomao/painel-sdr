@@ -1,5 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { extractLeadCrmSummary } from "@/lib/crm-lead-profile";
+import {
+  CRM_SERVICE_TAG_OPTIONS,
+  normalizeLeadReferral,
+  normalizeServiceInterestTags,
+  type CrmServiceTagKey,
+} from "@/lib/proposals";
 import { requireClientId } from "@/lib/tenant";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
@@ -70,6 +76,13 @@ function parseSignalFilter(raw: string | null): LeadSignalFilter {
     : "all";
 }
 
+function parseServiceFilter(raw: string | null): CrmServiceTagKey | "all" {
+  const clean = (raw || "all").trim().toLowerCase();
+  if (!clean || clean === "all") return "all";
+  const valid = CRM_SERVICE_TAG_OPTIONS.find((item) => item.key === clean);
+  return valid ? valid.key : "all";
+}
+
 function parseOptionalValorProposta(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === "") return null;
   const num = typeof raw === "number" ? raw : Number(String(raw).replace(",", "."));
@@ -86,6 +99,8 @@ function projectLightweightLeadRow(rawRow: Record<string, unknown>): Record<stri
   const valorProposta =
     parseOptionalValorProposta(rawRow.valor_proposta) ??
     parseOptionalValorProposta(bd?.valor_proposta);
+  const servicosInteresse = normalizeServiceInterestTags(bd?.servicos_interesse);
+  const indicacao = normalizeLeadReferral(bd?.indicacao ?? bd?.indicado_por);
 
   const lightweightBd: Record<string, unknown> = {};
   if (typeof lembreteTexto === "string" && lembreteTexto.length > 0) {
@@ -94,10 +109,18 @@ function projectLightweightLeadRow(rawRow: Record<string, unknown>): Record<stri
   if (valorProposta !== null) {
     lightweightBd.valor_proposta = valorProposta;
   }
+  if (servicosInteresse.length > 0) {
+    lightweightBd.servicos_interesse = servicosInteresse;
+  }
+  if (indicacao) {
+    lightweightBd.indicacao = indicacao;
+  }
 
   return {
     ...rawRow,
     valor_proposta: valorProposta,
+    servicos_interesse: servicosInteresse,
+    indicacao,
     business_details: Object.keys(lightweightBd).length > 0 ? lightweightBd : null,
     crm_summary,
   };
@@ -148,6 +171,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const category = (searchParams.get("category") || "all").trim();
     const disparo = (searchParams.get("disparo") || "all").trim();
     const signal = parseSignalFilter(searchParams.get("signal"));
+    const service = parseServiceFilter(searchParams.get("service"));
 
     const buildLeadsQuery = (columnsToSelect: string, legacyFallback = false) => {
       let query = db
@@ -212,6 +236,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         } else if (signal === "high_icp") {
           query = query.or("icp_score.gte.70,business_details->enrichment->qualificationScore.gte.70");
         }
+      }
+
+      if (!legacyFallback && service !== "all") {
+        query = query.contains("business_details", { servicos_interesse: [service] });
       }
 
       if (view === "list") {

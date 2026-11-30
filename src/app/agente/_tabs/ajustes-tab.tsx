@@ -4,9 +4,146 @@ import { useEffect, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { Clock, Users, Mic, ArrowUp, ArrowDown, X, Plus } from "lucide-react";
+import { Clock, Users, Mic, ArrowUp, ArrowDown, X, Plus, ShieldCheck, Sparkles, Play, Loader2 } from "lucide-react";
 import { Toggle } from "../_components/toggle";
 import { SaveButton } from "../_components/save-button";
+
+export type WeekendGuardSetting = "sunday_only" | "sat_sun" | "none";
+
+export interface IntelligentFollowupStrategyConfig {
+  enabled: boolean;
+  preset: "felipe_consultive" | "custom";
+  cold_delays_days: number[];
+  post_preview_delays_days: number[];
+  max_attempts: number;
+  min_interval_hours: number;
+  business_hours: {
+    start: string;
+    end: string;
+    timezone: string;
+  };
+  weekend_guard: WeekendGuardSetting;
+  daily_cap_per_instance: number;
+  daily_cap_per_tenant: number;
+  allow_after_human_handoff_post_preview: boolean;
+  human_handoff_cooldown_hours: number;
+  breakup_on_last_step: boolean;
+  ai_contextual_enabled: boolean;
+  ai_model?: string;
+  tone_instructions: string;
+  templates: {
+    cold: string[];
+    post_preview_not_opened: string[];
+    post_preview_opened: string[];
+    proposal_sent: string[];
+    scheduled_callback: string;
+  };
+}
+
+export const CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  enabled: true,
+  preset: "felipe_consultive",
+  cold_delays_days: [3, 6, 9],
+  post_preview_delays_days: [1, 3, 6],
+  max_attempts: 3,
+  min_interval_hours: 24,
+  business_hours: {
+    start: "08:30",
+    end: "19:30",
+    timezone: "America/Sao_Paulo",
+  },
+  weekend_guard: "sunday_only",
+  daily_cap_per_instance: 25,
+  daily_cap_per_tenant: 80,
+  allow_after_human_handoff_post_preview: false,
+  human_handoff_cooldown_hours: 24,
+  breakup_on_last_step: true,
+  ai_contextual_enabled: true,
+  tone_instructions:
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo e respeitoso sem parecer vendedor insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
+  templates: {
+    cold: [
+      "{{saudacao}}! Passando rapidinho só pra ver se você chegou a ver minha mensagem sobre a {{empresa_curta}}. Faz sentido conversarmos rapidinho por aqui?",
+      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda vale te mostrar aquela ideia de presença no Google pra {{empresa_curta}}?",
+      "{{saudacao}}! Prometo não te incomodar mais por aqui. Se em algum momento fizer sentido revisarmos o site da {{empresa_curta}}, é só me dar um toque. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Só confirmando se você conseguiu abrir a prévia da {{empresa_curta}} certinho pelo celular.",
+      "{{saudacao}}! Queria saber o que achou da ideia da prévia da {{empresa_curta}}. Se quiser ajustar fotos, cores ou textos, me fala que alinhamos certinho.",
+      "{{saudacao}}! Prometo não insistir mais por aqui. Vou deixar a prévia da {{empresa_curta}} disponível só até amanhã caso queira dar uma olhada com calma.",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você chegou a dar uma olhada na prévia da {{empresa_curta}}. Ficou alguma dúvida ou tem algum detalhe que você mudaria?",
+      "{{saudacao}}! Sobre a prévia da {{empresa_curta}} que você conferiu: se quiser, te explico rapidinho como funciona pra colocar no ar no domínio próprio de vocês.",
+      "{{saudacao}}! Vou liberar o espaço da prévia da {{empresa_curta}} amanhã, então deixo o convite aberto: se quiser colocar no ar, me avisa por aqui. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada na proposta da {{empresa_curta}}? Se tiver qualquer dúvida sobre prazo ou forma de pagamento, me chama aqui.",
+      "{{saudacao}}! Passando só pra saber se a proposta da {{empresa_curta}} fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta da {{empresa_curta}}, continuo à disposição.",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos sobre a {{empresa_curta}}. Tudo certo por aí?",
+  },
+};
+
+export function normalizeClientFollowupStrategy(raw: unknown): IntelligentFollowupStrategyConfig {
+  const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const base = CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY;
+  const bh = src.business_hours && typeof src.business_hours === "object"
+    ? (src.business_hours as Record<string, unknown>)
+    : {};
+  const tpl = src.templates && typeof src.templates === "object"
+    ? (src.templates as Record<string, unknown>)
+    : {};
+  const wg = String(src.weekend_guard || "").trim().toLowerCase();
+  const weekendGuard: WeekendGuardSetting =
+    wg === "sat_sun" || wg === "none" || wg === "sunday_only" ? wg : base.weekend_guard;
+  const toDays = (val: unknown, fb: number[]) =>
+    Array.isArray(val) && val.length > 0
+      ? val.map((n) => Math.max(1, Math.min(30, Math.round(Number(n) || 1)))).slice(0, 6)
+      : [...fb];
+  const toStrings = (val: unknown, fb: string[]) =>
+    Array.isArray(val) && val.some((s) => typeof s === "string" && s.trim())
+      ? val.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [...fb];
+
+  return {
+    enabled: Boolean(src.enabled),
+    preset: src.preset === "felipe_consultive" ? "felipe_consultive" : "custom",
+    cold_delays_days: toDays(src.cold_delays_days, base.cold_delays_days),
+    post_preview_delays_days: toDays(src.post_preview_delays_days, base.post_preview_delays_days),
+    max_attempts: Math.max(1, Math.min(6, Math.round(Number(src.max_attempts) || base.max_attempts))),
+    min_interval_hours: Math.max(4, Math.min(168, Math.round(Number(src.min_interval_hours) || base.min_interval_hours))),
+    business_hours: {
+      start: typeof bh.start === "string" && /^\d{2}:\d{2}$/.test(bh.start) ? bh.start : base.business_hours.start,
+      end: typeof bh.end === "string" && /^\d{2}:\d{2}$/.test(bh.end) ? bh.end : base.business_hours.end,
+      timezone: typeof bh.timezone === "string" && bh.timezone.trim() ? bh.timezone.trim() : base.business_hours.timezone,
+    },
+    weekend_guard: weekendGuard,
+    daily_cap_per_instance: Math.max(1, Math.min(200, Math.round(Number(src.daily_cap_per_instance) || base.daily_cap_per_instance))),
+    daily_cap_per_tenant: Math.max(1, Math.min(1000, Math.round(Number(src.daily_cap_per_tenant) || base.daily_cap_per_tenant))),
+    allow_after_human_handoff_post_preview: Boolean(src.allow_after_human_handoff_post_preview),
+    human_handoff_cooldown_hours: Math.max(1, Math.min(168, Math.round(Number(src.human_handoff_cooldown_hours) || base.human_handoff_cooldown_hours))),
+    breakup_on_last_step: src.breakup_on_last_step !== false,
+    ai_contextual_enabled: src.ai_contextual_enabled !== false,
+    ai_model: typeof src.ai_model === "string" && src.ai_model.trim() ? src.ai_model.trim() : undefined,
+    tone_instructions:
+      typeof src.tone_instructions === "string" && src.tone_instructions.trim()
+        ? src.tone_instructions.trim()
+        : base.tone_instructions,
+    templates: {
+      cold: toStrings(tpl.cold, base.templates.cold),
+      post_preview_not_opened: toStrings(tpl.post_preview_not_opened, base.templates.post_preview_not_opened),
+      post_preview_opened: toStrings(tpl.post_preview_opened, base.templates.post_preview_opened),
+      proposal_sent: toStrings(tpl.proposal_sent, base.templates.proposal_sent),
+      scheduled_callback:
+        typeof tpl.scheduled_callback === "string" && tpl.scheduled_callback.trim()
+          ? tpl.scheduled_callback.trim()
+          : base.templates.scheduled_callback,
+    },
+  };
+}
 
 export type ScheduleRow = { day: string; active: boolean; start: string; end: string };
 export type TranscriptionMethod = "auto" | "whisper" | "gemini" | "openrouter" | "disabled";
@@ -216,6 +353,23 @@ function TranscriptionModelPicker({ agentId }: { agentId: number | null }) {
   );
 }
 
+function parseDaysCsv(raw: string, fallback: number[]): number[] {
+  const nums = raw
+    .split(/[,;\s]+/)
+    .map((s) => Math.round(Number(s)))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 30);
+  return nums.length > 0 ? nums.slice(0, 6) : fallback;
+}
+
+interface DryRunPreviewResult {
+  action: string;
+  stage: string;
+  reason: string;
+  message: string | null;
+  passedCount: number;
+  totalChecks: number;
+}
+
 export function AjustesTab({
   is24h,
   setIs24h,
@@ -227,6 +381,10 @@ export function AjustesTab({
   setDisableGroups,
   transcriptionMethod,
   setTranscriptionMethod,
+  mirrorAudioPtt = false,
+  setMirrorAudioPtt,
+  followupStrategy,
+  setFollowupStrategy,
   agentId,
   onSave,
   saving,
@@ -241,11 +399,98 @@ export function AjustesTab({
   setDisableGroups: (v: boolean) => void;
   transcriptionMethod: TranscriptionMethod;
   setTranscriptionMethod: (v: TranscriptionMethod) => void;
+  mirrorAudioPtt?: boolean;
+  setMirrorAudioPtt?: (v: boolean) => void;
+  followupStrategy?: IntelligentFollowupStrategyConfig;
+  setFollowupStrategy?: (v: IntelligentFollowupStrategyConfig) => void;
   /** Agente ativo — o seletor de modelos salva a ordem por agente. */
   agentId?: number | null;
   onSave: () => void;
   saving: boolean;
 }) {
+  const strategy: IntelligentFollowupStrategyConfig =
+    followupStrategy ?? { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: false };
+  const [coldDaysDraft, setColdDaysDraft] = useState(strategy.cold_delays_days.join(", "));
+  const [postPreviewDaysDraft, setPostPreviewDaysDraft] = useState(
+    strategy.post_preview_delays_days.join(", "),
+  );
+  const [previewJid, setPreviewJid] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<DryRunPreviewResult | null>(null);
+
+  const [lastStrategyKey, setLastStrategyKey] = useState(
+    `${agentId ?? 0}:${strategy.cold_delays_days.join(",")}:${strategy.post_preview_delays_days.join(",")}`,
+  );
+  const nextStrategyKey = `${agentId ?? 0}:${strategy.cold_delays_days.join(",")}:${strategy.post_preview_delays_days.join(",")}`;
+  if (nextStrategyKey !== lastStrategyKey) {
+    setLastStrategyKey(nextStrategyKey);
+    setColdDaysDraft(strategy.cold_delays_days.join(", "));
+    setPostPreviewDaysDraft(strategy.post_preview_delays_days.join(", "));
+    setPreviewResult(null);
+    setPreviewError(null);
+  }
+
+  const patchStrategy = (patch: Partial<IntelligentFollowupStrategyConfig>) => {
+    setFollowupStrategy?.({ ...strategy, ...patch });
+  };
+
+  const applyConsultivePreset = () => {
+    const preset: IntelligentFollowupStrategyConfig = {
+      ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
+      enabled: true,
+    };
+    setFollowupStrategy?.(preset);
+    setColdDaysDraft(preset.cold_delays_days.join(", "));
+    setPostPreviewDaysDraft(preset.post_preview_delays_days.join(", "));
+  };
+
+  const runDryRunPreview = async () => {
+    if (!agentId) return;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const res = await fetch("/api/agent/followup-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_id: agentId,
+          remote_jid: previewJid.trim() || undefined,
+          strategy_override: strategy,
+          run_ai: false,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+        evaluation?: {
+          action: string;
+          stage: string;
+          reason: string;
+          message: string | null;
+          checks: Array<{ passed: boolean }>;
+        };
+      } | null;
+      if (!res.ok || !json?.success || !json.evaluation) {
+        setPreviewError(json?.error || "Não foi possível simular o follow-up.");
+        setPreviewResult(null);
+        return;
+      }
+      const ev = json.evaluation;
+      setPreviewResult({
+        action: ev.action,
+        stage: ev.stage,
+        reason: ev.reason,
+        message: ev.message,
+        passedCount: ev.checks.filter((c) => c.passed).length,
+        totalChecks: ev.checks.length,
+      });
+    } catch {
+      setPreviewError("Falha de rede ao executar a simulação dry-run.");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
   return (
     <section aria-label="Ajustes de atendimento" className="min-w-0 border border-white/10 bg-card rounded-2xl space-y-6 p-4 sm:p-6">
       <header className="flex items-center gap-3 border-b border-white/[0.06] pb-4">
@@ -436,7 +681,372 @@ export function AjustesTab({
             <TranscriptionModelPicker agentId={agentId ?? null} />
           </div>
         )}
+
+        {setMirrorAudioPtt && (
+          <div className="space-y-2.5 pt-2">
+            <p className="text-sm font-medium text-foreground">Formato da resposta quando o cliente envia áudio</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Formato de resposta a áudios">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!mirrorAudioPtt}
+                onClick={() => setMirrorAudioPtt(false)}
+                className={cn(
+                  "text-left rounded-xl border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
+                  !mirrorAudioPtt
+                    ? "border-primary/50 bg-primary/10"
+                    : "border-white/[0.06] bg-white/[0.02] hover:border-white/[0.12]",
+                )}
+              >
+                <p className={cn("text-sm font-medium", !mirrorAudioPtt ? "text-primary" : "text-foreground")}>
+                  Somente transcrever áudios (Texto — Recomendado)
+                </p>
+                <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                  O áudio recebido é transcrito para a IA entender tudo e responder sempre em texto natural, sem gerar voz sintética.
+                </p>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={mirrorAudioPtt}
+                onClick={() => setMirrorAudioPtt(true)}
+                className={cn(
+                  "text-left rounded-xl border p-4 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
+                  mirrorAudioPtt
+                    ? "border-primary/50 bg-primary/10"
+                    : "border-white/[0.06] bg-white/[0.02] hover:border-white/[0.12]",
+                )}
+              >
+                <p className={cn("text-sm font-medium", mirrorAudioPtt ? "text-primary" : "text-foreground")}>
+                  Espelhar resposta em áudio PTT (Opcional)
+                </p>
+                <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                  Sintetiza áudio curto (TTS) quando o cliente enviar áudio. Desativado por padrão em todos os agentes.
+                </p>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* ===== Follow-up Inteligente (Multi-Agente · 12 Travas) ===== */}
+      {setFollowupStrategy && (
+        <div className="border-t border-white/[0.06] pt-6 space-y-5">
+          <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-primary/15 text-primary shrink-0">
+                <ShieldCheck className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-foreground">Follow-up Inteligente</h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Estratégia individual deste agente com 12 travas de segurança, veto contextual da IA e respeito a retornos combinados.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={applyConsultivePreset}
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              Aplicar Estratégia Consultiva (3 toques + Pós-Prévia)
+            </button>
+          </header>
+
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">Ativar Follow-up Inteligente neste agente</p>
+              <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                {strategy.enabled
+                  ? "Ativo: avalia as 12 travas determinísticas (stop-on-reply, opt-out, bots bancários, espera nossa de prévia e veto IA) antes de enviar."
+                  : "Desativado: este agente não dispara follow-ups automáticos pelo motor inteligente."}
+              </p>
+            </div>
+            <Toggle
+              checked={strategy.enabled}
+              onCheckedChange={(checked) => patchStrategy({ enabled: checked })}
+              color="green"
+              size="md"
+              aria-label="Ativar Follow-up Inteligente"
+            />
+          </div>
+
+          {strategy.enabled && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-cold-days" className="text-xs font-medium text-foreground">
+                    Cadência fria (dias)
+                  </label>
+                  <Input
+                    id="fup-cold-days"
+                    value={coldDaysDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setColdDaysDraft(val);
+                      patchStrategy({
+                        preset: "custom",
+                        cold_delays_days: parseDaysCsv(val, strategy.cold_delays_days),
+                      });
+                    }}
+                    placeholder="3, 6, 9"
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                  <p className="text-[11px] text-muted-foreground">Ex.: D+3, D+6, D+9.</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-preview-days" className="text-xs font-medium text-foreground">
+                    Cadência pós-prévia (dias)
+                  </label>
+                  <Input
+                    id="fup-preview-days"
+                    value={postPreviewDaysDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPostPreviewDaysDraft(val);
+                      patchStrategy({
+                        preset: "custom",
+                        post_preview_delays_days: parseDaysCsv(val, strategy.post_preview_delays_days),
+                      });
+                    }}
+                    placeholder="1, 3, 6"
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                  <p className="text-[11px] text-muted-foreground">Ex.: D+1, D+3, D+6.</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-max-attempts" className="text-xs font-medium text-foreground">
+                    Máximo de toques
+                  </label>
+                  <Input
+                    id="fup-max-attempts"
+                    type="number"
+                    min={1}
+                    max={6}
+                    value={strategy.max_attempts}
+                    onChange={(e) =>
+                      patchStrategy({
+                        preset: "custom",
+                        max_attempts: Math.max(1, Math.min(6, Number(e.target.value) || 3)),
+                      })
+                    }
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                  <p className="text-[11px] text-muted-foreground">Recomendado: 3 toques.</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-min-interval" className="text-xs font-medium text-foreground">
+                    Intervalo mínimo (horas)
+                  </label>
+                  <Input
+                    id="fup-min-interval"
+                    type="number"
+                    min={4}
+                    max={168}
+                    value={strategy.min_interval_hours}
+                    onChange={(e) =>
+                      patchStrategy({
+                        preset: "custom",
+                        min_interval_hours: Math.max(4, Math.min(168, Number(e.target.value) || 24)),
+                      })
+                    }
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                  <p className="text-[11px] text-muted-foreground">Espaçamento real mínimo.</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-start-hour" className="text-xs font-medium text-foreground">
+                    Início do expediente (BRT)
+                  </label>
+                  <Input
+                    id="fup-start-hour"
+                    type="time"
+                    value={strategy.business_hours.start}
+                    onChange={(e) =>
+                      patchStrategy({
+                        business_hours: { ...strategy.business_hours, start: e.target.value || "08:30" },
+                      })
+                    }
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-end-hour" className="text-xs font-medium text-foreground">
+                    Fim do expediente (BRT)
+                  </label>
+                  <Input
+                    id="fup-end-hour"
+                    type="time"
+                    value={strategy.business_hours.end}
+                    onChange={(e) =>
+                      patchStrategy({
+                        business_hours: { ...strategy.business_hours, end: e.target.value || "19:30" },
+                      })
+                    }
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-weekend-guard" className="text-xs font-medium text-foreground">
+                    Guarda de fim de semana
+                  </label>
+                  <select
+                    id="fup-weekend-guard"
+                    value={strategy.weekend_guard}
+                    onChange={(e) => patchStrategy({ weekend_guard: e.target.value as WeekendGuardSetting })}
+                    className="w-full h-10 rounded-lg border border-white/[0.08] bg-neutral-900 px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <option value="sunday_only">Pausar domingos (Recomendado)</option>
+                    <option value="sat_sun">Pausar sábados e domingos</option>
+                    <option value="none">Permitir todos os dias</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fup-daily-cap" className="text-xs font-medium text-foreground">
+                    Teto diário por chip
+                  </label>
+                  <Input
+                    id="fup-daily-cap"
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={strategy.daily_cap_per_instance}
+                    onChange={(e) =>
+                      patchStrategy({
+                        daily_cap_per_instance: Math.max(1, Math.min(200, Number(e.target.value) || 25)),
+                      })
+                    }
+                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">Classificador + veto da IA</p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Se a IA vetar, nunca dispara fallback.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={strategy.ai_contextual_enabled}
+                    onCheckedChange={(v) => patchStrategy({ ai_contextual_enabled: v })}
+                    color="green"
+                    size="sm"
+                    aria-label="Classificador contextual com veto da IA"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">Break-up elegante</p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Encerra sem pressão no último toque.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={strategy.breakup_on_last_step}
+                    onCheckedChange={(v) => patchStrategy({ breakup_on_last_step: v })}
+                    color="green"
+                    size="sm"
+                    aria-label="Break-up elegante no último toque"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">Pós-prévia após handoff</p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Permite retomar após pausa manual na prévia.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={strategy.allow_after_human_handoff_post_preview}
+                    onCheckedChange={(v) => patchStrategy({ allow_after_human_handoff_post_preview: v })}
+                    color="green"
+                    size="sm"
+                    aria-label="Permitir pós-prévia após handoff humano"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="fup-tone-instructions" className="text-xs font-medium text-foreground">
+                  Diretriz de tom para mensagens deste agente
+                </label>
+                <Textarea
+                  id="fup-tone-instructions"
+                  value={strategy.tone_instructions}
+                  onChange={(e) => patchStrategy({ tone_instructions: e.target.value })}
+                  className="bg-white/[0.02] border-white/[0.08] rounded-lg h-20 text-xs"
+                  placeholder="Descreva o estilo de follow-up (ex.: 2 linhas curtas, tom consultivo, sem pressão)..."
+                />
+              </div>
+
+              {/* Simulador Dry-Run seguro (0 envios reais) */}
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <Input
+                    aria-label="Telefone ou JID para simulação dry-run de follow-up"
+                    value={previewJid}
+                    onChange={(e) => setPreviewJid(e.target.value)}
+                    placeholder="Opcional: 5511999990000@s.whatsapp.net para simular um lead real"
+                    className="bg-white/[0.02] border-white/[0.08] h-9 text-xs flex-1 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    disabled={previewLoading || !agentId}
+                    onClick={runDryRunPreview}
+                    className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-foreground hover:bg-white/10 disabled:opacity-40 transition-colors shrink-0"
+                  >
+                    {previewLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 text-primary" aria-hidden="true" />
+                    )}
+                    Simular 12 travas (0 envios)
+                  </button>
+                </div>
+
+                {previewError && (
+                  <p className="text-xs text-red-400" role="alert">{previewError}</p>
+                )}
+
+                {previewResult && (
+                  <div className="space-y-1.5 text-xs border-t border-white/[0.06] pt-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-foreground">
+                        Decisão: <span className="text-primary">{previewResult.action}</span>
+                      </span>
+                      <span className="text-muted-foreground">Estágio: {previewResult.stage}</span>
+                      <span className="text-muted-foreground tabular-nums">
+                        Travas aprovadas: {previewResult.passedCount}/{previewResult.totalChecks}
+                      </span>
+                    </div>
+                    <p className="text-muted-foreground">{previewResult.reason}</p>
+                    {previewResult.message && (
+                      <p className="rounded-lg bg-black/30 border border-white/[0.06] p-2.5 text-foreground leading-relaxed">
+                        {previewResult.message}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <SaveButton label="Salvar Configurações" onSave={onSave} disabled={saving} />
     </section>

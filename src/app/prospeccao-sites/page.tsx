@@ -18,7 +18,7 @@ import {
   CheckCircle2, XCircle, Star, Ban, RefreshCw,
   Rocket, Terminal, Filter, TrendingUp, Building2, Link2, Link2Off, Trash2, MapPin, ExternalLink,
   Clock, MessageSquare, ChevronRight, Bot, Smartphone, Zap, Repeat, Plus, Sparkles, Info,
-  ShieldCheck, Workflow, Paintbrush,
+  ShieldCheck, Workflow, Paintbrush, Video, FileText, AtSign, CalendarClock,
 } from "lucide-react";
 import { renderTemplate, type TemplateContext } from "@/lib/template-vars";
 import {
@@ -83,6 +83,10 @@ type Lead = {
   reuniao_horario_confirmado?: string | null;
   reuniao_resumo?: string | null;
   previa_pronta_em?: string | null;
+  status?: string | null;
+  updated_at?: string | null;
+  instagram?: string | null;
+  business_details?: Record<string, unknown> | null;
 };
 
 type Campaign = {
@@ -120,6 +124,7 @@ const TABS = [
   { key: "disparo",   label: "Disparo",   icon: Send },
   { key: "historico", label: "Histórico", icon: BarChart3 },
   { key: "automacao", label: "Automação", icon: Zap },
+  { key: "esteira",   label: "Esteira de Prévias", icon: Workflow },
   { key: "mentor",    label: "Mentor & X1", icon: Sparkles },
 ] as const;
 type TabKey = typeof TABS[number]["key"];
@@ -131,6 +136,7 @@ const TAB_CONTEXT: Record<TabKey, { title: string; description: string }> = {
   disparo: { title: "Prepare sua campanha", description: "Escolha o WhatsApp, os intervalos e o horário de envio. A campanha será criada antes de iniciar." },
   historico: { title: "Acompanhe suas campanhas", description: "Consulte o progresso, as mensagens e os registros de execução em um só lugar." },
   automacao: { title: "Organize a prospecção automática", description: "Configure a captura, a primeira mensagem e os retornos. Você controla quando a automação começa." },
+  esteira: { title: "Esteira de Prévias", description: "Priorize leads aguardando prévia por SLA, enriqueça o Instagram, gere vídeo mobile ou PDF e agende no horário nobre." },
   mentor: { title: "Método Mentor & Fila X1", description: "Acompanhe as 4 taxas do funil e agende entregas naturais de prévias mantendo a IA pausada para fechamento manual." },
 };
 
@@ -1431,6 +1437,247 @@ export default function ProspeccaoSitesPage() {
       setAutoExtraFiltersError("");
     }
   }
+
+  // ----- Esteira de Prévias & Kit Anti-Cópia -----
+  const [kitCustomBaseUrl, setKitCustomBaseUrl] = useState("");
+  const [kitTtlHours, setKitTtlHours] = useState<"24" | "72" | "168" | "null">("72");
+  const [kitWatermarkEnabled, setKitWatermarkEnabled] = useState(true);
+  const [kitWatermarkText, setKitWatermarkText] = useState("PRÉVIA EXCLUSIVA — EM APROVAÇÃO");
+  const [kitSaving, setKitSaving] = useState(false);
+  const [kitFeedback, setKitFeedback] = useState<string | null>(null);
+  const [pipelineNowMs, setPipelineNowMs] = useState<number>(0);
+  const [instaInputs, setInstaInputs] = useState<Record<number, string>>({});
+  const [previewUrlInputs, setPreviewUrlInputs] = useState<Record<number, string>>({});
+  const [enrichingLeadId, setEnrichingLeadId] = useState<number | null>(null);
+  const [schedulingLeadKey, setSchedulingLeadKey] = useState<string | null>(null);
+  const [capturingLeadKey, setCapturingLeadKey] = useState<string | null>(null);
+  const [pipelineNotice, setPipelineNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setPipelineNowMs(Date.now()));
+    const interval = setInterval(() => setPipelineNowMs(Date.now()), 60_000);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "esteira") return;
+    let active = true;
+    fetch("/api/prospeccao-sites/preview-media", { cache: "no-store" })
+      .then((res) => res.json())
+      .then((data: { ok?: boolean; config?: { customBaseUrl?: string | null; defaultTtlHours?: number | null; watermarkEnabled?: boolean; watermarkText?: string } }) => {
+        if (!active || !data?.ok || !data.config) return;
+        setKitCustomBaseUrl(data.config.customBaseUrl || "");
+        const ttl = data.config.defaultTtlHours;
+        setKitTtlHours(ttl === 24 || ttl === 72 || ttl === 168 ? String(ttl) as "24" | "72" | "168" : "null");
+        setKitWatermarkEnabled(data.config.watermarkEnabled !== false);
+        setKitWatermarkText(data.config.watermarkText || "PRÉVIA EXCLUSIVA — EM APROVAÇÃO");
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [tab]);
+
+  const previewPipelineLeads = useMemo(() => {
+    const matching = leads.filter((lead) => {
+      const st = String(lead.status || "").toLowerCase();
+      const ps = String(lead.previa_status || "").toLowerCase();
+      return (
+        st === "previa_solicitada" ||
+        st === "previa_aceita" ||
+        ps === "previa_solicitada" ||
+        ps === "previa_aceita" ||
+        ps === "pronto_para_envio"
+      );
+    });
+    const refMs = pipelineNowMs || 0;
+    return matching
+      .map((lead) => {
+        const anchorIso = lead.previa_pronta_em || lead.updated_at || lead.created_at;
+        const anchorMs = anchorIso ? Date.parse(anchorIso) : NaN;
+        const waitHours =
+          refMs > 0 && Number.isFinite(anchorMs)
+            ? Math.max(0, Math.floor((refMs - anchorMs) / (1000 * 60 * 60)))
+            : 0;
+        const bd = lead.business_details && typeof lead.business_details === "object" ? lead.business_details : null;
+        const igEnr =
+          bd?.instagram_enrichment && typeof bd.instagram_enrichment === "object"
+            ? (bd.instagram_enrichment as { handle?: string; bio?: string | null; postImageUrls?: string[]; status?: string })
+            : null;
+        const handle =
+          igEnr?.handle ||
+          lead.instagram ||
+          (typeof bd?.instagram === "string" ? bd.instagram : "") ||
+          "";
+        return { lead, waitHours, handle, igEnr };
+      })
+      .sort((a, b) => b.waitHours - a.waitHours);
+  }, [leads, pipelineNowMs]);
+
+  const handleSavePreviewKitConfig = async () => {
+    setKitSaving(true);
+    setKitFeedback(null);
+    try {
+      const res = await fetch("/api/prospeccao-sites/preview-media", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_config",
+          config: {
+            customBaseUrl: kitCustomBaseUrl.trim() || null,
+            defaultTtlHours: kitTtlHours === "null" ? null : Number(kitTtlHours),
+            watermarkEnabled: kitWatermarkEnabled,
+            watermarkText: kitWatermarkText.trim() || "PRÉVIA EXCLUSIVA — EM APROVAÇÃO",
+          },
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setKitFeedback(data.error || "Não foi possível salvar as configurações.");
+      } else {
+        setKitFeedback("Configurações do Kit Prévia salvas com sucesso.");
+      }
+    } catch {
+      setKitFeedback("Erro de rede ao salvar as configurações.");
+    } finally {
+      setKitSaving(false);
+    }
+  };
+
+  const handleEnrichInstagram = async (lead: Lead, rawHandle: string) => {
+    const clean = rawHandle.trim();
+    if (!clean) {
+      setPipelineNotice("Informe o @handle ou URL do Instagram antes de enriquecer.");
+      return;
+    }
+    setEnrichingLeadId(lead.id);
+    setPipelineNotice(null);
+    try {
+      const res = await fetch("/api/prospeccao-sites/preview-media", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "enrich_instagram",
+          lead_id: lead.id,
+          handle_or_url: clean,
+          phone: lead.telefone,
+          company_name: lead.nome_negocio,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        enrichment?: { handle?: string; status?: string; postImageUrls?: string[]; warning?: string };
+      };
+      if (!res.ok || !data.ok) {
+        setPipelineNotice(data.error || "Falha ao enriquecer Instagram.");
+      } else {
+        const photos = data.enrichment?.postImageUrls?.length || 0;
+        const msg = data.enrichment?.warning
+          ? `@${data.enrichment.handle || clean}: ${data.enrichment.warning}`
+          : `Instagram @${data.enrichment?.handle || clean} enriquecido (${photos} foto(s) coletada(s)).`;
+        setPipelineNotice(msg);
+        fetchLeads();
+      }
+    } catch {
+      setPipelineNotice("Erro de rede ao enriquecer Instagram.");
+    } finally {
+      setEnrichingLeadId(null);
+    }
+  };
+
+  const handleSchedulePrimeTime = async (
+    lead: Lead,
+    slot: "prime_0845" | "prime_1300" | "prime_1800"
+  ) => {
+    const previewUrl = (previewUrlInputs[lead.id] ?? lead.link_previa ?? "").trim();
+    const instanceName = instances.find((i) => i.instance_name)?.instance_name || "";
+    if (!previewUrl) {
+      setPipelineNotice("Informe o link da prévia para agendar no horário nobre.");
+      return;
+    }
+    if (!instanceName) {
+      setPipelineNotice("Nenhuma instância WhatsApp conectada para agendar o envio.");
+      return;
+    }
+    const key = `${lead.id}:${slot}`;
+    setSchedulingLeadKey(key);
+    setPipelineNotice(null);
+    try {
+      const res = await fetch("/api/prospeccao-sites/preview-queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          remote_jid: lead.remoteJid,
+          instance_name: instanceName,
+          company_name: lead.nome_negocio,
+          preview_url: previewUrl,
+          delivery_slot: slot,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setPipelineNotice(data.error || "Falha ao agendar entrega.");
+      } else {
+        const slotLabel = slot === "prime_0845" ? "08h45" : slot === "prime_1300" ? "13h00" : "18h00";
+        setPipelineNotice(`Prévia de ${lead.nome_negocio || "lead"} agendada para o horário nobre (${slotLabel} BRT).`);
+      }
+    } catch {
+      setPipelineNotice("Erro de rede ao agendar entrega.");
+    } finally {
+      setSchedulingLeadKey(null);
+    }
+  };
+
+  const handleCapturePreviewMedia = async (lead: Lead, mode: "video" | "pdf") => {
+    const previewUrl = (previewUrlInputs[lead.id] ?? lead.link_previa ?? "").trim();
+    if (!previewUrl) {
+      setPipelineNotice("Informe o link público da prévia antes de gerar vídeo ou PDF.");
+      return;
+    }
+    const key = `${lead.id}:${mode}`;
+    setCapturingLeadKey(key);
+    setPipelineNotice(null);
+    try {
+      const res = await fetch("/api/prospeccao-sites/preview-media", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "capture",
+          url: previewUrl,
+          mode,
+          company_name: lead.nome_negocio,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        base64?: string;
+        mimeType?: string;
+        fileName?: string;
+      };
+      if (!res.ok || !data.ok || !data.base64) {
+        setPipelineNotice(data.error || "Não foi possível gerar o arquivo de mídia.");
+      } else {
+        const binary = atob(data.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        const blob = new Blob([bytes], { type: data.mimeType || "application/octet-stream" });
+        const dlUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = dlUrl;
+        anchor.download = data.fileName || `previa.${mode === "pdf" ? "pdf" : "mp4"}`;
+        anchor.click();
+        URL.revokeObjectURL(dlUrl);
+        setPipelineNotice(`Arquivo ${anchor.download} gerado com sucesso.`);
+      }
+    } catch {
+      setPipelineNotice("Erro de rede ao capturar mídia da prévia.");
+    } finally {
+      setCapturingLeadKey(null);
+    }
+  };
 
   return (
     <div className={cn(styles.workspace, "h-full flex flex-col overflow-hidden")}>
@@ -3947,6 +4194,286 @@ export default function ProspeccaoSitesPage() {
                 })}
               </div>
             )}
+          </div>
+        )}
+
+        {tab === "esteira" && (
+          <div className="space-y-6">
+            {/* Configurações do Kit Prévia Anti-Cópia */}
+            <div className="rounded-xl border border-[#26332b] bg-[#141d18] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-[#edf2ee]">
+                    Kit Prévia Anti-Cópia e Domínio Próprio
+                  </h3>
+                  <p className="text-xs text-[#9fb0a4] mt-0.5">
+                    Proteja suas demonstrações com marca d&apos;água, expiração automática e domínio personalizado.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  onClick={handleSavePreviewKitConfig}
+                  disabled={kitSaving}
+                  className="bg-[#10b981] text-[#052e16] hover:bg-[#34d399] font-semibold"
+                >
+                  {kitSaving ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 mr-1.5" />}
+                  Salvar Kit Prévia
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="kit-custom-domain" className="text-xs font-medium text-[#cbd6ce]">
+                    Domínio próprio das prévias
+                  </label>
+                  <Input
+                    id="kit-custom-domain"
+                    value={kitCustomBaseUrl}
+                    onChange={(e) => setKitCustomBaseUrl(e.target.value)}
+                    placeholder="https://previas.suaagencia.com.br"
+                    className="bg-[#0f1512] border-[#26332b] text-[#edf2ee]"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="kit-ttl-select" className="text-xs font-medium text-[#cbd6ce]">
+                    Validade automática (TTL)
+                  </label>
+                  <Select
+                    value={kitTtlHours}
+                    onValueChange={(v) => setKitTtlHours(v as "24" | "72" | "168" | "null")}
+                  >
+                    <SelectTrigger id="kit-ttl-select" className="bg-[#0f1512] border-[#26332b] text-[#edf2ee]">
+                      <SelectValue placeholder="Escolha a validade" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="24">24 horas</SelectItem>
+                      <SelectItem value="72">72 horas (Recomendado)</SelectItem>
+                      <SelectItem value="168">7 dias</SelectItem>
+                      <SelectItem value="null">Sem expiração</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="kit-watermark-switch" className="text-xs font-medium text-[#cbd6ce]">
+                      Marca d&apos;água anti-cópia
+                    </label>
+                    <Switch
+                      id="kit-watermark-switch"
+                      checked={kitWatermarkEnabled}
+                      onCheckedChange={setKitWatermarkEnabled}
+                    />
+                  </div>
+                  <Input
+                    aria-label="Texto da marca d'água"
+                    value={kitWatermarkText}
+                    onChange={(e) => setKitWatermarkText(e.target.value)}
+                    disabled={!kitWatermarkEnabled}
+                    placeholder="PRÉVIA EXCLUSIVA — EM APROVAÇÃO"
+                    className="bg-[#0f1512] border-[#26332b] text-[#edf2ee]"
+                  />
+                </div>
+              </div>
+
+              {kitFeedback && (
+                <p className="text-xs text-[#9ce9bc]" role="status">
+                  {kitFeedback}
+                </p>
+              )}
+            </div>
+
+            {pipelineNotice && (
+              <div className="rounded-lg border border-[#2a4536] bg-[#13221a] px-4 py-2.5 text-xs text-[#d1fae5]" role="status">
+                {pipelineNotice}
+              </div>
+            )}
+
+            {/* Fila de Leads Aguardando Prévia */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-semibold text-[#edf2ee]">
+                    Leads aguardando prévia ({previewPipelineLeads.length})
+                  </h3>
+                  <p className="text-xs text-[#9fb0a4]">
+                    Ordenados por maior tempo de espera (SLA) para priorizar quem aceitou primeiro.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => fetchLeads()}
+                  className="border-[#26332b] bg-[#141d18] text-[#edf2ee] hover:bg-[#1c2821]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                  Atualizar fila
+                </Button>
+              </div>
+
+              {previewPipelineLeads.length === 0 ? (
+                <div className="rounded-xl border border-[#26332b] bg-[#141d18] p-8 text-center space-y-2">
+                  <p className="text-sm font-medium text-[#edf2ee]">
+                    Nenhum lead aguardando prévia no momento.
+                  </p>
+                  <p className="text-xs text-[#9fb0a4]">
+                    Assim que leads entrarem em Prévia Solicitada ou Prévia Aceita, eles aparecerão aqui ordenados por SLA.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {previewPipelineLeads.map(({ lead, waitHours, handle, igEnr }) => {
+                    const slaClass =
+                      waitHours >= 24
+                        ? "bg-[#3a1f1f] text-[#fca5a5] border-[#663030]"
+                        : waitHours >= 12
+                          ? "bg-[#332a17] text-[#fcd34d] border-[#5c4820]"
+                          : "bg-[#152d22] text-[#6ee7b7] border-[#264f3b]";
+                    const instaValue = instaInputs[lead.id] ?? handle;
+                    const previewUrlValue = previewUrlInputs[lead.id] ?? (lead.link_previa || "");
+                    const studioHref = lead.site_project_id
+                      ? `/sites/${lead.site_project_id}`
+                      : `/sites?leadId=${lead.id}`;
+
+                    return (
+                      <div
+                        key={lead.id}
+                        className="rounded-xl border border-[#26332b] bg-[#141d18] p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold text-[#edf2ee] truncate">
+                                {lead.nome_negocio || "Empresa sem nome"}
+                              </span>
+                              <Badge variant="outline" className={cn("text-xs font-medium", slaClass)}>
+                                <Clock className="w-3 h-3 mr-1" />
+                                Aceitou há {waitHours}h
+                              </Badge>
+                              {handle && (
+                                <Badge variant="outline" className="text-xs border-[#2d3d33] text-[#cbd6ce]">
+                                  <AtSign className="w-3 h-3 mr-1" />
+                                  {handle.replace(/^@+/, "")}
+                                </Badge>
+                              )}
+                            </div>
+                            <p className="text-xs text-[#9fb0a4]">
+                              {lead.ramo_negocio || "Nicho não informado"}
+                              {lead.telefone ? ` • ${lead.telefone}` : ""}
+                              {igEnr?.postImageUrls?.length ? ` • ${igEnr.postImageUrls.length} foto(s) do Instagram` : ""}
+                            </p>
+                          </div>
+
+                          <a
+                            href={studioHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-[#2c4f3d] bg-[#173024] px-3 py-1.5 text-xs font-medium text-[#9ce9bc] hover:bg-[#1e3e2f]"
+                          >
+                            <Paintbrush className="w-3.5 h-3.5" />
+                            Abrir no Site Studio
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                          <div className="flex items-center gap-2">
+                            <Input
+                              aria-label={`Instagram de ${lead.nome_negocio || lead.id}`}
+                              value={instaValue}
+                              onChange={(e) => setInstaInputs((prev) => ({ ...prev, [lead.id]: e.target.value }))}
+                              placeholder="@instagram ou URL pública"
+                              className="h-8 text-xs bg-[#0f1512] border-[#26332b] text-[#edf2ee]"
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={enrichingLeadId === lead.id}
+                              onClick={() => handleEnrichInstagram(lead, instaValue)}
+                              className="h-8 text-xs border-[#26332b] bg-[#19241e] text-[#edf2ee] hover:bg-[#223229] shrink-0"
+                            >
+                              {enrichingLeadId === lead.id ? (
+                                <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                              ) : (
+                                <AtSign className="w-3.5 h-3.5 mr-1" />
+                              )}
+                              Enriquecer Insta
+                            </Button>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <Input
+                              aria-label={`Link da prévia de ${lead.nome_negocio || lead.id}`}
+                              value={previewUrlValue}
+                              onChange={(e) => setPreviewUrlInputs((prev) => ({ ...prev, [lead.id]: e.target.value }))}
+                              placeholder="https://link-da-previa.vercel.app"
+                              className="h-8 text-xs bg-[#0f1512] border-[#26332b] text-[#edf2ee]"
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={capturingLeadKey === `${lead.id}:video`}
+                              onClick={() => handleCapturePreviewMedia(lead, "video")}
+                              className="h-8 text-xs border-[#26332b] bg-[#19241e] text-[#edf2ee] hover:bg-[#223229] shrink-0"
+                            >
+                              {capturingLeadKey === `${lead.id}:video` ? (
+                                <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                              ) : (
+                                <Video className="w-3.5 h-3.5 mr-1" />
+                              )}
+                              Vídeo Mobile
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={capturingLeadKey === `${lead.id}:pdf`}
+                              onClick={() => handleCapturePreviewMedia(lead, "pdf")}
+                              className="h-8 text-xs border-[#26332b] bg-[#19241e] text-[#edf2ee] hover:bg-[#223229] shrink-0"
+                            >
+                              {capturingLeadKey === `${lead.id}:pdf` ? (
+                                <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                              ) : (
+                                <FileText className="w-3.5 h-3.5 mr-1" />
+                              )}
+                              PDF
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#1f2b24]">
+                          <span className="inline-flex items-center gap-1 text-xs text-[#9fb0a4] mr-1">
+                            <CalendarClock className="w-3.5 h-3.5" />
+                            Agendar Horário Nobre:
+                          </span>
+                          {(
+                            [
+                              { slot: "prime_0845", label: "08h45" },
+                              { slot: "prime_1300", label: "13h00" },
+                              { slot: "prime_1800", label: "18h00" },
+                            ] as const
+                          ).map((item) => (
+                            <Button
+                              key={item.slot}
+                              size="sm"
+                              variant="outline"
+                              disabled={schedulingLeadKey === `${lead.id}:${item.slot}`}
+                              onClick={() => handleSchedulePrimeTime(lead, item.slot)}
+                              className="h-7 px-2.5 text-xs border-[#2c4f3d] bg-[#12221a] text-[#9ce9bc] hover:bg-[#1a3326]"
+                            >
+                              {schedulingLeadKey === `${lead.id}:${item.slot}` && (
+                                <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                              )}
+                              {item.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

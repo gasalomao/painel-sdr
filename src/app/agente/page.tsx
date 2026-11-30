@@ -30,7 +30,13 @@ import { AgentSwitcher } from "./_components/agent-switcher";
 import { SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
 import { DEFAULT_PREVIEW_SAMPLE, leadToPreviewSample, type PreviewLead, type PreviewSample } from "./_components/lead-selector";
 import dynamic from "next/dynamic";
-import { AjustesTab, type ScheduleRow } from "./_tabs/ajustes-tab";
+import {
+  AjustesTab,
+  CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
+  normalizeClientFollowupStrategy,
+  type IntelligentFollowupStrategyConfig,
+  type ScheduleRow,
+} from "./_tabs/ajustes-tab";
 // Tabs pesadas carregam sob demanda — só 1 aba é visível por vez, mas antes
 // TODAS vinham no bundle da rota (info-tab sozinha = ~87KB de fonte).
 const EtapasTab = dynamic(() => import("./_tabs/etapas-tab").then((m) => m.EtapasTab), { ssr: false });
@@ -212,6 +218,11 @@ export default function AgentePage() {
   const [awayMessage, setAwayMessage] = useState("");
   const [disableGroups, setDisableGroups] = useState(false);
   const [transcriptionMethod, setTranscriptionMethod] = useState<"auto" | "whisper" | "gemini" | "openrouter" | "disabled">("auto");
+  const [mirrorAudioPtt, setMirrorAudioPtt] = useState(false);
+  const [followupStrategy, setFollowupStrategy] = useState<IntelligentFollowupStrategyConfig>({
+    ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
+    enabled: false,
+  });
 
   // ============= ETAPAS DO FUNIL =============
   const [stages, setStages] = useState<Stage[]>([]);
@@ -305,6 +316,12 @@ export default function AgentePage() {
 
       const opts = data.options || {};
       setAppUrl(opts.app_url || "");
+      setMirrorAudioPtt(opts.mirror_audio_ptt === true);
+      setFollowupStrategy(
+        opts.followup_strategy
+          ? normalizeClientFollowupStrategy(opts.followup_strategy)
+          : { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: false },
+      );
       // Segredos não retornam do BFF — campo fica vazio para digitar apenas se quiser substituir.
       setGoogleJson("");
       setIsCalendarConnected(Boolean(opts.google_connected ?? opts.google_tokens?.refresh_token));
@@ -688,22 +705,35 @@ export default function AgentePage() {
     if (!activeAgentId) return;
     setSavingConfig(true);
     try {
-      const res = await fetch("/api/agent/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agent_id: activeAgentId,
-          section: "schedules",
-          schedules,
-          is_24h: is24h,
-          away_message: awayMessage,
-          disable_groups: disableGroups,
-          transcription_method: transcriptionMethod,
+      const [res, fupRes] = await Promise.all([
+        fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            section: "schedules",
+            schedules,
+            is_24h: is24h,
+            away_message: awayMessage,
+            disable_groups: disableGroups,
+            transcription_method: transcriptionMethod,
+          }),
         }),
-      });
+        fetch("/api/agent/followup-preview", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            followup_strategy: followupStrategy,
+            mirror_audio_ptt: mirrorAudioPtt,
+          }),
+        }),
+      ]);
       const json = await res.json().catch(() => null);
+      const fupJson = await fupRes.json().catch(() => null);
       if (!res.ok) alert("Erro: " + (json?.error || "falha ao salvar"));
-      else alert("Horários salvos!");
+      else if (!fupRes.ok) alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
+      else alert("Configurações salvas!");
     } finally {
       setSavingConfig(false);
     }
@@ -1477,6 +1507,8 @@ export default function AgentePage() {
                 awayMessage={awayMessage} setAwayMessage={setAwayMessage}
                 disableGroups={disableGroups} setDisableGroups={setDisableGroups}
                 transcriptionMethod={transcriptionMethod} setTranscriptionMethod={setTranscriptionMethod}
+                mirrorAudioPtt={mirrorAudioPtt} setMirrorAudioPtt={setMirrorAudioPtt}
+                followupStrategy={followupStrategy} setFollowupStrategy={setFollowupStrategy}
                 agentId={activeAgentId}
                 onSave={saveSchedules}
                 saving={savingConfig}
@@ -1606,14 +1638,17 @@ function TabsNav({ active, onChange, showAdvanced, onToggleAdvanced }: {
               aria-current={isActive ? "page" : undefined}
               onClick={() => onChange(t.id)}
               className={cn(
-                "flex min-h-12 shrink-0 items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium rounded-t-lg whitespace-nowrap transition-colors border-b-2 -mb-px",
+                "relative flex min-h-12 shrink-0 items-center gap-2 px-3 sm:px-4 py-2.5 text-sm font-medium rounded-t-lg whitespace-nowrap transition-colors -mb-px",
                 isActive
-                  ? "border-primary bg-primary/5 text-primary"
-                  : "border-transparent text-muted-foreground hover:text-foreground hover:bg-white/[0.03]"
+                  ? "bg-primary/5 text-primary"
+                  : "text-muted-foreground hover:text-foreground hover:bg-white/[0.03]"
               )}
             >
               <Icon className="w-4 h-4" aria-hidden="true" />
               <span>{t.label}</span>
+              {isActive && (
+                <span aria-hidden="true" className="absolute inset-x-0 bottom-0 h-0.5 bg-primary" />
+              )}
             </button>
           );
         })}

@@ -2,8 +2,29 @@ import crypto from "crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export const PREVIEW_TRACK_PREFIX = "preview_track:";
+export const PREVIEW_KIT_CONFIG_PREFIX = "preview_kit_config:";
 export const PREVIEW_REOPEN_DEBOUNCE_MS = 15 * 60 * 1000;
 const MAX_DWELL_MS = 60 * 60 * 1000;
+
+export type PreviewTtlHours = 24 | 72 | 168 | null;
+
+export interface PreviewKitConfig {
+  customBaseUrl: string | null;
+  defaultTtlHours: PreviewTtlHours;
+  watermarkEnabled: boolean;
+  watermarkText: string;
+  primeTimeSlots: string[];
+  reactivationPhone?: string | null;
+}
+
+export const DEFAULT_PREVIEW_KIT_CONFIG: PreviewKitConfig = {
+  customBaseUrl: null,
+  defaultTtlHours: 72,
+  watermarkEnabled: true,
+  watermarkText: "PRÉVIA EXCLUSIVA — EM APROVAÇÃO",
+  primeTimeSlots: ["08:45", "13:00", "18:00"],
+  reactivationPhone: null,
+};
 
 export interface PreviewTrackRecord {
   token: string;
@@ -20,6 +41,10 @@ export interface PreviewTrackRecord {
   lastNotifiedAt?: string | null;
   dwellMs: number;
   createdAt: string;
+  expiresAt?: string | null;
+  watermarkEnabled?: boolean;
+  watermarkText?: string | null;
+  reactivationPhone?: string | null;
 }
 
 export interface CreateTrackedPreviewUrlParams {
@@ -31,6 +56,10 @@ export interface CreateTrackedPreviewUrlParams {
   instanceName?: string | null;
   leadName?: string | null;
   baseUrl?: string | null;
+  ttlHours?: PreviewTtlHours;
+  watermarkEnabled?: boolean;
+  watermarkText?: string | null;
+  reactivationPhone?: string | null;
   now?: Date;
 }
 
@@ -43,7 +72,7 @@ export interface CreateTrackedPreviewUrlResult {
 
 export interface RecordPreviewOpenResult {
   ok: boolean;
-  reason?: "invalid_token" | "not_found" | "unsafe_url";
+  reason?: "invalid_token" | "not_found" | "unsafe_url" | "expired";
   record?: PreviewTrackRecord;
   shouldNotify?: boolean;
   isReopen?: boolean;
@@ -87,8 +116,139 @@ export function resolvePreviewTrackingBaseUrl(explicitBaseUrl?: string | null): 
   return null;
 }
 
-export function generatePreviewTrackToken(): string {
+function normalizeTtlHours(raw: unknown): PreviewTtlHours {
+  if (raw === null || raw === "" || raw === "null" || raw === 0 || raw === "0") return null;
+  const n = Number(raw);
+  if (n === 24 || n === 72 || n === 168) return n;
+  return DEFAULT_PREVIEW_KIT_CONFIG.defaultTtlHours;
+}
+
+function normalizePrimeTimeSlots(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_PREVIEW_KIT_CONFIG.primeTimeSlots];
+  const valid = raw
+    .map((item) => String(item || "").trim())
+    .filter((slot) => /^([01]\d|2[0-3]):[0-5]\d$/.test(slot));
+  return valid.length > 0 ? valid.slice(0, 6) : [...DEFAULT_PREVIEW_KIT_CONFIG.primeTimeSlots];
+}
+
+async function getStoredPreviewKitConfig(clientId: string): Promise<PreviewKitConfig | null> {
+  const cleanClient = String(clientId || "").trim();
+  if (!cleanClient) return null;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", `${PREVIEW_KIT_CONFIG_PREFIX}${cleanClient}`)
+      .maybeSingle();
+    if (error || !data?.value) return null;
+    const parsed = JSON.parse(String(data.value)) as Partial<PreviewKitConfig>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const customBase =
+      typeof parsed.customBaseUrl === "string" && isSafePreviewTargetUrl(parsed.customBaseUrl)
+        ? parsed.customBaseUrl.trim().replace(/\/+$/, "")
+        : null;
+    return {
+      customBaseUrl: customBase,
+      defaultTtlHours: parsed.defaultTtlHours === undefined ? DEFAULT_PREVIEW_KIT_CONFIG.defaultTtlHours : normalizeTtlHours(parsed.defaultTtlHours),
+      watermarkEnabled: parsed.watermarkEnabled !== undefined ? Boolean(parsed.watermarkEnabled) : DEFAULT_PREVIEW_KIT_CONFIG.watermarkEnabled,
+      watermarkText:
+        typeof parsed.watermarkText === "string" && parsed.watermarkText.trim()
+          ? parsed.watermarkText.trim().slice(0, 120)
+          : DEFAULT_PREVIEW_KIT_CONFIG.watermarkText,
+      primeTimeSlots: normalizePrimeTimeSlots(parsed.primeTimeSlots),
+      reactivationPhone:
+        typeof parsed.reactivationPhone === "string" && parsed.reactivationPhone.trim()
+          ? parsed.reactivationPhone.trim()
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getPreviewKitConfig(clientId: string): Promise<PreviewKitConfig> {
+  const stored = await getStoredPreviewKitConfig(clientId);
+  return stored || { ...DEFAULT_PREVIEW_KIT_CONFIG, primeTimeSlots: [...DEFAULT_PREVIEW_KIT_CONFIG.primeTimeSlots] };
+}
+
+export async function savePreviewKitConfig(
+  clientId: string,
+  patch: Partial<PreviewKitConfig>
+): Promise<{ ok: boolean; config: PreviewKitConfig; error?: string }> {
+  const cleanClient = String(clientId || "").trim();
+  if (!cleanClient) {
+    return { ok: false, config: { ...DEFAULT_PREVIEW_KIT_CONFIG }, error: "clientId obrigatório." };
+  }
+  const current = await getPreviewKitConfig(cleanClient);
+  const rawBase = patch.customBaseUrl !== undefined ? patch.customBaseUrl : current.customBaseUrl;
+  const trimmedBase = typeof rawBase === "string" ? rawBase.trim().replace(/\/+$/, "") : "";
+  if (trimmedBase && !isSafePreviewTargetUrl(trimmedBase)) {
+    return { ok: false, config: current, error: "Domínio próprio inválido. Use https://seu-dominio.com.br." };
+  }
+
+  const next: PreviewKitConfig = {
+    customBaseUrl: trimmedBase || null,
+    defaultTtlHours:
+      patch.defaultTtlHours !== undefined ? normalizeTtlHours(patch.defaultTtlHours) : current.defaultTtlHours,
+    watermarkEnabled:
+      patch.watermarkEnabled !== undefined ? Boolean(patch.watermarkEnabled) : current.watermarkEnabled,
+    watermarkText:
+      typeof patch.watermarkText === "string" && patch.watermarkText.trim()
+        ? patch.watermarkText.trim().slice(0, 120)
+        : current.watermarkText,
+    primeTimeSlots:
+      patch.primeTimeSlots !== undefined ? normalizePrimeTimeSlots(patch.primeTimeSlots) : current.primeTimeSlots,
+    reactivationPhone:
+      patch.reactivationPhone !== undefined
+        ? (typeof patch.reactivationPhone === "string" && patch.reactivationPhone.trim()
+            ? patch.reactivationPhone.trim()
+            : null)
+        : (current.reactivationPhone ?? null),
+  };
+
+  try {
+    const { error } = await supabaseAdmin
+      .from("app_settings")
+      .upsert(
+        {
+          key: `${PREVIEW_KIT_CONFIG_PREFIX}${cleanClient}`,
+          value: JSON.stringify(next),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "key" }
+      );
+    if (error) return { ok: false, config: current, error: error.message };
+    return { ok: true, config: next };
+  } catch (err: unknown) {
+    return { ok: false, config: current, error: err instanceof Error ? err.message : "Erro ao salvar configuração." };
+  }
+}
+
+export function slugifyCompanyForPreviewToken(companyName: string | null | undefined): string {
+  const clean = String(companyName || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+  return clean;
+}
+
+export function generatePreviewTrackToken(companyName?: string | null): string {
+  const slug = slugifyCompanyForPreviewToken(companyName);
+  if (slug.length >= 2) {
+    const suffix = crypto.randomBytes(2).toString("hex");
+    return `${slug}-${suffix}`;
+  }
   return crypto.randomBytes(8).toString("base64url");
+}
+
+export function isPreviewExpired(record: Pick<PreviewTrackRecord, "expiresAt">, nowMs = Date.now()): boolean {
+  if (!record.expiresAt) return false;
+  const expiresMs = Date.parse(record.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs < nowMs;
 }
 
 export async function getPreviewTrackRecord(token: string): Promise<PreviewTrackRecord | null> {
@@ -120,6 +280,10 @@ export async function getPreviewTrackRecord(token: string): Promise<PreviewTrack
       lastNotifiedAt: typeof parsed.lastNotifiedAt === "string" ? parsed.lastNotifiedAt : null,
       dwellMs: Number.isFinite(Number(parsed.dwellMs)) ? Math.max(0, Number(parsed.dwellMs)) : 0,
       createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
+      expiresAt: typeof parsed.expiresAt === "string" ? parsed.expiresAt : null,
+      watermarkEnabled: typeof parsed.watermarkEnabled === "boolean" ? parsed.watermarkEnabled : undefined,
+      watermarkText: typeof parsed.watermarkText === "string" ? parsed.watermarkText : null,
+      reactivationPhone: typeof parsed.reactivationPhone === "string" ? parsed.reactivationPhone : null,
     };
   } catch {
     return null;
@@ -156,7 +320,8 @@ export async function createTrackedPreviewUrl(
     return { trackedUrl: targetUrl, token: null, tracked: false };
   }
 
-  const baseUrl = resolvePreviewTrackingBaseUrl(params.baseUrl);
+  const storedKit = await getStoredPreviewKitConfig(params.clientId);
+  const baseUrl = resolvePreviewTrackingBaseUrl(params.baseUrl || storedKit?.customBaseUrl || null);
   if (!baseUrl) {
     return { trackedUrl: targetUrl, token: null, tracked: false };
   }
@@ -166,8 +331,35 @@ export async function createTrackedPreviewUrl(
     return { trackedUrl: targetUrl, token: null, tracked: false };
   }
 
-  const token = generatePreviewTrackToken();
-  const nowIso = (params.now || new Date()).toISOString();
+  const nowDate = params.now || new Date();
+  const nowIso = nowDate.toISOString();
+  const effectiveTtl =
+    params.ttlHours !== undefined
+      ? params.ttlHours
+      : storedKit
+        ? storedKit.defaultTtlHours
+        : null;
+  const expiresAt =
+    effectiveTtl !== null && Number.isFinite(Number(effectiveTtl)) && Number(effectiveTtl) > 0
+      ? new Date(nowDate.getTime() + Number(effectiveTtl) * 60 * 60 * 1000).toISOString()
+      : null;
+
+  const watermarkEnabled =
+    params.watermarkEnabled !== undefined
+      ? Boolean(params.watermarkEnabled)
+      : storedKit
+        ? Boolean(storedKit.watermarkEnabled)
+        : false;
+  const watermarkText =
+    params.watermarkText !== undefined
+      ? params.watermarkText
+      : storedKit?.watermarkText || DEFAULT_PREVIEW_KIT_CONFIG.watermarkText;
+  const reactivationPhone =
+    params.reactivationPhone !== undefined
+      ? params.reactivationPhone
+      : (storedKit?.reactivationPhone ?? null);
+
+  const token = generatePreviewTrackToken(params.leadName);
   const record: PreviewTrackRecord = {
     token,
     clientId: String(params.clientId || "").trim(),
@@ -183,6 +375,10 @@ export async function createTrackedPreviewUrl(
     lastNotifiedAt: null,
     dwellMs: 0,
     createdAt: nowIso,
+    expiresAt,
+    watermarkEnabled,
+    watermarkText,
+    reactivationPhone,
   };
 
   const saved = await savePreviewTrackRecord(record);
@@ -291,6 +487,10 @@ export async function recordPreviewOpen(
 
   if (!isSafePreviewTargetUrl(record.targetUrl)) {
     return { ok: false, reason: "unsafe_url" };
+  }
+
+  if (isPreviewExpired(record, nowMs)) {
+    return { ok: false, reason: "expired", record };
   }
 
   const nowIso = new Date(nowMs).toISOString();
