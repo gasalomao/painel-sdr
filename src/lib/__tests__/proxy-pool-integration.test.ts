@@ -51,6 +51,7 @@ vi.mock("@/lib/providers/evolution-go", () => ({
 
 vi.mock("@/lib/channel", () => ({
   getStatus: mocks.evoStatus,
+  invalidateChannelCache: vi.fn(),
 }));
 
 vi.mock("@/lib/saas-limits", () => ({

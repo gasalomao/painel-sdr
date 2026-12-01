@@ -508,6 +508,8 @@ async function autoEnrollPostPreviewFollowup(params: {
         unopened: stepsUnopened,
         opened_silent: stepsOpened,
       },
+      steps_unopened: stepsUnopened,
+      steps_opened: stepsOpened,
     });
     await supabaseAdmin.from("app_settings").upsert(
       {

@@ -234,3 +234,53 @@ export const MENTOR_KANBAN_PRESET: MentorKanbanColumnSpec[] = [
   { status_key: "fechado", label: "Fechado", color: "#10b981", order_index: 6, is_terminal: true },
   { status_key: "perdido", label: "Perdido / Recusa", color: "#ef4444", order_index: 7, is_terminal: true },
 ];
+
+export const SARAH_INSTAGRAM_FOLLOWUP_24H_TEMPLATE =
+  "Oi {{empresa_curta}}! Só passando rapidinho antes de encerrar por aqui — faz sentido eu montar aquela prévia gratuita do site pra você conferir pelo WhatsApp?";
+
+export const SARAH_INSTAGRAM_CHANNEL_INSTRUCTIONS = `REGRAS DE ATENDIMENTO NO INSTAGRAM DIRECT (SARAH v3):
+1. A conversa começou no Instagram DM (o cliente já aceitou e respondeu — a janela oficial de 24h está aberta).
+2. Escreva respostas curtas e naturais de DM (2–3 linhas, limite rígido de 950 caracteres).
+3. TRANSCRIPTION-ONLY: se o cliente mandar áudio, você recebe a transcrição completa e deve responder SEMPRE em texto (nunca envie áudio no Instagram).
+4. CONDUÇÃO FASE 1 SEM DUPLA FRICÇÃO: valide em 1 frase o trabalho no Instagram e oferte diretamente a prévia gratuita e sem compromisso do site para o cliente comparar no celular.
+5. NUNCA negocie preços, planos ou prazos contratuais nesta etapa — o fechamento fica no X1 humano.
+6. PONTE INSTAGRAM -> WHATSAPP: quando o cliente aceitar ver a prévia, convide-o para o WhatsApp (onde a prévia interativa/vídeo abre melhor) usando o link wa.me do nosso chip ou confirmando o WhatsApp dele; se ele preferir ficar pelo Instagram, conduza normalmente por aqui sem insistir.`;
+
+export interface SarahInstagramChannelPresetOptions {
+  bridgeToWhatsapp?: boolean;
+  bridgeWhatsappPhone?: string | null;
+  leadPhone?: string | null;
+  maxChars?: number;
+}
+
+export function buildSarahInstagramChannelInstructions(
+  opts?: SarahInstagramChannelPresetOptions,
+): string {
+  const maxChars = Math.max(200, Math.min(950, Number(opts?.maxChars) || 950));
+  const lines: string[] = [
+    `Atendimento via Instagram DM (limite máximo: ${maxChars} caracteres por mensagem, resposta sempre em texto).`,
+    "Valide em 1 frase a presença atual no Instagram e oferte direto a prévia gratuita do site sem compromisso.",
+    "Não negocie preços, planos ou prazos nesta etapa (fechamento no X1 humano).",
+  ];
+
+  if (opts?.bridgeToWhatsapp !== false) {
+    const cleanWa = String(opts?.bridgeWhatsappPhone || "").replace(/\D/g, "");
+    const cleanLead = String(opts?.leadPhone || "").replace(/\D/g, "");
+    if (cleanWa.length >= 10) {
+      const fullWa = cleanWa.startsWith("55") || cleanWa.length > 11 ? cleanWa : `55${cleanWa}`;
+      lines.push(
+        `Ao confirmar interesse na prévia, ofereça continuar pelo WhatsApp enviando https://wa.me/${fullWa}?text=${encodeURIComponent("Oi! Vim do Instagram sobre a prévia do site")} (ou peça o WhatsApp do lead se preferir).`,
+      );
+    } else if (cleanLead.length >= 10) {
+      lines.push(
+        `Ao confirmar interesse na prévia, pergunte se pode enviar a prévia interativa no WhatsApp ${cleanLead} ou em outro número direto.`,
+      );
+    } else {
+      lines.push(
+        "Ao confirmar interesse na prévia, peça o WhatsApp do lead para enviar a prévia interativa com vídeo (e se preferir ficar no Instagram, atenda normalmente).",
+      );
+    }
+  }
+
+  return lines.join("\n");
+}

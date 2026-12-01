@@ -194,6 +194,11 @@ export function findPriceFor(map: PricingMap, model: string): ModelPrice | null 
   if (!model) return null;
   let m = model.toLowerCase().trim();
 
+  // Modelos gratuitos (:free, openrouter/free, auto:*) SEMPRE custam $0 — ignora prefix match pago
+  if (m.endsWith(":free") || m === "openrouter/free" || m.startsWith("auto:")) {
+    return { input_per_token: 0, output_per_token: 0, cache_read_per_token: 0 };
+  }
+
   // Strip prefixos conhecidos de provedores antes de buscar no mapa de preços
   if (m.startsWith("nvidia:")) {
     m = m.slice(7).trim();
@@ -202,7 +207,11 @@ export function findPriceFor(map: PricingMap, model: string): ModelPrice | null 
   } else if (m.startsWith("openrouter:")) {
     m = m.slice(11).trim();
   } else if (m.startsWith("combo:")) {
-    return { input_per_token: 0, output_per_token: 0 };
+    return { input_per_token: 0, output_per_token: 0, cache_read_per_token: 0 };
+  }
+
+  if (m.endsWith(":free") || m === "openrouter/free") {
+    return { input_per_token: 0, output_per_token: 0, cache_read_per_token: 0 };
   }
 
   if (map[m]) return map[m];
@@ -238,11 +247,26 @@ export function lookupPriceSync(model: string): ModelPrice | null {
   return findPriceFor(FALLBACK_PRICES, model);
 }
 
-/** Calcula custo USD pra uma chamada. */
-export function computeCost(price: ModelPrice | null, promptTokens: number, completionTokens: number): number {
+/** Calcula custo USD pra uma chamada (com suporte opcional a desconto de cache hit). */
+export function computeCost(
+  price: ModelPrice | null,
+  promptTokens: number,
+  completionTokens: number,
+  cachedTokens = 0,
+): number {
   if (!price) return 0;
-  const cost = (promptTokens || 0) * (price.input_per_token || 0)
-             + (completionTokens || 0) * (price.output_per_token || 0);
+  const rawPrompt = Math.max(0, promptTokens || 0);
+  const rawCached = Number.isFinite(cachedTokens) && cachedTokens > 0 ? Math.min(cachedTokens, rawPrompt) : 0;
+  const cacheRate = price.cache_read_per_token;
+  if (rawCached > 0 && typeof cacheRate === "number" && Number.isFinite(cacheRate) && cacheRate >= 0) {
+    const uncachedPrompt = Math.max(0, rawPrompt - rawCached);
+    const cost =
+      uncachedPrompt * (price.input_per_token || 0) +
+      rawCached * cacheRate +
+      Math.max(0, completionTokens || 0) * (price.output_per_token || 0);
+    return Math.round(cost * 1e10) / 1e10;
+  }
+  const cost = rawPrompt * (price.input_per_token || 0) + Math.max(0, completionTokens || 0) * (price.output_per_token || 0);
   return Math.round(cost * 1e10) / 1e10;
 }
 

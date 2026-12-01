@@ -49,8 +49,9 @@ describe("paridade da captura no Captador Maps", () => {
     expect(minimum).toHaveAttribute("step", "1");
     expect(minimum).toHaveAttribute("max", "2147483647");
     expect(minimum).toHaveAccessibleDescription(minimumHelp);
-    expect(screen.getByRole("checkbox", { name: "Somente com Instagram" })).toHaveAccessibleDescription("Exige perfil informado no Google Maps; não busca no site.");
+    expect(screen.getByRole("checkbox", { name: "Somente com Instagram" })).toHaveAccessibleDescription("Filtra apenas empresas que possuam @Instagram identificado.");
     expect(screen.getByRole("checkbox", { name: "Somente com Instagram" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /Descobrir @Instagram automaticamente/i })).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Remover leads sem telefone" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Remover telefones duplicados" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Remover telefones fixos" })).not.toBeChecked();

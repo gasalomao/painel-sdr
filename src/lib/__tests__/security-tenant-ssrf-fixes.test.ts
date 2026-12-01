@@ -191,9 +191,17 @@ describe("Correções de isolamento multi-tenant, SSRF e schema", () => {
     expect(ownOk.status).toBe(200);
     // Usuário comum não sobrescreve app_settings global
     expect(state.ops.some((o) => o.table === "app_settings" && o.op === "upsert")).toBe(false);
-    // channel_connections upsert inclui client_id
-    const ccUpsert = state.ops.find((o) => o.table === "channel_connections" && o.op === "upsert");
-    expect(ccUpsert?.payload).toMatchObject({ instance_name: "inst-a", client_id: "tenant-a" });
+    // channel_connections faz update escopado por instance_name + client_id (sem upsert cego que sobrescreva provider)
+    const ccUpdate = state.ops.find((o) => o.table === "channel_connections" && o.op === "update");
+    expect(ccUpdate).toBeDefined();
+    expect(ccUpdate?.filters).toEqual(
+      expect.arrayContaining([
+        ["instance_name", "inst-a"],
+        ["client_id", "tenant-a"],
+      ]),
+    );
+    expect((ccUpdate?.payload as { provider_config?: { webhook_secret?: string } })?.provider_config?.webhook_secret).toBeTruthy();
+    expect(state.ops.some((o) => o.table === "channel_connections" && o.op === "upsert")).toBe(false);
   });
 
   it("DELETE /api/chat/messages resolve conversa via contacts e sessions.id sem consultar coluna inexistente sessions.remote_jid", async () => {

@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomBytes } from "node:crypto";
 import { evolution } from "@/lib/evolution";
 import { evolutionGo } from "@/lib/providers/evolution-go";
 import { requireClientId } from "@/lib/tenant";
 import { assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { reconcileWarmupIdentityByPhone } from "@/lib/warmup/warmup-phone-memory";
 import {
   ensureProxyForInstance,
@@ -68,13 +70,15 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    // 1) Pega as instâncias que pertencem a este cliente no banco local
-    const { data: myConns } = await supabaseAdmin
+    // 1) Pega SOMENTE instâncias WhatsApp que pertencem a este cliente no banco local (Trap #27: nunca misturar Instagram)
+    const { data: rawMyConns } = await supabaseAdmin
       .from("channel_connections")
       .select("instance_name, provider")
-      .eq("client_id", session.clientId);
+      .eq("client_id", session.clientId)
+      .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`);
 
-    const myInstanceNames = new Set((myConns || []).map(c => c.instance_name));
+    const myConns = (rawMyConns || []).filter((c) => !isInstagramProvider(c.provider));
+    const myInstanceNames = new Set(myConns.map((c) => c.instance_name));
 
     const listAll = req.nextUrl.searchParams.get("instances");
     if (listAll === "true") {
@@ -261,6 +265,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: "Este nome de instância já está em uso por outra conta." }, { status: 403 });
     }
 
+    if (existingConn && isInstagramProvider(existingConn.provider)) {
+      return NextResponse.json(
+        { success: false, error: "Esta conexão pertence ao canal Instagram. Gerencie em /api/instagram/connections." },
+        { status: 400 },
+      );
+    }
+
     const providerType = existingConn?.provider === "evolution_go"
       ? "evolution_go"
       : await resolveProvider(instanceName, session.clientId);
@@ -296,6 +307,7 @@ export async function POST(req: NextRequest) {
           typeof existingCfg.webhook_secret === "string" && existingCfg.webhook_secret.trim()
             ? existingCfg.webhook_secret.trim()
             : null;
+        const effectiveWebhookSecret = existingWebhookSecret || randomBytes(32).toString("hex");
         let proxyEnsureResult: EnsureProxyResult | null = null;
 
         if (!existingConn) {
@@ -306,14 +318,25 @@ export async function POST(req: NextRequest) {
             client_id: session.clientId,
             provider: "evolution",
             status: "connecting",
-            ...(autoProxyOpt ? { provider_config: { auto_proxy: true } } : {}),
+            provider_config: {
+              ...(autoProxyOpt ? { auto_proxy: true } : {}),
+              webhook_secret: effectiveWebhookSecret,
+            },
           });
-        } else if (hasExplicitAuto && body.autoProxy !== existingCfg.auto_proxy) {
+          channel.invalidateChannelCache(instanceName);
+        } else if (!existingWebhookSecret || (hasExplicitAuto && body.autoProxy !== existingCfg.auto_proxy)) {
           await supabaseAdmin
             .from("channel_connections")
-            .update({ provider_config: { ...existingCfg, auto_proxy: autoProxyOpt } })
+            .update({
+              provider_config: {
+                ...existingCfg,
+                ...(hasExplicitAuto ? { auto_proxy: autoProxyOpt } : {}),
+                webhook_secret: effectiveWebhookSecret,
+              },
+            })
             .eq("instance_name", instanceName)
             .eq("client_id", session.clientId);
+          channel.invalidateChannelCache(instanceName);
         }
 
         // Já conectado? Não regera QR — devolve o estado pra UI mostrar "online".
@@ -457,19 +480,19 @@ export async function POST(req: NextRequest) {
         if (!qrCode && !pairingCode) {
           const applyPreservedWebhook = async () => {
             if (
-              existingWebhookSecret &&
+              effectiveWebhookSecret &&
               publicUrl &&
               typeof (evolution as { setWebhook?: unknown }).setWebhook === "function"
             ) {
               const baseUrl = publicUrl.endsWith("/") ? publicUrl.slice(0, -1) : publicUrl;
               await evolution
-                .setWebhook(`${baseUrl}/api/webhooks/whatsapp`, instanceName, existingWebhookSecret)
+                .setWebhook(`${baseUrl}/api/webhooks/whatsapp`, instanceName, effectiveWebhookSecret)
                 .catch(() => null);
             }
           };
 
           const beforeConnectHook =
-            autoProxyOpt || (existingWebhookSecret && publicUrl)
+            autoProxyOpt || (effectiveWebhookSecret && publicUrl)
               ? async () => {
                   if (autoProxyOpt) {
                     proxyEnsureResult = await ensureProxyForInstance({
@@ -483,9 +506,9 @@ export async function POST(req: NextRequest) {
                 }
               : undefined;
 
-          // Quando já existe `webhook_secret` salvo, não passa `publicUrl` para ensureInstanceConfigured
-          // para impedir que ele chame setWebhook sem o header X-Webhook-Secret (que quebraria auth com 401).
-          const safePublicUrlForEnsure = existingWebhookSecret ? undefined : publicUrl;
+          // Sempre usa effectiveWebhookSecret para que ensureInstanceConfigured nunca sobrescreva
+          // o webhook sem header X-Webhook-Secret (evita 401 no handler).
+          const safePublicUrlForEnsure = effectiveWebhookSecret ? undefined : publicUrl;
 
           try {
             const res = await evolution.ensureInstanceConfigured(
@@ -495,27 +518,33 @@ export async function POST(req: NextRequest) {
             );
             qrCode = res.qrcode?.base64 || res.base64 || res.qrcode?.code || res.code || null;
             pairingCode = res.qrcode?.pairingCode || res.pairingCode || null;
-          } catch (err: any) {
+          } catch (err: unknown) {
             if (autoProxyOpt) {
               // Fail-open se o proxy atribuído travou o handshake: move pra lista negra e tenta próximo/VPS
               await recordInstanceProxyStrike({
                 instanceName,
                 clientId: session.clientId,
-                errorMessage: err?.message || "Erro connect com proxy",
+                errorMessage: err instanceof Error ? err.message : "Erro connect com proxy",
               }).catch(() => null);
               try {
                 const retryRes = await evolution.ensureInstanceConfigured(
                   instanceName,
                   safePublicUrlForEnsure,
-                  existingWebhookSecret && publicUrl ? applyPreservedWebhook : undefined,
+                  effectiveWebhookSecret && publicUrl ? applyPreservedWebhook : undefined,
                 );
                 qrCode = retryRes.qrcode?.base64 || retryRes.base64 || retryRes.qrcode?.code || retryRes.code || null;
                 pairingCode = retryRes.qrcode?.pairingCode || retryRes.pairingCode || null;
-              } catch (retryErr: any) {
-                console.warn("[WhatsApp/Connect] Evolution API v2 fallback VPS falhou:", retryErr?.message);
+              } catch (retryErr: unknown) {
+                console.warn(
+                  "[WhatsApp/Connect] Evolution API v2 fallback VPS falhou:",
+                  retryErr instanceof Error ? retryErr.message : String(retryErr),
+                );
               }
             } else {
-              console.warn("[WhatsApp/Connect] Evolution API v2 falhou:", err.message);
+              console.warn(
+                "[WhatsApp/Connect] Evolution API v2 falhou:",
+                err instanceof Error ? err.message : String(err),
+              );
             }
           }
         }

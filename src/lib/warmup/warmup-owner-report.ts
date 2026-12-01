@@ -1,8 +1,25 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { sendMessage } from "@/lib/channel";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import { getGlobalWarmupSettings, isConnectedStatus } from "./warmup-config-service";
 import { getBrazilDayKey, getBrazilHour, logWarmupAction } from "./warmup-engine";
+
+const DEFAULT_WHATSAPP_PROVIDERS = ["evolution", "evolution_go", "whatsapp_cloud"] as const;
+
+function getWhatsappProviderList(): string[] {
+  return Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+    ? [...WHATSAPP_PROVIDERS]
+    : [...DEFAULT_WHATSAPP_PROVIDERS];
+}
+
+function isWhatsappProviderSafe(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (typeof isInstagramProvider === "function" && isInstagramProvider(raw)) return false;
+  if (raw.startsWith("instagram")) return false;
+  return getWhatsappProviderList().includes(raw);
+}
 
 export interface DailyWarmupOwnerReportChipItem {
   instanceName: string;
@@ -118,11 +135,18 @@ export async function maybeSendDailyWarmupOwnerSummary(
       return { sent: false, reason: "missing_owner_phone" };
     }
 
+    const waProviders = getWhatsappProviderList();
+    const connsBaseQuery = supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, status, provider")
+      .eq("client_id", clientId);
+    const connsScopedQuery =
+      typeof (connsBaseQuery as unknown as { or?: unknown }).or === "function"
+        ? connsBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : connsBaseQuery;
+
     const [{ data: conns }, { data: configs }] = await Promise.all([
-      supabaseAdmin
-        .from("channel_connections")
-        .select("instance_name, status")
-        .eq("client_id", clientId),
+      connsScopedQuery,
       supabaseAdmin
         .from("whatsapp_warmup_configs")
         .select("instance_name, stage, health_score, sent_today, is_quarantined, career_mode, mmzap_browser_status, mmzap_last_error")
@@ -130,7 +154,8 @@ export async function maybeSendDailyWarmupOwnerSummary(
     ]);
 
     const connStatus = new Map<string, string>();
-    for (const c of (conns || []) as Array<{ instance_name?: string; status?: string }>) {
+    for (const c of (conns || []) as Array<{ instance_name?: string; status?: string; provider?: string | null }>) {
+      if (!isWhatsappProviderSafe(c?.provider)) continue;
       if (c?.instance_name) connStatus.set(c.instance_name, String(c.status || ""));
     }
 

@@ -11,15 +11,20 @@ export interface CallLogEntry {
  * Executa busca semântica RAG na base de conhecimento do agente com fallback ILIKE
  * para documentos recém-cadastrados, populando `onValidText` para whitelist de imagens.
  */
+const MAX_RAG_TOTAL_CHARS = 7000;
+
 export async function executeSearchKnowledgeBase(params: {
   query: unknown;
   agentId: number;
   clientId: string;
   apiKey: string | null;
+  geminiApiKey?: string | null;
+  openrouterApiKey?: string | null;
+  nvidiaApiKey?: string | null;
   onValidText: (text: string) => void;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
-  const { query, agentId, clientId, apiKey, onValidText, callLogs } = params;
+  const { query, agentId, clientId, apiKey, geminiApiKey, openrouterApiKey, nvidiaApiKey, onValidText, callLogs } = params;
   const raw = (
     typeof query === "string"
       ? query
@@ -34,13 +39,19 @@ export async function executeSearchKnowledgeBase(params: {
 
   if (raw) {
     try {
-      const listIntent = /\b(todos|todas|quais?|lista|listar|cat[aá]logo|modelos?|op[cç][oõ]es?|varia[a-z]+|vers[oõ]es?)\b/i.test(raw);
-      const topK = listIntent ? 15 : 10;
+      const strictListIntent =
+        /\b(todos\s+os|todas\s+as|lista\s+completa|listar\s+(?:todos|todas|produtos|itens|modelos|servi[çc]os)|cat[aá]logo\s+completo|quais\s+(?:s[aã]o\s+os\s+)?(?:produtos|modelos|planos|servi[çc]os))\b/i.test(
+          raw,
+        );
+      const topK = strictListIntent ? 10 : 5;
       const hits = await searchKnowledge({
         query: raw,
         agentId,
         clientId,
         apiKey: apiKey || "",
+        geminiApiKey,
+        openrouterApiKey,
+        nvidiaApiKey,
         topK,
         minSimilarity: 0.35,
       });
@@ -98,15 +109,32 @@ export async function executeSearchKnowledgeBase(params: {
   callLogs.push({ role: "system", content: `[RAG] "${raw}" | method=${searchMethod} | hits=${matches.length}` });
 
   if (matches.length > 0) {
-    for (const m of matches) onValidText(String(m.content || ""));
+    const selectedDocs: string[] = [];
+    let totalChars = 0;
+    for (const m of matches) {
+      const formatted =
+        m.similarity != null
+          ? `[${m.title} | relevância ${(m.similarity * 100).toFixed(0)}%]\n${m.content}`
+          : `[${m.title}]\n${m.content}`;
+      if (selectedDocs.length === 0) {
+        const clipped =
+          formatted.length > MAX_RAG_TOTAL_CHARS
+            ? formatted.slice(0, MAX_RAG_TOTAL_CHARS) + "\n[...truncado]"
+            : formatted;
+        selectedDocs.push(clipped);
+        totalChars += clipped.length;
+        onValidText(String(m.content || ""));
+        continue;
+      }
+      if (totalChars + formatted.length > MAX_RAG_TOTAL_CHARS) break;
+      selectedDocs.push(formatted);
+      totalChars += formatted.length;
+      onValidText(String(m.content || ""));
+    }
     return {
       found: true,
       method: searchMethod,
-      documents: matches.map((m) =>
-        m.similarity != null
-          ? `[${m.title} | relevância ${(m.similarity * 100).toFixed(0)}%]\n${m.content}`
-          : `[${m.title}]\n${m.content}`,
-      ),
+      documents: selectedDocs,
     };
   }
 
@@ -126,10 +154,13 @@ export async function executeUpdateProductStock(params: {
   agentId: number;
   clientId: string;
   apiKey: string | null;
+  geminiApiKey?: string | null;
+  openrouterApiKey?: string | null;
+  nvidiaApiKey?: string | null;
   isTestMode: boolean;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
-  const { productName, quantitySold, agentId, clientId, apiKey, isTestMode, callLogs } = params;
+  const { productName, quantitySold, agentId, clientId, apiKey, geminiApiKey, openrouterApiKey, nvidiaApiKey, isTestMode, callLogs } = params;
 
   if (isTestMode) {
     callLogs.push({ role: "system", content: "[TESTE] update_product_stock suprimido" });
@@ -146,6 +177,7 @@ export async function executeUpdateProductStock(params: {
         .select("id, title, content, client_id")
         .eq("agent_id", agentId)
         .or(`title.ilike.%${likeTerm}%,content.ilike.%${likeTerm}%`)
+        .or(`client_id.eq.${clientId},client_id.is.null`)
         .limit(20);
 
       for (const d of (docs || []) as Array<{ id: string; title?: string; content?: string; client_id?: string | null }>) {
@@ -163,11 +195,25 @@ export async function executeUpdateProductStock(params: {
           const newQty = Math.max(0, currentQty - qtySold);
           const updatedContent = d.content.replace(match[0], `${match[1]}${newQty}`);
 
-          await supabase
+          let updQuery = supabase
             .from("agent_knowledge")
             .update({ content: updatedContent })
             .eq("id", d.id)
-            .eq("agent_id", agentId);
+            .eq("agent_id", agentId)
+            .eq("content", d.content);
+          updQuery = d.client_id ? updQuery.eq("client_id", d.client_id) : updQuery.is("client_id", null);
+          const { data: updatedRow, error: updErr } = await updQuery.select("id").maybeSingle();
+          if (updErr || !updatedRow) {
+            callLogs.push({
+              role: "system",
+              content: `[Estoque Conflito] "${rawProd}" não pôde ser atualizado (${updErr?.message || "registro alterado concorrentemente"})`,
+            });
+            return {
+              success: false,
+              conflict: !updErr,
+              message: `Não foi possível atualizar o estoque de "${rawProd}" por conflito ou permissão.`,
+            };
+          }
           invalidateAgentConfigCache(agentId);
 
           indexKnowledgeDocument({
@@ -177,6 +223,9 @@ export async function executeUpdateProductStock(params: {
             title: d.title || "",
             content: updatedContent,
             apiKey: apiKey || "",
+            geminiApiKey,
+            openrouterApiKey,
+            nvidiaApiKey,
           }).catch(() => {});
 
           callLogs.push({ role: "system", content: `[Estoque Atualizado] "${rawProd}" (${currentQty} -> ${newQty})` });

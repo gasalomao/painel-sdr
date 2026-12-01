@@ -25,7 +25,7 @@
 
 import {
   getCachedOpenRouterModels,
-  isFreePricing,
+  isCompletelyFreePricing,
   listAvailableOpenRouterModels,
   type OpenRouterModel,
 } from "@/lib/openrouter-model-discovery";
@@ -568,7 +568,7 @@ if (!(gHooks[RESET_HOOKS_SYM] instanceof Set)) {
 // ============================================================================
 
 function openRouterToFreeCandidate(m: OpenRouterModel): FreeCandidateInput | null {
-  const free = m.isFree ?? isFreePricing(m.pricing);
+  const free = m.isFree ?? isCompletelyFreePricing(m.pricing, m.id);
   if (!free) return null;
   return {
     provider: "openrouter",

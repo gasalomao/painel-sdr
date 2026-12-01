@@ -16,6 +16,7 @@ export type HistoryMessage = {
 
 export interface DropTrailingOptions {
   currentMessageId?: string | null;
+  batchMessageIds?: ReadonlyArray<string | null | undefined>;
   allowTrailingOutbound?: boolean;
 }
 
@@ -67,14 +68,26 @@ function isOutboundSender(msg: HistoryMessage): boolean {
   return sender === "ai" || sender === "human" || sender === "user_panel" || sender === "operator";
 }
 
-function matchesCustomerMessageContent(msg: HistoryMessage, current: string): boolean {
+function normalizeMsgText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function matchesCustomerMessageContent(msg: HistoryMessage, current: string, isBatch: boolean): boolean {
   const sender = String(msg.sender_type || msg.sender || "").toLowerCase();
-  const lastContent = String(msg.content || "").trim();
-  return (
-    sender === "customer" &&
-    lastContent.length > 0 &&
-    (lastContent === current || (lastContent.length >= 2 && current.includes(lastContent)))
-  );
+  const lastContent = normalizeMsgText(String(msg.content || ""));
+  if (sender !== "customer" || !lastContent) return false;
+  const normCurrent = normalizeMsgText(current);
+  if (lastContent === normCurrent) return true;
+  if (!isBatch) return false;
+
+  const currentLines = current
+    .split(/\r?\n/)
+    .map((line) => normalizeMsgText(line))
+    .filter(Boolean);
+  if (currentLines.includes(lastContent)) return true;
+
+  // Para mensagens multi-linha dentro de lote, evita match perigoso em strings curtas.
+  return lastContent.length >= 16 && normCurrent.includes(lastContent);
 }
 
 /**
@@ -82,7 +95,7 @@ function matchesCustomerMessageContent(msg: HistoryMessage, current: string): bo
  * histórico a(s) cópia(s) dela.
  *
  * Regra:
- * 1) Se `opts.currentMessageId` bater com um item `customer`, remove essa cópia exata.
+ * 1) Se `opts.currentMessageId` (ou `opts.batchMessageIds`) bater com um item `customer`, remove essa cópia exata.
  * 2) Só remove quando o conteúdo bate. Em contexto de lote (várias
  * mensagens consolidadas em `currentText`), as ocorrências finais também
  * batem e devem sair; fora de lote, remove no máximo uma.
@@ -100,13 +113,22 @@ export function dropTrailingCurrentMessage(
 ): HistoryMessage[] {
   let out = [...chrono];
   const current = String(currentText || "").trim();
-  const currentMessageId = opts?.currentMessageId ? String(opts.currentMessageId).trim() : "";
+  const matchedMessageIds = new Set<string>();
+  if (opts?.currentMessageId && String(opts.currentMessageId).trim()) {
+    matchedMessageIds.add(String(opts.currentMessageId).trim());
+  }
+  if (Array.isArray(opts?.batchMessageIds)) {
+    for (const rawId of opts.batchMessageIds) {
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (id) matchedMessageIds.add(id);
+    }
+  }
 
   let removedCount = 0;
-  if (currentMessageId) {
+  if (matchedMessageIds.size > 0) {
     out = out.filter((msg) => {
       const sender = String(msg.sender_type || msg.sender || "").toLowerCase();
-      if (sender === "customer" && msg.message_id && String(msg.message_id).trim() === currentMessageId) {
+      if (sender === "customer" && msg.message_id && matchedMessageIds.has(String(msg.message_id).trim())) {
         removedCount++;
         return false;
       }
@@ -122,7 +144,7 @@ export function dropTrailingCurrentMessage(
   let poppedAtEnd = false;
   while (out.length > 0) {
     const last = out[out.length - 1];
-    if (!matchesCustomerMessageContent(last, current)) break;
+    if (!matchesCustomerMessageContent(last, current, isBatch)) break;
     out.pop();
     poppedAtEnd = true;
     if (!isBatch) break;
@@ -139,7 +161,7 @@ export function dropTrailingCurrentMessage(
     if (preservedOutboundTail.length > 0) {
       while (out.length > 0) {
         const prevCustomer = out[out.length - 1];
-        if (!matchesCustomerMessageContent(prevCustomer, current)) break;
+        if (!matchesCustomerMessageContent(prevCustomer, current, isBatch)) break;
         out.pop();
         if (!isBatch) break;
       }

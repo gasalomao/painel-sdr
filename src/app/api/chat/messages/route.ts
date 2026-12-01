@@ -1,6 +1,52 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { isInstagramJid, normalizeJid } from "@/lib/jid-utils";
+
+export const dynamic = "force-dynamic";
+
+/**
+ * GET /api/chat/messages?conversationId=...&limit=100
+ * Lista mensagens de uma conversa do tenant com isolamento estrito por `client_id`.
+ * Trap #16: para Instagram (`ig:*` / `ig-pending:*`), filtra estritamente por `.eq("remote_jid", conversationId)`
+ * sem JAMAIS fazer `ilike %cleanPhone%`.
+ */
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  const session = await requireClientId(req);
+  if (!session.ok) return session.response;
+  if (!supabase) {
+    return NextResponse.json({ error: "DB indisponível" }, { status: 500 });
+  }
+
+  const sp = req.nextUrl.searchParams;
+  const rawConversationId = String(sp.get("conversationId") || sp.get("remoteJid") || "").trim();
+  if (!rawConversationId) {
+    return NextResponse.json({ error: "conversationId obrigatório" }, { status: 400 });
+  }
+  const limitParam = Number(sp.get("limit") || "100");
+  const limit = Number.isFinite(limitParam) ? Math.max(1, Math.min(300, Math.floor(limitParam))) : 100;
+
+  let query = supabase
+    .from("chats_dashboard")
+    .select("*")
+    .eq("client_id", session.clientId)
+    .order("created_at", { ascending: true })
+    .limit(limit);
+
+  if (isInstagramJid(rawConversationId)) {
+    const exactIgJid = normalizeJid(rawConversationId) || rawConversationId;
+    query = query.eq("remote_jid", exactIgJid);
+  } else {
+    query = query.eq("remote_jid", rawConversationId);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    return NextResponse.json({ error: "Falha ao listar mensagens" }, { status: 500 });
+  }
+
+  return NextResponse.json({ success: true, messages: data || [] });
+}
 
 /**
  * DELETE /api/chat/messages
@@ -39,6 +85,69 @@ export async function DELETE(req: NextRequest) {
 
     // Caso 1: deletar conversa inteira (mensagens + sessão)
     if (conversationId && !messageIds?.length) {
+      // Trap #16: para Instagram (`ig:*` / `ig-pending:*`), filtrar ESTRITAMENTE por `.eq("remote_jid", conversationId)` —
+      // JAMAIS usar `ilike %cleanPhone%`, que poderia apagar contatos/mensagens WhatsApp por substring numérica!
+      if (isInstagramJid(conversationId)) {
+        const exactIgJid = normalizeJid(conversationId) || conversationId.trim();
+        const { data: igContacts } = await supabase
+          .from("contacts")
+          .select("id")
+          .eq("client_id", targetClientId)
+          .eq("remote_jid", exactIgJid);
+
+        const igContactIds = (igContacts || [])
+          .map((c) => (c as { id?: string | null }).id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+        const igSessionIds: string[] = [];
+        if (igContactIds.length > 0) {
+          const { data: igSessions } = await supabase
+            .from("sessions")
+            .select("id")
+            .eq("client_id", targetClientId)
+            .in("contact_id", igContactIds);
+          for (const s of igSessions || []) {
+            const sid = (s as { id?: string | null }).id;
+            if (sid) igSessionIds.push(sid);
+          }
+        }
+
+        const { error: errIgDash } = await supabase
+          .from("chats_dashboard")
+          .delete()
+          .eq("client_id", targetClientId)
+          .eq("remote_jid", exactIgJid);
+        if (errIgDash) {
+          console.error("[chat/messages] delete IG chats_dashboard error:", errIgDash.message);
+          return NextResponse.json({ error: "Falha ao apagar histórico de mensagens" }, { status: 500 });
+        }
+
+        if (igSessionIds.length > 0) {
+          await supabase
+            .from("messages")
+            .delete()
+            .eq("client_id", targetClientId)
+            .in("session_id", igSessionIds);
+        }
+
+        if (igContactIds.length > 0) {
+          const { error: errIgSess } = await supabase
+            .from("sessions")
+            .delete()
+            .eq("client_id", targetClientId)
+            .in("contact_id", igContactIds);
+          if (errIgSess) {
+            console.error("[chat/messages] delete IG sessions error:", errIgSess.message);
+            return NextResponse.json({ error: "Falha ao apagar sessões da conversa" }, { status: 500 });
+          }
+        }
+
+        return NextResponse.json({
+          success: true,
+          deleted: { conversationId: exactIgJid, scope: "conversation" },
+        });
+      }
+
       const cleanPhone = conversationId.replace(/\D/g, "");
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId);
 

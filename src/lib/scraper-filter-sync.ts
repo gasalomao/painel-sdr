@@ -180,6 +180,7 @@ export interface ScraperFilterSyncState {
   filterLandlines: boolean;
   filterWithWebsite: boolean;
   filterWithInstagram: boolean;
+  discoverInstagram?: boolean;
   captureAllReviews: boolean;
   reviewsAiEnabled: boolean;
   turboMode: boolean;
@@ -201,6 +202,8 @@ export interface ScraperFilterSyncState {
 
 export type ScraperFilterChangeAction =
   | { type: "filterWithWebsite"; value: boolean }
+  | { type: "filterWithInstagram"; value: boolean }
+  | { type: "discoverInstagram"; value: boolean }
   | { type: "siteFilterMode"; value: SiteFilterMode }
   | { type: "auditSiteHealth"; value: boolean }
   | { type: "enrichCnpj"; value: boolean }
@@ -288,6 +291,21 @@ export function applyScraperFilterChange(
           next.siteFilterMode = "any";
         }
       }
+      break;
+    }
+
+    case "filterWithInstagram": {
+      next.filterWithInstagram = action.value;
+      if (action.value && next.discoverInstagram !== true) {
+        notes.push(
+          "Dica: ligue 'Descobrir @Instagram automaticamente (R$ 0)' para encontrar perfis também em empresas sem link no Google Maps.",
+        );
+      }
+      break;
+    }
+
+    case "discoverInstagram": {
+      next.discoverInstagram = action.value;
       break;
     }
 
@@ -636,6 +654,10 @@ export function normalizeScraperSettingsForBackend<T extends Record<string, unkn
   const reviewsAi = out.reviews_ai as { enabled?: boolean } | undefined;
   if (out.captureAllReviews === false && reviewsAi && typeof reviewsAi === "object") {
     out.reviews_ai = { ...reviewsAi, enabled: false };
+  }
+
+  if ("discoverInstagram" in out) {
+    out.discoverInstagram = out.discoverInstagram === true;
   }
 
   return out as T;

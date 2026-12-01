@@ -1,4 +1,11 @@
 import type { Conversation, Contact, Tag } from "@/types";
+import { isInstagramJid } from "@/lib/jid-utils";
+
+function isInstagramJidSafe(jid?: string | null): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 /**
  * Mapeia a tabela sessions (conversations) com RLS e join com contacts
@@ -15,29 +22,29 @@ export function normalizeConversation(raw: any): Conversation {
 
   const rawContact = raw.contact;
   const remoteJid = rawContact?.remote_jid || raw.remote_jid || raw.id;
-  
+
   // Resolve o contato mapeando os campos do painel-sdr para o wacrm
   const contact: Contact | undefined = rawContact
     ? {
-        id: rawContact.id,
+      id: rawContact.id,
+      user_id: rawContact.client_id || "",
+      account_id: rawContact.client_id || "",
+      phone: rawContact.phone_number || "",
+      name: rawContact.nome_negocio || rawContact.push_name || rawContact.phone_number || "Sem Nome",
+      company: rawContact.nome_negocio || "",
+      avatar_url: rawContact.profile_pic_url || rawContact.profile_pic || undefined,
+      created_at: rawContact.created_at,
+      updated_at: rawContact.updated_at || rawContact.created_at,
+      remote_jid: remoteJid,
+      // No painel-sdr, tags é array de strings (text[]) em contacts. Mapeamos para objetos Tag do wacrm
+      tags: (rawContact.tags || []).map((tName: string) => ({
+        id: `tag-${tName}`,
+        name: tName,
+        color: "#3b82f6", // cor padrão
         user_id: rawContact.client_id || "",
-        account_id: rawContact.client_id || "",
-        phone: rawContact.phone_number || "",
-        name: rawContact.nome_negocio || rawContact.push_name || rawContact.phone_number || "Sem Nome",
-        company: rawContact.nome_negocio || "",
-        avatar_url: rawContact.profile_pic_url || rawContact.profile_pic || undefined,
-        created_at: rawContact.created_at,
-        updated_at: rawContact.updated_at || rawContact.created_at,
-        remote_jid: remoteJid,
-        // No painel-sdr, tags é array de strings (text[]) em contacts. Mapeamos para objetos Tag do wacrm
-        tags: (rawContact.tags || []).map((tName: string) => ({
-          id: `tag-${tName}`,
-          name: tName,
-          color: "#3b82f6", // cor padrão
-          user_id: rawContact.client_id || "",
-          created_at: new Date().toISOString()
-        }))
-      }
+        created_at: new Date().toISOString()
+      }))
+    }
     : undefined;
 
   // Resolve o status mapeando bot_status do painel-sdr para status do wacrm:
@@ -148,24 +155,40 @@ export function matchesContactFilters(
 
 /**
  * Compara dois JIDs/telefones de forma flexível (aceita formato completo, raw number, phone: prefix).
+ * Trap #9: para JIDs Instagram (`ig:*` / `ig-pending:*`), comparação estrita case-insensitive,
+ * jamais `replace(/\D/g, "")` (que colidiria IGSID com telefone WA).
  */
 export function isSameJid(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
-  if (a === b) return true;
-  const numA = a.replace(/\D/g, "");
-  const numB = b.replace(/\D/g, "");
+  const trimA = a.trim();
+  const trimB = b.trim();
+  if (trimA === trimB) return true;
+  const aIsIg = isInstagramJidSafe(trimA);
+  const bIsIg = isInstagramJidSafe(trimB);
+  if (aIsIg || bIsIg) {
+    return aIsIg && bIsIg && trimA.toLowerCase() === trimB.toLowerCase();
+  }
+  const numA = trimA.replace(/\D/g, "");
+  const numB = trimB.replace(/\D/g, "");
   if (numA && numB && numA === numB) return true;
   return false;
 }
 
 /**
  * Retorna lista de variações de JIDs possíveis para busca no banco (ex: com @s.whatsapp.net, raw digits, etc.)
+ * Trap #9: early-return estrito para `isInstagramJid`, jamais gerando `@s.whatsapp.net`.
  */
 export function getPossibleJids(jid?: string | null): string[] {
   if (!jid) return [];
-  const cleanPhone = jid.replace(/\D/g, "");
+  const trimmed = jid.trim();
+  if (!trimmed) return [];
+  if (isInstagramJidSafe(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    return lower === trimmed ? [trimmed] : [trimmed, lower];
+  }
+  const cleanPhone = trimmed.replace(/\D/g, "");
   const set = new Set<string>();
-  set.add(jid);
+  set.add(trimmed);
   if (cleanPhone) {
     set.add(cleanPhone);
     set.add(`${cleanPhone}@s.whatsapp.net`);

@@ -14,37 +14,121 @@
 
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { whatsappCloud, type WhatsAppCloudConfig } from "@/lib/whatsapp-cloud";
+import {
+  fetchInstagramUserProfile,
+  sendInstagramImageMessage,
+  sendInstagramTextMessage,
+  type InstagramOfficialConfig,
+} from "@/lib/instagram-official";
+import { isInstagramJid } from "@/lib/jid-utils";
 import { evolutionGo } from "@/lib/providers/evolution-go";
 import { evolutionV2 } from "@/lib/providers/evolution-v2";
-import type { WhatsAppProvider, SendResult, MediaData, ConnectionStatus, QRCodeResult } from "@/lib/providers/types";
+import {
+  WHATSAPP_PROVIDERS,
+  INSTAGRAM_PROVIDERS,
+  isInstagramProvider,
+  isWhatsAppProvider,
+  getChannelFamily,
+  type ChannelProviderType,
+  type WhatsAppProvider,
+  type SendResult,
+  type MediaData,
+  type ConnectionStatus,
+  type QRCodeResult,
+} from "@/lib/providers/types";
 import { fetchPublicHttpUrl } from "@/lib/safe-url";
+
+export {
+  WHATSAPP_PROVIDERS,
+  INSTAGRAM_PROVIDERS,
+  isInstagramProvider,
+  isWhatsAppProvider,
+  getChannelFamily,
+};
 
 export type ResolvedChannel = {
   instance_name: string;
-  provider: "evolution_go" | "whatsapp_cloud" | "evolution" | string;
+  provider: ChannelProviderType | string;
   agent_id?: number | null;
   client_id?: string | null;
   status?: string | null;
   cloud?: WhatsAppCloudConfig | null;
+  instagram?: InstagramOfficialConfig | null;
+  provider_config?: Record<string, unknown> | null;
 };
 
 const channelCache = new Map<string, { value: ResolvedChannel; ts: number }>();
 const CACHE_TTL_MS = 30_000;
+const CHANNEL_CACHE_MAX_ENTRIES = 500;
+
+function setChannelCache(instanceName: string, value: ResolvedChannel): void {
+  const now = Date.now();
+  for (const [k, entry] of channelCache) {
+    if (now - entry.ts >= CACHE_TTL_MS) {
+      channelCache.delete(k);
+    }
+  }
+  if (channelCache.has(instanceName)) {
+    channelCache.delete(instanceName);
+  }
+  while (channelCache.size >= CHANNEL_CACHE_MAX_ENTRIES) {
+    const oldestKey = channelCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    channelCache.delete(oldestKey);
+  }
+  channelCache.set(instanceName, { value, ts: now });
+}
+
+function extractInstagramConfig(
+  raw: Record<string, unknown> | null | undefined,
+): InstagramOfficialConfig {
+  const cfg = raw && typeof raw === "object" ? raw : {};
+  const str = (key: string): string | null =>
+    typeof cfg[key] === "string" && (cfg[key] as string).trim()
+      ? (cfg[key] as string).trim()
+      : null;
+
+  return {
+    ig_account_id: str("ig_account_id") || "",
+    ig_username: str("ig_username"),
+    access_token: str("access_token") || "",
+    token_expires_at: str("token_expires_at"),
+    token_issued_at: str("token_issued_at"),
+    verify_token: str("verify_token"),
+    meta_app_secret: str("meta_app_secret"),
+    graph_version: str("graph_version"),
+    enabled: cfg.enabled === false ? false : true,
+    outreach_mode: cfg.outreach_mode === "browser_worker" ? "browser_worker" : "assisted_1click",
+  };
+}
 
 export async function resolveChannel(instanceName: string, opts: { fresh?: boolean } = {}): Promise<ResolvedChannel> {
   if (!opts.fresh) {
     const cached = channelCache.get(instanceName);
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.value;
+    if (cached) {
+      if (Date.now() - cached.ts < CACHE_TTL_MS) {
+        channelCache.delete(instanceName);
+        channelCache.set(instanceName, cached);
+        return cached.value;
+      }
+      channelCache.delete(instanceName);
+    }
   }
 
-  const { data } = await supabase
+  const res = await supabase
     .from("channel_connections")
     .select("instance_name, provider, agent_id, client_id, status, provider_config")
     .eq("instance_name", instanceName)
     .maybeSingle();
+  const data = res?.data ?? null;
 
   const provider = (data?.provider || "evolution") as ResolvedChannel["provider"];
+  const rawConfig =
+    data?.provider_config && typeof data.provider_config === "object"
+      ? (data.provider_config as Record<string, unknown>)
+      : null;
   let cloud: WhatsAppCloudConfig | null = null;
+  let instagram: InstagramOfficialConfig | null = null;
 
   if (provider === "whatsapp_cloud") {
     const cfg = data?.provider_config || {};
@@ -56,6 +140,8 @@ export async function resolveChannel(instanceName: string, opts: { fresh?: boole
       app_secret:          cfg.app_secret,
       graph_version:       cfg.graph_version,
     };
+  } else if (isInstagramProvider(provider)) {
+    instagram = extractInstagramConfig(rawConfig);
   }
 
   const value: ResolvedChannel = {
@@ -65,8 +151,10 @@ export async function resolveChannel(instanceName: string, opts: { fresh?: boole
     client_id: data?.client_id ?? null,
     status: data?.status ?? null,
     cloud,
+    instagram,
+    provider_config: rawConfig,
   };
-  channelCache.set(instanceName, { value, ts: Date.now() });
+  setChannelCache(instanceName, value);
   return value;
 }
 
@@ -78,14 +166,45 @@ export function invalidateChannelCache(instanceName?: string) {
 export async function resolveConnectionFromPhoneNumberId(
   phoneNumberId: string,
 ): Promise<{ instanceName: string; clientId: string } | null> {
-  const { data } = await supabase
+  const res = await supabase
     .from("channel_connections")
     .select("instance_name, client_id")
     .eq("provider", "whatsapp_cloud")
     .eq("provider_config->>phone_number_id", phoneNumberId)
     .maybeSingle();
+  const data = res?.data ?? null;
   if (!data?.instance_name || !data?.client_id) return null;
   return { instanceName: data.instance_name, clientId: data.client_id };
+}
+
+export async function resolveConnectionFromIgAccountId(
+  igAccountId: string,
+): Promise<{
+  instanceName: string;
+  clientId: string;
+  agentId: number | null;
+  config: InstagramOfficialConfig;
+} | null> {
+  const cleanId = String(igAccountId || "").trim();
+  if (!cleanId) return null;
+  const res = await supabase
+    .from("channel_connections")
+    .select("instance_name, client_id, agent_id, provider_config")
+    .eq("provider", "instagram_official")
+    .eq("provider_config->>ig_account_id", cleanId)
+    .maybeSingle();
+  const data = res?.data ?? null;
+  if (!data?.instance_name || !data?.client_id) return null;
+  const rawConfig =
+    data.provider_config && typeof data.provider_config === "object"
+      ? (data.provider_config as Record<string, unknown>)
+      : null;
+  return {
+    instanceName: data.instance_name,
+    clientId: data.client_id,
+    agentId: data.agent_id ?? null,
+    config: extractInstagramConfig(rawConfig),
+  };
 }
 
 export async function resolveInstanceFromPhoneNumberId(phoneNumberId: string): Promise<string | null> {
@@ -99,6 +218,40 @@ function ensureCloudConfig(ch: ResolvedChannel): WhatsAppCloudConfig {
     );
   }
   return ch.cloud;
+}
+
+/**
+ * Busca `ig_window_expires_at` da sessão Instagram quando disponível no Postgres.
+ * Falha de forma graciosa (retorna `undefined`) caso a migration 037 ainda não tenha sido aplicada.
+ */
+async function resolveInstagramSessionWindowExpiresAt(
+  ch: ResolvedChannel,
+  remoteJid: string,
+): Promise<string | undefined> {
+  if (!ch.client_id || !isInstagramJid(remoteJid)) return undefined;
+  try {
+    const contactRes = await supabase
+      .from("contacts")
+      .select("id")
+      .eq("client_id", ch.client_id)
+      .eq("remote_jid", remoteJid)
+      .maybeSingle();
+    const contact = contactRes?.data ?? null;
+    if (!contact?.id) return undefined;
+
+    const sessionRes = await supabase
+      .from("sessions")
+      .select("ig_window_expires_at")
+      .eq("client_id", ch.client_id)
+      .eq("contact_id", contact.id)
+      .eq("instance_name", ch.instance_name)
+      .maybeSingle();
+    if (!sessionRes || sessionRes.error) return undefined;
+    const raw = (sessionRes.data as { ig_window_expires_at?: unknown } | null)?.ig_window_expires_at;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Helper para obter os provedores primário e secundário (fallback) para a instância. */
@@ -263,9 +416,43 @@ export async function sendMessage(
   remoteJid: string,
   text: string,
   instanceName: string,
-  options?: { delay?: number; linkPreview?: boolean }
+  options?: { delay?: number; linkPreview?: boolean; windowExpiresAt?: string | null; skipWindowCheck?: boolean }
 ): Promise<SendResult> {
   const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    if (ch.instagram?.enabled === false) {
+      return {
+        ok: false,
+        error: `Conexão Instagram "${ch.instance_name}" está desativada.`,
+      };
+    }
+    if (ch.provider !== "instagram_official") {
+      return {
+        ok: false,
+        error: "A conexão instagram_browser é exclusiva para 1ª DM fria via worker; respostas devem usar instagram_official.",
+      };
+    }
+    if (!ch.instagram?.access_token) {
+      return {
+        ok: false,
+        error: `Conexão Instagram "${ch.instance_name}" sem access_token configurado.`,
+      };
+    }
+    const windowExpiresAt =
+      options?.windowExpiresAt !== undefined
+        ? options.windowExpiresAt
+        : await resolveInstagramSessionWindowExpiresAt(ch, remoteJid);
+    const igRes = await sendInstagramTextMessage(ch.instagram, remoteJid, text, {
+      windowExpiresAt,
+      skipWindowCheck: options?.skipWindowCheck,
+    });
+    return {
+      ok: igRes.ok,
+      messageId: igRes.messageId,
+      status: igRes.status,
+      error: igRes.error,
+    };
+  }
   if (ch.provider === "whatsapp_cloud") {
     const cfg = ensureCloudConfig(ch);
     return whatsappCloud.sendText(cfg, remoteJid, text);
@@ -292,8 +479,77 @@ export async function sendMedia(
   caption: string,
   mediaData: MediaData,
   instanceName: string,
-  options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
+  options?: {
+    delay?: number;
+    encoding?: boolean;
+    skipPresence?: boolean;
+    presenceDelayMs?: number;
+    windowExpiresAt?: string | null;
+    skipWindowCheck?: boolean;
+  }
 ): Promise<SendResult> {
+  const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    if (ch.instagram?.enabled === false) {
+      return {
+        ok: false,
+        error: `Conexão Instagram "${ch.instance_name}" está desativada.`,
+      };
+    }
+    if (ch.provider !== "instagram_official") {
+      return {
+        ok: false,
+        error: "Envio de mídia não é suportado em conexões instagram_browser.",
+      };
+    }
+    if (!ch.instagram?.access_token) {
+      return {
+        ok: false,
+        error: `Conexão Instagram "${ch.instance_name}" sem access_token configurado.`,
+      };
+    }
+    if (mediaData.type === "document") {
+      return {
+        ok: false,
+        error: "O Instagram Direct não suporta envio de documentos/PDF. Envie o link da prévia ou puxe a conversa para o WhatsApp.",
+      };
+    }
+    if (mediaData.type === "audio") {
+      return {
+        ok: false,
+        error: "O canal Instagram opera em modo texto (Transcription-Only). Envie a resposta em texto.",
+      };
+    }
+    if (mediaData.type !== "image") {
+      return {
+        ok: false,
+        error: "Envio direto desse tipo de mídia não é suportado no Instagram Direct. Envie o link ou continue no WhatsApp.",
+      };
+    }
+    const imageUrl = String(mediaData.mediaUrl || mediaData.url || "").trim();
+    if (!imageUrl) {
+      return {
+        ok: false,
+        error: "O envio de imagem no Instagram exige uma URL pública HTTPS.",
+      };
+    }
+    const windowExpiresAt =
+      options?.windowExpiresAt !== undefined
+        ? options.windowExpiresAt
+        : await resolveInstagramSessionWindowExpiresAt(ch, remoteJid);
+    const igRes = await sendInstagramImageMessage(ch.instagram, remoteJid, imageUrl, {
+      caption,
+      windowExpiresAt,
+      skipWindowCheck: options?.skipWindowCheck,
+    });
+    return {
+      ok: igRes.ok,
+      messageId: igRes.messageId,
+      status: igRes.status,
+      error: igRes.error,
+    };
+  }
+
   // GARANTIA ANTI-LINK: baixa a URL server-side e converte pra base64 ANTES
   // de chamar o provider. Sem isso, quando o agente IA envia uma foto de
   // produto do catálogo via tag [IMAGEM: url], a Evolution API (especialmente
@@ -301,7 +557,6 @@ export async function sendMedia(
   // em vez da imagem propriamente dita.
   const resolvedMedia = await ensureBase64(mediaData);
 
-  const ch = await resolveChannel(instanceName);
   if (ch.provider === "whatsapp_cloud") {
     const cfg = ensureCloudConfig(ch);
     return whatsappCloud.sendMedia(cfg, remoteJid, {
@@ -417,7 +672,7 @@ export async function sendPresence(
   delayMs?: number
 ): Promise<boolean> {
   const ch = await resolveChannel(instanceName);
-  if (ch.provider === "whatsapp_cloud") return false;
+  if (isInstagramProvider(ch.provider) || ch.provider === "whatsapp_cloud") return false;
 
   const resolvedDelay =
     delayMs !== undefined && Number.isFinite(delayMs) && delayMs > 0
@@ -471,7 +726,7 @@ export async function markAsRead(
 ): Promise<boolean> {
   if (!messages || messages.length === 0) return false;
   const ch = await resolveChannel(instanceName);
-  if (ch.provider === "whatsapp_cloud") return false;
+  if (isInstagramProvider(ch.provider) || ch.provider === "whatsapp_cloud") return false;
 
   const tryGo = async (): Promise<boolean> => {
     let anyOk = false;
@@ -529,7 +784,7 @@ export async function sendReaction(
 ): Promise<boolean> {
   if (!remoteJid || !messageId) return false;
   const ch = await resolveChannel(instanceName);
-  if (ch.provider === "whatsapp_cloud") return false;
+  if (isInstagramProvider(ch.provider) || ch.provider === "whatsapp_cloud") return false;
 
   const tryGo = async (): Promise<boolean> => {
     const target = formatGoNumberTarget(remoteJid);
@@ -593,6 +848,14 @@ export async function sendWhatsAppAudio(
   instanceName: string,
   options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
 ): Promise<SendResult> {
+  const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    return {
+      ok: false,
+      error: "Envio de áudio PTT do WhatsApp não é suportado no canal Instagram (responda em texto).",
+    };
+  }
+
   const resolvedMedia = await ensureBase64({
     type: "audio",
     base64: audio.base64,
@@ -602,7 +865,6 @@ export async function sendWhatsAppAudio(
     mimetype: audio.mimetype || "audio/ogg; codecs=opus",
   });
 
-  const ch = await resolveChannel(instanceName);
   if (ch.provider === "whatsapp_cloud") {
     const cfg = ensureCloudConfig(ch);
     return whatsappCloud.sendMedia(cfg, remoteJid, {
@@ -664,6 +926,9 @@ export async function sendWhatsAppAudio(
 
 export async function checkWhatsAppNumbers(numbers: string[], instanceName: string): Promise<Record<string, boolean>> {
   const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    return {};
+  }
   if (ch.provider === "whatsapp_cloud") {
     const map: Record<string, boolean> = {};
     for (const n of numbers) map[n.replace(/\D/g, "")] = true;
@@ -685,6 +950,9 @@ export async function checkNumbersDetailed(
   instanceName: string
 ): Promise<Record<string, { exists: boolean; jid: string | null }>> {
   const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    return {};
+  }
   if (ch.provider === "whatsapp_cloud") {
     const map: Record<string, { exists: boolean; jid: string | null }> = {};
     for (const n of numbers) {
@@ -735,13 +1003,47 @@ export async function fetchWhatsAppProfileInfo(
 }
 
 export function extractPhone(jid: string): string {
-  if (!jid) return "";
+  if (!jid || isInstagramJid(jid)) return "";
   const match = jid.match(/(\d+)/);
   return match ? match[1] : "";
 }
 
 export async function getStatus(instanceName: string): Promise<ConnectionStatus> {
   const ch = await resolveChannel(instanceName);
+  if (isInstagramProvider(ch.provider)) {
+    if (ch.provider === "instagram_official") {
+      const cfg = ch.instagram;
+      if (!cfg || cfg.enabled === false || !cfg.access_token) {
+        return {
+          state: "close",
+          data: {
+            provider: ch.provider,
+            enabled: cfg?.enabled ?? false,
+            ig_account_id: cfg?.ig_account_id || null,
+            ig_username: cfg?.ig_username || null,
+          },
+        };
+      }
+      const expiresMs = cfg.token_expires_at ? Date.parse(cfg.token_expires_at) : NaN;
+      const isExpired = Number.isFinite(expiresMs) && expiresMs <= Date.now();
+      return {
+        state: isExpired || ch.status === "disconnected" ? "close" : "open",
+        data: {
+          provider: ch.provider,
+          ig_account_id: cfg.ig_account_id || null,
+          ig_username: cfg.ig_username || null,
+          token_expires_at: cfg.token_expires_at || null,
+          token_expired: isExpired,
+        },
+      };
+    }
+
+    const isOpen = ch.status === "open" || ch.status === "connected";
+    return {
+      state: isOpen ? "open" : "close",
+      data: { provider: ch.provider, status: ch.status || "disconnected" },
+    };
+  }
   if (ch.provider === "whatsapp_cloud") {
     return { state: "open" as const, data: null };
   }
@@ -761,11 +1063,27 @@ export async function fetchProfilePicture(
   instanceName: string,
   clientId?: string
 ): Promise<string | null> {
+  if (isInstagramJid(remoteJid)) {
+    const ch = await resolveChannel(instanceName, { fresh: Boolean(clientId) });
+    if (
+      ch.provider === "instagram_official" &&
+      ch.instagram?.access_token &&
+      (!clientId || ch.client_id === clientId)
+    ) {
+      const profileRes = await fetchInstagramUserProfile(ch.instagram, remoteJid, {
+        fields: ["profile_pic"],
+      });
+      return profileRes.ok ? profileRes.profile.profilePic : null;
+    }
+    return null;
+  }
+
   // Fotos autenticadas resolvem o tenant novamente sem cache/fallback global.
   if (clientId) {
     const { PhotoError, resolvePhotoConnection } = await import("@/lib/whatsapp-photos");
     const connection = await resolvePhotoConnection(clientId, instanceName);
     if (connection.client_id !== clientId) throw new PhotoError("Conexão não pertence a este cliente.", 404);
+    if (isInstagramProvider(connection.provider)) return null;
     if (connection.provider.toLowerCase() === "evolution_go") {
       return evolutionGo.fetchProfilePicture(remoteJid, instanceName);
     }
@@ -773,7 +1091,7 @@ export async function fetchProfilePicture(
   }
 
   const ch = await resolveChannel(instanceName);
-  if (ch.provider === "whatsapp_cloud") return null;
+  if (isInstagramProvider(ch.provider) || ch.provider === "whatsapp_cloud") return null;
 
   // Modo compatibilidade para chamadas legadas
   const { primary, fallback } = await getProvider(instanceName);
@@ -911,7 +1229,7 @@ export async function bulkSyncProfilePics(instanceName: string, targetClientId?:
   const ch = options.strict
     ? await resolvePhotoConnection(targetClientId || "", instanceName)
     : await resolveChannel(instanceName);
-  if (ch.provider === "whatsapp_cloud") return 0;
+  if (isInstagramProvider(ch.provider) || ch.provider === "whatsapp_cloud") return 0;
   if (targetClientId && ch.client_id && ch.client_id !== targetClientId) {
     console.warn(`[bulkSync] instância "${instanceName}" pertence a outro cliente (${ch.client_id} != ${targetClientId}).`);
     return 0;

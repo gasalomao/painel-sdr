@@ -12,6 +12,7 @@
  */
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { readCaptureIds, readRejectedCaptureIds, updateAutomationCapture, type AutomationCaptureRow } from "@/lib/automation-capture";
 import { getEvolutionConfig } from "@/lib/evolution";
 import { summarizeReviewsForLead } from "@/lib/reviews-ai";
@@ -143,6 +144,8 @@ export interface Lead {
   } | null;
   /** Auditoria de saúde do site, CNPJ, sócio decisor e WhatsApp validado (custo zero). */
   enrichment?: LeadEnrichmentData;
+  instagramConfidence?: number;
+  instagramSource?: string;
 }
 
 export interface ScraperSettings {
@@ -155,6 +158,8 @@ export interface ScraperSettings {
   filterWithWebsite?: boolean;
   /** Exige link de perfil do Instagram identificado no painel do negócio. */
   filterWithInstagram?: boolean;
+  /** Descobre @instagram gratuitamente (Maps -> agregadores -> site -> busca web) com Match Confidence Score. */
+  discoverInstagram?: boolean;
   /** Total mínimo de pessoas que avaliaram, independente da nota/comentários. 0 desativa. */
   minReviews?: number;
   /** Total máximo de avaliações no Google (0 desativa). */
@@ -544,6 +549,7 @@ export function evaluateLeadFilters(
     deferEmptyPhone?: boolean;
     deferLandline?: boolean;
     deferWebsiteCheck?: boolean;
+    deferInstagramCheck?: boolean;
     businessStatus?: string;
   },
 ): { pass: boolean; reason: string } {
@@ -565,7 +571,7 @@ export function evaluateLeadFilters(
   }
   const reviewReason = reviewCountFilterReason(reviewCount, settings.minReviews);
   if (reviewReason) return { pass: false, reason: reviewReason };
-  if (settings.filterWithInstagram && !normalizeInstagramProfile(instagram)) return { pass: false, reason: "Sem Instagram" };
+  if (settings.filterWithInstagram && !extra?.deferInstagramCheck && !normalizeInstagramProfile(instagram)) return { pass: false, reason: "Sem Instagram" };
   const extraReason = leadExtraFilterReason({
     reviewCount,
     averageRating: extra?.averageRating,
@@ -805,6 +811,8 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
       reviews: parseGoogleReviewCount(lead.reviewCount),
       website: lead.website,
       instagram: lead.instagram,
+      ...(lead.instagramConfidence !== undefined ? { instagram_confidence: lead.instagramConfidence } : {}),
+      ...(lead.instagramSource ? { instagram_source: lead.instagramSource } : {}),
       facebook: lead.facebook,
       // ---- Captura profunda do Maps (Migration 009) ----
       reviews_detalhes: lead.reviewsDetalhes || null,
@@ -849,12 +857,26 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
     let insError = insertResult.error as any;
     if (!insError) savedId = insertResult.data?.id ?? null;
 
+    // Fallback seguro caso migration 037 (instagram_confidence/instagram_source) ainda não tenha sido aplicada
+    if (
+      insError &&
+      (insError.code === "PGRST204" || insError.code === "42703") &&
+      ("instagram_confidence" in fullPayload || "instagram_source" in fullPayload)
+    ) {
+      const withoutIgMeta: Record<string, unknown> = { ...fullPayload };
+      delete withoutIgMeta.instagram_confidence;
+      delete withoutIgMeta.instagram_source;
+      const retryIg = await client.from("leads_extraidos").insert(withoutIgMeta).select("id").single();
+      insError = retryIg.error;
+      if (!insError) savedId = retryIg.data?.id ?? null;
+    }
+
     // PGRST204 = coluna inexistente. Banco antigo sem instagram/facebook/ou
     // sem as colunas JSONB da Migration 009/011/012 — tenta só com colunas garantidas.
     if (insError && insError.code === "PGRST204" && !run.automationId) {
       const minimal: any = { ...fullPayload };
       const maybeMissing = [
-        "email", "instagram", "facebook",
+        "email", "instagram", "instagram_confidence", "instagram_source", "facebook",
         "reviews_detalhes", "business_details", "opening_hours", "attributes",
         "price_range", "open_now", "photos", "maps_url",
         "place_id", "plus_code", "lat", "lng", "cep", "distribuicao_estrelas",
@@ -1038,6 +1060,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       settings.enrichCnpj ||
       settings.prioritizePartnerPhone ||
       settings.validateWhatsApp ||
+      settings.discoverInstagram ||
       (effectiveSiteMode !== "any" && effectiveSiteMode !== "no_site")
     );
 
@@ -1096,11 +1119,29 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
     if (settings.validateWhatsApp) {
       try {
         if (supabaseAdmin) {
-          const { data: instRows } = await supabaseAdmin
+          // Trap #29: filtrar estritamente WHATSAPP_PROVIDERS ao escolher validationInstance
+          // para nunca selecionar uma conta Instagram como validador de números WhatsApp!
+          const waProviders =
+            Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+              ? [...WHATSAPP_PROVIDERS]
+              : ["evolution", "evolution_go", "whatsapp_cloud"];
+          const instBaseQuery = supabaseAdmin
             .from("channel_connections")
             .select("instance_name,status,provider,agent_id")
             .eq("client_id", run.clientId);
-          const rows = (instRows as Array<{ instance_name?: string; status?: string; provider?: string; agent_id?: number | null }> | null) || [];
+          const instScopedQuery =
+            typeof (instBaseQuery as unknown as { or?: unknown }).or === "function"
+              ? instBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+              : instBaseQuery;
+          const { data: instRows } = await instScopedQuery;
+          const rawRows = (instRows as Array<{ instance_name?: string; status?: string; provider?: string; agent_id?: number | null }> | null) || [];
+          const rows = rawRows.filter((r) => {
+            const p = String(r.provider || "").trim().toLowerCase();
+            if (!p) return true;
+            if (typeof isInstagramProvider === "function" && isInstagramProvider(p)) return false;
+            if (p.startsWith("instagram")) return false;
+            return waProviders.includes(p);
+          });
           const isOpen = (r: { status?: string }) => /open|connect/i.test(String(r.status || ""));
           const isEvo = (r: { provider?: string }) => !r.provider || /evolution/i.test(r.provider);
           const best =
@@ -1652,6 +1693,9 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
           let additionalCategories: string[] | undefined;
           let addressComponents: any = null;
           let leadEnrichment: LeadEnrichmentData | undefined;
+          let mapsInstagramLinks: string[] = [];
+          let instagramConfidence: number | undefined;
+          let instagramSource: string | undefined;
           let detailsPage;
           try {
             if (lead.url && browser) {
@@ -1730,10 +1774,13 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   .filter(region => businessName && region.getAttribute('aria-label')?.includes(businessName)
                     && region.querySelector('[data-item-id="address"], [data-item-id^="phone:"]')
                     && !region.closest(unrelatedContent));
-                const instagramLinks = Array.from(detailPanel?.querySelectorAll<HTMLAnchorElement>('a[href]') || [])
-                  .filter(a => !a.closest(unrelatedContent)
-                    && (a.getAttribute('data-item-id') === 'authority' || contactRegions.some(region => region.contains(a))))
-                  .map(a => a.href);
+                const instagramLinksSet = new Set<string>(
+                  Array.from(detailPanel?.querySelectorAll<HTMLAnchorElement>('a[href]') || [])
+                    .filter(a => !a.closest(unrelatedContent)
+                      && (a.getAttribute('data-item-id') === 'authority'
+                        || contactRegions.some(region => region.contains(a))))
+                    .map(a => a.href),
+                );
 
                 // ---- Redes sociais e contatos (varredura de TODOS os links) ----
                 const siteEls = Array.from(document.querySelectorAll('a[data-item-id="authority"], a[data-tooltip*="site" i], a[aria-label*="website" i], a[href^="http"]'));
@@ -2229,6 +2276,29 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   if (reviewsInitial.length >= 50) break;
                 }
 
+                // Extrai menções a instagram.com ou @handle na descrição / posts do painel GBP
+                const descSources = [
+                  typeof businessDetails?.about === "string" ? businessDetails.about : "",
+                  typeof businessDetails?.descricao === "string" ? businessDetails.descricao : "",
+                ].filter(Boolean).join(" ");
+                if (descSources) {
+                  const urlMatches = descSources.match(/https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/[a-zA-Z0-9._-]+/gi) || [];
+                  for (const u of urlMatches) {
+                    instagramLinksSet.add(u);
+                    if (!instagram) instagram = u;
+                  }
+                  const atMatches = descSources.match(/(?:instagram|insta|ig)\s*[:\-]?\s*@([a-zA-Z0-9._]{2,30})/gi) || [];
+                  for (const m of atMatches) {
+                    const h = m.match(/@([a-zA-Z0-9._]{2,30})/)?.[1];
+                    if (h) {
+                      const url = `https://www.instagram.com/${h.toLowerCase()}/`;
+                      instagramLinksSet.add(url);
+                      if (!instagram) instagram = url;
+                    }
+                  }
+                }
+                const instagramLinks = Array.from(instagramLinksSet);
+
                 return {
                   phone, website, instagram, facebook, instagramLinks,
                   mapsUrl,
@@ -2263,9 +2333,16 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
               if (mainExtracted) {
                 phoneStr = mainExtracted.phone;
                 websiteStr = mainExtracted.website;
+                mapsInstagramLinks = Array.isArray(mainExtracted.instagramLinks)
+                  ? mainExtracted.instagramLinks.filter(Boolean)
+                  : [];
                 instagramStr = settings.filterWithInstagram
-                  ? mainExtracted.instagramLinks.map(normalizeInstagramProfile).find(Boolean) || ""
+                  ? mapsInstagramLinks.map(normalizeInstagramProfile).find(Boolean) || ""
                   : mainExtracted.instagram;
+                if (instagramStr) {
+                  instagramConfidence = 90;
+                  instagramSource = "maps";
+                }
                 facebookStr = mainExtracted.facebook;
                 if (Array.isArray(mainExtracted.reviews) && mainExtracted.reviews.length > 0) reviewsDetalhes = mainExtracted.reviews;
                 if (mainExtracted.businessDetails && Object.keys(mainExtracted.businessDetails).length > 0) businessDetails = mainExtracted.businessDetails;
@@ -2359,6 +2436,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   deferEmptyPhone: shouldAuditOrEnrich && Boolean(settings.prioritizePartnerPhone || settings.enrichCnpj),
                   deferLandline: shouldAuditOrEnrich && Boolean(settings.validateWhatsApp || settings.prioritizePartnerPhone),
                   deferWebsiteCheck: effectiveSiteMode !== "no_site" && effectiveSiteMode !== "any",
+                  deferInstagramCheck: shouldAuditOrEnrich && settings.discoverInstagram === true,
                   businessStatus,
                 },
               );
@@ -2446,6 +2524,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   mapsWhatsAppUrl: mapsWaUrl,
                   website: websiteStr,
                   instagram: instagramStr,
+                  mapsInstagramLinks,
                   categories: Array.isArray(cardData.categories) ? cardData.categories.join(", ") : cardData.categories,
                   fullAddress: cardData.fullAddress,
                   cep: cep || addressComponents?.cep || "",
@@ -2464,14 +2543,21 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                     prioritizePartnerPhone: settings.prioritizePartnerPhone === true,
                     validateWhatsApp: settings.validateWhatsApp === true,
                     huntPartnerDirectPhone: settings.huntPartnerDirectPhone === true,
+                    discoverInstagram: settings.discoverInstagram === true,
                     qualificationObjective,
                   },
                   checkWhatsAppFn,
                   checkBusinessProfileFn,
                 });
 
-                if (!instagramStr && enr.siteAudit.extractedInstagram) {
-                  instagramStr = enr.siteAudit.extractedInstagram;
+                const discoveredIg = enr.extractedInstagram || enr.siteAudit.extractedInstagram;
+                if (!instagramStr && discoveredIg) {
+                  instagramStr = discoveredIg;
+                  instagramConfidence = enr.instagramConfidence ?? 85;
+                  instagramSource = enr.instagramSource ?? "site";
+                } else if (instagramStr && enr.instagramConfidence !== undefined && instagramConfidence === undefined) {
+                  instagramConfidence = enr.instagramConfidence;
+                  instagramSource = enr.instagramSource ?? instagramSource;
                 }
 
                 const siteMatch = matchesSiteFilterMode(enr.siteAudit.status, effectiveSiteMode);
@@ -2893,6 +2979,8 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                 reviewCount: cardData.reviewCount,
                 website: websiteStr,
                 instagram: instagramStr,
+                instagramConfidence,
+                instagramSource,
                 facebook: facebookStr,
                 remoteJid: jid,
                 extractedAt: new Date().toLocaleString("pt-BR"),

@@ -452,9 +452,13 @@ async function syncTrackingToContactAndLead(
       preview_tracking: {
         token: record.token,
         openCount: record.openCount,
+        open_count: record.openCount,
         firstOpenedAt: record.firstOpenedAt,
+        first_opened_at: record.firstOpenedAt,
         lastOpenedAt: record.lastOpenedAt,
+        last_opened_at: record.lastOpenedAt,
         dwellMs: record.dwellMs,
+        dwell_ms: record.dwellMs,
       },
     };
 

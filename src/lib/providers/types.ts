@@ -1,11 +1,56 @@
 /**
- * Interface comum de provedor de WhatsApp.
+ * Interface comum de provedor de mensageria (WhatsApp & Instagram).
  *
- * Permite que o painel SDR troque de provedor (Evolution API → Evolution GO)
- * sem tocar no resto do sistema. Cada provedor implementa estes métodos.
+ * Permite que o painel SDR troque de provedor (Evolution API → Evolution GO,
+ * WhatsApp Cloud API, Instagram Official API / Browser) sem tocar no resto do sistema.
  *
  * O channel.ts roteia pra o provedor certo baseado em `channel_connections.provider`.
  */
+
+/** Tipos canônicos de provedores suportados em `channel_connections.provider`. */
+export type ChannelProviderType =
+  | "evolution"
+  | "evolution_go"
+  | "whatsapp_cloud"
+  | "instagram_official"
+  | "instagram_browser";
+
+export const WHATSAPP_PROVIDERS = ["evolution", "evolution_go", "whatsapp_cloud"] as const;
+export const INSTAGRAM_PROVIDERS = ["instagram_official", "instagram_browser"] as const;
+
+/**
+ * Retorna `true` se o provider pertence à família Instagram (`instagram_official` / `instagram_browser`).
+ */
+export function isInstagramProvider(provider: string | null | undefined): boolean {
+  const normalized = String(provider || "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized === "instagram_official" ||
+    normalized === "instagram_browser" ||
+    normalized.startsWith("instagram_")
+  );
+}
+
+/**
+ * Retorna `true` se o provider pertence explicitamente à família WhatsApp.
+ */
+export function isWhatsAppProvider(provider: string | null | undefined): boolean {
+  const normalized = String(provider || "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized === "evolution" ||
+    normalized === "evolution_v2" ||
+    normalized === "evolution_go" ||
+    normalized === "whatsapp_cloud"
+  );
+}
+
+/**
+ * Resolve a família canônica do canal a partir do provider (`"instagram"` vs `"whatsapp"`).
+ */
+export function getChannelFamily(provider: string | null | undefined): "whatsapp" | "instagram" {
+  return isInstagramProvider(provider) ? "instagram" : "whatsapp";
+}
 
 /** Resultado de envio de mensagem (normalizado entre providers). */
 export interface SendResult {

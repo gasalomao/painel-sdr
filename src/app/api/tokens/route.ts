@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
     if (denied) return denied;
 
     const fromIso = req.nextUrl.searchParams.get("from");
-    const toIso   = req.nextUrl.searchParams.get("to");
+    const toIso = req.nextUrl.searchParams.get("to");
     const brlOverride = req.nextUrl.searchParams.get("brl");
 
     const cacheKey = `${ctx.isAdmin ? "admin" : ctx.clientId}|${fromIso || ""}|${toIso || ""}|${brlOverride || ""}`;
@@ -110,20 +110,29 @@ export async function GET(req: NextRequest) {
 
     const rows = (data || []) as any[];
 
-    // Recalcula cost com preço online ATUAL (não confia no cost_usd antigo)
+    // Preserva cost_usd real quando reportado pelo provedor (ex.: OpenRouter);
+    // caso contrário, recalcula com preço online ATUAL aplicando desconto de cached_tokens.
     for (const r of rows) {
+      const meta = (r.metadata && typeof r.metadata === "object" ? r.metadata : {}) as Record<string, unknown>;
+      const cachedTokens = Number(meta.cached_tokens ?? meta.cachedTokens ?? 0) || 0;
+      const reportedCost = r.cost_usd !== null && r.cost_usd !== undefined ? Number(r.cost_usd) : NaN;
       const price = lookupPriceSync(r.model);
-      r._cost_live = computeCost(price, r.prompt_tokens || 0, r.completion_tokens || 0);
-      r._has_price = !!price;
+      if (meta.cost_status === "reported" && Number.isFinite(reportedCost) && reportedCost >= 0) {
+        r._cost_live = reportedCost;
+        r._has_price = true;
+      } else {
+        r._cost_live = computeCost(price, r.prompt_tokens || 0, r.completion_tokens || 0, cachedTokens);
+        r._has_price = !!price;
+      }
     }
 
     // Totals
     let totalPrompt = 0, totalCompletion = 0, totalTokens = 0, totalCost = 0;
     for (const r of rows) {
-      totalPrompt     += Number(r.prompt_tokens || 0);
+      totalPrompt += Number(r.prompt_tokens || 0);
       totalCompletion += Number(r.completion_tokens || 0);
-      totalTokens     += Number(r.total_tokens || 0);
-      totalCost       += r._cost_live;
+      totalTokens += Number(r.total_tokens || 0);
+      totalCost += r._cost_live;
     }
 
     const agg = (keyOf: (r: any) => string) => {
@@ -131,10 +140,10 @@ export async function GET(req: NextRequest) {
       for (const r of rows) {
         const k = keyOf(r) || "(sem nome)";
         if (!map[k]) map[k] = { total: 0, cost: 0, calls: 0, prompt: 0, completion: 0 };
-        map[k].total      += Number(r.total_tokens || 0);
-        map[k].cost       += r._cost_live;
-        map[k].calls      += 1;
-        map[k].prompt     += Number(r.prompt_tokens || 0);
+        map[k].total += Number(r.total_tokens || 0);
+        map[k].cost += r._cost_live;
+        map[k].calls += 1;
+        map[k].prompt += Number(r.prompt_tokens || 0);
         map[k].completion += Number(r.completion_tokens || 0);
       }
       return Object.entries(map)
@@ -163,7 +172,7 @@ export async function GET(req: NextRequest) {
         prompt: x.prompt,
         completion: x.completion,
         priceKnown: !!price,
-        input_per_1m:  price ? price.input_per_token  * 1_000_000 : null,
+        input_per_1m: price ? price.input_per_token * 1_000_000 : null,
         output_per_1m: price ? price.output_per_token * 1_000_000 : null,
       };
     });
@@ -179,7 +188,7 @@ export async function GET(req: NextRequest) {
       const src = (SOURCES as readonly string[]).includes(r.source) ? r.source : "other";
       byDayMap[day][src] += r._cost_live;
       byDayMap[day].total += Number(r.total_tokens || 0);
-      byDayMap[day].cost  += r._cost_live;
+      byDayMap[day].cost += r._cost_live;
       byDayMap[day].calls += 1;
     }
     const byDayStacked = Object.values(byDayMap).sort((a: any, b: any) => a.day.localeCompare(b.day));
@@ -194,10 +203,10 @@ export async function GET(req: NextRequest) {
       for (const r of rows) {
         const k = r.client_id || "(sem cliente)";
         if (!map[k]) map[k] = { total: 0, cost: 0, calls: 0, prompt: 0, completion: 0 };
-        map[k].total      += Number(r.total_tokens || 0);
-        map[k].cost       += r._cost_live;
-        map[k].calls      += 1;
-        map[k].prompt     += Number(r.prompt_tokens || 0);
+        map[k].total += Number(r.total_tokens || 0);
+        map[k].cost += r._cost_live;
+        map[k].calls += 1;
+        map[k].prompt += Number(r.prompt_tokens || 0);
         map[k].completion += Number(r.completion_tokens || 0);
       }
       const clientIds = Object.keys(map).filter(id => id !== "(sem cliente)");

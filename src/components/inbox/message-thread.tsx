@@ -23,8 +23,11 @@ import {
   PanelRightClose,
   Bot,
   ChevronDown,
-  MapPin
+  MapPin,
+  ExternalLink,
+  MessageSquare,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -32,10 +35,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { extractProviderFromMime } from "@/lib/transcription-label";
+import {
+  buildInstagramOpenUrlClient,
+  buildSarahBridgeDraftClient,
+  cleanInstagramHandleClient,
+  extractInstagramPendingHandle,
+  getInstagramWindowStatus,
+  isInstagramConversationClient,
+  isInstagramJid,
+  type OmnichannelConversation,
+} from "@/components/instagram/types";
 import styles from "./inbox.module.css";
 
 interface MessageThreadProps {
-  conversation: Conversation | null;
+  conversation: OmnichannelConversation | null;
   contact: Contact | null;
   messages: Message[];
   onMessagesLoaded: (messages: Message[]) => void;
@@ -49,28 +62,41 @@ interface MessageThreadProps {
     extra?: { bot_status?: string; resume_at?: string | null }
   ) => void;
   onBack?: () => void;
+  onOpenProposal?: () => void;
+  onOpenWhatsappThread?: (phone: string, displayName?: string) => void;
   resyncToken?: number;
   clientId: string | null;
   realtimeConnected?: boolean;
   activeInstance?: string;
   contactPanelOpen?: boolean;
   onToggleContactPanel?: () => void;
-  lead?: { maps_url?: string; lat?: number; lng?: number; endereco?: string } | null;
+  lead?: {
+    maps_url?: string;
+    lat?: number;
+    lng?: number;
+    endereco?: string;
+    telefone?: string;
+    nome_negocio?: string;
+    instagram?: string | null;
+  } | null;
 }
 
 // Coleta todas as variações de JID do contato e da conversa
 function getAllConversationJids(conversation: Conversation | null, contact: Contact | null): string[] {
+  if (conversation?.id && isInstagramJid(conversation.id)) {
+    return getPossibleJids(conversation.id);
+  }
   const set = new Set<string>();
   if (conversation?.id) {
     for (const j of getPossibleJids(conversation.id)) set.add(j);
   }
-  if (conversation?.contact?.remote_jid) {
+  if (conversation?.contact?.remote_jid && !isInstagramJid(conversation.contact.remote_jid)) {
     for (const j of getPossibleJids(conversation.contact.remote_jid)) set.add(j);
   }
   if (conversation?.contact?.phone) {
     for (const j of getPossibleJids(conversation.contact.phone)) set.add(j);
   }
-  if (contact?.remote_jid) {
+  if (contact?.remote_jid && !isInstagramJid(contact.remote_jid)) {
     for (const j of getPossibleJids(contact.remote_jid)) set.add(j);
   }
   if (contact?.phone) {
@@ -114,16 +140,18 @@ function normalizeDbMessage(raw: any): Message {
       raw.status_envio === "sent"
         ? "sent"
         : raw.status_envio === "delivered"
-        ? "delivered"
-        : raw.status_envio === "read"
-        ? "read"
-        : raw.status_envio === "error"
-        ? "failed"
-        : "sent",
+          ? "delivered"
+          : raw.status_envio === "read"
+            ? "read"
+            : raw.status_envio === "error"
+              ? "failed"
+              : "sent",
     created_at: raw.created_at,
     base64_content: raw.base64_content,
     media_type: raw.media_type,
     transcription_provider: raw.transcription_provider || extractProviderFromMime(raw.mimetype),
+    ig_context: raw.ig_context || raw.metadata?.context_type || undefined,
+    metadata: raw.metadata || undefined,
     is_ai: isAi,
   } as any;
 }
@@ -139,6 +167,8 @@ export function MessageThread({
   onDeleteConversation,
   onStatusChange,
   onBack,
+  onOpenProposal,
+  onOpenWhatsappThread,
   resyncToken = 0,
   clientId,
   realtimeConnected = false,
@@ -150,6 +180,7 @@ export function MessageThread({
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ReplyDraft | null>(null);
+  const [composerDraft, setComposerDraft] = useState<{ text: string; seq: number } | null>(null);
 
   const onMessagesLoadedRef = useRef(onMessagesLoaded);
   useEffect(() => {
@@ -296,7 +327,7 @@ export function MessageThread({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contactId, unread_count: 0 }),
-      }).catch(() => {});
+      }).catch(() => { });
     })();
   }, [clientId, contactId, hasUnread]);
 
@@ -344,7 +375,7 @@ export function MessageThread({
     }
 
     const viewport = (node.querySelector('[data-slot="scroll-area-viewport"]') as HTMLDivElement | null) || node;
-    
+
     if (scrollViewportRef.current !== viewport) {
       if (scrollViewportRef.current) {
         scrollViewportRef.current.removeEventListener("scroll", handleScroll);
@@ -535,7 +566,7 @@ export function MessageThread({
             remoteJid: conversationId,
             instanceName: instName,
           }),
-        }).catch(() => {});
+        }).catch(() => { });
       } catch (err: any) {
         toast.error("Erro ao alterar status: " + err.message);
       }
@@ -557,8 +588,44 @@ export function MessageThread({
     );
   }
 
-  const displayName = contact?.name || contact?.phone || "Desconhecido";
-  const initials = displayName.charAt(0).toUpperCase();
+  const isIgThread = isInstagramConversationClient(conversation);
+  const igHandle = cleanInstagramHandleClient(
+    conversation.instagram_username ||
+    lead?.instagram ||
+    extractInstagramPendingHandle(conversation.id),
+  );
+  const igWindow = isIgThread ? getInstagramWindowStatus(conversation.ig_window_expires_at) : null;
+  const resolvedLeadPhone = lead?.telefone || (!isIgThread ? contact?.phone : "") || "";
+
+  const displayName =
+    contact?.name ||
+    (igHandle ? `@${igHandle}` : "") ||
+    contact?.phone ||
+    "Desconhecido";
+  const initials = displayName.replace(/^@/, "").charAt(0).toUpperCase() || "?";
+
+  const handlePrefillWhatsappBridge = () => {
+    const draft = buildSarahBridgeDraftClient({
+      companyName: lead?.nome_negocio || contact?.company || displayName,
+      leadPhone: resolvedLeadPhone || null,
+    });
+    setComposerDraft((prev) => ({ text: draft, seq: (prev?.seq ?? 0) + 1 }));
+    toast.success("Convite de ponte IG → WhatsApp pronto no compositor!");
+  };
+
+  const handleContinueOnWhatsapp = () => {
+    if (!resolvedLeadPhone) {
+      handlePrefillWhatsappBridge();
+      return;
+    }
+    if (onOpenWhatsappThread) {
+      onOpenWhatsappThread(resolvedLeadPhone, lead?.nome_negocio || displayName);
+      return;
+    }
+    const clean = resolvedLeadPhone.replace(/\D/g, "");
+    const full = clean.startsWith("55") || clean.length > 11 ? clean : `55${clean}`;
+    window.location.href = `/chat?c=${encodeURIComponent(`${full}@s.whatsapp.net`)}&n=${encodeURIComponent(lead?.nome_negocio || displayName)}`;
+  };
 
   return (
     <div className="flex h-full w-full flex-col bg-background min-w-0">
@@ -587,13 +654,49 @@ export function MessageThread({
             ) : (
               initials
             )}
+            {isIgThread && (
+              <span
+                className="absolute -top-0.5 -left-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-[#5c3048] bg-[#291722] text-[#f4a8cc]"
+                title="Canal Instagram DM"
+              >
+                <Instagram className="h-2.5 w-2.5" aria-hidden="true" />
+              </span>
+            )}
           </div>
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <h2 className="truncate text-sm font-semibold text-foreground">
                 {displayName}
               </h2>
+              {isIgThread && igHandle && (
+                <a
+                  href={buildInstagramOpenUrlClient(igHandle, "desktop")}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-md border border-[#5c3048] bg-[#291722] px-1.5 py-0.5 text-[11px] font-medium text-[#f4a8cc] hover:bg-[#381f2e] transition-colors shrink-0"
+                  title={`Abrir @${igHandle} no Instagram`}
+                >
+                  <span>@{igHandle}</span>
+                  <ExternalLink className="h-2.5 w-2.5 opacity-75" aria-hidden="true" />
+                </a>
+              )}
+              {isIgThread && igWindow && igWindow.state !== "unknown" && (
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold tabular-nums shrink-0",
+                    igWindow.state === "open"
+                      ? "border-[#35634a] bg-[#1e3829] text-[#9ce9bc]"
+                      : igWindow.state === "expiring"
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                        : "border-[#465148] bg-[#252d27] text-[#c0c8c2]",
+                  )}
+                  title="Janela oficial de 24 horas da Meta para envio de mensagens no Instagram"
+                >
+                  <Clock className="h-2.5 w-2.5" aria-hidden="true" />
+                  {igWindow.label}
+                </span>
+              )}
               {/* Ícone discreto do Google Maps (se o lead tiver localização) */}
               {lead?.maps_url && (
                 <a
@@ -609,13 +712,50 @@ export function MessageThread({
               )}
             </div>
             <p className="mt-0.5 text-xs text-muted-foreground truncate">
-              Conexão: {conversation.last_instance || "Padrão"}
+              {isIgThread ? "Instagram" : "Conexão"}: {conversation.last_instance || "Padrão"}
             </p>
           </div>
         </div>
 
         {/* Menu de Ações e Troca de Status */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {isIgThread && (
+            resolvedLeadPhone ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-[#35634a] bg-[#1e3829] px-2.5 text-xs font-semibold text-[#9ce9bc] hover:bg-[#274835] transition-colors cursor-pointer outline-none">
+                  <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Puxar p/ WhatsApp</span>
+                  <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className={cn(styles.portal, "border-border bg-popover w-60")}>
+                  <DropdownMenuItem
+                    onClick={handlePrefillWhatsappBridge}
+                    className="text-xs text-popover-foreground cursor-pointer py-2"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 text-[#6ee7b7] mr-2 shrink-0" />
+                    <span>Pré-preencher ponte da Sarah no IG</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={handleContinueOnWhatsapp}
+                    className="text-xs text-popover-foreground cursor-pointer py-2"
+                  >
+                    <Phone className="h-3.5 w-3.5 text-[#6ee7b7] mr-2 shrink-0" />
+                    <span>Abrir thread no WhatsApp</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <button
+                type="button"
+                onClick={handlePrefillWhatsappBridge}
+                className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-[#35634a] bg-[#1e3829] px-2.5 text-xs font-semibold text-[#9ce9bc] hover:bg-[#274835] transition-colors cursor-pointer"
+                title="Pré-preencher convite natural da Sarah pedindo o WhatsApp para enviar a prévia"
+              >
+                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Puxar p/ WhatsApp</span>
+              </button>
+            )
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger className="inline-flex items-center justify-center min-h-9 px-2.5 gap-1.5 text-xs font-medium rounded-lg border border-border bg-muted text-foreground hover:bg-muted/80 transition-colors outline-none cursor-pointer">
               {conversation.status === "open" ? (
@@ -758,8 +898,16 @@ export function MessageThread({
         )}
       </div>
 
-      {/* Compositor de Mensagens */}
+      {/* Compositor de Mensagens (Trap #13 corrigido: passa conversationId, canal e janela 24h) */}
       <MessageComposer
+        conversationId={conversation.id}
+        channel={isIgThread ? "instagram" : "whatsapp"}
+        igWindowExpiresAt={conversation.ig_window_expires_at ?? null}
+        igUsername={igHandle || null}
+        leadPhone={resolvedLeadPhone || null}
+        onContinueWhatsapp={handleContinueOnWhatsapp}
+        onOpenProposal={onOpenProposal}
+        prefillDraft={composerDraft}
         onSend={handleSend}
         onSendMedia={handleSendMedia}
         sending={sending}

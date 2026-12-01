@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { evolution, getEvolutionConfig } from "@/lib/evolution";
 import * as channel from "@/lib/channel";
+import { isInstagramProvider } from "@/lib/providers/types";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { registerManualSend } from "@/lib/manual-send-registry";
 import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
 import { checkTenantRateLimit, isClientActiveCached } from "@/lib/saas-limits";
+import { isInstagramJid, isInstagramPendingJid, normalizeJid } from "@/lib/jid-utils";
+import { isInstagramWindowOpen } from "@/lib/instagram-official";
 
 function inferMimeForType(type: string, explicit?: string): string {
   if (explicit) return explicit;
@@ -57,10 +60,105 @@ export async function POST(req: NextRequest) {
     }
 
     let cleanJid = String(remoteJid).trim();
-    if (cleanJid.startsWith("phone:")) {
+    const isIgTarget = isInstagramJid(cleanJid);
+    if (isIgTarget) {
+      cleanJid = normalizeJid(cleanJid) || cleanJid;
+    } else if (cleanJid.startsWith("phone:")) {
       cleanJid = cleanJid.replace(/^phone:/i, "");
       if (!cleanJid.includes("@")) {
         cleanJid = cleanJid + "@s.whatsapp.net";
+      }
+    }
+
+    let resolvedChannel: channel.ResolvedChannel | null = null;
+    try {
+      if (typeof channel.resolveChannel === "function") {
+        resolvedChannel = await channel.resolveChannel(String(instanceName));
+      }
+    } catch {
+      resolvedChannel = null;
+    }
+    const isInstagramChannel = isIgTarget || isInstagramProvider(resolvedChannel?.provider);
+
+    // Trap #17: validações rígidas para canal Instagram (ig-pending e janela 24h Meta)
+    if (isInstagramChannel) {
+      if (isInstagramPendingJid(cleanJid)) {
+        return NextResponse.json(
+          {
+            success: false,
+            outsideWindow: true,
+            error:
+              "O lead ainda não respondeu sua 1ª DM no Instagram. A janela de 24h da API Oficial só abre após a resposta do cliente — continue pelo app do Instagram ou pelo WhatsApp.",
+          },
+          { status: 409 },
+        );
+      }
+
+      if (resolvedChannel?.instagram?.enabled === false) {
+        return NextResponse.json(
+          { success: false, error: "Canal Instagram desativado nesta conexão. Ative-o em Conexões → Instagram." },
+          { status: 409 },
+        );
+      }
+
+      // Valida janela de 24h na sessão (colunas 037 ou fallback variables.ig_window_expires_at)
+      try {
+        const { data: igContact } = await supabase
+          .from("contacts")
+          .select("id")
+          .eq("client_id", ctx.clientId)
+          .eq("remote_jid", cleanJid)
+          .maybeSingle();
+
+        if (igContact?.id) {
+          let windowExpiresAt: string | null = null;
+          const sessRes = await supabase
+            .from("sessions")
+            .select("ig_window_expires_at, variables")
+            .eq("client_id", ctx.clientId)
+            .eq("contact_id", igContact.id)
+            .eq("instance_name", String(instanceName))
+            .maybeSingle();
+          let sessRow = sessRes.data;
+
+          if (sessRes.error && (sessRes.error.code === "42703" || sessRes.error.code === "PGRST204")) {
+            const retry = await supabase
+              .from("sessions")
+              .select("variables")
+              .eq("client_id", ctx.clientId)
+              .eq("contact_id", igContact.id)
+              .eq("instance_name", String(instanceName))
+              .maybeSingle();
+            sessRow = retry.data as typeof sessRow;
+          }
+
+          if (sessRow) {
+            const rec = sessRow as { ig_window_expires_at?: string | null; variables?: Record<string, unknown> | null };
+            const varWin =
+              rec.variables && typeof rec.variables.ig_window_expires_at === "string"
+                ? rec.variables.ig_window_expires_at
+                : null;
+            windowExpiresAt = rec.ig_window_expires_at || varWin;
+          }
+
+          if (windowExpiresAt) {
+            const winStatus = isInstagramWindowOpen(windowExpiresAt);
+            if (!winStatus.open) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  outsideWindow: true,
+                  windowExpiresAt: winStatus.expiresAt,
+                  error:
+                    "Janela de 24h do Instagram encerrada (política da Meta). Aguarde o cliente responder ou continue a conversa no WhatsApp.",
+                },
+                { status: 409 },
+              );
+            }
+          }
+        }
+      } catch {
+        // Fallback gracioso caso consulta de janela oscile — a própria API da Meta e channel.sendMessage ainda validam
       }
     }
 
@@ -89,40 +187,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // === 1. Enviar via Evolution API DIRETO ===
-    // Se falhar, NÃO aborta — salva a mensagem com status 'error' pra não sumir da UI.
-    let evoData: any = null;
-    let sendError: string | null = null;
-    try {
-      if (media && media.base64) {
-        evoData = await channel.sendMedia(cleanJid, text || "", {
-          type: media.type,
-          base64: media.base64,
-          fileName: media.fileName,
-          mimetype: media.mimetype,
-        }, instanceName);
-      } else {
-        evoData = await channel.sendMessage(cleanJid, text, instanceName);
-      }
-    } catch (evoErr: any) {
-      sendError = evoErr.message;
-      console.error("[SEND-MESSAGE] Erro Evolution API:", sendError);
-    }
-
-    if (!sendError && evoData) {
-      if (evoData.ok === false) {
-        sendError = evoData.error || "Falha no envio via WhatsApp";
-      } else if (evoData.error && typeof evoData.error === "string") {
-        sendError = evoData.error;
-      }
-    }
-
-    const msgId = evoData?.key?.id || evoData?.data?.key?.id || evoData?.messageId || `manual-${Date.now()}`;
-    if (!sendError) console.log(`[SEND-MESSAGE] Enviado com sucesso. MsgID: ${msgId}`);
-
-    // === 1.5. Upload da mídia enviada para o bucket, pra que o próprio painel
-    // consiga renderizar a mídia ao recarregar (sem isso a linha vira
-    // "[mensagem sem conteúdo]"). ===
+    // === 1.5 (pré-upload para Instagram quando houver imagem em base64, pois Graph exige URL HTTPS pública) ===
     let outMediaUrl: string | null = null;
     let outMimetype: string | null = null;
     let outMediaType: string | null = null;
@@ -132,6 +197,39 @@ export async function POST(req: NextRequest) {
       const { uploadMediaBase64 } = await import("@/app/api/webhooks/shared-helpers");
       outMediaUrl = await uploadMediaBase64(media.base64, cleanJid, outMimetype, ctx.clientId, media.fileName);
     }
+
+    // === 1. Enviar via channel router (Evolution / Cloud / Instagram Oficial com split <=950 chars) ===
+    // Se falhar, NÃO aborta — salva a mensagem com status 'error' pra não sumir da UI.
+    let evoData: any = null;
+    let sendError: string | null = null;
+    try {
+      if (media && (media.base64 || media.url || media.mediaUrl)) {
+        evoData = await channel.sendMedia(cleanJid, text || "", {
+          type: media.type,
+          base64: media.base64,
+          mediaUrl: outMediaUrl || media.mediaUrl || media.url || undefined,
+          url: outMediaUrl || media.url || media.mediaUrl || undefined,
+          fileName: media.fileName,
+          mimetype: media.mimetype,
+        }, instanceName);
+      } else {
+        evoData = await channel.sendMessage(cleanJid, text, instanceName);
+      }
+    } catch (evoErr: any) {
+      sendError = evoErr.message;
+      console.error("[SEND-MESSAGE] Erro Channel API:", sendError);
+    }
+
+    if (!sendError && evoData) {
+      if (evoData.ok === false) {
+        sendError = evoData.error || (isInstagramChannel ? "Falha no envio via Instagram" : "Falha no envio via WhatsApp");
+      } else if (evoData.error && typeof evoData.error === "string") {
+        sendError = evoData.error;
+      }
+    }
+
+    const msgId = evoData?.key?.id || evoData?.data?.key?.id || evoData?.messageId || `manual-${Date.now()}`;
+    if (!sendError) console.log(`[SEND-MESSAGE] Enviado com sucesso. MsgID: ${msgId}`);
 
     // Registra IMEDIATAMENTE que esta msg foi enviada manualmente.
     // Se o webhook do Evolution chegar depois (com fromMe=true), ele consulta
@@ -156,7 +254,7 @@ export async function POST(req: NextRequest) {
         const { data: nc } = await supabase.from("contacts").insert({
           client_id: ctx.clientId,
           remote_jid: cleanJid,
-          phone_number: evolution.extractPhone(cleanJid),
+          phone_number: isInstagramChannel ? null : evolution.extractPhone(cleanJid),
         }).select("id").single();
         contactId = nc?.id || null;
       }
@@ -315,18 +413,52 @@ export async function POST(req: NextRequest) {
         .eq("client_id", ctx.clientId);
 
       try {
-        const { snoozeSession } = await import("@/lib/bot-status");
-        await snoozeSession(sessionId, 60);
-      } catch (snzErr: any) {
-        console.warn("[SEND-MESSAGE] Snooze de sessão ao enviar manual falhou (não-fatal):", snzErr?.message);
+        const { applyHumanAutoPause } = await import("@/lib/bot-status");
+        await applyHumanAutoPause(sessionId, ctx.clientId);
+      } catch (snzErr: unknown) {
+        console.warn(
+          "[SEND-MESSAGE] Auto-pausa de sessão ao enviar manual falhou (não-fatal):",
+          snzErr instanceof Error ? snzErr.message : String(snzErr),
+        );
       }
+      import("@/lib/realtime-hub")
+        .then((m) => {
+          m.publishTenantRealtimeEvent?.(ctx.clientId, "chats_dashboard", "INSERT", {
+            client_id: ctx.clientId,
+            instance_name: instanceName,
+            message_id: msgId,
+            remote_jid: cleanJid,
+            sender_type: "human",
+            content: persistedContent,
+            status_envio: finalStatus,
+            media_type: outMediaType ?? null,
+            media_url: outMediaUrl ?? null,
+            mimetype: outMimetype ?? null,
+            created_at: now,
+          });
+          m.publishTenantRealtimeEvent?.(ctx.clientId, "sessions", "UPDATE", {
+            id: sessionId,
+            instance_name: instanceName,
+            _signal_only: true,
+          });
+        })
+        .catch(() => {});
     }
 
     // === 4. Resposta ===
     if (sendError) {
+      const isOutsideWindowErr =
+        isInstagramChannel &&
+        (/janela de 24h|outside of allowed window|outside the allowed window|2534022/i.test(sendError));
       return NextResponse.json(
-        { success: false, error: sendError, persisted: true, msgId },
-        { status: 502 }
+        {
+          success: false,
+          error: sendError,
+          persisted: true,
+          msgId,
+          ...(isOutsideWindowErr ? { outsideWindow: true } : {}),
+        },
+        { status: isOutsideWindowErr ? 409 : 502 }
       );
     }
 

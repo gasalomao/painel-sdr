@@ -63,23 +63,26 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // 1) Últimos eventos de falha em webhook_logs (últimas 24h)
-  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-  const { data: logs } = await supabaseAdmin
-    .from("webhook_logs")
-    .select("event, payload, created_at")
-    .eq("instance_name", instanceName)
-    .in("event", FAILURE_EVENTS)
-    .gte("created_at", since)
-    .order("created_at", { ascending: false })
-    .limit(20);
-
-  // 2) Estado da instância
+  // 1) Estado da instância (precede logs para escopar client_id)
   const { data: conn } = await supabaseAdmin
     .from("channel_connections")
     .select("instance_name, provider, status, agent_id, client_id, provider_config")
     .eq("instance_name", instanceName)
     .maybeSingle();
+
+  const scopedClientId = conn?.client_id || auth.clientId;
+
+  // 2) Últimos eventos de falha em webhook_logs (últimas 24h, escopados por tenant)
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const { data: logs } = await supabaseAdmin
+    .from("webhook_logs")
+    .select("event, payload, created_at")
+    .eq("instance_name", instanceName)
+    .eq("client_id", scopedClientId)
+    .in("event", FAILURE_EVENTS)
+    .gte("created_at", since)
+    .order("created_at", { ascending: false })
+    .limit(20);
 
   // 3) Estado do agente vinculado
   let agent: any = null;
@@ -109,7 +112,6 @@ export async function GET(req: NextRequest) {
   );
 
   // 5) Modelo IA efetivo pra esse cliente
-  const scopedClientId = conn?.client_id || auth.clientId;
   const effectiveModel = await resolveModelForClient(scopedClientId);
 
   // 6) Bot status / pausa pra esse contato (se passou remote_jid)
@@ -161,8 +163,8 @@ export async function GET(req: NextRequest) {
     verdict = `Agente "${agent.name}" está DESATIVADO.`;
     actionable = "Vá em /agente e ative o agente (toggle 'Ativo').";
   } else if (!hasApiKey) {
-    verdict = "API Key Gemini NÃO configurada globalmente.";
-    actionable = "Vá em /configuracoes → Organizador IA → cole a API Key Gemini.";
+    verdict = "Nenhuma API Key de IA configurada globalmente (Gemini, OpenRouter, NVIDIA ou Gateway).";
+    actionable = "Vá em /configuracoes → Organizador IA → configure um provedor de IA.";
   } else if (!effectiveModel) {
     verdict = "Modelo IA NÃO configurado.";
     actionable = "Vá em /configuracoes → Organizador IA → escolha um modelo. Ou em /admin/clientes → cliente → 'Modelo IA padrão'.";
@@ -179,7 +181,7 @@ export async function GET(req: NextRequest) {
     const latest = logs[0];
     verdict = `Último evento de falha: ${latest.event} em ${new Date(latest.created_at).toLocaleString("pt-BR")}.`;
     actionable = "Veja o payload abaixo pro detalhe técnico.";
-  } else if (conn.status !== "open") {
+  } else if (!["open", "connected"].includes(String(conn.status || "").toLowerCase())) {
     verdict = `Instância está com status="${conn.status}" (não conectada).`;
     actionable = "Vá em /whatsapp e reconecte (escaneie QR de novo).";
   }

@@ -4,6 +4,7 @@ import { evolution } from "@/lib/evolution";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
+import { INSTAGRAM_GRAPH_VERSION, subscribeInstagramWebhooks } from "@/lib/instagram-official";
 
 export const dynamic = 'force-dynamic';
 
@@ -13,26 +14,46 @@ export const dynamic = 'force-dynamic';
  *
  * Retorna { ok: true, clientId, isAdmin, instance } OU NextResponse de erro.
  */
-async function requireInstanceAccess(req: NextRequest, instanceName: string) {
+async function resolveTenantDefaultInstance(clientId: string, isAdmin: boolean): Promise<string> {
+  const { data: conns } = await supabase
+    .from("channel_connections")
+    .select("instance_name, status")
+    .eq("client_id", clientId)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  const rows = (conns || []) as Array<{ instance_name?: string | null; status?: string | null }>;
+  const openConn = rows.find((r) => r.instance_name && ["open", "connected", "CONNECTED"].includes(String(r.status || "")));
+  if (openConn?.instance_name) return openConn.instance_name;
+  const firstConn = rows.find((r) => r.instance_name);
+  if (firstConn?.instance_name) return firstConn.instance_name;
+  if (!isAdmin) return "";
+  return evolution.getActiveInstance().catch(() => "");
+}
+
+async function requireInstanceAccess(req: NextRequest, requestedInstance?: string) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  const instanceName = requestedInstance?.trim() || (await resolveTenantDefaultInstance(ctx.clientId, ctx.isAdmin));
+  if (!instanceName) {
+    return NextResponse.json(
+      { success: false, error: "Sem instância vinculada a este tenant. Informe instance/instanceName ou conecte uma instância." },
+      { status: 400 },
+    );
+  }
   // Admin não-impersonando: bypass — ele administra qualquer instância.
   if (ctx.isAdmin) {
     return { ok: true as const, clientId: ctx.clientId, isAdmin: true, instance: instanceName };
   }
-  // Cliente comum (ou admin impersonando): valida ownership da instância.
-  if (!instanceName) {
-    return NextResponse.json({ success: false, error: "instance é obrigatório" }, { status: 400 });
-  }
+  // Cliente comum (ou admin impersonando): exige vínculo explícito com este tenant (sem adoção cega).
   const { data: conn } = await supabase
     .from("channel_connections")
     .select("client_id")
     .eq("instance_name", instanceName)
     .maybeSingle();
-  // Se a row não existe OU é legacy (client_id NULL), permitimos o cliente
-  // adotá-la — é o primeiro "Registrar Webhook" de uma instância nova.
-  // Se já tem dono e é OUTRO cliente, bloqueia.
-  if (conn?.client_id && conn.client_id !== ctx.clientId) {
+  if (!conn?.client_id) {
+    return NextResponse.json({ success: false, error: "Instância não encontrada ou sem vínculo de cliente" }, { status: 403 });
+  }
+  if (conn.client_id !== ctx.clientId) {
     return NextResponse.json({ success: false, error: "Instância não pertence a este cliente" }, { status: 403 });
   }
   return { ok: true as const, clientId: ctx.clientId, isAdmin: false, instance: instanceName };
@@ -44,13 +65,32 @@ async function requireInstanceAccess(req: NextRequest, instanceName: string) {
  */
 
 export async function GET(req: NextRequest) {
-  const instanceName = req.nextUrl.searchParams.get("instance") || (await evolution.getActiveInstance().catch(() => ""));
-  if (!instanceName) {
-    return NextResponse.json({ success: false, error: "Sem instância configurada. Crie uma em Configurações → Evolution API." }, { status: 400 });
-  }
-  const access = await requireInstanceAccess(req, instanceName);
+  const requestedInstance = req.nextUrl.searchParams.get("instance") || undefined;
+  const access = await requireInstanceAccess(req, requestedInstance);
   if (!("clientId" in access)) return access;
+  const instanceName = access.instance;
   try {
+    // Trap #28: conexões Instagram não consultam Evolution API.
+    const { data: connInfo } = await supabase
+      .from("channel_connections")
+      .select("provider")
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    if (connInfo?.provider === "instagram_official") {
+      return NextResponse.json({
+        success: true,
+        provider: "instagram_official",
+        webhook: { url: "/api/webhooks/instagram" },
+      });
+    }
+    if (connInfo?.provider === "instagram_browser") {
+      return NextResponse.json({
+        success: true,
+        provider: "instagram_browser",
+        webhook: null,
+        ignored: true,
+      });
+    }
 
     // Usa getEvolutionConfig() que lê do banco (app_settings) com fallback pro .env
     // Isso garante que funcione quando a Evolution foi configurada pela UI (sem rebuild).
@@ -81,12 +121,10 @@ export async function POST(req: NextRequest) {
   try {
     const { instanceName, appUrl, agentId } = await req.json();
 
-    const instance = instanceName || (await evolution.getActiveInstance().catch(() => ""));
-    if (!instance) {
-      return NextResponse.json({ success: false, error: "Sem instância configurada. Crie uma em Configurações → Evolution API." }, { status: 400 });
-    }
-    const access = await requireInstanceAccess(req, instance);
+    const requestedInstance = typeof instanceName === "string" ? instanceName : undefined;
+    const access = await requireInstanceAccess(req, requestedInstance);
     if (!("clientId" in access)) return access;
+    const instance = access.instance;
 
     // Prioridade para buscar URL pública (ao clicar "Sincronizar Agora"):
     //   1. appUrl enviado pelo front-end (geralmente window.location.origin → o
@@ -240,9 +278,49 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Evolution
-    let webhookUrl = `${baseUrl}/api/webhooks/whatsapp`;
-    if (parsedAgentId) webhookUrl += `?agentId=${parsedAgentId}`;
+    // Trap #28: branch explícito para Instagram Oficial (assina Meta Graph + devolve /api/webhooks/instagram)
+    // e ignora instagram_browser SEM JAMAIS sobrescrever provider para "evolution"!
+    if (provider === "instagram_official") {
+      const cfg = (chRow?.provider_config || {}) as Record<string, unknown>;
+      const webhookUrl = `${baseUrl}/api/webhooks/instagram`;
+      const accessToken = typeof cfg.access_token === "string" ? cfg.access_token.trim() : "";
+      const graphVersion =
+        typeof cfg.graph_version === "string" && /^v\d+\.\d+$/.test(cfg.graph_version.trim())
+          ? cfg.graph_version.trim()
+          : INSTAGRAM_GRAPH_VERSION;
+
+      let subscribed = false;
+      let subDetail = "";
+      if (accessToken) {
+        const subRes = await subscribeInstagramWebhooks({ accessToken, graphVersion });
+        subscribed = subRes.ok;
+        if (!subRes.ok) subDetail = subRes.error || "Falha ao assinar eventos no Meta Graph.";
+      } else {
+        subDetail = "Conecte via OAuth ou informe o access_token em /whatsapp?tab=instagram para assinar automaticamente.";
+      }
+
+      return NextResponse.json({
+        success: true,
+        provider: "instagram_official",
+        webhookUrl,
+        appUrl: baseUrl,
+        subscribed,
+        message: `Cole no Meta App (Instagram Webhooks): Callback URL=${webhookUrl} + Verify Token configurado em /whatsapp?tab=instagram. ${subscribed ? "Eventos assinados com sucesso." : subDetail}`,
+      });
+    }
+
+    if (provider === "instagram_browser") {
+      return NextResponse.json({
+        success: true,
+        provider: "instagram_browser",
+        ignored: true,
+        appUrl: baseUrl,
+        message: "Conexões instagram_browser operam somente para 1ª DM fria e não utilizam webhook HTTP.",
+      });
+    }
+
+    // Evolution — URL limpa sem ?agentId= fixo quando channel_connections.agent_id gerencia o vínculo
+    const webhookUrl = `${baseUrl}/api/webhooks/whatsapp`;
 
     // Gera secret per-instância (32 bytes hex) e salva em provider_config.
     // Quando a Evolution v2 receber esse webhook config, vai mandar o header
@@ -253,31 +331,54 @@ export async function POST(req: NextRequest) {
     try {
       const { data: existing } = await supabase
         .from("channel_connections")
-        .select("client_id, provider_config")
+        .select("client_id, provider, agent_id, provider_config")
         .eq("instance_name", instance)
         .maybeSingle();
-      if (existing?.client_id && !access.isAdmin && existing.client_id !== access.clientId) {
+      if (!access.isAdmin && (!existing?.client_id || existing.client_id !== access.clientId)) {
         return NextResponse.json({ success: false, error: "Instância não pertence a este cliente" }, { status: 403 });
       }
-      webhookSecret = (existing?.provider_config as Record<string, unknown> | null)?.webhook_secret as string || null;
+      let channelConnectionMutated = false;
+      if (parsedAgentId && existing && !existing.agent_id) {
+        let linkQuery = supabase
+          .from("channel_connections")
+          .update({ agent_id: parsedAgentId })
+          .eq("instance_name", instance);
+        if (!access.isAdmin) linkQuery = linkQuery.eq("client_id", access.clientId);
+        await linkQuery;
+        channelConnectionMutated = true;
+      }
+      webhookSecret = ((existing?.provider_config as Record<string, unknown> | null)?.webhook_secret as string) || null;
       if (!webhookSecret) {
         webhookSecret = randomBytes(32).toString("hex");
         const newConfig = { ...((existing?.provider_config as Record<string, unknown> | null) || {}), webhook_secret: webhookSecret };
-        await supabase
-          .from("channel_connections")
-          .upsert(
-            {
+        if (existing) {
+          let updQuery = supabase
+            .from("channel_connections")
+            .update({ provider_config: newConfig })
+            .eq("instance_name", instance);
+          if (!access.isAdmin) updQuery = updQuery.eq("client_id", access.clientId);
+          await updQuery;
+          channelConnectionMutated = true;
+        } else if (access.isAdmin) {
+          await supabase
+            .from("channel_connections")
+            .insert({
               instance_name: instance,
-              client_id: existing?.client_id || access.clientId,
+              client_id: access.clientId,
               provider: "evolution",
               provider_config: newConfig,
-            },
-            { onConflict: "instance_name" }
-          );
+            });
+          channelConnectionMutated = true;
+        }
+      }
+      if (channelConnectionMutated) {
+        try {
+          const chMod = await import("@/lib/channel");
+          chMod.invalidateChannelCache?.(instance);
+        } catch { /* opcional */ }
       }
     } catch (e) {
       console.warn("[register] não consegui persistir webhook_secret:", (e as Error).message);
-      // Sem secret persistido, segue sem mandar header (backwards-compat)
       webhookSecret = null;
     }
 
@@ -286,7 +387,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      provider: "evolution",
+      provider: chRow?.provider || "evolution",
       webhook: result,
       webhookUrl,
       appUrl: baseUrl,

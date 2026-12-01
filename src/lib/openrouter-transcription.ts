@@ -14,7 +14,7 @@
 import { getAiKeys } from "@/lib/ai-keys";
 import {
   listOpenRouterAudioModels,
-  isFreePricing,
+  isCompletelyFreePricing,
   type OpenRouterModel,
 } from "@/lib/openrouter-model-discovery";
 
@@ -97,8 +97,8 @@ export function buildAudioAttemptChain(
     return ordered;
   }
 
-  const free = models.filter((m) => isFreePricing(m.pricing)).map((m) => m.id);
-  const paid = models.filter((m) => !isFreePricing(m.pricing)).map((m) => m.id);
+  const free = models.filter((m) => isCompletelyFreePricing(m.pricing, m.id)).map((m) => m.id);
+  const paid = models.filter((m) => !isCompletelyFreePricing(m.pricing, m.id)).map((m) => m.id);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const id of [...free, ...paid]) {
@@ -108,7 +108,40 @@ export function buildAudioAttemptChain(
   return out;
 }
 
-export type OpenRouterTranscription = { text: string; model: string };
+export type OpenRouterTranscriptionUsage = {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd?: number;
+};
+
+export type OpenRouterTranscription = {
+  text: string;
+  model: string;
+  usage?: OpenRouterTranscriptionUsage;
+};
+
+class OpenRouterAttemptError extends Error {
+  keyLevel?: boolean;
+  modelLevel?: boolean;
+  constructor(message: string, opts?: { keyLevel?: boolean; modelLevel?: boolean }) {
+    super(message);
+    this.keyLevel = opts?.keyLevel;
+    this.modelLevel = opts?.modelLevel;
+  }
+}
+
+function isInaudibleSentinel(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return true;
+  return /^\[?\s*(?:(?:á|a)udio\s+)?inaud[ií]vel\s*\]?[.!]*$/i.test(cleaned);
+}
+
+type CallOnceResult = {
+  text: string | null;
+  responded: boolean;
+  usage?: OpenRouterTranscriptionUsage;
+};
 
 async function callOnce(
   modelId: string,
@@ -116,7 +149,7 @@ async function callOnce(
   cleanBase64: string,
   format: string,
   timeoutMs: number,
-): Promise<string | null> {
+): Promise<CallOnceResult> {
   const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -142,24 +175,43 @@ async function callOnce(
 
   // 401/402/429 = problema de CHAVE (próxima chave pode resolver).
   if (res.status === 401 || res.status === 402 || res.status === 429) {
-    const err: any = new Error(`openrouter ${res.status}`);
-    err.keyLevel = true;
-    throw err;
+    throw new OpenRouterAttemptError(`openrouter ${res.status}`, { keyLevel: true });
   }
   // 400/403/404 = problema de MODELO (bloqueado/não existe/rejeitou o payload)
   // — trocar chave não resolve nenhum pouco. Visto ao vivo: ":free" responde
   // 403 "only available on agentic harnesses".
   if (res.status === 400 || res.status === 403 || res.status === 404) {
-    const err: any = new Error(`openrouter ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    err.modelLevel = true;
-    throw err;
+    throw new OpenRouterAttemptError(
+      `openrouter ${res.status}: ${(await res.text()).slice(0, 200)}`,
+      { modelLevel: true },
+    );
   }
   if (!res.ok) {
-    throw new Error(`openrouter ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    throw new OpenRouterAttemptError(`openrouter ${res.status}: ${(await res.text()).slice(0, 200)}`);
   }
-  const json = await res.json();
-  const text = String(json?.choices?.[0]?.message?.content ?? "").trim();
-  return text || null;
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown; cost?: unknown };
+  };
+  const rawText = String(json?.choices?.[0]?.message?.content ?? "").trim();
+  const promptTokens = Number(json?.usage?.prompt_tokens) || 0;
+  const completionTokens = Number(json?.usage?.completion_tokens) || 0;
+  const totalTokens = Number(json?.usage?.total_tokens) || promptTokens + completionTokens;
+  const costUsd = typeof json?.usage?.cost === "number" ? json.usage.cost : undefined;
+  const usage =
+    totalTokens > 0
+      ? {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          ...(costUsd !== undefined ? { costUsd } : {}),
+        }
+      : undefined;
+
+  if (!rawText || isInaudibleSentinel(rawText)) {
+    return { text: null, responded: true, usage };
+  }
+  return { text: rawText, responded: true, usage };
 }
 
 /**
@@ -192,6 +244,7 @@ export async function transcribeAudioWithOpenRouter(
     const format = audioFormatFromMime(mimetype);
     const start = Date.now();
     let attempted = 0;
+    let anyModelResponded = false;
 
     for (const modelId of chain) {
       for (const apiKey of keys) {
@@ -200,27 +253,43 @@ export async function transcribeAudioWithOpenRouter(
         if (remaining < 500) return null;
         attempted++;
         try {
-          const text = await callOnce(modelId, apiKey, cleanBase64, format, Math.min(PER_CALL_MS, remaining));
-          if (text) return { text, model: modelId };
-        } catch (err: any) {
+          const result = await callOnce(modelId, apiKey, cleanBase64, format, Math.min(PER_CALL_MS, remaining));
+          if (result.responded) anyModelResponded = true;
+          if (result.text) {
+            return {
+              text: result.text,
+              model: modelId,
+              ...(result.usage ? { usage: result.usage } : {}),
+            };
+          }
+          // Resposta válida vazia ou "[áudio inaudível]": não desperdiça outras chaves no mesmo modelo
+          // e libera fallback para próximo modelo / Whisper / Gemini.
+          if (result.responded) break;
+        } catch (err: unknown) {
+          const attemptErr = err instanceof OpenRouterAttemptError ? attemptErrOr(err) : null;
+          const errMsg = err instanceof Error ? err.message : String(err);
           console.warn(
-            `[openrouter-transcribe] ${modelId} falhou${err?.keyLevel ? " (chave)" : err?.modelLevel ? " (modelo bloqueado)" : ""}:`,
-            err?.message?.slice(0, 160),
+            `[openrouter-transcribe] ${modelId} falhou${attemptErr?.keyLevel ? " (chave)" : attemptErr?.modelLevel ? " (modelo bloqueado)" : ""}:`,
+            errMsg.slice(0, 160),
           );
           // Erro de modelo → nenhuma chave vai resolve; pula pro próximo modelo
           // e memoriza pra não re-tentar nos próximos áudios.
-          if (err?.modelLevel) {
+          if (attemptErr?.modelLevel) {
             blockedModels.set(modelId, Date.now() + BLOCKED_MODEL_TTL_MS);
             break;
           }
         }
       }
     }
-    // Tentou e nada respondeu — abre o breaker por um tempo.
-    if (attempted > 0) orUnavailableUntil = Date.now() + OR_UNAVAILABLE_TTL_MS;
+    // Tentou e nenhum modelo respondeu — abre o breaker por um tempo.
+    if (attempted > 0 && !anyModelResponded) orUnavailableUntil = Date.now() + OR_UNAVAILABLE_TTL_MS;
     return null;
-  } catch (err: any) {
-    console.warn("[openrouter-transcribe] Erro geral:", err?.message);
+  } catch (err: unknown) {
+    console.warn("[openrouter-transcribe] Erro geral:", err instanceof Error ? err.message : String(err));
     return null;
   }
+}
+
+function attemptErrOr(err: OpenRouterAttemptError): OpenRouterAttemptError {
+  return err;
 }

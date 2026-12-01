@@ -51,7 +51,7 @@ export async function GET(req: NextRequest) {
     sort === "reviews" ? "reviews" :
     "created_at";
 
-  const baseSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, maps_url, place_id, year_established, owner_name, business_details, created_at, opt_out, primeiro_contato_source, primeiro_contato_at, resumo_avaliacoes, previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em";
+  const baseSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, instagram, ig_scoped_id, instagram_confidence, instagram_source, maps_url, place_id, year_established, owner_name, business_details, created_at, opt_out, primeiro_contato_source, primeiro_contato_at, resumo_avaliacoes, previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em";
 
   // Disparo status: return set of remote_jids that received a sent disparo
   if (url.searchParams.get("disparo_status")) {
@@ -78,6 +78,7 @@ export async function GET(req: NextRequest) {
     if (channelFilter === "owner_direct") qq = qq.in("business_details->enrichment->>whatsappChannelType", ["socio_direto", "provavel_socio"]);
     else if (channelFilter === "reception") qq = qq.eq("business_details->enrichment->>whatsappChannelType", "recepcao_comercial");
     else if (channelFilter === "paid_traffic") qq = qq.eq("business_details->enrichment->>hasPaidTrafficTag", "true");
+    else if (channelFilter === "com_instagram") qq = qq.not("instagram", "is", null).neq("instagram", "");
     if (ignoreOptOut) qq = qq.eq("opt_out", false);
     if (ratingMin > 0) qq = qq.gte("avaliacao", ratingMin);
     if (ratingMax > 0) qq = qq.lte("avaliacao", ratingMax);
@@ -90,22 +91,32 @@ export async function GET(req: NextRequest) {
     return qq.order(sortCol, { ascending: order === "asc" }).range(offset, offset + limit - 1);
   };
 
-  let { data, error, count } = await buildQuery(baseSelect);
+  let activeSelect = baseSelect;
+  let { data, error, count } = await buildQuery(activeSelect);
+  // Fallback gracioso pré-037: se colunas IG da migration 037 ainda não existirem, retry sem elas mantendo `instagram`
+  if (error && /ig_scoped_id|instagram_confidence|instagram_source/.test(error.message)) {
+    activeSelect = activeSelect.replace(", ig_scoped_id, instagram_confidence, instagram_source", "");
+    const rrIg = await buildQuery(activeSelect);
+    data = rrIg.data; error = rrIg.error; count = rrIg.count;
+  }
   // Se colunas de prévia ainda não foram migradas no banco, retry sem elas
   if (error && /previa_|reuniao_/.test(error.message)) {
-    const withoutPrevia = baseSelect
+    activeSelect = activeSelect
       .replace(", previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em", "");
-    const rr = await buildQuery(withoutPrevia);
+    const rr = await buildQuery(activeSelect);
     data = rr.data; error = rr.error; count = rr.count;
   }
   // resumo_avaliacoes é da migração reviews_ai.sql — retry sem ela se ausente
   if (error && /resumo_avaliacoes/.test(error.message)) {
-    const rr = await buildQuery(baseSelect.replace(", resumo_avaliacoes", "").replace(", previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em", ""));
+    activeSelect = activeSelect
+      .replace(", resumo_avaliacoes", "")
+      .replace(", previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em", "");
+    const rr = await buildQuery(activeSelect);
     data = rr.data; error = rr.error; count = rr.count;
   }
   // ponytail: se coluna maps_url/place_id/year_established/business_details/owner_name não existe no DB, retry sem elas
-  if (error && /maps_url|place_id|year_established|business_details|owner_name/.test(error.message)) {
-    const fallbackSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, created_at, opt_out, primeiro_contato_source, primeiro_contato_at";
+  if (error && /maps_url|place_id|year_established|business_details|owner_name|instagram/.test(error.message)) {
+    const fallbackSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, instagram, created_at, opt_out, primeiro_contato_source, primeiro_contato_at";
     const r2 = await buildQuery(fallbackSelect, false);
     data = r2.data; error = r2.error; count = r2.count;
   }

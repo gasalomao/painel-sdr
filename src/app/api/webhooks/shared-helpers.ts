@@ -270,7 +270,11 @@ export async function transcribeAudioDetailed(
     }
   };
 
-  const runOpenRouter = async (): Promise<{ text: string; model: string } | null> => {
+  const runOpenRouter = async (): Promise<{
+    text: string;
+    model: string;
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number; costUsd?: number };
+  } | null> => {
     try {
       const { transcribeAudioWithOpenRouter } = await import("@/lib/openrouter-transcription");
       return await transcribeAudioWithOpenRouter(
@@ -345,7 +349,28 @@ export async function transcribeAudioDetailed(
       if (t) return { text: t, provider: "whisper" };
     } else if (step === "openrouter") {
       const r = await runOpenRouter();
-      if (r) return { text: r.text, provider: `openrouter:${r.model}` };
+      if (r) {
+        if (r.usage && r.usage.totalTokens > 0) {
+          const orUsage = r.usage;
+          import("@/lib/token-usage")
+            .then(({ logTokenUsage }) =>
+              logTokenUsage({
+                source: "other",
+                sourceLabel: "Transcrição de áudio (OpenRouter)",
+                model: r.model,
+                provider: "OpenRouter",
+                promptTokens: orUsage.promptTokens,
+                completionTokens: orUsage.completionTokens,
+                totalTokens: orUsage.totalTokens,
+                ...(orUsage.costUsd !== undefined ? { costUsd: orUsage.costUsd } : {}),
+                clientId: extra?.clientId || undefined,
+                metadata: { kind: "audio_transcription", mime: sanitizeMimetype(mimetype, "audio/ogg") },
+              }),
+            )
+            .catch(() => {});
+        }
+        return { text: r.text, provider: `openrouter:${r.model}` };
+      }
     } else {
       const t = await runGemini();
       if (t) return { text: t, provider: "gemini" };
@@ -375,48 +400,68 @@ async function callOpenRouterVisionFallback(opts: {
   try {
     const { getAiKeys } = await import("@/lib/ai-keys");
     const keys = await getAiKeys().catch(() => null);
-    const orKey = keys?.openrouter || process.env.OPENROUTER_API_KEY || null;
-    if (!orKey) return null;
+    const keyCandidates = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(keys?.openrouterKeys) ? keys.openrouterKeys : []),
+          keys?.openrouter,
+          process.env.OPENROUTER_API_KEY,
+        ]
+          .map((k) => (typeof k === "string" ? k.trim() : ""))
+          .filter(Boolean),
+      ),
+    );
+    if (keyCandidates.length === 0) return null;
 
     const model = process.env.DEFAULT_VISION_OPENROUTER_MODEL || "google/gemini-2.5-flash";
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${orKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: opts.contentParts }],
-        max_tokens: 300,
-        temperature: 0.1,
-      }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) return null;
-    const json = await res.json().catch(() => null);
-    const text = String(json?.choices?.[0]?.message?.content || "").trim();
-    if (!text) return null;
-
-    const u = json?.usage;
-    if (u && (Number(u.total_tokens) > 0 || Number(u.prompt_tokens) > 0)) {
-      import("@/lib/token-usage")
-        .then(({ logTokenUsage }) =>
-          logTokenUsage({
-            source: "other",
-            sourceLabel: opts.sourceLabel,
+    for (const orKey of keyCandidates) {
+      try {
+        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${orKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
             model,
-            provider: "OpenRouter",
-            promptTokens: Number(u.prompt_tokens) || 0,
-            completionTokens: Number(u.completion_tokens) || 0,
-            totalTokens: Number(u.total_tokens) || (Number(u.prompt_tokens) || 0) + (Number(u.completion_tokens) || 0),
-            clientId: opts.clientId || undefined,
-            metadata: opts.metadata,
+            messages: [{ role: "user", content: opts.contentParts }],
+            max_tokens: 300,
+            temperature: 0.1,
           }),
-        )
-        .catch(() => {});
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+          if ([401, 402, 403, 429].includes(res.status)) continue;
+          return null;
+        }
+        const json = await res.json().catch(() => null);
+        const text = String(json?.choices?.[0]?.message?.content || "").trim();
+        if (!text) continue;
+
+        const u = json?.usage;
+        if (u && (Number(u.total_tokens) > 0 || Number(u.prompt_tokens) > 0)) {
+          import("@/lib/token-usage")
+            .then(({ logTokenUsage }) =>
+              logTokenUsage({
+                source: "other",
+                sourceLabel: opts.sourceLabel,
+                model,
+                provider: "OpenRouter",
+                promptTokens: Number(u.prompt_tokens) || 0,
+                completionTokens: Number(u.completion_tokens) || 0,
+                totalTokens: Number(u.total_tokens) || (Number(u.prompt_tokens) || 0) + (Number(u.completion_tokens) || 0),
+                clientId: opts.clientId || undefined,
+                metadata: opts.metadata,
+              }),
+            )
+            .catch(() => {});
+        }
+        return text;
+      } catch {
+        continue;
+      }
     }
-    return text;
+    return null;
   } catch {
     return null;
   }
@@ -669,19 +714,36 @@ export async function findOrCreateContact(remoteJid: string, pushName: string | 
   }
 }
 
-export async function findOrCreateSession(contactId: string, instanceName: string, remoteJid: string, clientId: string) {
+export async function findOrCreateSession(
+  contactId: string,
+  instanceName: string,
+  remoteJid: string,
+  clientId: string,
+  defaultAgentId?: number | null,
+) {
   try {
     // unread_count incluído pro bump incremental dos webhooks (antes vinha
     // sempre undefined → badge nunca passava de 1 no legado/GO).
+    const sessionCols = "id, contact_id, bot_status, paused_by, paused_at, agent_id, unread_count, instance_name, resume_at";
     const { data: existing } = await supabase
       .from("sessions")
-      .select("id, bot_status, agent_id, unread_count, instance_name, resume_at")
+      .select(sessionCols)
       .eq("contact_id", contactId)
       .eq("instance_name", instanceName)
       .eq("client_id", clientId)
       .maybeSingle();
 
-    if (existing) return existing;
+    if (existing) {
+      if (existing.agent_id == null && defaultAgentId != null) {
+        await supabase
+          .from("sessions")
+          .update({ agent_id: defaultAgentId })
+          .eq("id", existing.id)
+          .eq("client_id", clientId);
+        return { ...existing, agent_id: defaultAgentId };
+      }
+      return existing;
+    }
 
     const { data: created, error } = await supabase
       .from("sessions")
@@ -690,15 +752,16 @@ export async function findOrCreateSession(contactId: string, instanceName: strin
         instance_name: instanceName,
         client_id: clientId,
         bot_status: "bot_active",
+        ...(defaultAgentId != null ? { agent_id: defaultAgentId } : {}),
       })
-      .select("id, bot_status, agent_id, unread_count, instance_name, resume_at")
+      .select(sessionCols)
       .single();
 
     if (error) {
       // Corrida de concorrência (23505): outra request criou primeiro.
       const { data: healed } = await supabase
         .from("sessions")
-        .select("id, bot_status, agent_id, unread_count, instance_name, resume_at")
+        .select(sessionCols)
         .eq("contact_id", contactId)
         .eq("instance_name", instanceName)
         .eq("client_id", clientId)
@@ -708,8 +771,8 @@ export async function findOrCreateSession(contactId: string, instanceName: strin
       return null;
     }
     return created;
-  } catch (err: any) {
-    console.error("[session] findOrCreate:", err.message);
+  } catch (err: unknown) {
+    console.error("[session] findOrCreate:", err instanceof Error ? err.message : String(err));
     return null;
   }
 }

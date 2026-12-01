@@ -18,6 +18,7 @@ import {
   Trash2,
   AudioLines,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { format } from "date-fns";
 import { ReplyQuote } from "./reply-quote";
 import { MessageReactions } from "./message-reactions";
@@ -88,15 +89,66 @@ function resolveMediaSrc(msg: any): string | null {
   return null;
 }
 
+function extractInstagramContext(message: Message): {
+  label: string;
+  body: string;
+} | null {
+  const raw = message as Message & {
+    ig_context?: string | null;
+    metadata?: {
+      context_type?: string | null;
+      story_reply?: boolean;
+      story_mention?: boolean;
+      comment_reply?: boolean;
+    } | null;
+  };
+  const text = String(message.content_text || "");
+  const ctx = String(raw.ig_context || raw.metadata?.context_type || "").toLowerCase();
+
+  if (ctx === "story_reply" || raw.metadata?.story_reply) {
+    return { label: "Respondeu ao Story", body: text };
+  }
+  if (ctx === "story_mention" || raw.metadata?.story_mention) {
+    return { label: "Mencionou no Story", body: text };
+  }
+  if (ctx === "comment" || ctx === "comment_reply" || raw.metadata?.comment_reply) {
+    return { label: "Comentou no post", body: text };
+  }
+
+  const storyPrefix = /^\[?(?:Respondeu ao Story|Story Reply)\]?\s*[:\-–]?\s*/i;
+  if (storyPrefix.test(text)) {
+    return { label: "Respondeu ao Story", body: text.replace(storyPrefix, "").trim() || text };
+  }
+  const mentionPrefix = /^\[?(?:Mencionou no Story|Story Mention)\]?\s*[:\-–]?\s*/i;
+  if (mentionPrefix.test(text)) {
+    return { label: "Mencionou no Story", body: text.replace(mentionPrefix, "").trim() || text };
+  }
+  const commentPrefix = /^\[?(?:Comentou no post|Comentário no post|Comment)\]?\s*[:\-–]?\s*/i;
+  if (commentPrefix.test(text)) {
+    return { label: "Comentou no post", body: text.replace(commentPrefix, "").trim() || text };
+  }
+
+  return null;
+}
+
 function MessageContent({ message }: { message: Message }) {
   const mediaSrc = useMemo(() => resolveMediaSrc(message), [message]);
+  const igContext = useMemo(() => extractInstagramContext(message), [message]);
 
   switch (message.content_type) {
     case "text":
       return (
-        <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-          {message.content_text}
-        </p>
+        <div className="space-y-1.5">
+          {igContext && (
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-[#5c3048] bg-[#291722]/80 px-2 py-0.5 text-[10px] font-medium text-[#f4a8cc]">
+              <Instagram className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{igContext.label}</span>
+            </div>
+          )}
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+            {igContext ? igContext.body : message.content_text}
+          </p>
+        </div>
       );
 
     case "image":
@@ -257,7 +309,7 @@ export function MessageBubble({
   onDelete,
 }: MessageBubbleProps) {
   const isAgent = message.sender_type === "agent" || message.sender_type === "bot";
-  
+
   const time = useMemo(() => {
     try {
       return format(new Date(message.created_at), "HH:mm");
@@ -300,9 +352,9 @@ export function MessageBubble({
             onPrimary={isAgent}
           />
         )}
-        
+
         <MessageContent message={message} />
-        
+
         <div
           className={cn(
             "mt-2 flex items-center gap-1.5 justify-end text-[11px] tabular-nums",
@@ -318,7 +370,7 @@ export function MessageBubble({
             <MessageReactions
               reactions={reactions}
               currentUserId={currentUserId}
-              onToggle={onToggleReaction || (() => {})}
+              onToggle={onToggleReaction || (() => { })}
             />
           </div>
         )}

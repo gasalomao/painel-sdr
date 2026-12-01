@@ -1,5 +1,11 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import { getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 export type AbVariantKey = "A" | "B";
 
@@ -310,7 +316,9 @@ export async function computeCampaignAbSummary(
     const expandJidKeys = (raw: string): string[] => {
       const clean = String(raw || "").trim();
       if (!clean) return [];
-      if (clean.includes("@g.us") || clean.includes("@lid")) return [clean];
+      if (isInstagramJidSafe(clean) || clean.includes("@g.us") || clean.includes("@lid")) {
+        return [clean];
+      }
       const keys = new Set<string>([clean]);
       for (const digits of getBrazilPhoneVariants(clean)) {
         if (digits.length >= 10) {
@@ -404,7 +412,7 @@ export async function computeCampaignAbSummary(
       enabled: true,
       paused_variant: evalPause.pausedVariant,
       paused_reason: reason,
-    }).catch(() => {});
+    }).catch(() => { });
     config.paused_variant = evalPause.pausedVariant;
     config.paused_reason = reason;
     buckets[evalPause.pausedVariant === "A" ? 0 : 1].paused = true;

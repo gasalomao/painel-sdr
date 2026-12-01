@@ -18,10 +18,10 @@ import { whatsappCloud } from "@/lib/whatsapp-cloud";
 import { resolveChannel, resolveConnectionFromPhoneNumberId } from "@/lib/channel";
 import { getEffectiveStatus } from "@/lib/bot-status";
 import { shouldSkipGroupActions, getTranscriptionMethod, getTranscriptionModels } from "@/lib/bot-status";
-import { isManualSend } from "@/lib/manual-send-registry";
+import * as manualSendRegistry from "@/lib/manual-send-registry";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { shouldLogOnce } from "@/lib/webhook-security";
+import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
@@ -134,44 +134,178 @@ export async function GET(req: NextRequest) {
   await supabase.from("webhook_logs").insert({
     instance_name: "whatsapp_cloud",
     event: "CLOUD_VERIFY_FAIL",
-    payload: { token_recebido: token, hint: "Nenhuma conexão Cloud com esse verify_token." },
+    payload: {
+      has_token: Boolean(token),
+      token_length: token ? token.length : 0,
+      hint: "Nenhuma conexão Cloud com esse verify_token.",
+    },
     created_at: new Date().toISOString(),
   }).then(() => {}, () => {});
 
   return new NextResponse("verify_token mismatch", { status: 403 });
 }
 
+type CloudParsedMsg = ReturnType<typeof whatsappCloud.parseIncoming>["messages"][number] & {
+  fromMe?: boolean;
+};
+
+function extractCloudPhoneIdsPreAuth(body: unknown): string[] {
+  const ids = new Set<string>();
+  const rec = (body && typeof body === "object" ? body : null) as {
+    entry?: Array<{ changes?: Array<{ value?: { metadata?: { phone_number_id?: unknown } } }> }>;
+    __parsed?: {
+      messages?: Array<{ phoneNumberId?: unknown }>;
+      statuses?: Array<{ phoneNumberId?: unknown }>;
+    };
+  } | null;
+  if (!rec) return [];
+  if (Array.isArray(rec.entry)) {
+    for (const e of rec.entry) {
+      if (!Array.isArray(e?.changes)) continue;
+      for (const ch of e.changes) {
+        const pid = ch?.value?.metadata?.phone_number_id;
+        if (typeof pid === "string" || typeof pid === "number") {
+          const s = String(pid).trim();
+          if (s) ids.add(s);
+        }
+      }
+    }
+  }
+  if (rec.__parsed) {
+    for (const m of rec.__parsed.messages || []) {
+      if (m?.phoneNumberId) ids.add(String(m.phoneNumberId).trim());
+    }
+    for (const s of rec.__parsed.statuses || []) {
+      if (s?.phoneNumberId) ids.add(String(s.phoneNumberId).trim());
+    }
+  }
+  return Array.from(ids).filter(Boolean);
+}
+
+function parseCloudMessageEchoes(body: unknown): CloudParsedMsg[] {
+  const out: CloudParsedMsg[] = [];
+  const rec = (body && typeof body === "object" ? body : null) as {
+    entry?: Array<{
+      changes?: Array<{
+        field?: string;
+        value?: {
+          metadata?: { phone_number_id?: string };
+          message_echoes?: Array<Record<string, unknown>>;
+          messages?: Array<Record<string, unknown>>;
+        };
+      }>;
+    }>;
+  } | null;
+  if (!rec || !Array.isArray(rec.entry)) return out;
+
+  for (const entry of rec.entry) {
+    for (const change of entry?.changes || []) {
+      if (change?.field !== "smb_message_echoes") continue;
+      const value = change.value || {};
+      const phoneNumberId = String(value.metadata?.phone_number_id || "").trim();
+      const rawList = Array.isArray(value.message_echoes)
+        ? value.message_echoes
+        : Array.isArray(value.messages)
+          ? value.messages
+          : [];
+      for (const rawMsg of rawList) {
+        const rawTarget = String(rawMsg.to || rawMsg.recipient_id || rawMsg.from || "").trim();
+        if (!rawTarget) continue;
+        const from = rawTarget.includes("@") ? rawTarget : rawTarget.replace(/\D/g, "");
+        if (!from) continue;
+        const remoteJid = from.includes("@") ? from : `${from}@s.whatsapp.net`;
+        const type = String(rawMsg.type || "text");
+        const msgId = String(rawMsg.id || `cloud-echo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+        const base: CloudParsedMsg = {
+          from,
+          remoteJid,
+          messageId: msgId,
+          timestamp: Number(rawMsg.timestamp) || Math.floor(Date.now() / 1000),
+          type,
+          phoneNumberId,
+          fromMe: true,
+        };
+        if (type === "text") {
+          const textObj = rawMsg.text as { body?: unknown } | undefined;
+          base.text = typeof textObj?.body === "string" ? textObj.body : "";
+        } else if (type === "image" || type === "video" || type === "audio" || type === "document" || type === "sticker") {
+          const mm = (rawMsg[type] || {}) as { id?: string; mime_type?: string; filename?: string; caption?: string };
+          base.mediaId = mm.id;
+          base.mimetype = mm.mime_type;
+          base.fileName = mm.filename;
+          base.caption = mm.caption;
+        } else if (type === "button") {
+          base.text = String((rawMsg.button as { text?: unknown } | undefined)?.text || "");
+        } else if (type === "interactive") {
+          const inter = rawMsg.interactive as { button_reply?: { title?: string }; list_reply?: { title?: string } } | undefined;
+          base.text = inter?.button_reply?.title || inter?.list_reply?.title || "";
+        }
+        out.push(base);
+      }
+    }
+  }
+  return out;
+}
+
+function safeShouldLogOnce(bucket: string, key: string): boolean {
+  try {
+    return typeof webhookSecurity.shouldLogOnce === "function"
+      ? webhookSecurity.shouldLogOnce(bucket, key)
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+async function readCloudRawBody(req: NextRequest) {
+  try {
+    if (typeof webhookSecurity.readBoundedRawBody === "function") {
+      return await webhookSecurity.readBoundedRawBody(req);
+    }
+  } catch {
+    // Fallback para mocks parciais de "@/lib/webhook-security"
+  }
+  const maxBytes = 5 * 1024 * 1024;
+  const cl = Number(req.headers.get("content-length") || "0");
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+  }
+  try {
+    const rawText = await req.text();
+    const rawBuf = Buffer.from(rawText, "utf8");
+    if (rawBuf.byteLength > maxBytes) {
+      return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+    }
+    return { ok: true as const, rawBuf, rawText };
+  } catch {
+    return { ok: false as const, status: 400 as const, error: "Body inválido" };
+  }
+}
+
 // ============================================================
 // POST: eventos
 // ============================================================
 export async function POST(req: NextRequest) {
-  // Lê raw body uma vez — precisamos pra HMAC verification
-  let rawBody: string;
-  try {
-    rawBody = await req.text();
-  } catch {
-    return NextResponse.json({ success: false, error: "Body inválido" }, { status: 400 });
+  // Lê raw body com limite rígido de bytes ANTES de JSON.parse e HMAC verification.
+  const bodyRead = await readCloudRawBody(req);
+  if (!bodyRead.ok) {
+    return NextResponse.json({ success: false, error: bodyRead.error }, { status: bodyRead.status });
   }
-  let body: any;
+  const rawBody = bodyRead.rawText;
+
+  let body: Record<string, unknown>;
   try {
-    body = JSON.parse(rawBody);
+    const parsedJson: unknown = JSON.parse(rawBody);
+    if (!parsedJson || typeof parsedJson !== "object") {
+      return NextResponse.json({ success: false, error: "JSON inválido" }, { status: 400 });
+    }
+    body = parsedJson as Record<string, unknown>;
   } catch {
     return NextResponse.json({ success: false, error: "JSON inválido" }, { status: 400 });
   }
 
-  if (body?.object !== "whatsapp_business_account") {
-    return NextResponse.json({ success: true, ignored: "not_whatsapp_event" });
-  }
-
-  const parsed = whatsappCloud.parseIncoming(body);
-
-  // ====== HMAC X-Hub-Signature-256 (Meta) ======
-  // Backwards-compat: aceita SE não há app_secret configurado em nenhum lugar,
-  // mas em produção COM secret cadastrado, exige header e bate.
-  const phoneIds = Array.from(new Set([
-    ...parsed.messages.map(m => m.phoneNumberId),
-    ...parsed.statuses.map(s => s.phoneNumberId),
-  ].filter(Boolean) as string[]));
+  // ====== HMAC X-Hub-Signature-256 (Meta) ANTES de rotear ou parsear eventos ======
+  const phoneIds = extractCloudPhoneIdsPreAuth(body);
   const sigHeader = req.headers.get("x-hub-signature-256");
   const sigResult = await verifyMetaSignature(sigHeader, rawBody, phoneIds);
   const logCtx = { client_id: sigResult.logClientId ?? undefined, instance_name: "whatsapp_cloud" };
@@ -196,7 +330,7 @@ export async function POST(req: NextRequest) {
   if (sigResult.status === "missing" && process.env.NODE_ENV === "production") {
     return NextResponse.json({ success: false, error: "App secret não configurado" }, { status: 401 });
   }
-  if (sigResult.status === "missing" && shouldLogOnce("cloud-no-secret", "whatsapp_cloud")) {
+  if (sigResult.status === "missing" && safeShouldLogOnce("cloud-no-secret", "whatsapp_cloud")) {
     await supabase.from("webhook_logs").insert({
       ...logCtx,
       event: "CLOUD_NO_APP_SECRET",
@@ -205,18 +339,44 @@ export async function POST(req: NextRequest) {
     }).then(() => {}, () => {});
   }
 
+  if (body?.object !== "whatsapp_business_account") {
+    return NextResponse.json({ success: true, ignored: "not_whatsapp_event" });
+  }
+
+  const parsed = whatsappCloud.parseIncoming(body);
+  const echoMessages = parseCloudMessageEchoes(body);
+  const allMessages: CloudParsedMsg[] = [
+    ...parsed.messages.map((m) => ({
+      ...m,
+      fromMe: Boolean((m as { fromMe?: boolean }).fromMe),
+    })),
+    ...echoMessages,
+  ];
+
   // Log raw pra debug — só uma linha resumida pra não inflar a tabela
   await supabase.from("webhook_logs").insert({
     ...(sigResult.logClientId ? { client_id: sigResult.logClientId } : {}),
     instance_name: "whatsapp_cloud",
     event: "CLOUD_WEBHOOK_RAW",
     payload: {
-      messages: parsed.messages.length,
+      messages: allMessages.length,
+      echoes: echoMessages.length,
       statuses: parsed.statuses.length,
-      first_phone: parsed.messages[0]?.phoneNumberId || parsed.statuses[0]?.phoneNumberId,
+      first_phone: allMessages[0]?.phoneNumberId || parsed.statuses[0]?.phoneNumberId,
     },
     created_at: new Date().toISOString(),
-  }).then(() => {}, () => {});
+  }).then(() => {
+    if (sigResult.logClientId) {
+      import("@/lib/realtime-hub")
+        .then((m) =>
+          m.publishTenantRealtimeEvent?.(sigResult.logClientId!, "webhook_logs", "INSERT", {
+            instance_name: "whatsapp_cloud",
+            event: "CLOUD_WEBHOOK_RAW",
+          }),
+        )
+        .catch(() => {});
+    }
+  }, () => {});
 
   // ====== STATUS UPDATES ======
   for (const s of parsed.statuses) {
@@ -232,8 +392,8 @@ export async function POST(req: NextRequest) {
     ]);
   }
 
-  // ====== INCOMING MESSAGES ======
-  for (const m of parsed.messages) {
+  // ====== INCOMING MESSAGES & SMB ECHOES ======
+  for (const m of allMessages) {
     try {
       const connection = await resolveConnectionFromPhoneNumberId(m.phoneNumberId);
       if (!connection || !connection.clientId) {
@@ -265,8 +425,9 @@ export async function POST(req: NextRequest) {
         import("@/app/api/webhooks/shared-helpers"),
         import("@/lib/pii"),
       ]);
+      const fromMe = Boolean(m.fromMe);
       try {
-        const contact = await findOrCreateContact(m.remoteJid, m.pushName || undefined, clientId);
+        const contact = await findOrCreateContact(m.remoteJid, fromMe ? undefined : (m.pushName || undefined), clientId);
         if (contact?.id) {
           const resolvedContactId = String(contact.id);
           contactId = resolvedContactId;
@@ -287,11 +448,11 @@ export async function POST(req: NextRequest) {
             }
           }
         }
-        if (m.pushName) {
+        if (!fromMe && m.pushName) {
           await healLeadNameFromPushName(effectiveJid, m.pushName, clientId);
         }
-      } catch (sErr: any) {
-        console.warn("[Cloud Webhook] contact/session falhou (não-fatal):", sErr?.message);
+      } catch (sErr: unknown) {
+        console.warn("[Cloud Webhook] contact/session falhou (não-fatal):", sErr instanceof Error ? sErr.message : String(sErr));
       }
 
       // Verifica se grupos estão desativados para este agente.
@@ -303,12 +464,47 @@ export async function POST(req: NextRequest) {
         ? await getTranscriptionMethod(sessionRow.agent_id)
         : "auto";
 
-      // Sender (Cloud webhook não dispara fromMe automaticamente — apenas mensagens recebidas)
-      // Se for echo de envio nosso (alguns Apps mandam), tratamos via isManualSend.
-      const fromMe = false; // Cloud só entrega messages do usuário; status de envio vai no campo statuses
-      const sender: "customer" | "ai" | "human" = fromMe
-        ? (isManualSend(m.messageId) ? "human" : (sessionRow?.bot_status === "bot_active" ? "ai" : "human"))
-        : "customer";
+      // Classifica sender (inclui smb_message_echoes / fromMe com proteção anti-eco da IA)
+      const isMediaType = ["image", "audio", "video", "document"].includes(m.type);
+      const rawTextForEcho = m.text || m.caption || "";
+      const safeCallRegistry = (fnName: "isAiSend" | "isManualSend", id: string): boolean => {
+        try {
+          const fn = manualSendRegistry[fnName];
+          return typeof fn === "function" ? fn(id) : false;
+        } catch {
+          return false;
+        }
+      };
+      const safePendingText = (): boolean => {
+        try {
+          return typeof manualSendRegistry.isPendingAutomatedSend === "function"
+            ? manualSendRegistry.isPendingAutomatedSend(instanceName, effectiveJid, rawTextForEcho)
+            : false;
+        } catch {
+          return false;
+        }
+      };
+      const safePendingMedia = (): boolean => {
+        try {
+          return typeof manualSendRegistry.isPendingAutomatedMedia === "function"
+            ? manualSendRegistry.isPendingAutomatedMedia(instanceName, effectiveJid)
+            : false;
+        } catch {
+          return false;
+        }
+      };
+      const isAutomatedEcho =
+        fromMe &&
+        (safeCallRegistry("isAiSend", m.messageId) ||
+          (Boolean(rawTextForEcho) && safePendingText()) ||
+          (isMediaType && safePendingMedia()));
+      const sender: "customer" | "ai" | "human" = !fromMe
+        ? "customer"
+        : isAutomatedEcho
+          ? "ai"
+          : safeCallRegistry("isManualSend", m.messageId)
+            ? "human"
+            : "human";
 
       // Conteúdo: text direto, ou caption, ou placeholder de mídia
       let content: string = m.text || m.caption || "";
@@ -420,9 +616,10 @@ export async function POST(req: NextRequest) {
       let msgDup = false;
       const { encodeTranscriptionMime } = await import("@/lib/transcription-label");
       const cloudMime = m.type === "audio" && transcribeProvider
-        ? encodeTranscriptionMime(effectiveMime || "audio/ogg", transcribeProvider)
-        : effectiveMime;
+        ? encodeTranscriptionMime(effectiveMime || m.mimetype || "audio/ogg", transcribeProvider)
+        : effectiveMime || m.mimetype || null;
 
+      const createdAtIso = new Date(m.timestamp * 1000).toISOString();
       const { error: dashErr } = await supabase.from("chats_dashboard").insert({
         client_id: clientId,
         instance_name: instanceName,
@@ -430,17 +627,35 @@ export async function POST(req: NextRequest) {
         remote_jid: effectiveJid,
         sender_type: sender,
         content,
-        status_envio: "received",
+        status_envio: fromMe ? "sent" : "received",
         ...(mediaUrl ? { media_url: mediaUrl } : {}),
         ...(m.type !== "text" ? { media_type: m.type } : {}),
         ...(cloudMime ? { mimetype: cloudMime } : {}),
-        created_at: new Date(m.timestamp * 1000).toISOString(),
+        created_at: createdAtIso,
       });
       if (dashErr) {
         if (dashErr.code === "23505") {
           return NextResponse.json({ ok: true, skipped: true, reason: "duplicata" });
         }
         console.warn("[Cloud Webhook] dash insert:", dashErr.message);
+      } else {
+        import("@/lib/realtime-hub")
+          .then((mod) => {
+            mod.publishTenantRealtimeEvent?.(clientId, "chats_dashboard", "INSERT", {
+              client_id: clientId,
+              instance_name: instanceName,
+              message_id: m.messageId,
+              remote_jid: effectiveJid,
+              sender_type: sender,
+              content,
+              status_envio: fromMe ? "sent" : "received",
+              media_type: m.type !== "text" ? m.type : null,
+              media_url: mediaUrl ?? null,
+              mimetype: cloudMime ?? null,
+              created_at: createdAtIso,
+            });
+          })
+          .catch(() => {});
       }
 
       // Insert messages (V2)
@@ -455,9 +670,9 @@ export async function POST(req: NextRequest) {
           content: m.text || content || null,
           media_category: m.type === "text" ? "text" : m.type,
           ...(mediaUrl ? { media_url: mediaUrl } : {}),
-          mimetype: m.mimetype || null,
+          mimetype: cloudMime || null,
           file_name: m.fileName || null,
-          delivery_status: "pending",
+          delivery_status: fromMe ? "sent" : "pending",
           created_at: new Date(m.timestamp * 1000).toISOString(),
         });
         if (msgErr) {
@@ -466,9 +681,21 @@ export async function POST(req: NextRequest) {
         }
 
         // Update session
-        const updPayload: any = { last_message_at: new Date().toISOString() };
-        updPayload.unread_count = (sessionRow.unread_count || 0) + 1;
-        supabase.from("sessions").update(updPayload).eq("id", sessionRow.id).eq("client_id", clientId).then(() => {}, () => {});
+        const updPayload: Record<string, unknown> = { last_message_at: new Date().toISOString() };
+        if (!fromMe) {
+          updPayload.unread_count = (sessionRow.unread_count || 0) + 1;
+        }
+        supabase.from("sessions").update(updPayload).eq("id", sessionRow.id).eq("client_id", clientId).then(() => {
+          import("@/lib/realtime-hub")
+            .then((mod) => {
+              mod.publishTenantRealtimeEvent?.(clientId, "sessions", "UPDATE", {
+                id: sessionRow.id,
+                instance_name: instanceName,
+                _signal_only: true,
+              });
+            })
+            .catch(() => {});
+        }, () => {});
       }
 
       // (mídia já processada inline acima, antes do insert)
@@ -478,6 +705,42 @@ export async function POST(req: NextRequest) {
       // Duplicata (Meta reentregou) → NÃO dispara de novo (resposta dupla).
       if (msgDup) {
         return NextResponse.json({ ok: true, skipped: true, reason: "duplicata-messages" });
+      }
+
+      // Pausa automática humana quando operador envia via app WhatsApp Business (smb_message_echoes)
+      if (fromMe && sender === "human" && sessionRow?.id) {
+        try {
+          let isEchoOfAi = false;
+          const recentSinceIso = new Date(Date.now() - 30_000).toISOString();
+          if (content) {
+            const { data: recentAi } = await supabase
+              .from("chats_dashboard")
+              .select("id")
+              .eq("remote_jid", effectiveJid)
+              .eq("client_id", clientId)
+              .eq("sender_type", "ai")
+              .eq("content", content)
+              .gte("created_at", recentSinceIso)
+              .limit(1);
+            isEchoOfAi = !!(recentAi && recentAi.length > 0);
+          }
+          if (!isEchoOfAi) {
+            const botMod = await import("@/lib/bot-status");
+            if (typeof botMod.applyHumanAutoPause === "function") {
+              await botMod.applyHumanAutoPause(sessionRow.id, clientId);
+            }
+          }
+        } catch (pauseErr: unknown) {
+          console.warn(
+            "[Cloud Webhook] auto-pausa humana falhou:",
+            pauseErr instanceof Error ? pauseErr.message : String(pauseErr),
+          );
+        }
+        continue;
+      }
+
+      if (fromMe) {
+        continue;
       }
 
       // Opt-out universal + zera disjuntor de campanha ao receber resposta real do cliente
@@ -512,7 +775,7 @@ export async function POST(req: NextRequest) {
         }
       } else if (content && (m.text || m.caption || m.type === "audio" || m.type === "image" || m.type === "document") && sessionRow?.id && !groupDisabled) {
         if (!clientActive) {
-          if (shouldLogOnce("inactive_cloud", clientId)) {
+          if (safeShouldLogOnce("inactive_cloud", clientId)) {
             supabase.from("webhook_logs").insert({
               client_id: clientId,
               instance_name: instanceName,
@@ -522,7 +785,7 @@ export async function POST(req: NextRequest) {
             }).then(() => {}, () => {});
           }
         } else if (!aiQuotaAllowed) {
-          if (shouldLogOnce("quota_cloud", clientId)) {
+          if (safeShouldLogOnce("quota_cloud", clientId)) {
             supabase.from("webhook_logs").insert({
               client_id: clientId,
               instance_name: instanceName,
@@ -551,30 +814,65 @@ export async function POST(req: NextRequest) {
             }).then(() => {}, () => {});
           }
           try {
-            const agentMod = await import("@/app/api/agent/process/route");
-            const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
-            const fakeReq = new NextRequest("http://internal/api/agent/process", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                [INTERNAL_SECRET_HEADER]: getInternalSecret(),
-              },
-              body: JSON.stringify({
-                instanceName,
-                remoteJid: effectiveJid,
-                ...(effectiveJid !== m.remoteJid ? { alternateJid: m.remoteJid } : {}),
-                text: content || m.text || m.caption,
-                sessionId: sessionRow.id,
-              }),
-            });
-            await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq));
-          } catch (e: any) {
-            console.warn("[Cloud Webhook] dispatch do agente falhou:", e?.message);
+            const effectiveAgentId = sessionRow?.agent_id != null ? String(sessionRow.agent_id) : null;
+            const agentText = content || m.text || m.caption || "";
+            let dispatchedViaQueue = false;
+            if (process.env.AGENT_ASYNC_QUEUE_ENABLED === "true") {
+              try {
+                const { enqueueAgentJob } = await import("@/lib/agent/agent-job-queue");
+                if (typeof enqueueAgentJob === "function") {
+                  const qRes = await enqueueAgentJob({
+                    clientId,
+                    instanceName,
+                    remoteJid: effectiveJid,
+                    messageId: m.messageId || null,
+                    payload: {
+                      instanceName,
+                      remoteJid: effectiveJid,
+                      ...(effectiveJid !== m.remoteJid ? { alternateJid: m.remoteJid } : {}),
+                      text: agentText,
+                      inboundMessageType: m.type,
+                      messageId: m.messageId || null,
+                      sessionId: sessionRow.id,
+                      ...(effectiveAgentId ? { overrideAgentId: effectiveAgentId } : {}),
+                    },
+                  });
+                  if (qRes.queued && !qRes.fallbackInline) {
+                    dispatchedViaQueue = true;
+                  }
+                }
+              } catch { /* fallback inline */ }
+            }
+            if (!dispatchedViaQueue) {
+              const agentMod = await import("@/app/api/agent/process/route");
+              const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
+              const fakeReq = new NextRequest("http://internal/api/agent/process", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  [INTERNAL_SECRET_HEADER]: getInternalSecret(),
+                  ...(effectiveAgentId ? { "x-test-agent-id": effectiveAgentId } : {}),
+                },
+                body: JSON.stringify({
+                  instanceName,
+                  remoteJid: effectiveJid,
+                  ...(effectiveJid !== m.remoteJid ? { alternateJid: m.remoteJid } : {}),
+                  text: agentText,
+                  inboundMessageType: m.type,
+                  messageId: m.messageId || null,
+                  sessionId: sessionRow.id,
+                }),
+              });
+              await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq));
+            }
+          } catch (e: unknown) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            console.warn("[Cloud Webhook] dispatch do agente falhou:", errMsg);
             supabase.from("webhook_logs").insert({
               client_id: clientId,
               instance_name: instanceName,
               event: "AGENT_DISPATCH_FAIL",
-              payload: { remote_jid: maskJid(effectiveJid), error: String(e?.message || e), via: "direct-call" },
+              payload: { remote_jid: maskJid(effectiveJid), error: errMsg, via: "direct-call" },
               created_at: new Date().toISOString(),
             }).then(() => {}, () => {});
           }

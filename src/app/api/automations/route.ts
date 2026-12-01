@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
-import { requireClientId } from "@/lib/tenant";
+import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
 import { requireFeatureAccess } from "@/lib/saas-limits";
 import { validateCampaignInstanceAccess, validateClientAgentAccess } from "@/lib/campaign-instance-access";
+import { isAutoPoolInstance } from "@/lib/campaign-pool";
 import { enforceClientDefaultModel } from "@/lib/enforce-model";
 import { parseMinReviews } from "@/lib/scraper-review-count";
 import {
@@ -134,10 +135,27 @@ export async function POST(req: NextRequest) {
         "huntPartnerDirectPhone",
         "expandNeighborhoods",
         "prioritize_by_score",
+        "discoverInstagram",
       ] as const) {
         if (filters[flagKey] !== undefined && typeof filters[flagKey] !== "boolean") {
           return NextResponse.json({ success: false, error: `${flagKey} deve ser um booleano.` }, { status: 400 });
         }
+      }
+      if (filters.outreach_channel !== undefined) {
+        const ch = String(filters.outreach_channel).trim().toLowerCase();
+        if (ch !== "whatsapp" && ch !== "instagram" && ch !== "cascade") {
+          return NextResponse.json(
+            { success: false, error: 'outreach_channel inválido. Use "whatsapp", "instagram" ou "cascade".' },
+            { status: 400 },
+          );
+        }
+      }
+      if (
+        filters.instagram_instance_name !== undefined &&
+        filters.instagram_instance_name !== null &&
+        typeof filters.instagram_instance_name !== "string"
+      ) {
+        return NextResponse.json({ success: false, error: "instagram_instance_name deve ser texto." }, { status: 400 });
       }
       if (parseSiteFilterMode(filters.siteFilterMode) === null) {
         return NextResponse.json({ success: false, error: "siteFilterMode inválido." }, { status: 400 });
@@ -152,26 +170,91 @@ export async function POST(req: NextRequest) {
     if (typeof body.name !== "string" || !body.name.trim()) {
       return NextResponse.json({ success: false, error: "name é obrigatório" }, { status: 400 });
     }
-    if (typeof body.instance_name !== "string" || !body.instance_name.trim()) {
-      return NextResponse.json({ success: false, error: "instance_name é obrigatório" }, { status: 400 });
+
+    const rawFilters =
+      body.scrape_filters && typeof body.scrape_filters === "object" && !Array.isArray(body.scrape_filters)
+        ? (body.scrape_filters as Record<string, unknown>)
+        : {};
+    const rawOutreachChannel = String(
+      body.outreach_channel ?? body.channel ?? rawFilters.outreach_channel ?? "whatsapp",
+    )
+      .trim()
+      .toLowerCase();
+    if (rawOutreachChannel !== "whatsapp" && rawOutreachChannel !== "instagram" && rawOutreachChannel !== "cascade") {
+      return NextResponse.json(
+        { success: false, error: 'outreach_channel inválido. Use "whatsapp", "instagram" ou "cascade".' },
+        { status: 400 },
+      );
     }
-    const access = await validateCampaignInstanceAccess(ctx.clientId, String(body.instance_name));
-    if (!access.ok) {
-      return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+    const outreachChannel: "whatsapp" | "instagram" | "cascade" = rawOutreachChannel;
+
+    const instagramInstanceName =
+      typeof body.instagram_instance_name === "string" && body.instagram_instance_name.trim()
+        ? body.instagram_instance_name.trim()
+        : typeof rawFilters.instagram_instance_name === "string" && rawFilters.instagram_instance_name.trim()
+          ? rawFilters.instagram_instance_name.trim()
+          : "";
+
+    if (instagramInstanceName && !isAutoPoolInstance(instagramInstanceName)) {
+      const ownsIg = await isInstanceOwnedByClient(instagramInstanceName, ctx.clientId);
+      if (!ownsIg) {
+        return NextResponse.json(
+          { success: false, error: "Conexão Instagram não pertence a este cliente." },
+          { status: 403 },
+        );
+      }
+    }
+
+    let resolvedInstanceName = typeof body.instance_name === "string" ? body.instance_name.trim() : "";
+    if (outreachChannel === "instagram") {
+      if (!resolvedInstanceName) {
+        resolvedInstanceName = instagramInstanceName || "__auto_pool__";
+      }
+      if (!isAutoPoolInstance(resolvedInstanceName)) {
+        const ownsInst = await isInstanceOwnedByClient(resolvedInstanceName, ctx.clientId);
+        if (!ownsInst) {
+          return NextResponse.json(
+            { success: false, error: "Conexão Instagram não pertence a este cliente." },
+            { status: 403 },
+          );
+        }
+      }
+    } else {
+      if (!resolvedInstanceName) {
+        return NextResponse.json({ success: false, error: "instance_name é obrigatório" }, { status: 400 });
+      }
+      const access = await validateCampaignInstanceAccess(ctx.clientId, resolvedInstanceName);
+      if (!access.ok) {
+        return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+      }
     }
     const agentAccess = await validateClientAgentAccess(ctx.clientId, body.agent_id);
     if (!agentAccess.ok) {
       return NextResponse.json({ success: false, error: agentAccess.error }, { status: agentAccess.status });
     }
 
-    const row = {
+    const hasExplicitOutreachChannel =
+      outreachChannel !== "whatsapp" ||
+      rawFilters.outreach_channel !== undefined ||
+      body.outreach_channel !== undefined ||
+      body.channel !== undefined;
+
+    const mergedScrapeFilters: Record<string, unknown> = {
+      ...rawFilters,
+      ...(body.discoverInstagram !== undefined ? { discoverInstagram: Boolean(body.discoverInstagram) } : {}),
+      ...(hasExplicitOutreachChannel ? { outreach_channel: outreachChannel } : {}),
+      ...(instagramInstanceName ? { instagram_instance_name: instagramInstanceName } : {}),
+    };
+
+    const row: Record<string, unknown> = {
       client_id: ctx.clientId,
       name: String(body.name).trim(),
       agent_id: agentAccess.agentId,
-      instance_name: String(body.instance_name).trim(),
+      instance_name: resolvedInstanceName,
+      channel: outreachChannel,
       niches: Array.isArray(body.niches) ? body.niches : [],
       regions: Array.isArray(body.regions) ? body.regions : [],
-      scrape_filters: body.scrape_filters || {},
+      scrape_filters: mergedScrapeFilters,
       scrape_max_leads: Number(body.scrape_max_leads ?? DEFAULTS.scrape_max_leads),
       dispatch_template: body.dispatch_template || "",
       dispatch_min_interval: Number(body.dispatch_min_interval ?? DEFAULTS.dispatch_min_interval),
@@ -203,14 +286,15 @@ export async function POST(req: NextRequest) {
     };
 
     let { data, error } = await supabase.from("automations").insert(row).select().single();
-    if (error && (error as any).code === "PGRST204") {
-      const fallbackRow: any = { ...row };
+    if (error && ((error as { code?: string }).code === "PGRST204" || (error as { code?: string }).code === "42703")) {
+      const fallbackRow: Record<string, unknown> = { ...row };
+      delete fallbackRow.channel;
       delete fallbackRow.site_generation_enabled;
       delete fallbackRow.site_generation_mode;
       delete fallbackRow.site_generation_prompt;
-      // Garante que a configuração fique salva no scrape_filters
+      // Garante que a configuração fique salva no scrape_filters (retrocompat pré-037)
       fallbackRow.scrape_filters = {
-        ...(fallbackRow.scrape_filters || {}),
+        ...mergedScrapeFilters,
         site_generation: {
           enabled: row.site_generation_enabled,
           mode: row.site_generation_mode,

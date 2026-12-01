@@ -72,8 +72,8 @@ export async function GET(req: NextRequest) {
       results.whisperBinPath = "(bin-path.txt not found)";
     }
 
-    // Check models
-    const models = allFiles.filter(f => /^ggml-.*\.bin/.test(f));
+    // Check models (allFiles formata como "models/ggml-small.bin (465.0MB)")
+    const models = allFiles.filter(f => /(^|[\\/])ggml-[^\\/]*\.bin(?:\s|$)/.test(f));
     results.models = models;
   }
 

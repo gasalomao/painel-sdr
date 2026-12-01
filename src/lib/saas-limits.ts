@@ -425,6 +425,34 @@ export async function getTenantMonthlyAiUsage(
 
   try {
     const monthStartIso = `${monthKey}-01T00:00:00.000Z`;
+
+    // Caminho preferencial (Migration 038): agregação direta no Postgres sem paginar até 50k linhas
+    if (typeof supabaseAdmin.rpc === "function") {
+      try {
+        const rpcRes = (await supabaseAdmin.rpc("get_tenant_monthly_ai_usage_summary", {
+          p_client_id: cleanId,
+          p_since: monthStartIso,
+        })) as { data?: unknown; error?: unknown } | null;
+
+        if (!rpcRes?.error && rpcRes?.data != null) {
+          const rawRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+          if (rawRow && typeof rawRow === "object") {
+            const row = rawRow as { total_tokens?: unknown; total_cost_usd?: unknown };
+            if (row.total_tokens !== undefined || row.total_cost_usd !== undefined) {
+              const t = Number(row.total_tokens || 0);
+              const c = Number(row.total_cost_usd || 0);
+              const tokens = Number.isFinite(t) && t > 0 ? t : 0;
+              const usd = Number.isFinite(c) && c > 0 ? c : 0;
+              setBounded(monthlyUsageCache, cleanId, { monthKey, tokens, usd, at: nowMs });
+              return { tokens, usd };
+            }
+          }
+        }
+      } catch {
+        // Fallback transparente para consulta paginada caso RPC ainda não exista no banco
+      }
+    }
+
     const { data, error } = await fetchPagedRows<{ total_tokens?: number | null; cost_usd?: number | null }>(() =>
       supabaseAdmin
         .from("ai_token_usage")

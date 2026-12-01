@@ -3,6 +3,7 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
 import { DEFAULT_KANBAN_COLUMNS } from "@/app/api/kanban-columns/route";
 import { canonicalCrmIdentity, contactCrmTransportJid, CONTACT_CRM_LEAD_FIELDS, resolveContactLead, type ContactCrmColumn, type CrmIdentity } from "@/lib/inbox/contact-crm";
+import { extractInstagramPendingHandle, extractInstagramScopedId, isInstagramJid } from "@/lib/jid-utils";
 
 export const dynamic = "force-dynamic";
 
@@ -43,15 +44,28 @@ async function readContact(input: Input, clientId: string): Promise<StoredContac
     return data as StoredContact;
   }
   const contact: StoredContact = {};
-  for (const key of ["phone", "remote_jid", "remoteJid", "name"] as const) {
+  for (const key of ["phone", "remote_jid", "remoteJid", "name", "instagram", "instagram_username", "ig_scoped_id"] as const) {
     const value = input[key];
-    if (value !== undefined && value !== null && (typeof value !== "string" || value.length > (key === "name" ? 200 : 100))) {
+    if (value !== undefined && value !== null && (typeof value !== "string" || value.length > (key === "name" ? 200 : 120))) {
       throw new CrmRequestError("Identidade de contato inválida", 400);
     }
     if (typeof value === "string") contact[key] = value.trim();
   }
-  if (![contact.phone, contact.remote_jid, contact.remoteJid].some(canonicalCrmIdentity)) throw new CrmRequestError("Informe telefone com DDD ou JID válido", 400);
+  const hasValidCanonical = [contact.phone, contact.remote_jid, contact.remoteJid].some(canonicalCrmIdentity);
+  const hasValidIg =
+    Boolean(contact.ig_scoped_id && /^\d{5,30}$/.test(contact.ig_scoped_id)) ||
+    [contact.instagram, contact.instagram_username].some((v) =>
+      Boolean(v && (canonicalCrmIdentity(v) || keyLooksLikeIgHandle(v) || /instagram\.com\//i.test(v))),
+    );
+  if (!hasValidCanonical && !hasValidIg) {
+    throw new CrmRequestError("Informe telefone com DDD, JID válido ou @Instagram", 400);
+  }
   return contact;
+}
+
+function keyLooksLikeIgHandle(raw: string): boolean {
+  const cleaned = raw.trim().replace(/^@+/, "");
+  return /^[a-zA-Z0-9._]{2,30}$/.test(cleaned) && /[a-zA-Z]/.test(cleaned);
 }
 
 async function readColumns(clientId: string): Promise<ContactCrmColumn[]> {
@@ -91,12 +105,42 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (!resolution.lead) {
       const jid = contactCrmTransportJid(contact);
       if (!jid) throw new CrmRequestError("Identidade de contato insuficiente", 400);
-      const { data, error } = await supabaseAdmin.from("leads_extraidos").insert({
+      const isIg = isInstagramJid(jid);
+      const igHandle =
+        extractInstagramPendingHandle(jid) ||
+        (contact.instagram_username ? contact.instagram_username.replace(/^@+/, "").trim().toLowerCase() : null);
+      const igScopedId = extractInstagramScopedId(jid) || contact.ig_scoped_id || null;
+      const insertRow: Record<string, unknown> = {
         client_id: auth.clientId,
-        nome_negocio: contact.nome_negocio || contact.push_name || contact.name || "Lead WhatsApp",
-        telefone: jid.split("@")[0], remoteJid: jid, status: columns[0].status_key,
-        primeiro_contato_at: new Date().toISOString(), primeiro_contato_source: "whatsapp_chat",
-      }).select(CONTACT_CRM_LEAD_FIELDS).single();
+        nome_negocio:
+          contact.nome_negocio ||
+          contact.push_name ||
+          contact.name ||
+          (isIg ? (igHandle ? `@${igHandle}` : "Lead Instagram") : "Lead WhatsApp"),
+        telefone: isIg ? null : jid.split("@")[0],
+        remoteJid: jid,
+        status: columns[0].status_key,
+        primeiro_contato_at: new Date().toISOString(),
+        primeiro_contato_source: isIg ? "instagram_chat" : "whatsapp_chat",
+        ...(isIg && igHandle ? { instagram: `https://www.instagram.com/${igHandle}/` } : {}),
+        ...(isIg && igScopedId ? { ig_scoped_id: igScopedId } : {}),
+      };
+      let { data, error } = await supabaseAdmin
+        .from("leads_extraidos")
+        .insert(insertRow)
+        .select(CONTACT_CRM_LEAD_FIELDS)
+        .single();
+      if (error && (error.code === "42703" || error.code === "PGRST204") && "ig_scoped_id" in insertRow) {
+        const fbRow = { ...insertRow };
+        delete fbRow.ig_scoped_id;
+        const retry = await supabaseAdmin
+          .from("leads_extraidos")
+          .insert(fbRow)
+          .select(CONTACT_CRM_LEAD_FIELDS)
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
       if (error) {
         if (error.code !== "23505") throw error;
         resolution = await resolveContactLead(supabaseAdmin, auth.clientId, contact);

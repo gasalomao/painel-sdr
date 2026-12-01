@@ -36,7 +36,22 @@ import { createHmac } from "crypto";
 // o que é OK (primeira msg após restart regera uma vez).
 const MEM_CACHE = new Map<string, { hash: string; summary: string; at: number }>();
 const MEM_TTL_MS = 60 * 60 * 1000; // 1h — depois revalida (meio pode ter mudado).
+const MEM_CACHE_MAX_ENTRIES = 500;
 const BUCKET_SIZE = 8;
+
+function setMemCacheBounded(key: string, entry: { hash: string; summary: string; at: number }): void {
+  const now = entry.at;
+  for (const [k, v] of MEM_CACHE.entries()) {
+    if (now - v.at >= MEM_TTL_MS) MEM_CACHE.delete(k);
+  }
+  if (MEM_CACHE.has(key)) MEM_CACHE.delete(key);
+  while (MEM_CACHE.size >= MEM_CACHE_MAX_ENTRIES) {
+    const oldest = MEM_CACHE.keys().next().value;
+    if (!oldest) break;
+    MEM_CACHE.delete(oldest);
+  }
+  MEM_CACHE.set(key, entry);
+}
 
 export interface SummarizeHistoryOptions {
   preferredModelRef?: string | null;
@@ -45,6 +60,8 @@ export interface SummarizeHistoryOptions {
   nvidiaApiKey?: string | null;
   sessionId?: string | null;
   sessionVariables?: Record<string, any> | null;
+  /** Quando true, resume apenas múltiplos fixos de BUCKET_SIZE (8) sem cauda mutável. */
+  checkpointOnly?: boolean;
 }
 
 /**
@@ -213,6 +230,10 @@ export async function summarizeMiddleMessages(
 ): Promise<string | null> {
   if (!middleMsgs || middleMsgs.length === 0) return null;
 
+  if (opts?.checkpointOnly && middleMsgs.length < BUCKET_SIZE) {
+    return null;
+  }
+
   // Curto-circuito econômico: 1-3 mensagens no meio (~30-100 tokens) não justificam
   // gastar +200 tokens de prompt numa chamada extra de LLM; devolve compacto fiel.
   if (middleMsgs.length < 4) {
@@ -226,7 +247,7 @@ export async function summarizeMiddleMessages(
       ? Math.floor(middleMsgs.length / BUCKET_SIZE) * BUCKET_SIZE
       : middleMsgs.length;
   const stableSlice = middleMsgs.slice(0, stableCount);
-  const remainderSlice = middleMsgs.slice(stableCount);
+  const remainderSlice = opts?.checkpointOnly ? [] : middleMsgs.slice(stableCount);
 
   const cacheKey = `${clientId}:${remoteJid}`;
   const hash = contentHash(stableSlice);
@@ -234,6 +255,8 @@ export async function summarizeMiddleMessages(
   // 1) Checa cache em memória (processo)
   const cached = MEM_CACHE.get(cacheKey);
   if (cached && cached.hash === hash && Date.now() - cached.at < MEM_TTL_MS) {
+    MEM_CACHE.delete(cacheKey);
+    MEM_CACHE.set(cacheKey, cached);
     const rem = formatRemainderCompact(remainderSlice);
     return rem ? `${cached.summary} | Contexto adicional: ${rem}` : cached.summary;
   }
@@ -248,7 +271,7 @@ export async function summarizeMiddleMessages(
     persistedObj.summary.trim()
   ) {
     const baseSummary = persistedObj.summary.trim();
-    MEM_CACHE.set(cacheKey, { hash, summary: baseSummary, at: Date.now() });
+    setMemCacheBounded(cacheKey, { hash, summary: baseSummary, at: Date.now() });
     const rem = formatRemainderCompact(remainderSlice);
     return rem ? `${baseSummary} | Contexto adicional: ${rem}` : baseSummary;
   }
@@ -307,7 +330,7 @@ export async function summarizeMiddleMessages(
 
     const summary = (result.text || "").trim();
     if (!summary) return null;
-    MEM_CACHE.set(cacheKey, { hash, summary, at: Date.now() });
+    setMemCacheBounded(cacheKey, { hash, summary, at: Date.now() });
 
     const summaryEntry = {
       hash,

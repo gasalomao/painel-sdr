@@ -4184,4 +4184,1104 @@ DO $$ BEGIN
       ADD COLUMN IF NOT EXISTS external_mmzap_sent_total INTEGER NOT NULL DEFAULT 0;
   END IF;
 END $$;
+
+
+-- ============================================================================
+-- Migration 037: Canal Instagram Omnichannel Gratuito + Fila DM 1-Clique
+--                + Follow-up RPCs compatíveis com \`ig:<igsid>\` & Janela 24h
+-- 100% Idempotente (testável 2x em PGlite e segura para bancos em produção).
+-- ============================================================================
+
+BEGIN;
+
+-- ----------------------------------------------------------------------------
+-- 1. COLUNA \`channel\` ('whatsapp' | 'instagram' | 'cascade') NAS TABELAS CORE
+-- ----------------------------------------------------------------------------
+DO $$
+DECLARE
+  t text;
+  core_tables text[] := ARRAY[
+    'channel_connections',
+    'sessions',
+    'chats_dashboard',
+    'contacts',
+    'campaigns',
+    'automations'
+  ];
+BEGIN
+  FOREACH t IN ARRAY core_tables LOOP
+    IF to_regclass('public.' || t) IS NOT NULL THEN
+      EXECUTE format(
+        'ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT ''whatsapp''',
+        t
+      );
+    END IF;
+  END LOOP;
+END
+$$;
+
+-- Backfill seguro de registros Instagram já existentes (idempotente)
+DO $$
+BEGIN
+  IF to_regclass('public.channel_connections') IS NOT NULL THEN
+    UPDATE public.channel_connections
+       SET channel = 'instagram'
+     WHERE provider LIKE 'instagram%'
+       AND channel IS DISTINCT FROM 'instagram';
+  END IF;
+
+  IF to_regclass('public.chats_dashboard') IS NOT NULL THEN
+    UPDATE public.chats_dashboard
+       SET channel = 'instagram'
+     WHERE (remote_jid LIKE 'ig:%' OR remote_jid LIKE 'ig-pending:%')
+       AND channel IS DISTINCT FROM 'instagram';
+  END IF;
+
+  IF to_regclass('public.contacts') IS NOT NULL THEN
+    UPDATE public.contacts
+       SET channel = 'instagram'
+     WHERE (remote_jid LIKE 'ig:%' OR remote_jid LIKE 'ig-pending:%')
+       AND channel IS DISTINCT FROM 'instagram';
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. ÍNDICES DE ROTEAMENTO INSTAGRAM & DEDUPLICAÇÃO DE WEBHOOK META
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF to_regclass('public.channel_connections') IS NOT NULL THEN
+    EXECUTE $sql$
+      CREATE INDEX IF NOT EXISTS idx_channel_provider_ig_account_id
+        ON public.channel_connections ((provider_config ->> 'ig_account_id'))
+        WHERE (provider = 'instagram_official')
+    $sql$;
+    EXECUTE $sql$
+      CREATE INDEX IF NOT EXISTS idx_channel_connections_client_channel
+        ON public.channel_connections (client_id, channel)
+    $sql$;
+  END IF;
+
+  IF to_regclass('public.chats_dashboard') IS NOT NULL THEN
+    EXECUTE $sql$
+      CREATE INDEX IF NOT EXISTS idx_chats_dashboard_client_channel
+        ON public.chats_dashboard (client_id, channel, created_at DESC)
+    $sql$;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND indexname = 'idx_chats_dashboard_client_msg_id'
+    ) THEN
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.chats_dashboard
+        WHERE message_id IS NOT NULL
+        GROUP BY client_id, message_id
+        HAVING COUNT(*) > 1
+      ) THEN
+        EXECUTE $sql$
+          CREATE UNIQUE INDEX idx_chats_dashboard_client_msg_id
+            ON public.chats_dashboard (client_id, message_id)
+            WHERE (message_id IS NOT NULL)
+        $sql$;
+      ELSE
+        RAISE NOTICE 'idx_chats_dashboard_client_msg_id ignorado: existem message_id duplicados legados em chats_dashboard.';
+      END IF;
+    END IF;
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 3. COLUNAS DE JANELA 24H EM \`sessions\` E DESCOBERTA \`@\` EM \`leads_extraidos\`
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF to_regclass('public.sessions') IS NOT NULL THEN
+    ALTER TABLE public.sessions
+      ADD COLUMN IF NOT EXISTS last_customer_message_at timestamptz,
+      ADD COLUMN IF NOT EXISTS ig_window_expires_at timestamptz,
+      ADD COLUMN IF NOT EXISTS instagram_username text;
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_client_channel
+      ON public.sessions (client_id, channel);
+
+    CREATE INDEX IF NOT EXISTS idx_sessions_ig_window_expires
+      ON public.sessions (client_id, ig_window_expires_at)
+      WHERE (ig_window_expires_at IS NOT NULL);
+  END IF;
+
+  IF to_regclass('public.leads_extraidos') IS NOT NULL THEN
+    ALTER TABLE public.leads_extraidos
+      ADD COLUMN IF NOT EXISTS ig_scoped_id text,
+      ADD COLUMN IF NOT EXISTS instagram_confidence smallint,
+      ADD COLUMN IF NOT EXISTS instagram_source text;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conname = 'chk_leads_instagram_confidence'
+    ) THEN
+      ALTER TABLE public.leads_extraidos
+        ADD CONSTRAINT chk_leads_instagram_confidence
+        CHECK (instagram_confidence IS NULL OR (instagram_confidence BETWEEN 0 AND 100));
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conname = 'chk_leads_instagram_source'
+    ) THEN
+      ALTER TABLE public.leads_extraidos
+        ADD CONSTRAINT chk_leads_instagram_source
+        CHECK (instagram_source IS NULL OR instagram_source IN ('maps', 'site', 'aggregator', 'web', 'manual'));
+    END IF;
+
+    CREATE INDEX IF NOT EXISTS idx_leads_extraidos_client_ig_scoped_id
+      ON public.leads_extraidos (client_id, ig_scoped_id)
+      WHERE (ig_scoped_id IS NOT NULL);
+
+    CREATE INDEX IF NOT EXISTS idx_leads_extraidos_client_instagram_lower
+      ON public.leads_extraidos (client_id, lower(instagram))
+      WHERE (instagram IS NOT NULL);
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 4. TABELA MULTI-TENANT \`public.instagram_dm_queue\` (FILA DM 1-CLIQUE)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.instagram_dm_queue (
+  id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  client_id      uuid NOT NULL,
+  lead_id        bigint,
+  campaign_id    uuid,
+  instance_name  text,
+  ig_username    text NOT NULL,
+  company_name   text,
+  city           text,
+  category       text,
+  rating         numeric,
+  reviews_count  integer,
+  confidence     smallint CHECK (confidence IS NULL OR (confidence BETWEEN 0 AND 100)),
+  copy_text      text NOT NULL,
+  archetype      text NOT NULL DEFAULT 'google_praise',
+  status         text NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'sent', 'skipped', 'replied')),
+  skip_reason    text,
+  sent_at        timestamptz,
+  replied_at     timestamptz,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_instagram_dm_queue_client_status_created
+  ON public.instagram_dm_queue (client_id, status, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_instagram_dm_queue_client_username
+  ON public.instagram_dm_queue (client_id, lower(ig_username));
+
+CREATE INDEX IF NOT EXISTS idx_instagram_dm_queue_client_campaign
+  ON public.instagram_dm_queue (client_id, campaign_id)
+  WHERE (campaign_id IS NOT NULL);
+
+-- RLS + Hardening padrão Migration 024 + Trigger de imutabilidade de client_id
+ALTER TABLE public.instagram_dm_queue ENABLE ROW LEVEL SECURITY;
+
+CREATE OR REPLACE FUNCTION public.enforce_tenant_immutability()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, extensions, pg_temp
+AS $$
+BEGIN
+  IF OLD.client_id IS NOT NULL
+     AND NEW.client_id IS DISTINCT FROM OLD.client_id
+     AND (
+       current_user IN ('anon', 'authenticated')
+       OR coalesce(current_setting('request.jwt.claim.role', true), '') IN ('anon', 'authenticated')
+     )
+  THEN
+    RAISE EXCEPTION 'Operação bloqueada: transferência de client_id entre tenants não é permitida.'
+      USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_instagram_dm_queue_tenant_immutable ON public.instagram_dm_queue;
+CREATE TRIGGER trg_instagram_dm_queue_tenant_immutable
+  BEFORE UPDATE ON public.instagram_dm_queue
+  FOR EACH ROW
+  EXECUTE FUNCTION public.enforce_tenant_immutability();
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE TRUNCATE, REFERENCES, TRIGGER ON TABLE public.instagram_dm_queue FROM PUBLIC, anon, authenticated;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.instagram_dm_queue TO anon, authenticated;
+
+    DROP POLICY IF EXISTS instagram_dm_queue_tenant_scoped ON public.instagram_dm_queue;
+    CREATE POLICY instagram_dm_queue_tenant_scoped
+      ON public.instagram_dm_queue
+      FOR ALL
+      TO anon, authenticated
+      USING (client_id IS NOT NULL)
+      WITH CHECK (client_id IS NOT NULL);
+  ELSE
+    REVOKE TRUNCATE, REFERENCES, TRIGGER ON TABLE public.instagram_dm_queue FROM PUBLIC;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    GRANT ALL ON TABLE public.instagram_dm_queue TO service_role;
+
+    DROP POLICY IF EXISTS instagram_dm_queue_service_role_all ON public.instagram_dm_queue;
+    CREATE POLICY instagram_dm_queue_service_role_all
+      ON public.instagram_dm_queue
+      FOR ALL
+      TO service_role
+      USING (true)
+      WITH CHECK (true);
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 5. ATUALIZAR RPCs DE FOLLOW-UP PARA ACEITAR \`ig:<digits>\` + JANELA 24H META
+--    (Preserva 100% assinatura e comportamento WhatsApp de 021_agent_followup_claims.sql)
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF to_regclass('public.agent_followups') IS NOT NULL
+     AND to_regclass('public.agent_settings') IS NOT NULL
+     AND to_regclass('public.sessions') IS NOT NULL
+     AND to_regclass('public.contacts') IS NOT NULL THEN
+
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.enqueue_agent_followup(
+        p_client uuid,
+        p_agent integer,
+        p_session uuid,
+        p_jid text,
+        p_instance text,
+        p_initial_sent_at timestamptz,
+        p_contact uuid DEFAULT NULL,
+        p_lead bigint DEFAULT NULL
+      )
+      RETURNS jsonb
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = public, extensions, pg_temp
+      AS $body$
+      DECLARE
+        a public.agent_settings%ROWTYPE;
+        f public.agent_followups%ROWTYPE;
+        delay_minutes integer;
+      BEGIN
+        IF p_client IS NULL
+           OR p_agent IS NULL OR p_agent <= 0
+           OR p_jid IS NULL
+           OR p_jid !~ '^(?:[1-9][0-9]{7,19}@s[.]whatsapp[.]net|ig:[0-9]{5,30})$'
+           OR p_instance IS NULL OR btrim(p_instance) = ''
+           OR p_initial_sent_at IS NULL
+           OR p_initial_sent_at > clock_timestamp() + interval '1 minute' THEN
+          RAISE EXCEPTION 'followup_invalid_input';
+        END IF;
+
+        SELECT * INTO a FROM public.agent_settings WHERE id = p_agent AND client_id = p_client;
+        IF NOT FOUND
+           OR a.is_active IS DISTINCT FROM true
+           OR a.options->'follow_up'->'enabled' IS DISTINCT FROM 'true'::jsonb THEN
+          RAISE EXCEPTION 'followup_agent_disabled';
+        END IF;
+
+        IF NOT EXISTS (
+          SELECT 1 FROM public.channel_connections
+          WHERE client_id = p_client AND agent_id = p_agent AND instance_name = p_instance
+        ) THEN
+          RAISE EXCEPTION 'followup_channel_not_owned';
+        END IF;
+
+        IF coalesce(a.options->'follow_up'->>'follow_up_1h_delay_minutes', '') !~ '^[0-9]{1,6}$' THEN
+          RAISE EXCEPTION 'followup_invalid_delay';
+        END IF;
+        delay_minutes := (a.options->'follow_up'->>'follow_up_1h_delay_minutes')::integer;
+        IF delay_minutes NOT BETWEEN 1 AND 10080 THEN
+          RAISE EXCEPTION 'followup_invalid_delay';
+        END IF;
+
+        IF NOT EXISTS (
+          SELECT 1
+          FROM public.sessions s
+          JOIN public.contacts c ON c.id = s.contact_id AND c.client_id = s.client_id
+          WHERE s.id = p_session
+            AND s.client_id = p_client
+            AND s.agent_id = p_agent
+            AND s.instance_name = p_instance
+            AND c.remote_jid = p_jid
+            AND (p_contact IS NULL OR s.contact_id = p_contact)
+        ) THEN
+          RAISE EXCEPTION 'followup_session_not_owned';
+        END IF;
+
+        INSERT INTO public.agent_followups (
+          client_id, agent_id, session_uuid, remote_jid, instance_name,
+          initial_sent_at, contact_uuid, lead_id, next_send_at
+        )
+        VALUES (
+          p_client::text, p_agent, p_session, p_jid, p_instance,
+          p_initial_sent_at, p_contact, p_lead,
+          p_initial_sent_at + make_interval(mins => delay_minutes)
+        )
+        ON CONFLICT (client_id, agent_id, remote_jid)
+          WHERE status IN ('pending', 'processing', 'sending', 'ambiguous')
+        DO NOTHING
+        RETURNING * INTO f;
+
+        IF NOT FOUND THEN
+          SELECT * INTO f
+          FROM public.agent_followups
+          WHERE client_id = p_client::text
+            AND agent_id = p_agent
+            AND remote_jid = p_jid
+            AND status IN ('pending', 'processing', 'sending', 'ambiguous');
+        END IF;
+
+        IF f.id IS NULL THEN
+          RAISE EXCEPTION 'followup_enqueue_not_confirmed';
+        END IF;
+
+        RETURN to_jsonb(f);
+      END
+      $body$;
+    $fn$;
+
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.prepare_agent_followup(
+        p_id bigint,
+        p_client uuid,
+        p_agent integer,
+        p_step integer,
+        p_claim uuid,
+        p_attempt uuid,
+        p_content text
+      )
+      RETURNS jsonb
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = public, extensions, pg_temp
+      AS $body$
+      DECLARE
+        f public.agent_followups%ROWTYPE;
+        a public.agent_settings%ROWTYPE;
+        cfg jsonb;
+        step_name text;
+        next_name text;
+        next_delay integer := 0;
+        v_is_ig boolean := false;
+        v_ig_window_expires_at timestamptz;
+      BEGIN
+        SELECT * INTO f
+        FROM public.agent_followups
+        WHERE id = p_id
+          AND client_id = p_client::text
+          AND agent_id = p_agent
+          AND current_step = p_step
+          AND claim_id = p_claim
+          AND status = 'processing'
+          AND lease_expires_at > clock_timestamp()
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'followup_claim_lost';
+        END IF;
+
+        IF p_attempt IS NULL
+           OR p_step NOT BETWEEN 1 AND 4
+           OR f.max_step NOT BETWEEN p_step AND 4
+           OR f.initial_sent_at IS NULL
+           OR f.instance_name IS NULL
+           OR f.remote_jid !~ '^(?:[1-9][0-9]{7,19}@s[.]whatsapp[.]net|ig:[0-9]{5,30})$' THEN
+          RAISE EXCEPTION 'followup_invalid_input';
+        END IF;
+
+        v_is_ig := f.remote_jid ~ '^ig:[0-9]{5,30}$';
+
+        SELECT * INTO a FROM public.agent_settings WHERE id = p_agent AND client_id = p_client FOR SHARE;
+        IF NOT FOUND
+           OR a.is_active IS DISTINCT FROM true
+           OR a.options->'follow_up'->'enabled' IS DISTINCT FROM 'true'::jsonb
+           OR NOT EXISTS (
+             SELECT 1 FROM public.channel_connections
+             WHERE client_id = p_client AND agent_id = p_agent AND instance_name = f.instance_name
+           )
+           OR EXISTS (
+             SELECT 1 FROM public.chats_dashboard
+             WHERE client_id = p_client
+               AND remote_jid = f.remote_jid
+               AND instance_name = f.instance_name
+               AND is_from_me IS FALSE
+               AND created_at >= f.initial_sent_at
+           )
+           OR NOT EXISTS (
+             SELECT 1
+             FROM public.sessions s
+             JOIN public.contacts c ON c.id = s.contact_id AND c.client_id = s.client_id
+             WHERE s.id = f.session_uuid
+               AND s.client_id = p_client
+               AND s.agent_id = p_agent
+               AND c.remote_jid = f.remote_jid
+               AND s.instance_name = f.instance_name
+               AND (
+                 s.bot_status = 'bot_active'
+                 OR (s.bot_status = 'human_takeover' AND s.resume_at <= clock_timestamp())
+               )
+           )
+           OR EXISTS (
+             SELECT 1 FROM public.app_settings
+             WHERE key IN ('global_ai_paused_until', 'global_ai_paused_until:' || f.instance_name)
+               AND value IS NOT NULL AND value <> ''
+               AND CASE WHEN value = 'forever' THEN true ELSE value::timestamptz > clock_timestamp() END
+           )
+           OR EXISTS (
+             SELECT 1 FROM public.ai_control
+             WHERE remote_jid = f.remote_jid
+               AND is_paused IS TRUE
+               AND (paused_until IS NULL OR paused_until > clock_timestamp())
+           ) THEN
+          UPDATE public.agent_followups
+             SET status = 'cancelled',
+                 claim_id = NULL,
+                 lease_expires_at = NULL,
+                 error_message = NULL,
+                 updated_at = clock_timestamp()
+           WHERE id = p_id
+           RETURNING * INTO f;
+          RETURN jsonb_build_object('action', 'cancelled', 'followup', to_jsonb(f));
+        END IF;
+
+        -- Trava 9-IG (Janela 24h Meta): bloqueia disparo se a janela do Instagram expirou
+        IF v_is_ig THEN
+          SELECT s.ig_window_expires_at
+            INTO v_ig_window_expires_at
+          FROM public.sessions s
+          WHERE s.id = f.session_uuid
+            AND s.client_id = p_client;
+
+          IF v_ig_window_expires_at IS NULL OR v_ig_window_expires_at <= clock_timestamp() THEN
+            UPDATE public.agent_followups
+               SET status = 'cancelled',
+                   claim_id = NULL,
+                   lease_expires_at = NULL,
+                   error_message = 'ig_window_24h_expired',
+                   updated_at = clock_timestamp()
+             WHERE id = p_id
+             RETURNING * INTO f;
+            RETURN jsonb_build_object(
+              'action', 'cancelled',
+              'reason', 'ig_window_24h_expired',
+              'followup', to_jsonb(f)
+            );
+          END IF;
+        END IF;
+
+        cfg := a.options->'follow_up';
+        step_name := CASE p_step WHEN 1 THEN '1h' WHEN 2 THEN '4h' WHEN 3 THEN '24h' WHEN 4 THEN '48h' END;
+        IF p_step < f.max_step THEN
+          next_name := CASE p_step WHEN 1 THEN '4h' WHEN 2 THEN '24h' WHEN 3 THEN '48h' END;
+          IF coalesce(cfg->>('follow_up_' || next_name || '_delay_minutes'), '') !~ '^[0-9]{1,6}$' THEN
+            RAISE EXCEPTION 'followup_invalid_delay';
+          END IF;
+          next_delay := (cfg->>('follow_up_' || next_name || '_delay_minutes'))::integer;
+          IF next_delay NOT BETWEEN 1 AND 10080 THEN
+            RAISE EXCEPTION 'followup_invalid_delay';
+          END IF;
+        END IF;
+
+        IF cfg->('follow_up_' || step_name || '_enabled') IS DISTINCT FROM 'true'::jsonb THEN
+          UPDATE public.agent_followups
+             SET status = CASE WHEN p_step < max_step THEN 'pending' ELSE 'completed' END,
+                 current_step = CASE WHEN p_step < max_step THEN p_step + 1 ELSE p_step END,
+                 next_send_at = clock_timestamp() + make_interval(mins => next_delay),
+                 claim_id = NULL,
+                 lease_expires_at = NULL,
+                 error_message = NULL,
+                 updated_at = clock_timestamp()
+           WHERE id = p_id
+           RETURNING * INTO f;
+          RETURN jsonb_build_object('action', 'skipped', 'followup', to_jsonb(f));
+        END IF;
+
+        IF jsonb_typeof(cfg->('follow_up_' || step_name || '_template')) IS DISTINCT FROM 'string'
+           OR btrim(coalesce(cfg->>('follow_up_' || step_name || '_template'), '')) = ''
+           OR p_content IS NULL OR btrim(p_content) = '' OR length(p_content) > 4000 THEN
+          RAISE EXCEPTION 'followup_invalid_content';
+        END IF;
+
+        UPDATE public.agent_followups
+           SET status = 'sending',
+               attempt_id = p_attempt,
+               send_started_at = clock_timestamp(),
+               send_content = p_content,
+               prepared_next_delay_minutes = next_delay,
+               error_message = NULL,
+               updated_at = clock_timestamp()
+         WHERE id = p_id
+         RETURNING * INTO f;
+
+        RETURN jsonb_build_object('action', 'send', 'followup', to_jsonb(f));
+      END
+      $body$;
+    $fn$;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+       AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+      REVOKE ALL ON FUNCTION public.enqueue_agent_followup(uuid, integer, uuid, text, text, timestamptz, uuid, bigint) FROM PUBLIC, anon, authenticated;
+      REVOKE ALL ON FUNCTION public.prepare_agent_followup(bigint, uuid, integer, integer, uuid, uuid, text) FROM PUBLIC, anon, authenticated;
+    ELSE
+      REVOKE ALL ON FUNCTION public.enqueue_agent_followup(uuid, integer, uuid, text, text, timestamptz, uuid, bigint) FROM PUBLIC;
+      REVOKE ALL ON FUNCTION public.prepare_agent_followup(bigint, uuid, integer, integer, uuid, uuid, text) FROM PUBLIC;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+      GRANT EXECUTE ON FUNCTION public.enqueue_agent_followup(uuid, integer, uuid, text, text, timestamptz, uuid, bigint) TO service_role;
+      GRANT EXECUTE ON FUNCTION public.prepare_agent_followup(bigint, uuid, integer, integer, uuid, uuid, text) TO service_role;
+    END IF;
+  END IF;
+END
+$$;
+
+COMMIT;
+
+
+-- ============================================================================
+-- Migration 038: Hardening Total RLS (Service-Role Only), RPCs Seguras,
+--                chat_buffers Multi-Tenant, Índices Compostos de Escala,
+--                Agregação SQL de Tokens, TTL de Logs e Fila Persistente
+-- 100% Idempotente — compatível com Postgres 15+ (Supabase) e PGlite (PG 17).
+-- ============================================================================
+
+BEGIN;
+
+-- ----------------------------------------------------------------------------
+-- 1. BLINDAGEM RLS (SERVICE-ROLE ONLY) EM TABELAS OPERACIONAIS E TELEMETRIA
+--    Remove exposição direta via anon/authenticated no PostgREST agora que o
+--    frontend trafega Realtime via SSE autenticado (/api/realtime/stream) e
+--    operações passam pelos BFFs server-side (service_role).
+-- ----------------------------------------------------------------------------
+DO $$
+DECLARE
+  hardened_tables text[] := ARRAY[
+    'agent_settings',
+    'agent_stages',
+    'agent_knowledge',
+    'agent_knowledge_chunks',
+    'channel_connections',
+    'sessions',
+    'contacts',
+    'chats_dashboard',
+    'leads_extraidos',
+    'appointments',
+    'automations',
+    'automation_logs',
+    'campaigns',
+    'campaign_targets',
+    'campaign_logs',
+    'followup_campaigns',
+    'followup_targets',
+    'followup_logs',
+    'webhook_logs',
+    'ai_token_usage',
+    'instagram_dm_queue',
+    'instagram_webhook_events',
+    'chat_buffers'
+  ];
+  t text;
+  p record;
+  seq_rec record;
+  has_anon boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+  has_auth boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+  has_srv  boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role');
+BEGIN
+  FOREACH t IN ARRAY hardened_tables LOOP
+    IF EXISTS (
+      SELECT 1
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = t
+        AND c.relkind IN ('r', 'p')
+    ) THEN
+      EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
+
+      FOR p IN
+        SELECT policyname
+        FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = t
+      LOOP
+        EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', p.policyname, t);
+      END LOOP;
+
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC', t);
+      IF has_anon THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon', t);
+      END IF;
+      IF has_auth THEN
+        EXECUTE format('REVOKE ALL ON TABLE public.%I FROM authenticated', t);
+      END IF;
+
+      -- Revoga também sequences seriais ligadas a essas tabelas
+      FOR seq_rec IN
+        SELECT s.relname AS seq_name
+        FROM pg_class s
+        JOIN pg_namespace sn ON sn.oid = s.relnamespace
+        JOIN pg_depend d ON d.objid = s.oid
+        JOIN pg_class tbl ON tbl.oid = d.refobjid
+        JOIN pg_namespace tn ON tn.oid = tbl.relnamespace
+        WHERE sn.nspname = 'public'
+          AND tn.nspname = 'public'
+          AND tbl.relname = t
+          AND s.relkind = 'S'
+      LOOP
+        EXECUTE format('REVOKE ALL ON SEQUENCE public.%I FROM PUBLIC', seq_rec.seq_name);
+        IF has_anon THEN
+          EXECUTE format('REVOKE ALL ON SEQUENCE public.%I FROM anon', seq_rec.seq_name);
+        END IF;
+        IF has_auth THEN
+          EXECUTE format('REVOKE ALL ON SEQUENCE public.%I FROM authenticated', seq_rec.seq_name);
+        END IF;
+        IF has_srv THEN
+          EXECUTE format('GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.%I TO service_role', seq_rec.seq_name);
+        END IF;
+      END LOOP;
+
+      IF has_srv THEN
+        EXECUTE format('GRANT ALL ON TABLE public.%I TO service_role', t);
+        EXECUTE format(
+          'CREATE POLICY %I ON public.%I FOR ALL TO service_role USING (true) WITH CHECK (true)',
+          t || '_service_role_only',
+          t
+        );
+      END IF;
+    END IF;
+  END LOOP;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. RPC SEGURA DE BUSCA VETORIAL (EXIGE p_client_id OBRIGATÓRIO)
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector' AND typmodin <> 0)
+     AND to_regclass('public.agent_knowledge_chunks') IS NOT NULL
+     AND to_regclass('public.agent_knowledge') IS NOT NULL THEN
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.match_knowledge_chunks(
+        query_embedding vector(768),
+        p_agent_id      INT,
+        p_client_id     UUID DEFAULT NULL,
+        match_count     INT  DEFAULT 5,
+        min_similarity  FLOAT DEFAULT 0.35
+      )
+      RETURNS TABLE (
+        id           UUID,
+        knowledge_id UUID,
+        title        TEXT,
+        content      TEXT,
+        chunk_index  INT,
+        similarity   FLOAT
+      )
+      LANGUAGE plpgsql
+      STABLE
+      SECURITY INVOKER
+      SET search_path = public, extensions, pg_temp
+      AS $body$
+      BEGIN
+        IF p_client_id IS NULL THEN
+          RAISE EXCEPTION 'p_client_id is required';
+        END IF;
+
+        RETURN QUERY
+        SELECT
+          c.id,
+          c.knowledge_id,
+          k.title,
+          c.content,
+          c.chunk_index,
+          1 - (c.embedding <=> query_embedding) AS similarity
+        FROM public.agent_knowledge_chunks c
+        JOIN public.agent_knowledge k ON k.id = c.knowledge_id
+        WHERE c.agent_id = p_agent_id
+          AND c.client_id = p_client_id
+          AND k.client_id = p_client_id
+          AND c.embedding IS NOT NULL
+          AND (1 - (c.embedding <=> query_embedding)) >= min_similarity
+        ORDER BY c.embedding <=> query_embedding ASC
+        LIMIT GREATEST(1, LEAST(COALESCE(match_count, 5), 50));
+      END;
+      $body$;
+    $fn$;
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 3. \`chat_buffers\` MULTI-TENANT: COLUNA client_id + PK/ÍNDICE COMPOSTO
+-- ----------------------------------------------------------------------------
+DO $$
+DECLARE
+  old_pk_name text;
+  pk_has_client boolean := false;
+BEGIN
+  IF to_regclass('public.chat_buffers') IS NOT NULL THEN
+    ALTER TABLE public.chat_buffers
+      ADD COLUMN IF NOT EXISTS client_id uuid DEFAULT '00000000-0000-0000-0000-000000000001'::uuid;
+
+    IF to_regclass('public.channel_connections') IS NOT NULL THEN
+      UPDATE public.chat_buffers AS cb
+         SET client_id = cc.client_id
+        FROM public.channel_connections AS cc
+       WHERE (cb.client_id IS NULL OR cb.client_id = '00000000-0000-0000-0000-000000000001'::uuid)
+         AND cb.instance_name = cc.instance_name
+         AND cc.client_id IS NOT NULL
+         AND cc.client_id IS DISTINCT FROM cb.client_id
+         AND NOT EXISTS (
+           SELECT 1 FROM public.chat_buffers AS dup
+            WHERE dup.client_id = cc.client_id
+              AND dup.instance_name = cb.instance_name
+              AND dup.remote_jid = cb.remote_jid
+         );
+    END IF;
+
+    UPDATE public.chat_buffers
+       SET client_id = '00000000-0000-0000-0000-000000000001'::uuid
+     WHERE client_id IS NULL;
+
+    -- Deduplica eventual linha repetida antes da constraint/índice único composto
+    DELETE FROM public.chat_buffers a
+    USING public.chat_buffers b
+    WHERE a.ctid < b.ctid
+      AND a.client_id = b.client_id
+      AND a.instance_name = b.instance_name
+      AND a.remote_jid = b.remote_jid;
+
+    ALTER TABLE public.chat_buffers
+      ALTER COLUMN client_id SET DEFAULT '00000000-0000-0000-0000-000000000001'::uuid,
+      ALTER COLUMN client_id SET NOT NULL;
+
+    SELECT con.conname,
+           (
+             SELECT array_agg(att.attname::text ORDER BY k.ord)
+             FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+             JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.attnum
+           ) = ARRAY['client_id', 'instance_name', 'remote_jid']
+      INTO old_pk_name, pk_has_client
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname = 'chat_buffers'
+      AND con.contype = 'p'
+    LIMIT 1;
+
+    IF old_pk_name IS NOT NULL AND NOT COALESCE(pk_has_client, false) THEN
+      EXECUTE format('ALTER TABLE public.chat_buffers DROP CONSTRAINT %I', old_pk_name);
+      ALTER TABLE public.chat_buffers
+        ADD CONSTRAINT chat_buffers_pkey PRIMARY KEY (client_id, instance_name, remote_jid);
+    ELSIF old_pk_name IS NULL THEN
+      ALTER TABLE public.chat_buffers
+        ADD CONSTRAINT chat_buffers_pkey PRIMARY KEY (client_id, instance_name, remote_jid);
+    END IF;
+
+    DROP INDEX IF EXISTS public.idx_chat_buffers_client_instance_jid;
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 4. ÍNDICES COMPOSTOS DE ESCALA (50+ TENANTS / 200 REQS/S)
+-- ----------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF to_regclass('public.chats_dashboard') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'chats_dashboard' AND column_name = 'client_id')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'chats_dashboard' AND column_name = 'remote_jid')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'chats_dashboard' AND column_name = 'created_at') THEN
+    CREATE INDEX IF NOT EXISTS idx_chats_dashboard_client_remote_created
+      ON public.chats_dashboard (client_id, remote_jid, created_at DESC);
+  END IF;
+
+  IF to_regclass('public.ai_token_usage') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ai_token_usage' AND column_name = 'client_id')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ai_token_usage' AND column_name = 'created_at') THEN
+    CREATE INDEX IF NOT EXISTS idx_ai_token_usage_client_created_desc
+      ON public.ai_token_usage (client_id, created_at DESC);
+  END IF;
+
+  IF to_regclass('public.webhook_logs') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'webhook_logs' AND column_name = 'created_at') THEN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'webhook_logs' AND column_name = 'instance_name') THEN
+      CREATE INDEX IF NOT EXISTS idx_webhook_logs_instance_created_desc
+        ON public.webhook_logs (instance_name, created_at DESC);
+    END IF;
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'webhook_logs' AND column_name = 'client_id') THEN
+      CREATE INDEX IF NOT EXISTS idx_webhook_logs_client_created_desc
+        ON public.webhook_logs (client_id, created_at DESC);
+    END IF;
+  END IF;
+
+  IF to_regclass('public.agent_stages') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'agent_stages' AND column_name = 'agent_id')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'agent_stages' AND column_name = 'order_index') THEN
+    CREATE INDEX IF NOT EXISTS idx_agent_stages_agent_order
+      ON public.agent_stages (agent_id, order_index);
+  END IF;
+
+  IF to_regclass('public.agent_knowledge') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'agent_knowledge' AND column_name = 'agent_id') THEN
+    CREATE INDEX IF NOT EXISTS idx_agent_knowledge_agent_id
+      ON public.agent_knowledge (agent_id);
+  END IF;
+
+  IF to_regclass('public.channel_connections') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'channel_connections' AND column_name = 'client_id')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'channel_connections' AND column_name = 'agent_id') THEN
+    CREATE INDEX IF NOT EXISTS idx_channel_connections_client_agent
+      ON public.channel_connections (client_id, agent_id);
+  END IF;
+
+  IF to_regclass('public.sessions') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'sessions' AND column_name = 'client_id')
+     AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'sessions' AND column_name = 'instance_name') THEN
+    CREATE INDEX IF NOT EXISTS idx_sessions_client_instance
+      ON public.sessions (client_id, instance_name);
+  END IF;
+
+  IF to_regclass('public.idx_campaign_targets_claim') IS NOT NULL THEN
+    DROP INDEX IF EXISTS public.idx_ct_priority;
+  END IF;
+END
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 5. RPC AGREGADORA DE TOKENS MENSAIS + TTL DE LOGS EM BATCH
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.get_tenant_monthly_ai_usage_summary(
+  p_client_id uuid,
+  p_since timestamptz
+)
+RETURNS TABLE (
+  total_tokens bigint,
+  total_cost_usd numeric,
+  request_count bigint
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = public, extensions, pg_temp
+AS $$
+BEGIN
+  IF p_client_id IS NULL THEN
+    RAISE EXCEPTION 'p_client_id is required';
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    COALESCE(SUM(GREATEST(COALESCE(u.total_tokens, 0), 0)), 0)::bigint AS total_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(u.cost_usd, 0), 0)), 0)::numeric AS total_cost_usd,
+    COUNT(*)::bigint AS request_count
+  FROM public.ai_token_usage u
+  WHERE u.client_id = p_client_id
+    AND u.created_at >= p_since;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.prune_old_webhook_logs(
+  p_retention_days integer DEFAULT 30
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_days integer := GREATEST(1, COALESCE(p_retention_days, 30));
+  v_cutoff timestamptz := clock_timestamp() - make_interval(days => v_days);
+  v_batch_size constant integer := 10000;
+  v_deleted integer := 0;
+BEGIN
+  IF to_regclass('public.webhook_logs') IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  WITH doomed AS (
+    SELECT ctid
+    FROM public.webhook_logs
+    WHERE created_at < v_cutoff
+    LIMIT v_batch_size
+  )
+  DELETE FROM public.webhook_logs w
+  USING doomed d
+  WHERE w.ctid = d.ctid;
+
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 6. FILA PERSISTENTE \`public.agent_job_queue\` + \`claim_agent_jobs\`
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.agent_job_queue (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  client_id     uuid NOT NULL,
+  instance_name text NOT NULL,
+  remote_jid    text NOT NULL,
+  message_id    text,
+  payload       jsonb NOT NULL DEFAULT '{}'::jsonb,
+  status        text NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'dead_letter')),
+  attempts      integer NOT NULL DEFAULT 0,
+  max_attempts  integer NOT NULL DEFAULT 5,
+  locked_until  timestamptz,
+  worker_id     text,
+  last_error    text,
+  scheduled_for timestamptz NOT NULL DEFAULT now(),
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_job_queue_dedup
+  ON public.agent_job_queue (client_id, instance_name, message_id)
+  WHERE (message_id IS NOT NULL);
+
+CREATE INDEX IF NOT EXISTS idx_agent_job_queue_poll
+  ON public.agent_job_queue (status, scheduled_for, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_agent_job_queue_client_status
+  ON public.agent_job_queue (client_id, status);
+
+ALTER TABLE public.agent_job_queue ENABLE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE
+  p record;
+  has_anon boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+  has_auth boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+  has_srv  boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role');
+BEGIN
+  FOR p IN
+    SELECT policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename = 'agent_job_queue'
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.agent_job_queue', p.policyname);
+  END LOOP;
+
+  REVOKE ALL ON TABLE public.agent_job_queue FROM PUBLIC;
+  IF has_anon THEN
+    REVOKE ALL ON TABLE public.agent_job_queue FROM anon;
+  END IF;
+  IF has_auth THEN
+    REVOKE ALL ON TABLE public.agent_job_queue FROM authenticated;
+  END IF;
+  IF has_srv THEN
+    GRANT ALL ON TABLE public.agent_job_queue TO service_role;
+    CREATE POLICY agent_job_queue_service_role_only
+      ON public.agent_job_queue
+      FOR ALL
+      TO service_role
+      USING (true)
+      WITH CHECK (true);
+  END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION public.claim_agent_jobs(
+  p_limit int DEFAULT 5,
+  p_worker_id text DEFAULT 'worker',
+  p_lease_seconds int DEFAULT 240
+)
+RETURNS SETOF public.agent_job_queue
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_limit integer := GREATEST(1, LEAST(COALESCE(p_limit, 5), 100));
+  v_lease integer := GREATEST(10, LEAST(COALESCE(p_lease_seconds, 240), 3600));
+  v_worker text := COALESCE(NULLIF(btrim(p_worker_id), ''), 'worker');
+BEGIN
+  RETURN QUERY
+  WITH picked AS (
+    SELECT q.id
+    FROM public.agent_job_queue q
+    WHERE (
+      (q.status = 'pending' AND q.scheduled_for <= clock_timestamp())
+      OR (q.status = 'processing' AND q.locked_until IS NOT NULL AND q.locked_until <= clock_timestamp())
+    )
+      AND q.attempts < q.max_attempts
+    ORDER BY q.scheduled_for ASC, q.created_at ASC
+    LIMIT v_limit
+    FOR UPDATE SKIP LOCKED
+  )
+  UPDATE public.agent_job_queue q
+     SET status = 'processing',
+         attempts = q.attempts + 1,
+         locked_until = clock_timestamp() + make_interval(secs => v_lease),
+         worker_id = v_worker,
+         updated_at = clock_timestamp()
+    FROM picked
+   WHERE q.id = picked.id
+  RETURNING q.*;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 7. RESTRIÇÃO DE EXECUÇÃO DE TODAS AS RPCs SENSÍVEIS PARA \`service_role\` ONLY
+-- ----------------------------------------------------------------------------
+DO $$
+DECLARE
+  fn record;
+  has_anon boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+  has_auth boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+  has_srv  boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role');
+BEGIN
+  FOR fn IN
+    SELECT p.oid::regprocedure AS proc_sig
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = ANY (ARRAY[
+        'match_knowledge_chunks',
+        'enqueue_agent_followup',
+        'prepare_agent_followup',
+        'claim_agent_followup',
+        'claim_agent_followups',
+        'finish_agent_followup',
+        'release_agent_followup',
+        'reschedule_agent_followup',
+        'get_tenant_monthly_ai_usage_summary',
+        'prune_old_webhook_logs',
+        'claim_agent_jobs'
+      ])
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', fn.proc_sig);
+    IF has_anon THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM anon', fn.proc_sig);
+    END IF;
+    IF has_auth THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM authenticated', fn.proc_sig);
+    END IF;
+    IF has_srv THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', fn.proc_sig);
+    END IF;
+  END LOOP;
+END
+$$;
+
+COMMIT;
 `;

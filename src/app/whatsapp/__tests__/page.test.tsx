@@ -8,6 +8,10 @@ const mocks = vi.hoisted(() => ({
   from: vi.fn(),
 }));
 
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
+}));
 vi.mock("@/components/layout/header", () => ({ Header: () => <header>WhatsApp</header> }));
 vi.mock("@/lib/use-session", () => ({ useClientSession: () => ({ clientId: "demo1" }) }));
 vi.mock("@/lib/supabase", () => ({

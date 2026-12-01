@@ -20,7 +20,11 @@ import {
   X,
   Loader2,
   Sparkles,
+  ExternalLink,
+  MessageSquare,
+  Clock,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -31,6 +35,12 @@ import {
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { ReplyQuote } from "./reply-quote";
+import {
+  buildInstagramOpenUrlClient,
+  cleanInstagramHandleClient,
+  getInstagramWindowStatus,
+  type ChannelFamily,
+} from "@/components/instagram/types";
 
 export type ComposerMediaKind = "image" | "video" | "document" | "audio";
 
@@ -70,6 +80,12 @@ interface MediaDraft {
 interface MessageComposerProps {
   conversationId?: string;
   sessionExpired?: boolean;
+  channel?: ChannelFamily;
+  igWindowExpiresAt?: string | null;
+  igUsername?: string | null;
+  leadPhone?: string | null;
+  onContinueWhatsapp?: () => void;
+  prefillDraft?: { text: string; seq: number } | null;
   onSend: (text: string, replyToId?: string) => void;
   onSendMedia?: (payload: SendMediaPayload) => void;
   onOpenProposal?: () => void;
@@ -91,6 +107,12 @@ const MAX_RECORDING_SECONDS = 5 * 60; // 5 minutos máximo
 export function MessageComposer({
   conversationId,
   sessionExpired,
+  channel = "whatsapp",
+  igWindowExpiresAt,
+  igUsername,
+  leadPhone,
+  onContinueWhatsapp,
+  prefillDraft,
   onSend,
   onSendMedia,
   onOpenProposal,
@@ -104,6 +126,11 @@ export function MessageComposer({
   const [suggestingX1, setSuggestingX1] = useState(false);
   const [draft, setDraft] = useState<MediaDraft | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const isInstagram = channel === "instagram";
+  const igWindow = isInstagram ? getInstagramWindowStatus(igWindowExpiresAt) : null;
+  const igWindowClosed = isInstagram && igWindow?.state === "expired";
+  const igCleanHandle = cleanInstagramHandleClient(igUsername);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftRef = useRef<MediaDraft | null>(null);
@@ -124,6 +151,18 @@ export function MessageComposer({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, []);
+
+  // Preenche o composer quando um atalho externo (ex.: "Puxar p/ WhatsApp") injeta texto
+  const lastPrefillSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!prefillDraft || prefillDraft.seq === lastPrefillSeqRef.current) return;
+    lastPrefillSeqRef.current = prefillDraft.seq;
+    setText(prefillDraft.text);
+    requestAnimationFrame(() => {
+      adjustHeight();
+      textareaRef.current?.focus();
+    });
+  }, [prefillDraft, adjustHeight]);
 
   const handleTextChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -374,7 +413,7 @@ export function MessageComposer({
     setDraft((d) => (d ? { ...d, caption } : d));
   }, []);
 
-  const inputsDisabled = sending || busy || sessionExpired;
+  const inputsDisabled = sending || externalSending || busy || sessionExpired || igWindowClosed;
 
   // Renderiza o preview do anexo selecionado
   if (draft) {
@@ -537,6 +576,51 @@ export function MessageComposer({
     );
   }
 
+  // Barra limpa quando a janela de 24h do Instagram expirou (política oficial da Meta)
+  if (igWindowClosed) {
+    const igProfileUrl = igCleanHandle ? buildInstagramOpenUrlClient(igCleanHandle, "auto") : "https://www.instagram.com/";
+    return (
+      <div className={`${styles.composer} border-t border-border bg-card px-4 py-3.5`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#5c3048] bg-[#291722]/70 px-4 py-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Clock className="h-4 w-4 text-[#f4a8cc] shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#edf2ee]">
+                Janela de 24h do Instagram encerrada (política da Meta)
+              </p>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-[#d4b6c4] [text-wrap:pretty]">
+                Aguarde o cliente responder novamente no Instagram ou continue o atendimento pelo WhatsApp.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {leadPhone && onContinueWhatsapp && (
+              <Button
+                type="button"
+                onClick={onContinueWhatsapp}
+                className="min-h-[40px] rounded-lg bg-[#6ee7b7] hover:bg-[#91efcb] text-[#10251b] text-xs font-semibold gap-1.5 cursor-pointer"
+              >
+                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                Continuar no WhatsApp
+              </Button>
+            )}
+            <a
+              href={igProfileUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-[#5c3048] bg-[#181d19] px-3 text-xs font-medium text-[#f4a8cc] hover:bg-[#222a24] transition-[background-color] duration-150"
+            >
+              <Instagram className="h-3.5 w-3.5" aria-hidden="true" />
+              Abrir perfil no Instagram
+              <ExternalLink className="h-3 w-3 opacity-75" aria-hidden="true" />
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Interface padrão do compositor
   return (
     <div className={`${styles.composer} flex flex-col border-t border-border bg-card`}>
@@ -556,7 +640,7 @@ export function MessageComposer({
                 type="button"
                 onClick={handleSuggestX1}
                 disabled={suggestingX1 || inputsDisabled}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer disabled:opacity-50"
               >
                 {suggestingX1 ? (
                   <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
@@ -577,12 +661,28 @@ export function MessageComposer({
                 }
               }}
               disabled={inputsDisabled}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#274d3c] bg-[#142920] px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7] hover:bg-[#1d382b] transition-colors cursor-pointer disabled:opacity-50"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#274d3c] bg-[#142920] px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7] hover:bg-[#1d382b] transition-colors cursor-pointer disabled:opacity-50"
             >
               <FileText className="h-3 w-3" aria-hidden="true" />
               <span>Proposta & Contrato</span>
             </button>
           </div>
+
+          {isInstagram && text.length > 750 && (
+            <span
+              className={cn(
+                "text-[11px] font-mono tabular-nums",
+                text.length > 1000
+                  ? "text-red-300 font-semibold"
+                  : text.length > 900
+                    ? "text-amber-300"
+                    : "text-muted-foreground",
+              )}
+              title="Limite de 1.000 caracteres por mensagem no Instagram (mensagens maiores são divididas automaticamente)"
+            >
+              {text.length}/1000
+            </span>
+          )}
         </div>
       )}
 
@@ -601,33 +701,44 @@ export function MessageComposer({
             side="top"
             className={`${styles.portal} border-border bg-popover min-w-[240px] p-1.5`}
           >
-            <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("audio")}>
-              <div className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400 shrink-0">
-                <Mic className="h-4 w-4" />
-              </div>
-              <div className="flex flex-col text-left">
-                <span className="text-xs font-semibold text-foreground">Áudio de Voz (Gravado)</span>
-                <span className="text-[10px] text-muted-foreground">Sai como gravado na hora, sem encaminhado</span>
-              </div>
-            </DropdownMenuItem>
+            {!isInstagram && (
+              <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("audio")}>
+                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-400 shrink-0">
+                  <Mic className="h-4 w-4" />
+                </div>
+                <div className="flex flex-col text-left">
+                  <span className="text-xs font-semibold text-foreground">Áudio de Voz (Gravado)</span>
+                  <span className="text-[10px] text-muted-foreground">Sai como gravado na hora, sem encaminhado</span>
+                </div>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("image")}>
               <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary/15 text-primary shrink-0">
                 <ImageIcon className="h-4 w-4" />
               </div>
               <span className="text-xs font-medium text-foreground">Imagens</span>
             </DropdownMenuItem>
-            <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("video")}>
-              <div className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-500/15 text-sky-400 shrink-0">
-                <Video className="h-4 w-4" />
+            {!isInstagram && (
+              <>
+                <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("video")}>
+                  <div className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-500/15 text-sky-400 shrink-0">
+                    <Video className="h-4 w-4" />
+                  </div>
+                  <span className="text-xs font-medium text-foreground">Vídeos</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("document")}>
+                  <div className="flex h-7 w-7 items-center justify-center rounded-full bg-amber-500/15 text-amber-400 shrink-0">
+                    <FileText className="h-4 w-4" />
+                  </div>
+                  <span className="text-xs font-medium text-foreground">Documentos</span>
+                </DropdownMenuItem>
+              </>
+            )}
+            {isInstagram && (
+              <div className="mt-1 rounded-md border border-[#303a32] bg-[#101411] px-2.5 py-2 text-[10px] leading-relaxed text-muted-foreground">
+                No Instagram, envie PDF/prévia via link ou puxe para o WhatsApp.
               </div>
-              <span className="text-xs font-medium text-foreground">Vídeos</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="cursor-pointer gap-2.5 py-2 px-2.5 rounded-md focus:bg-accent" onClick={() => triggerFilePicker("document")}>
-              <div className="flex h-7 w-7 items-center justify-center rounded-full bg-amber-500/15 text-amber-400 shrink-0">
-                <FileText className="h-4 w-4" />
-              </div>
-              <span className="text-xs font-medium text-foreground">Documentos</span>
-            </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
 
@@ -640,8 +751,10 @@ export function MessageComposer({
           disabled={inputsDisabled}
           placeholder={
             sessionExpired
-              ? "WhatsApp Desconectado. Reconecte nas configurações..."
-              : "Escreva uma mensagem..."
+              ? "Conexão indisponível. Reconecte nas configurações..."
+              : isInstagram
+                ? "Escreva uma DM no Instagram (até 1.000 caracteres)..."
+                : "Escreva uma mensagem..."
           }
           rows={1}
           style={{ resize: "none" }}

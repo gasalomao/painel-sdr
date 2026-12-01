@@ -1,4 +1,19 @@
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
+import { getChannelFamily } from "@/lib/providers/types";
+import { isInstagramJid } from "@/lib/jid-utils";
+
+function resolveFamilySafe(provider: string | null | undefined): "whatsapp" | "instagram" {
+  if (typeof getChannelFamily === "function") return getChannelFamily(provider);
+  return String(provider || "").trim().toLowerCase().startsWith("instagram")
+    ? "instagram"
+    : "whatsapp";
+}
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 export interface ChannelSenderModule {
   sendMessage: (
@@ -77,8 +92,29 @@ function isInstanceNotFoundError(value: unknown): boolean {
   return s.includes("does not exist") || s.includes("not found") || s.includes("404");
 }
 
-function reportAgentSendOutcome(clientId: string, instanceName: string, isTestMode: boolean, ok: boolean, errorMsg?: unknown): void {
-  if (isTestMode || !clientId || !instanceName) return;
+function reportAgentSendOutcome(
+  clientId: string,
+  instanceName: string,
+  isTestMode: boolean,
+  ok: boolean,
+  errorMsg?: unknown,
+  channelFamily: "whatsapp" | "instagram" = "whatsapp",
+  ackCtx?: { messageId?: string | null; remoteJid?: string | null },
+): void {
+  if (isTestMode || !clientId || !instanceName || channelFamily === "instagram") return;
+  if (ackCtx?.messageId) {
+    import("@/lib/warmup/chip-reputation-governor")
+      .then((m) =>
+        m.recordMessageAck?.({
+          clientId,
+          instanceName,
+          messageId: String(ackCtx.messageId),
+          remoteJid: ackCtx.remoteJid || null,
+          ackLevel: ok ? "sent" : "error",
+        }),
+      )
+      .catch(() => {});
+  }
   if (ok) {
     import("@/lib/warmup/warmup-engine")
       .then((m) => m.recordWebhookDeliveryFeedback?.({ clientId, instanceName, statusText: "delivered" }))
@@ -102,22 +138,58 @@ export function createWhatsAppDeliveryHelpers(params: {
   typingDelaySeconds: number;
   customerInboundCount: number;
   sentMediaRecently: Map<string, number>;
+  channelFamily?: "whatsapp" | "instagram";
 }) {
   const { channelMod, remoteJid, clientId, sessionId, isTestMode, typingDelaySeconds, customerInboundCount, sentMediaRecently } = params;
+  const targetChannelFamily: "whatsapp" | "instagram" =
+    params.channelFamily ?? (isInstagramJidSafe(remoteJid) ? "instagram" : "whatsapp");
   let instanceName = params.initialInstanceName;
   let lastSendResult: unknown = null;
   let anySendError: string | null = null;
 
   async function tryMigrateActiveInstance(text: string): Promise<string | null> {
-    if (isTestMode || !supabase) return null;
+    if (isTestMode || !supabase || !clientId || !sessionId) return null;
+
+    // Trap #21: filtrar estritamente pela mesma família de canal (whatsapp vs instagram)
+    // e validar ownership de client_id antes de migrar sessão.
+    let expectedFamily: "whatsapp" | "instagram" = targetChannelFamily;
+    try {
+      const { data: currentConn } = await supabase
+        .from("channel_connections")
+        .select("provider, client_id")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      if (
+        currentConn &&
+        "client_id" in currentConn &&
+        (currentConn as { client_id?: string | null }).client_id !== clientId
+      ) {
+        return null;
+      }
+      if (currentConn && (currentConn as { provider?: string | null }).provider) {
+        expectedFamily = resolveFamilySafe((currentConn as { provider?: string | null }).provider);
+      }
+    } catch { /* usa targetChannelFamily derivado do JID/params */ }
+
     const { data: activeConns } = await supabase
       .from("channel_connections")
-      .select("instance_name")
+      .select("instance_name, provider, client_id")
       .eq("client_id", clientId)
       .in("status", ["open", "CONNECTED", "connected"])
-      .limit(1);
+      .limit(20);
 
-    const altInstance = (activeConns?.[0] as { instance_name?: string } | undefined)?.instance_name;
+    const matched = (
+      (activeConns || []) as Array<{ instance_name?: string; provider?: string | null; client_id?: string | null }>
+    ).find(
+      (c) =>
+        Boolean(c?.instance_name) &&
+        c.instance_name !== instanceName &&
+        (!("client_id" in c) || c.client_id === clientId) &&
+        resolveFamilySafe(c.provider) === expectedFamily,
+    );
+
+    const altInstance = matched?.instance_name;
     if (!altInstance || altInstance === instanceName) return null;
 
     console.log(`[AGENT] Auto-migrando sessão ${sessionId} de "${instanceName}" para "${altInstance}" ativo.`);
@@ -233,8 +305,18 @@ export function createWhatsAppDeliveryHelpers(params: {
       } catch { /* ignore */ }
 
       sentMediaRecently.set(mediaUrl, Date.now());
-      await persistOutboundMessage(mediaMsgId, caption, mediaRes?.ok !== false, mediaUrl);
-      return mediaRes?.ok !== false;
+      const mediaOk = mediaRes?.ok !== false;
+      await persistOutboundMessage(mediaMsgId, caption, mediaOk, mediaUrl);
+      reportAgentSendOutcome(
+        clientId,
+        instanceName,
+        isTestMode,
+        mediaOk,
+        mediaRes?.error,
+        targetChannelFamily,
+        { messageId: mediaMsgId, remoteJid },
+      );
+      return mediaOk;
     } catch (mErr: unknown) {
       console.warn("[AGENT] Falha ao enviar foto vinculada de produto:", mErr instanceof Error ? mErr.message : String(mErr));
       return false;
@@ -278,9 +360,15 @@ export function createWhatsAppDeliveryHelpers(params: {
       await persistOutboundMessage(msgId, text, sendResult?.ok !== false);
       if (sendResult?.ok === false) {
         anySendError = sendResult.error || "Falha no envio";
-        reportAgentSendOutcome(clientId, instanceName, isTestMode, false, sendResult.error);
+        reportAgentSendOutcome(clientId, instanceName, isTestMode, false, sendResult.error, targetChannelFamily, {
+          messageId: msgId,
+          remoteJid,
+        });
       } else {
-        reportAgentSendOutcome(clientId, instanceName, isTestMode, true);
+        reportAgentSendOutcome(clientId, instanceName, isTestMode, true, undefined, targetChannelFamily, {
+          messageId: msgId,
+          remoteJid,
+        });
       }
       return msgId;
     } catch (err: unknown) {
@@ -297,7 +385,10 @@ export function createWhatsAppDeliveryHelpers(params: {
               registerAiSend(msgId);
             } catch { /* ignore */ }
             await persistOutboundMessage(msgId, text, sendResult?.ok !== false);
-            reportAgentSendOutcome(clientId, instanceName, isTestMode, true);
+            reportAgentSendOutcome(clientId, instanceName, isTestMode, sendResult?.ok !== false, sendResult?.error, targetChannelFamily, {
+              messageId: msgId,
+              remoteJid,
+            });
             return msgId;
           }
         } catch (migErr: unknown) {
@@ -306,7 +397,7 @@ export function createWhatsAppDeliveryHelpers(params: {
       }
       console.error("[AGENT] Falha ao enviar texto:", errMsg);
       anySendError = errMsg;
-      reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errMsg);
+      reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errMsg, targetChannelFamily);
       return null;
     }
   };
@@ -318,6 +409,9 @@ export function createWhatsAppDeliveryHelpers(params: {
     transcriptText: string;
     customDelayMs?: number;
   }): Promise<string | null> => {
+    if (targetChannelFamily === "instagram") {
+      return null;
+    }
     const cleanBase64 = String(audioParams.base64 || "").trim();
     if (!cleanBase64) return null;
     const mimetype = audioParams.mimetype || "audio/ogg; codecs=opus";
@@ -365,7 +459,7 @@ export function createWhatsAppDeliveryHelpers(params: {
       if (!mediaRes || mediaRes.ok === false) {
         const errText = mediaRes?.error || "Provider rejeitou envio de áudio PTT";
         console.warn(`[AGENT] Falha no envio de áudio PTT (${errText}). Fazendo fallback para texto.`);
-        reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errText);
+        reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errText, targetChannelFamily);
         return null;
       }
 
@@ -382,12 +476,15 @@ export function createWhatsAppDeliveryHelpers(params: {
 
       lastSendResult = mediaRes;
       await persistOutboundMessage(msgId, audioParams.transcriptText, true, undefined, "audio");
-      reportAgentSendOutcome(clientId, instanceName, isTestMode, true);
+      reportAgentSendOutcome(clientId, instanceName, isTestMode, true, undefined, targetChannelFamily, {
+        messageId: msgId,
+        remoteJid,
+      });
       return msgId;
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.warn("[AGENT] Exceção ao enviar áudio PTT (fallback para texto):", errMsg);
-      reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errMsg);
+      reportAgentSendOutcome(clientId, instanceName, isTestMode, false, errMsg, targetChannelFamily);
       return null;
     }
   };

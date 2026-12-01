@@ -10,6 +10,7 @@
  */
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import {
   DEFAULT_MMZAP_GOVERNOR_SETTINGS,
   PURPOSE_METADATA,
@@ -58,6 +59,23 @@ export interface TenantConnection {
   instance_name: string;
   status: string;
   phone_number: string | null;
+  provider?: string | null;
+}
+
+const DEFAULT_WHATSAPP_PROVIDERS = ["evolution", "evolution_go", "whatsapp_cloud"] as const;
+
+function getWhatsappProviderList(): string[] {
+  return Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+    ? [...WHATSAPP_PROVIDERS]
+    : [...DEFAULT_WHATSAPP_PROVIDERS];
+}
+
+function isWhatsappProviderSafe(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true; // default do schema é 'evolution'
+  if (typeof isInstagramProvider === "function" && isInstagramProvider(raw)) return false;
+  if (raw.startsWith("instagram")) return false;
+  return getWhatsappProviderList().includes(raw);
 }
 
 export interface GlobalWarmupSettings {
@@ -393,15 +411,25 @@ const CONNECTING_PROBE_THROTTLE_MS = 90 * 1000;
 
 export async function readTenantConnections(clientId: string): Promise<TenantConnection[]> {
   try {
-    const { data, error } = await supabaseAdmin
+    const waProviders = getWhatsappProviderList();
+    const baseQuery = supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, status, provider_config")
+      .select("instance_name, status, provider, provider_config")
       .eq("client_id", clientId);
+    const scopedQuery =
+      typeof (baseQuery as unknown as { or?: unknown }).or === "function"
+        ? baseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : baseQuery;
+    const { data, error } = await scopedQuery;
 
     if (error || !Array.isArray(data)) return [];
 
+    const whatsappRows = data.filter((row) =>
+      isWhatsappProviderSafe((row as { provider?: string | null }).provider)
+    );
+
     const providerCfgByInstance = new Map<string, Record<string, unknown>>();
-    const connections: TenantConnection[] = data.map((row) => {
+    const connections: TenantConnection[] = whatsappRows.map((row) => {
       const providerConfig = (row.provider_config || {}) as Record<string, unknown>;
       const instName = String(row.instance_name);
       providerCfgByInstance.set(instName, providerConfig);
@@ -413,6 +441,7 @@ export async function readTenantConnections(clientId: string): Promise<TenantCon
         instance_name: instName,
         status: String(row.status || ""),
         phone_number: cleanPhone.length >= 10 ? cleanPhone : null,
+        provider: (row as { provider?: string | null }).provider ?? null,
       };
     });
 
@@ -807,7 +836,8 @@ export async function ensureWarmupConfigsForTenant(
     return { created: [], enabledNew: [], restored: [], source: "table", connections: [] };
   }
 
-  const connections = opts?.connections ?? (await readTenantConnections(clientId));
+  const rawConnections = opts?.connections ?? (await readTenantConnections(clientId));
+  const connections = rawConnections.filter((c) => isWhatsappProviderSafe(c.provider));
   const { source, configs } = await readTenantWarmupConfigs(clientId);
 
   const created: string[] = [];
@@ -1024,8 +1054,17 @@ export async function listWarmupTenantIds(): Promise<string[]> {
   }
 
   try {
-    const { data } = await supabaseAdmin.from("channel_connections").select("client_id");
+    const waProviders = getWhatsappProviderList();
+    const baseQuery = supabaseAdmin
+      .from("channel_connections")
+      .select("client_id, provider");
+    const scopedQuery =
+      typeof (baseQuery as unknown as { or?: unknown }).or === "function"
+        ? baseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : baseQuery;
+    const { data } = await scopedQuery;
     for (const row of data || []) {
+      if (!isWhatsappProviderSafe((row as { provider?: string | null }).provider)) continue;
       if (row?.client_id) ids.add(String(row.client_id));
     }
   } catch {

@@ -31,7 +31,7 @@ import {
   normalizeServiceInterestTags,
   type CrmServiceTagKey,
   type LeadReferralInfo,
-} from "@/lib/proposals";
+} from "@/lib/proposals-shared";
 import { syncLeadPhotosSequentially, type SyncProgressState } from "@/lib/lead-photo-sync";
 import { downloadLeadMapsKit } from "@/lib/lead-maps-kit-client";
 import { getPhotoJid, safePhotoUrl } from "@/lib/whatsapp-photo-utils";

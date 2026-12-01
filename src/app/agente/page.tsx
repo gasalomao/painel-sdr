@@ -13,7 +13,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Header } from "@/components/layout/header";
-import { supabase } from "@/lib/supabase";
+import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_EVAL_PROMPT, DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "@/lib/sites/agreement-detector-constants";
 import { sandboxSuppressionMessage, normalizeSplitIntensity, DEFAULT_SPLIT_INTENSITY, type SplitIntensity } from "@/lib/agent-format";
@@ -23,8 +23,13 @@ import styles from "./agente.module.css";
 import { useClientSession } from "@/lib/use-session";
 import { Activity, FlaskConical, Info, ListTree, Settings, type LucideIcon } from "lucide-react";
 import type { GroupableModel } from "@/lib/model-grouping";
-import type { Stage } from "./_components/sortable-stage";
+import { validateStageForSave, type Stage } from "./_components/sortable-stage";
 import { toast } from "sonner";
+import {
+  DEFAULT_AGENT_CHANNEL_SETTINGS,
+  normalizeAgentChannelSettings,
+  type AgentChannelSettings,
+} from "@/components/instagram/types";
 
 import { AgentSwitcher } from "./_components/agent-switcher";
 import { SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
@@ -37,6 +42,8 @@ import {
   type IntelligentFollowupStrategyConfig,
   type ScheduleRow,
 } from "./_tabs/ajustes-tab";
+import type { LogsFilterState, WebhookLogItem } from "./_tabs/logs-tab";
+import type { SandboxChannel } from "./_tabs/testes-tab";
 // Tabs pesadas carregam sob demanda — só 1 aba é visível por vez, mas antes
 // TODAS vinham no bundle da rota (info-tab sozinha = ~87KB de fonte).
 const EtapasTab = dynamic(() => import("./_tabs/etapas-tab").then((m) => m.EtapasTab), { ssr: false });
@@ -216,7 +223,7 @@ export default function AgentePage() {
   );
   const [is24h, setIs24h] = useState(false);
   const [awayMessage, setAwayMessage] = useState("");
-  const [disableGroups, setDisableGroups] = useState(false);
+  const [disableGroups, setDisableGroups] = useState(true);
   const [transcriptionMethod, setTranscriptionMethod] = useState<"auto" | "whisper" | "gemini" | "openrouter" | "disabled">("auto");
   const [mirrorAudioPtt, setMirrorAudioPtt] = useState(false);
   const [followupStrategy, setFollowupStrategy] = useState<IntelligentFollowupStrategyConfig>({
@@ -226,20 +233,31 @@ export default function AgentePage() {
 
   // ============= ETAPAS DO FUNIL =============
   const [stages, setStages] = useState<Stage[]>([]);
+  const [dirtyStageIds, setDirtyStageIds] = useState<string[]>([]);
   const [novoStageTitle, setNovoStageTitle] = useState("");
   const [novoStagePrompt, setNovoStagePrompt] = useState("");
   const [showNovoStage, setShowNovoStage] = useState(false);
+
+  // ============= CANAIS UNIFICADOS (WhatsApp + Instagram) =============
+  const [channelSettings, setChannelSettings] = useState<AgentChannelSettings>(DEFAULT_AGENT_CHANNEL_SETTINGS);
+  const [savingChannels, setSavingChannels] = useState(false);
+  const [savingPublicUrl, setSavingPublicUrl] = useState(false);
+  const channelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingChannelSaveRef = useRef<{ agentId: number; settings: AgentChannelSettings } | null>(null);
 
   // ============= CUSTOM TOOLS (webhooks N8N/Make por agente) =============
   const [customTools, setCustomTools] = useState<{ name: string; description: string; webhook_url: string }[]>([]);
 
   // ============= TESTES (SANDBOX) =============
   type SandboxMsg = { role: "user" | "agent" | "tool"; content: string; isError?: boolean };
+  const [sandboxChannel, setSandboxChannel] = useState<SandboxChannel>("whatsapp");
   const [testMessages, setTestMessages] = useState<SandboxMsg[]>([]);
   const [testInput, setTestInput] = useState("");
   const [testLoading, setTestLoading] = useState(false);
   const [testIsTyping, setTestIsTyping] = useState(false);
   const [testTypingSeconds, setTestTypingSeconds] = useState<number | undefined>(undefined);
+  const [testBufferRemaining, setTestBufferRemaining] = useState(0);
+  const [testQueuedCount, setTestQueuedCount] = useState(0);
   const [testVariables, setTestVariables] = useState<Record<string, string>>({});
   const [testStageIndex, setTestStageIndex] = useState(0);
   const [testSkippedStages, setTestSkippedStages] = useState<number[]>([]);
@@ -251,9 +269,12 @@ export default function AgentePage() {
   const [testLinkPrevia, setTestLinkPrevia] = useState<string | null>(null);
   const [testPreviaPingAt, setTestPreviaPingAt] = useState<string | null>(null);
   const [testPreviaLinkAt, setTestPreviaLinkAt] = useState<string | null>(null);
-  const testBufferTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const testBufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const testBufferIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const testMessageBufferRef = useRef<string[]>([]);
   const testMessagesStateRef = useRef<SandboxMsg[]>([]);
+  const testHistoryBeforeQueueRef = useRef<SandboxMsg[] | null>(null);
+  const loadedTestMessagesAgentRef = useRef<number | null>(null);
 
   // ============= TESTES (DISPARO INICIAL) =============
   const [sandboxTemplate, setSandboxTemplate] = useState("Olá {{nome_negocio}}, vi que vocês são do ramo de {{ramo_negocio}}...");
@@ -264,9 +285,22 @@ export default function AgentePage() {
   const [sandboxSimulationEnabled, setSandboxSimulationEnabled] = useState(true);
 
   // ============= LOGS =============
-  type WebhookLogRow = { created_at: string; event: string; instance_name: string; payload: unknown; id?: string | number };
+  type WebhookLogRow = WebhookLogItem;
   const [webhookLogs, setWebhookLogs] = useState<WebhookLogRow[]>([]);
-  const [expandedLogs, setExpandedLogs] = useState<number[]>([]);
+  const [expandedLogs, setExpandedLogs] = useState<string[]>([]);
+  const [logsFilters, setLogsFilters] = useState<LogsFilterState>({
+    agentId: "all",
+    channel: "all",
+    event: "",
+    query: "",
+  });
+  const [hasMoreLogs, setHasMoreLogs] = useState(false);
+  const [logsNextOffset, setLogsNextOffset] = useState(0);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
+  const logsClearedAfterRef = useRef<number | null>(null);
+  const logsFiltersRef = useRef<LogsFilterState>(logsFilters);
+  logsFiltersRef.current = logsFilters;
 
   // ============= APP URL DETECTADO NO BROWSER =============
   // Evita hydration mismatch — só popula depois do mount.
@@ -290,9 +324,104 @@ export default function AgentePage() {
   /* ====================================================================
      LOAD AGENTE — via BFF `/api/agent/settings` (sem expor segredos ao browser).
   ==================================================================== */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const applyAgentBundle = useCallback((payload: { agent?: any; knowledge?: any[]; stages?: any[]; vinculoInstance?: string }) => {
+  type AgentBundleOptions = {
+    fallback_model?: string | null;
+    app_url?: string | null;
+    channel_settings?: unknown;
+    mirror_audio_ptt?: boolean;
+    followup_strategy?: unknown;
+    google_connected?: boolean;
+    google_tokens?: { refresh_token?: string | null } | null;
+    calendar_connected_email?: string | null;
+    calendar_generate_meet?: boolean;
+    calendar_send_meet_link?: boolean;
+    calendar_enabled?: boolean;
+    calendar_default_duration?: number | string | null;
+    calendar_optional_fields?: Record<string, boolean> | null;
+    calendar_auto_capture?: {
+      telefone?: boolean;
+      empresa?: boolean;
+      necessidade?: boolean;
+      necessidade_label?: string;
+    } | null;
+    custom_tools?: Array<{ name: string; description: string; webhook_url: string }> | null;
+    message_buffer_seconds?: number | string | null;
+    humanize_messages?: boolean;
+    split_intensity?: number | string | null;
+    typing_delay_mode?: string | null;
+    typing_delay_seconds?: number | string | null;
+    typing_delay_min_seconds?: number | string | null;
+    typing_delay_max_seconds?: number | string | null;
+    custom_goal_enabled?: boolean;
+    custom_goal_text?: string | null;
+    custom_goal_pause_mode?: string | null;
+    custom_goal_pause_minutes?: number | string | null;
+    web_search_enabled?: boolean;
+    reasoning_mode?: number | null;
+    thinking_budget?: number | string | null;
+    max_output_tokens?: number | string | null;
+    temperature?: number | string | null;
+    site_preview_auto_detect?: boolean;
+    sdr_enrichment_dossier_enabled?: boolean;
+    sdr_enrichment_dossier_mode?: string | null;
+    site_preview_confirm_before_link?: boolean;
+    site_preview_eval_prompt?: string | null;
+    site_preview_ping_message?: string | null;
+    site_preview_eval_model?: string | null;
+  };
+
+  type AgentBundleSchedulerConfig = {
+    reminders?: ReminderSpec[];
+    auto_promote_kanban_after_minutes?: number;
+    notify_owner?: boolean;
+    pause_after_schedule_minutes?: number;
+    owner_phone?: string;
+    owner_summary_enabled?: boolean;
+    owner_summary_prompt?: string;
+    owner_summary_model?: string;
+    auto_promote_from_status?: string;
+    auto_promote_to_status?: string;
+    auto_promote_disabled?: boolean;
+  };
+
+  type AgentBundleAgent = {
+    name?: string | null;
+    role?: string | null;
+    personality?: string | null;
+    tone?: string | null;
+    main_prompt?: string | null;
+    schedules?: ScheduleRow[] | null;
+    target_model?: string | null;
+    is_active?: boolean | null;
+    is_24h?: boolean | null;
+    away_message?: string | null;
+    disable_groups?: boolean | null;
+    transcription_method?: "auto" | "whisper" | "gemini" | "openrouter" | "disabled" | null;
+    is_scheduler?: boolean | null;
+    scheduler_config?: AgentBundleSchedulerConfig | null;
+    lead_intelligence_enabled?: boolean | null;
+    options?: AgentBundleOptions | null;
+  };
+
+  type AgentBundlePayload = {
+    agent?: AgentBundleAgent | null;
+    knowledge?: Array<{ id: string; title: string; content?: string }>;
+    stages?: Stage[];
+    vinculoInstance?: string;
+    publicUrl?: string;
+    appUrl?: string;
+  };
+
+  const applyAgentBundle = useCallback((payload: AgentBundlePayload) => {
     const data = payload?.agent;
+    const bundlePublicUrl =
+      (typeof payload?.publicUrl === "string" && payload.publicUrl.trim()) ||
+      (typeof payload?.appUrl === "string" && payload.appUrl.trim()) ||
+      "";
+    if (bundlePublicUrl) {
+      setAppUrl(bundlePublicUrl);
+    }
+
     if (data) {
       setNomeAgente(data.name || "");
       setFuncaoAgente(data.role || "");
@@ -311,11 +440,14 @@ export default function AgentePage() {
       setIsActiveAgente(data.is_active ?? true);
       setIs24h(data.is_24h ?? false);
       setAwayMessage(data.away_message || "");
-      setDisableGroups(data.disable_groups ?? false);
+      setDisableGroups(data.disable_groups ?? true);
       setTranscriptionMethod(data.transcription_method || "auto");
 
       const opts = data.options || {};
-      setAppUrl(opts.app_url || "");
+      if (!bundlePublicUrl && typeof opts.app_url === "string" && opts.app_url.trim()) {
+        setAppUrl(opts.app_url.trim());
+      }
+      setChannelSettings(normalizeAgentChannelSettings(opts.channel_settings));
       setMirrorAudioPtt(opts.mirror_audio_ptt === true);
       setFollowupStrategy(
         opts.followup_strategy
@@ -331,14 +463,29 @@ export default function AgentePage() {
       setCalendarEnabled(opts.calendar_enabled ?? false);
       setCalendarDefaultDuration(Number(opts.calendar_default_duration) || 30);
       setCalendarOptionalFields(opts.calendar_optional_fields || {});
-      // Scheduler (lembretes + auto-promote) — vem das colunas novas da migration 006
+      // Scheduler (lembretes + auto-promote) — reset completo ao trocar agente
       const isSched = !!data.is_scheduler;
       const schedCfg = data.scheduler_config || {};
       setIsScheduler(isSched);
-      if (Array.isArray(schedCfg.reminders)) setReminders(schedCfg.reminders);
-      if (typeof schedCfg.auto_promote_kanban_after_minutes === "number") setAutoPromoteAfter(schedCfg.auto_promote_kanban_after_minutes);
+      setReminders(
+        Array.isArray(schedCfg.reminders)
+          ? schedCfg.reminders
+          : [
+              { offset_minutes: 1440, message: "Oi {nome}! Lembrete: amanhã às {hora_agendamento} temos seu agendamento de {servico}. Confirma?" },
+              { offset_minutes: 60, message: "Oi {nome}! Em 1h é o seu agendamento ({servico}). Te esperamos!" },
+            ],
+      );
+      setAutoPromoteAfter(
+        typeof schedCfg.auto_promote_kanban_after_minutes === "number"
+          ? schedCfg.auto_promote_kanban_after_minutes
+          : 30,
+      );
       setNotifyOwner(!!schedCfg.notify_owner);
-      if (typeof schedCfg.pause_after_schedule_minutes === "number") setPauseAfterSchedule(schedCfg.pause_after_schedule_minutes);
+      setPauseAfterSchedule(
+        typeof schedCfg.pause_after_schedule_minutes === "number"
+          ? schedCfg.pause_after_schedule_minutes
+          : 120,
+      );
       setOwnerPhone(schedCfg.owner_phone || "");
       setOwnerSummaryEnabled(!!schedCfg.owner_summary_enabled);
       setOwnerSummaryPrompt(schedCfg.owner_summary_prompt || "");
@@ -353,7 +500,7 @@ export default function AgentePage() {
         necessidade_label: opts.calendar_auto_capture?.necessidade_label || "",
       });
       setCustomTools(Array.isArray(opts.custom_tools) ? opts.custom_tools : []);
-      setMessageBufferSeconds(opts.message_buffer_seconds || 0);
+      setMessageBufferSeconds(Math.min(20, Math.max(0, Number(opts.message_buffer_seconds) || 0)));
       setHumanizeMessages(opts.humanize_messages ?? false);
       setSplitIntensity(normalizeSplitIntensity(opts.split_intensity));
       setTypingDelayMode(opts.typing_delay_mode === "fixed" ? "fixed" : "random");
@@ -400,17 +547,224 @@ export default function AgentePage() {
       setSitePreviewPingMessage(opts.site_preview_ping_message || DEFAULT_SITE_PREVIEW_PING_MESSAGE);
       setSitePreviewEvalModel(opts.site_preview_eval_model || "");
     }
-    if (Array.isArray(payload?.knowledge)) {
-      setKnowledge(payload.knowledge);
-    }
+    setKnowledge(Array.isArray(payload?.knowledge) ? payload.knowledge : []);
     setVinculoInstance(payload?.vinculoInstance || "");
-    if (Array.isArray(payload?.stages)) {
-      setStages(payload.stages);
+    setStages(Array.isArray(payload?.stages) ? payload.stages : []);
+
+    // Reset de rascunhos e estado efêmero do simulador ao trocar de agente
+    setEditKId(null);
+    setEditKTitle("");
+    setEditKContent("");
+    setShowNovoK(false);
+    setNovoKTitle("");
+    setNovoKContent("");
+    setShowNovoStage(false);
+    setNovoStageTitle("");
+    setNovoStagePrompt("");
+    setDirtyStageIds([]);
+
+    if (testBufferTimerRef.current) {
+      clearTimeout(testBufferTimerRef.current);
+      testBufferTimerRef.current = null;
+    }
+    if (testBufferIntervalRef.current) {
+      clearInterval(testBufferIntervalRef.current);
+      testBufferIntervalRef.current = null;
+    }
+    testMessageBufferRef.current = [];
+    testHistoryBeforeQueueRef.current = null;
+    setTestBufferRemaining(0);
+    setTestQueuedCount(0);
+    setTestVariables({});
+    setTestStageIndex(0);
+    setTestSkippedStages([]);
+    setTestCustomGoalPaused(false);
+    setTestCustomGoalPauseMode(null);
+    setTestCustomGoalPauseMinutes(null);
+    setTestCustomGoalResumeAt(null);
+    setTestPreviaStatus(null);
+    setTestLinkPrevia(null);
+    setTestPreviaPingAt(null);
+    setTestPreviaLinkAt(null);
+  }, []);
+
+  const persistChannelSettingsNow = useCallback(
+    async (agentIdToSave: number, settingsToSave: AgentChannelSettings): Promise<boolean> => {
+      if (!agentIdToSave) return false;
+      setSavingChannels(true);
+      try {
+        const res = await fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: agentIdToSave,
+            section: "channel_settings",
+            channel_settings: settingsToSave,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || data?.success === false) {
+          toast.error(data?.error || "Não foi possível salvar os canais deste agente.");
+          return false;
+        }
+        return true;
+      } catch {
+        toast.error("Erro de rede ao salvar configurações de canal.");
+        return false;
+      } finally {
+        setSavingChannels(false);
+      }
+    },
+    [],
+  );
+
+  const flushPendingChannelSave = useCallback(async () => {
+    if (channelSaveTimerRef.current) {
+      clearTimeout(channelSaveTimerRef.current);
+      channelSaveTimerRef.current = null;
+    }
+    const pending = pendingChannelSaveRef.current;
+    if (!pending) return true;
+    pendingChannelSaveRef.current = null;
+    return persistChannelSettingsNow(pending.agentId, pending.settings);
+  }, [persistChannelSettingsNow]);
+
+  const handleChannelSettingsChange = useCallback(
+    (next: AgentChannelSettings, immediate = false) => {
+      setChannelSettings(next);
+      if (!activeAgentId) return;
+      pendingChannelSaveRef.current = { agentId: activeAgentId, settings: next };
+      if (channelSaveTimerRef.current) {
+        clearTimeout(channelSaveTimerRef.current);
+        channelSaveTimerRef.current = null;
+      }
+      if (immediate) {
+        void flushPendingChannelSave();
+      } else {
+        channelSaveTimerRef.current = setTimeout(() => {
+          void flushPendingChannelSave();
+        }, 450);
+      }
+    },
+    [activeAgentId, flushPendingChannelSave],
+  );
+
+  const handleChannelSettingsImmediate = useCallback(
+    async (next: AgentChannelSettings): Promise<boolean> => {
+      const previous = channelSettings;
+      setChannelSettings(next);
+      if (channelSaveTimerRef.current) {
+        clearTimeout(channelSaveTimerRef.current);
+        channelSaveTimerRef.current = null;
+      }
+      pendingChannelSaveRef.current = null;
+      const ok = await persistChannelSettingsNow(activeAgentId, next);
+      if (!ok) {
+        setChannelSettings(previous);
+      }
+      return ok;
+    },
+    [activeAgentId, channelSettings, persistChannelSettingsNow],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (pendingChannelSaveRef.current) {
+        void flushPendingChannelSave();
+      }
+    };
+  }, [flushPendingChannelSave]);
+
+  const savePublicUrl = useCallback(async (urlValue: string): Promise<boolean> => {
+    setSavingPublicUrl(true);
+    try {
+      const res = await fetch("/api/config/ngrok", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: urlValue.trim() }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        toast.error(data?.error || "Não foi possível salvar a URL pública.");
+        return false;
+      }
+      const nextUrl = typeof data?.url === "string" ? data.url : urlValue.trim();
+      setAppUrl(nextUrl);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("public-url-changed", { detail: { url: nextUrl } }));
+      }
+      toast.success("URL pública salva em app_settings.public_url!");
+      return true;
+    } catch {
+      toast.error("Erro de rede ao salvar a URL pública.");
+      return false;
+    } finally {
+      setSavingPublicUrl(false);
     }
   }, []);
 
+  const buildLogsQuery = useCallback((filters: LogsFilterState, offset = 0, limit = 30) => {
+    const params = new URLSearchParams({
+      logs_only: "1",
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (filters.agentId && filters.agentId !== "all") params.set("agent_id", filters.agentId);
+    if (filters.channel && filters.channel !== "all") params.set("channel", filters.channel);
+    if (filters.event.trim()) params.set("event", filters.event.trim());
+    if (filters.query.trim()) params.set("q", filters.query.trim());
+    return `/api/agent/settings?${params.toString()}`;
+  }, []);
+
+  const fetchFilteredLogs = useCallback(
+    async (opts?: { offset?: number; append?: boolean; filters?: LogsFilterState; resetCleared?: boolean }) => {
+      const activeFilters = opts?.filters ?? logsFiltersRef.current;
+      const offset = opts?.offset ?? 0;
+      const append = opts?.append === true;
+      if (opts?.resetCleared) logsClearedAfterRef.current = null;
+
+      if (append) setLoadingMoreLogs(true);
+      else setLoadingLogs(true);
+
+      try {
+        const res = await fetch(buildLogsQuery(activeFilters, offset, 30), { cache: "no-store" });
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success || !Array.isArray(d.webhookLogs)) return;
+
+        const clearedAfter = logsClearedAfterRef.current;
+        const incomingRows = (d.webhookLogs as WebhookLogRow[]).filter((row) => {
+          if (!clearedAfter) return true;
+          const ms = row.created_at ? new Date(row.created_at).getTime() : 0;
+          return Number.isFinite(ms) && ms > clearedAfter;
+        });
+
+        setHasMoreLogs(Boolean(d.hasMore));
+        setLogsNextOffset(Number(d.nextOffset ?? offset + incomingRows.length));
+
+        if (append) {
+          setWebhookLogs((prev) => {
+            const seen = new Set(prev.map((p) => (p.id != null ? String(p.id) : `${p.created_at}-${p.event}`)));
+            const fresh = incomingRows.filter(
+              (r) => !seen.has(r.id != null ? String(r.id) : `${r.created_at}-${r.event}`),
+            );
+            return [...prev, ...fresh];
+          });
+        } else {
+          setWebhookLogs(incomingRows);
+        }
+      } catch {
+        // Silencioso em polling/erro transitório
+      } finally {
+        setLoadingLogs(false);
+        setLoadingMoreLogs(false);
+      }
+    },
+    [buildLogsQuery],
+  );
+
   const loadAgent = useCallback(async (id: number) => {
     if (!clientId) return;
+    await flushPendingChannelSave();
     setLoadingConfig(true);
     try {
       const res = await fetch(`/api/agent/settings?agent_id=${id}`, { cache: "no-store" });
@@ -420,13 +774,13 @@ export default function AgentePage() {
     } finally {
       setLoadingConfig(false);
     }
-  }, [clientId, applyAgentBundle]);
+  }, [clientId, applyAgentBundle, flushPendingChannelSave]);
 
   /* ====================================================================
-     VINCULAR INSTÂNCIA — com checagem de conflito via BFF.
+     VINCULAR / DESVINCULAR INSTÂNCIA WHATSAPP — com checagem de conflito via BFF.
   ==================================================================== */
   const saveVinculoInstant = useCallback(async (instanceName: string) => {
-    if (!instanceName || !activeAgentId) return;
+    if (!activeAgentId) return;
     setSavingVinculo(true);
     try {
       const sendBind = (force: boolean) =>
@@ -437,6 +791,7 @@ export default function AgentePage() {
             action: "bind_instance",
             agent_id: activeAgentId,
             instance_name: instanceName,
+            channel_family: "whatsapp",
             force,
           }),
         });
@@ -444,7 +799,7 @@ export default function AgentePage() {
       let res = await sendBind(false);
       let data = await res.json().catch(() => null);
 
-      if (res.status === 409 && data?.conflict) {
+      if (res.status === 409 && data?.conflict && instanceName) {
         const existingAgentId = Number(data.existing_agent_id);
         const otherAgent = agentsList.find((a) => a.id === existingAgentId);
         const otherName = otherAgent?.name ? `${otherAgent.name} (ID ${existingAgentId})` : `agente ID ${existingAgentId}`;
@@ -465,10 +820,21 @@ export default function AgentePage() {
       }
 
       if (!res.ok) {
-        throw new Error(data?.error || "Erro ao vincular instância");
+        throw new Error(data?.error || "Erro ao atualizar vínculo da instância");
       }
+
+      toast.success(
+        instanceName
+          ? `Instância WhatsApp "${instanceName}" vinculada ao agente.`
+          : "Instância WhatsApp desvinculada deste agente.",
+      );
     } catch (err) {
-      alert("Erro ao vincular instância: " + (err as Error).message);
+      const curRes = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, { cache: "no-store" }).catch(() => null);
+      const curData = curRes ? await curRes.json().catch(() => null) : null;
+      if (curData && typeof curData.vinculoInstance === "string") {
+        setVinculoInstance(curData.vinculoInstance);
+      }
+      toast.error("Erro ao atualizar instância: " + (err as Error).message);
     } finally {
       setSavingVinculo(false);
     }
@@ -490,7 +856,11 @@ export default function AgentePage() {
         const bootRes = await fetch(bootUrl, { cache: "no-store" });
         if (bootRes.ok) {
           const boot = await bootRes.json();
-          if (boot.appUrl) setAppUrl(boot.appUrl);
+          const bootPublicUrl =
+            (typeof boot.publicUrl === "string" && boot.publicUrl.trim()) ||
+            (typeof boot.appUrl === "string" && boot.appUrl.trim()) ||
+            "";
+          if (bootPublicUrl) setAppUrl(bootPublicUrl);
           if (Array.isArray(boot.agents) && boot.agents.length > 0) {
             setAgentsList(boot.agents);
             if (boot.selectedAgentId) setActiveAgentId(boot.selectedAgentId);
@@ -501,6 +871,8 @@ export default function AgentePage() {
           }
           if (Array.isArray(boot.webhookLogs)) {
             setWebhookLogs(boot.webhookLogs);
+            setHasMoreLogs(Boolean(boot.hasMoreLogs));
+            setLogsNextOffset(boot.webhookLogs.length);
           }
         }
       } catch (err) {
@@ -531,39 +903,59 @@ export default function AgentePage() {
       if (data.success && data.models) setModelOptions(data.models);
     });
 
-    const channel = typeof supabase?.channel === "function"
-      ? supabase.channel(`webhook_logs_realtime_${clientId}`)
-          .on(
-            "postgres_changes",
-            { event: "INSERT", schema: "public", table: "webhook_logs", filter: `client_id=eq.${clientId}` },
-            (payload) => {
-              const incoming = payload.new as WebhookLogRow & { client_id?: string | null };
-              if (incoming?.client_id !== clientId) return;
-              setWebhookLogs((prev) => mergeRealtimeLog(prev, incoming, 20, "prepend"));
-            }
-          )
-          .subscribe()
-      : null;
+    let unsubscribeStream = () => {};
+    try {
+      unsubscribeStream = subscribeTenantStream({
+        topics: ["webhook_logs"],
+        enabled: Boolean(clientId),
+        onEvent: (ev) => {
+          const rec = ev.record;
+          if (!rec) return;
+          const incoming: WebhookLogRow = {
+            id: typeof rec.id === "string" || typeof rec.id === "number" ? rec.id : undefined,
+            created_at: String(rec.created_at || ev.ts),
+            event: String(rec.event || ev.eventType || "WEBHOOK"),
+            instance_name: String(rec.instance_name || ""),
+            payload: rec.payload ?? rec,
+          };
+          const clearedAfter = logsClearedAfterRef.current;
+          if (clearedAfter) {
+            const ms = new Date(incoming.created_at).getTime();
+            if (Number.isFinite(ms) && ms <= clearedAfter) return;
+          }
+          const f = logsFiltersRef.current;
+          if (f.channel === "instagram") {
+            const instLow = incoming.instance_name.toLowerCase();
+            if (!instLow.startsWith("ig:") && !instLow.includes("instagram")) return;
+          } else if (f.channel === "whatsapp") {
+            const instLow = incoming.instance_name.toLowerCase();
+            if (instLow.startsWith("ig:") || instLow.includes("instagram")) return;
+          }
+          if (f.event.trim() && !incoming.event.toLowerCase().includes(f.event.trim().toLowerCase())) {
+            return;
+          }
+          if (f.query.trim()) {
+            const haystack = `${incoming.event} ${incoming.instance_name} ${JSON.stringify(incoming.payload ?? "")}`.toLowerCase();
+            if (!haystack.includes(f.query.trim().toLowerCase())) return;
+          }
+          setWebhookLogs((prev) => mergeRealtimeLog(prev, incoming, 100, "prepend"));
+        },
+      });
+    } catch {
+      unsubscribeStream = () => {};
+    }
 
-    // Fallback de polling suave caso o canal Realtime caia ou RLS bloqueie webhook_logs.
+    // Fallback de polling suave caso o stream SSE oscile.
     const pollLogs = setInterval(() => {
       if (document.hidden) return;
-      fetch("/api/agent/settings?logs_only=1", { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (d?.success && Array.isArray(d.webhookLogs)) {
-            setWebhookLogs(d.webhookLogs);
-          }
-        })
-        .catch(() => {});
+      void fetchFilteredLogs({ offset: 0, append: false });
     }, 12_000);
 
     return () => {
       clearInterval(pollLogs);
-      if (channel) supabase.removeChannel(channel);
-      // Sandbox usa um timer pra agrupar mensagens (humanização) — limpa pra evitar
-      // que o setTimeout dispare depois que a página foi desmontada.
+      unsubscribeStream();
       if (testBufferTimerRef.current) clearTimeout(testBufferTimerRef.current);
+      if (testBufferIntervalRef.current) clearInterval(testBufferIntervalRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadAgent, clientId]);
@@ -573,22 +965,44 @@ export default function AgentePage() {
     if (activeAgentId && clientId) localStorage.setItem(`sdr_active_agent_id_${clientId}`, activeAgentId.toString());
   }, [activeAgentId, clientId]);
 
-  // Sandbox de testes: persiste histórico por agente no localStorage
+  // Sandbox de testes: carrega histórico do agente ativo sem sobrescrever o novo agente com mensagens antigas
   useEffect(() => {
     if (!activeAgentId) return;
+    loadedTestMessagesAgentRef.current = null;
     try {
       const raw = localStorage.getItem(`sdr_test_messages_${activeAgentId}`);
-      setTestMessages(raw ? JSON.parse(raw) : []);
-    } catch { setTestMessages([]); }
+      const parsed = raw ? (JSON.parse(raw) as SandboxMsg[]) : [];
+      const safeList = Array.isArray(parsed) ? parsed : [];
+      testMessagesStateRef.current = safeList;
+      setTestMessages(safeList);
+    } catch {
+      testMessagesStateRef.current = [];
+      setTestMessages([]);
+    }
+    loadedTestMessagesAgentRef.current = activeAgentId;
   }, [activeAgentId]);
 
   useEffect(() => {
     if (!activeAgentId) return;
+    testMessagesStateRef.current = testMessages;
+    if (loadedTestMessagesAgentRef.current !== activeAgentId) return;
     try {
       localStorage.setItem(`sdr_test_messages_${activeAgentId}`, JSON.stringify(testMessages));
     } catch { /* quota, ignora */ }
-    testMessagesStateRef.current = testMessages;
   }, [testMessages, activeAgentId]);
+
+  // Recarrega logs filtrados quando o usuário altera filtros na aba Logs
+  const logsFilterMountedRef = useRef(false);
+  useEffect(() => {
+    if (!logsFilterMountedRef.current) {
+      logsFilterMountedRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetchFilteredLogs({ offset: 0, append: false, filters: logsFilters });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [logsFilters, fetchFilteredLogs]);
 
   // URL pública (ngrok ou VPS) — fonte única lida do widget global no header
   useEffect(() => {
@@ -616,8 +1030,14 @@ export default function AgentePage() {
   ==================================================================== */
   const saveIdentity = async (silent = false) => {
     if (!activeAgentId) return;
+    if (channelSaveTimerRef.current) {
+      clearTimeout(channelSaveTimerRef.current);
+      channelSaveTimerRef.current = null;
+    }
+    pendingChannelSaveRef.current = null;
     setSavingConfig(true);
     try {
+      const clampedBuffer = Math.min(20, Math.max(0, Number(messageBufferSeconds) || 0));
       const res = await fetch("/api/agent/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -632,7 +1052,8 @@ export default function AgentePage() {
           lead_intelligence_enabled: leadIntelligenceEnabled,
           options: {
             app_url: appUrl,
-            message_buffer_seconds: messageBufferSeconds,
+            channel_settings: channelSettings,
+            message_buffer_seconds: clampedBuffer,
             humanize_messages: humanizeMessages,
             split_intensity: splitIntensity,
             typing_delay_mode: typingDelayMode,
@@ -1031,13 +1452,23 @@ export default function AgentePage() {
     });
   };
 
+  const markStageDirty = useCallback((stageId: string) => {
+    setDirtyStageIds((prev) => (prev.includes(stageId) ? prev : [...prev, stageId]));
+  }, []);
+
   const saveStage = async (stage: Stage) => {
+    const validationErr = validateStageForSave(stage);
+    if (validationErr) {
+      toast.error(validationErr);
+      return;
+    }
     const res = await fetch("/api/agent/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "update_stage",
         stage_id: stage.id,
+        title: stage.title.trim(),
         goal_prompt: stage.goal_prompt,
         condition_variable: stage.condition_variable,
         condition_operator: stage.condition_operator,
@@ -1046,8 +1477,19 @@ export default function AgentePage() {
       }),
     });
     const json = await res.json().catch(() => null);
-    if (!res.ok) alert("Erro ao salvar etapa: " + (json?.error || "erro desconhecido"));
-    else alert("Alterações da etapa salvas!");
+    if (!res.ok) {
+      toast.error("Erro ao salvar etapa: " + (json?.error || "erro desconhecido"));
+      return;
+    }
+    setDirtyStageIds((prev) => prev.filter((id) => id !== stage.id));
+    toast.success("Alterações da etapa salvas!");
+  };
+
+  const saveAllDirtyStages = async () => {
+    const toSave = stages.filter((s) => dirtyStageIds.includes(s.id));
+    for (const st of toSave) {
+      await saveStage(st);
+    }
   };
 
   /* ====================================================================
@@ -1125,6 +1567,14 @@ export default function AgentePage() {
   /* ====================================================================
      SANDBOX — disparo inicial e chat de testes (com buffer humanizado).
   ==================================================================== */
+  const commitTestMessages = useCallback((updater: (prev: SandboxMsg[]) => SandboxMsg[]) => {
+    setTestMessages((prev) => {
+      const next = updater(prev);
+      testMessagesStateRef.current = next;
+      return next;
+    });
+  }, []);
+
   const simulateInitialMessage = async () => {
     if (!sandboxTemplate.trim()) return;
     if (!sandboxSimulationEnabled) return;
@@ -1140,16 +1590,20 @@ export default function AgentePage() {
           body: JSON.stringify({
             baseMessage, model: targetModel, customPrompt: sandboxAiPrompt,
             nomeEmpresa: previewSample.nome_negocio, ramo: previewSample.ramo_negocio,
-            useWebSearch: sandboxUseWebSearch,
+            useWebSearch: isAdmin ? sandboxUseWebSearch : false,
           }),
         });
         const data = await res.json();
         if (data.success && data.text) finalMessage = data.text;
-        else { alert("Erro na IA: " + data.error); return; }
+        else { toast.error("Erro na IA: " + (data.error || "falha ao personalizar")); return; }
       }
 
       const agentMessage: SandboxMsg = { role: "agent", content: finalMessage };
-      setTestMessages([agentMessage]);
+      testHistoryBeforeQueueRef.current = null;
+      testMessageBufferRef.current = [];
+      setTestBufferRemaining(0);
+      setTestQueuedCount(0);
+      commitTestMessages(() => [agentMessage]);
       setTestVariables({});
       setTestStageIndex(0);
       setTestSkippedStages([]);
@@ -1159,7 +1613,7 @@ export default function AgentePage() {
       setTestCustomGoalResumeAt(null);
       try { localStorage.setItem(`sdr_test_messages_${activeAgentId}`, JSON.stringify([agentMessage])); } catch {}
     } catch (e) {
-      alert("Erro ao simular: " + (e as Error).message);
+      toast.error("Erro ao simular: " + (e as Error).message);
     } finally {
       setSandboxSimulating(false);
     }
@@ -1168,23 +1622,37 @@ export default function AgentePage() {
   const processSandboxQueue = async () => {
     if (testMessageBufferRef.current.length === 0) return;
 
+    if (testBufferTimerRef.current) {
+      clearTimeout(testBufferTimerRef.current);
+      testBufferTimerRef.current = null;
+    }
+    if (testBufferIntervalRef.current) {
+      clearInterval(testBufferIntervalRef.current);
+      testBufferIntervalRef.current = null;
+    }
+    setTestBufferRemaining(0);
+    setTestQueuedCount(0);
+
     const consolidatedText = testMessageBufferRef.current.join("\n");
     testMessageBufferRef.current = [];
 
+    const historySnapshot = testHistoryBeforeQueueRef.current ?? [];
+    testHistoryBeforeQueueRef.current = null;
+    const historyPayload = historySnapshot
+      .filter((m) => m.role === "user" || m.role === "agent")
+      .map((m) => ({ role: m.role, content: m.content }));
+
     setTestLoading(true);
     try {
-      const currentHistory = testMessagesStateRef.current
-        .filter((m) => m.role === "user" || m.role === "agent")
-        .map((m) => ({ role: m.role, content: m.content }));
-
       const res = await fetch("/api/agent/process", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-test-agent-id": activeAgentId.toString() },
         body: JSON.stringify({
           isTestMode: true,
-          remoteJid: "sandbox_teste",
+          channel: sandboxChannel,
+          remoteJid: sandboxChannel === "instagram" ? "ig:sandbox_teste" : "sandbox_teste",
           text: consolidatedText,
-          testHistory: currentHistory.slice(0, -1),
+          testHistory: historyPayload,
           testState: {
             variables: testVariables,
             currentStageIndex: testStageIndex,
@@ -1204,27 +1672,27 @@ export default function AgentePage() {
       const data = await res.json();
 
       if (!data.success || data.error) {
-        setTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `❌ ${data.error || "Erro desconhecido no servidor."}` }]);
+        commitTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `Erro: ${data.error || "Erro desconhecido no servidor."}` }]);
         return;
       }
 
       if (data.status && data.status !== "agent_active" && !data.text && !data.chunks) {
         const statusMessages: Record<string, string> = {
-          agent_inactive: "⚠️ Agente inativo. Ative-o na aba Informações.",
-          agent_tenant_mismatch: "⚠️ Agente não pertence ao cliente desta instância WhatsApp. Ajuste a conexão em WhatsApp.",
-          ai_paused: `⏸️ IA pausada: ${data.reason || "motivo desconhecido"}.`,
-          out_of_office: "🕐 Fora do horário de atendimento configurado.",
-          batching_active: "⏳ Agurdando buffer de mensagens (não aplicável em teste).",
-          ignored: "ℹ️ Mensagem ignorada (status update).",
+          agent_inactive: "Agente inativo. Ative-o na aba Informações.",
+          agent_tenant_mismatch: "Agente não pertence ao cliente desta instância. Ajuste a conexão em WhatsApp.",
+          ai_paused: `IA pausada: ${data.reason || "motivo desconhecido"}.`,
+          out_of_office: "Fora do horário de atendimento configurado.",
+          batching_active: "Aguardando buffer de mensagens (não aplicável em teste).",
+          ignored: "Mensagem ignorada (status update).",
         };
-        const msg = statusMessages[data.status] || `⚠️ Status inesperado: ${data.status}`;
-        setTestMessages((prev) => [...prev, { role: "agent", isError: true, content: msg }]);
+        const msg = statusMessages[data.status] || `Status inesperado: ${data.status}`;
+        commitTestMessages((prev) => [...prev, { role: "agent", isError: true, content: msg }]);
         return;
       }
 
       const suppressionMessage = sandboxSuppressionMessage(data.suppressed);
       if (suppressionMessage) {
-        setTestMessages((prev) => [...prev, { role: "tool", content: suppressionMessage }]);
+        commitTestMessages((prev) => [...prev, { role: "tool", content: suppressionMessage }]);
         return;
       }
 
@@ -1256,7 +1724,7 @@ export default function AgentePage() {
         ? data.chunks
         : [data.text || "[Sem retorno]"];
 
-      setTestMessages((prev) => [
+      commitTestMessages((prev) => [
         ...prev,
         ...toolLogs.map((l: { content?: string }) => ({ role: "tool" as const, content: String(l.content ?? JSON.stringify(l)) })),
       ]);
@@ -1286,10 +1754,10 @@ export default function AgentePage() {
           setTestIsTyping(false);
           setTestTypingSeconds(undefined);
         }
-        setTestMessages((prev) => [...prev, { role: "agent", content: chunks[i] }]);
+        commitTestMessages((prev) => [...prev, { role: "agent", content: chunks[i] }]);
       }
     } catch (e) {
-      setTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `❌ Falha ao contatar servidor: ${(e as Error).message}` }]);
+      commitTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `Falha ao contatar servidor: ${(e as Error).message}` }]);
     } finally {
       setTestLoading(false);
       setTestIsTyping(false);
@@ -1300,13 +1768,23 @@ export default function AgentePage() {
   const handleTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!testInput.trim()) return;
+    if (testLoading && testBufferRemaining <= 0) return;
     const currentInput = testInput.trim();
 
+    const wasQueueEmpty = testMessageBufferRef.current.length === 0;
+    if (wasQueueEmpty) {
+      // Snapshot exato do histórico ANTES do novo turno do usuário (evita off-by-one)
+      testHistoryBeforeQueueRef.current = [...testMessagesStateRef.current];
+    }
+
     // Visual: agrupa visualmente se está dentro do buffer
-    setTestMessages((prev) => {
-      if (messageBufferSeconds > 0 && prev.length > 0 && prev[prev.length - 1].role === "user" && testMessageBufferRef.current.length > 0) {
+    commitTestMessages((prev) => {
+      if (messageBufferSeconds > 0 && !wasQueueEmpty && prev.length > 0 && prev[prev.length - 1].role === "user") {
         const newPrev = [...prev];
-        newPrev[newPrev.length - 1] = { ...newPrev[newPrev.length - 1], content: newPrev[newPrev.length - 1].content + "\n\n" + currentInput };
+        newPrev[newPrev.length - 1] = {
+          ...newPrev[newPrev.length - 1],
+          content: newPrev[newPrev.length - 1].content + "\n\n" + currentInput,
+        };
         return newPrev;
       }
       return [...prev, { role: "user", content: currentInput }];
@@ -1315,18 +1793,50 @@ export default function AgentePage() {
     setTestInput("");
     testMessageBufferRef.current.push(currentInput);
 
-    if (testBufferTimerRef.current) clearTimeout(testBufferTimerRef.current);
+    if (testBufferTimerRef.current) {
+      clearTimeout(testBufferTimerRef.current);
+      testBufferTimerRef.current = null;
+    }
+    if (testBufferIntervalRef.current) {
+      clearInterval(testBufferIntervalRef.current);
+      testBufferIntervalRef.current = null;
+    }
 
-    if (messageBufferSeconds > 0) {
-      setTestLoading(true);
-      testBufferTimerRef.current = setTimeout(() => processSandboxQueue(), messageBufferSeconds * 1000);
+    const bufferSecs = Math.min(20, Math.max(0, Number(messageBufferSeconds) || 0));
+    if (bufferSecs > 0) {
+      setTestQueuedCount(testMessageBufferRef.current.length);
+      setTestBufferRemaining(bufferSecs);
+      const endsAt = Date.now() + bufferSecs * 1000;
+      testBufferIntervalRef.current = setInterval(() => {
+        const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+        setTestBufferRemaining(left);
+        if (left <= 0 && testBufferIntervalRef.current) {
+          clearInterval(testBufferIntervalRef.current);
+          testBufferIntervalRef.current = null;
+        }
+      }, 250);
+      testBufferTimerRef.current = setTimeout(() => {
+        void processSandboxQueue();
+      }, bufferSecs * 1000);
     } else {
-      processSandboxQueue();
+      void processSandboxQueue();
     }
   };
 
   const clearTestSession = () => {
-    setTestMessages([]);
+    if (testBufferTimerRef.current) {
+      clearTimeout(testBufferTimerRef.current);
+      testBufferTimerRef.current = null;
+    }
+    if (testBufferIntervalRef.current) {
+      clearInterval(testBufferIntervalRef.current);
+      testBufferIntervalRef.current = null;
+    }
+    testMessageBufferRef.current = [];
+    testHistoryBeforeQueueRef.current = null;
+    setTestBufferRemaining(0);
+    setTestQueuedCount(0);
+    commitTestMessages(() => []);
     setTestVariables({});
     setTestStageIndex(0);
     setTestSkippedStages([]);
@@ -1346,7 +1856,7 @@ export default function AgentePage() {
     setTestCustomGoalPauseMode(null);
     setTestCustomGoalPauseMinutes(null);
     setTestCustomGoalResumeAt(null);
-    setTestMessages((prev) => [
+    commitTestMessages((prev) => [
       ...prev,
       {
         role: "tool",
@@ -1355,11 +1865,39 @@ export default function AgentePage() {
     ]);
   };
 
+  const handleTabChange = (nextTab: Tab) => {
+    if (activeTab === "etapas" && nextTab !== "etapas" && dirtyStageIds.length > 0) {
+      const ok = window.confirm(
+        "Você tem alterações não salvas em etapas do funil. Deseja sair da aba mesmo assim?",
+      );
+      if (!ok) return;
+    }
+    void flushPendingChannelSave();
+    setActiveTab(nextTab);
+  };
+
+  const handleSwitchAgentId = (nextAgentId: number) => {
+    if (nextAgentId !== activeAgentId && dirtyStageIds.length > 0) {
+      const ok = window.confirm(
+        "Você tem alterações não salvas em etapas do funil. Deseja trocar de agente e descartar esses rascunhos?",
+      );
+      if (!ok) return;
+    }
+    setActiveAgentId(nextAgentId);
+  };
+
   /* ====================================================================
-     LOGS — toggle de expand individual.
+     LOGS — toggle de expand individual por chave estável (log.id).
   ==================================================================== */
-  const toggleLog = (idx: number) => {
-    setExpandedLogs((prev) => prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx]);
+  const toggleLog = (key: string) => {
+    setExpandedLogs((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  };
+
+  const handleClearLocalLogs = () => {
+    logsClearedAfterRef.current = Date.now();
+    setWebhookLogs([]);
+    setExpandedLogs([]);
+    setHasMoreLogs(false);
   };
 
   /* ====================================================================
@@ -1374,24 +1912,30 @@ export default function AgentePage() {
           activeAgentId={activeAgentId}
           agentsList={agentsList}
           setAgentsList={setAgentsList}
-          setActiveAgentId={setActiveAgentId}
+          setActiveAgentId={handleSwitchAgentId}
           loadAgent={loadAgent}
           clientId={clientId}
           allInstances={allInstances}
           onApplyMentorPreset={() => {
             setPrompt(SARAH_MENTOR_2STEP_PROMPT);
-            setActiveTab("info");
+            handleTabChange("info");
             toast.success("Prompt oficial Método Mentor (Fase 1) carregado no editor. Clique em Salvar para aplicar.");
           }}
         />
 
         <div className={cn(styles.content, "max-w-6xl mx-auto px-4 py-6 sm:px-8 sm:py-8 space-y-6")}>
           {/* Tabs nav */}
-          <TabsNav active={activeTab} onChange={setActiveTab} showAdvanced={advancedMode} onToggleAdvanced={toggleAdvancedMode} />
+          <TabsNav active={activeTab} onChange={handleTabChange} showAdvanced={advancedMode} onToggleAdvanced={toggleAdvancedMode} />
 
           <div className="min-w-0 space-y-8 pb-4">
             {activeTab === "info" && (
               <InfoTab
+                agentId={activeAgentId}
+                channelSettings={channelSettings}
+                onChangeChannelSettings={handleChannelSettingsChange}
+                savingChannels={savingChannels}
+                onSavePublicUrl={savePublicUrl}
+                savingPublicUrl={savingPublicUrl}
                 nomeAgente={nomeAgente} setNomeAgente={setNomeAgente}
                 funcaoAgente={funcaoAgente} setFuncaoAgente={setFuncaoAgente}
                 personalidadeAgente={personalidadeAgente} setPersonalidadeAgente={setPersonalidadeAgente}
@@ -1509,6 +2053,8 @@ export default function AgentePage() {
                 transcriptionMethod={transcriptionMethod} setTranscriptionMethod={setTranscriptionMethod}
                 mirrorAudioPtt={mirrorAudioPtt} setMirrorAudioPtt={setMirrorAudioPtt}
                 followupStrategy={followupStrategy} setFollowupStrategy={setFollowupStrategy}
+                channelSettings={channelSettings}
+                onUpdateChannelSettings={handleChannelSettingsImmediate}
                 agentId={activeAgentId}
                 onSave={saveSchedules}
                 saving={savingConfig}
@@ -1525,11 +2071,17 @@ export default function AgentePage() {
                 onDeleteStage={deletarStage}
                 onReorder={reorderStages}
                 onSaveStage={saveStage}
+                dirtyStageIds={dirtyStageIds}
+                onMarkStageDirty={markStageDirty}
+                onSaveAllDirtyStages={saveAllDirtyStages}
               />
             )}
 
             {activeTab === "testes" && (
               <TestesTab
+                isAdmin={isAdmin}
+                sandboxChannel={sandboxChannel}
+                setSandboxChannel={setSandboxChannel}
                 previewSample={previewSample} setPreviewSample={setPreviewSample}
                 previewLeads={previewLeads} previewLeadsLoading={previewLeadsLoading}
                 loadPreviewLeads={loadPreviewLeads}
@@ -1559,6 +2111,8 @@ export default function AgentePage() {
                 onResumeTestAi={resumeTestAi}
                 testIsTyping={testIsTyping}
                 testTypingSeconds={testTypingSeconds}
+                testBufferRemaining={testBufferRemaining}
+                testQueuedCount={testQueuedCount}
                 testMessages={testMessages}
                 testInput={testInput} setTestInput={setTestInput}
                 testLoading={testLoading}
@@ -1578,6 +2132,15 @@ export default function AgentePage() {
                 setWebhookLogs={setWebhookLogs}
                 expandedLogs={expandedLogs}
                 toggleLog={toggleLog}
+                agentsList={agentsList}
+                filters={logsFilters}
+                onFiltersChange={setLogsFilters}
+                onRefresh={() => void fetchFilteredLogs({ offset: 0, append: false, resetCleared: true })}
+                onClearLocal={handleClearLocalLogs}
+                onLoadMore={() => void fetchFilteredLogs({ offset: logsNextOffset, append: true })}
+                hasMore={hasMoreLogs}
+                loadingLogs={loadingLogs}
+                loadingMore={loadingMoreLogs}
               />
             )}
           </div>

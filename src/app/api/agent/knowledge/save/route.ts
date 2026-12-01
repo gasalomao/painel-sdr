@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
       // de outro tenant e envenenar o agente dele.
       const { data: agentRow } = await supabaseAdmin
         .from("agent_settings")
-        .select("id, client_id")
+        .select("id, client_id, options")
         .eq("id", numAgentId)
         .maybeSingle();
       if (!agentRow || (agentRow.client_id && agentRow.client_id !== auth.clientId)) {
@@ -93,21 +93,40 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       }
 
-      // Re-indexa no RAG vetorial (pgvector + HNSW)
+      // Re-indexa no RAG vetorial (pgvector + HNSW) propagando chaves do agente
       const aiKeys = await getAiKeys().catch(() => null);
-      const apiKey = aiKeys?.gemini || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+      const agentOpts = ((agentRow as { options?: Record<string, unknown> | null }).options || {}) as Record<string, unknown>;
+      const geminiApiKey = (agentOpts.gemini_api_key as string | undefined) || aiKeys?.gemini || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+      const openrouterApiKey = (agentOpts.openrouter_api_key as string | undefined) || aiKeys?.openrouter || null;
+      const nvidiaApiKey = (agentOpts.nvidia_api_key as string | undefined) || aiKeys?.nvidia || null;
 
       invalidateAgentConfigCache(numAgentId);
-      indexKnowledgeDocument({
-        knowledgeId: data.id,
-        agentId: numAgentId,
-        clientId: auth.clientId,
-        title: titleToUse,
-        content: contentToUse,
-        apiKey,
-      }).catch(() => {});
+      let indexing: { ok: boolean; chunks: number; skipped?: boolean; error?: string } = { ok: true, chunks: 0 };
+      try {
+        const res = await indexKnowledgeDocument({
+          knowledgeId: data.id,
+          agentId: numAgentId,
+          clientId: auth.clientId,
+          title: titleToUse,
+          content: contentToUse,
+          apiKey: geminiApiKey,
+          geminiApiKey,
+          openrouterApiKey,
+          nvidiaApiKey,
+        });
+        if (res && typeof res === "object") {
+          indexing = { ok: Boolean(res.ok), chunks: res.chunks || 0, skipped: res.skipped, error: res.error };
+        }
+      } catch (idxErr: unknown) {
+        indexing = { ok: false, chunks: 0, error: idxErr instanceof Error ? idxErr.message : String(idxErr) };
+      }
 
-      return NextResponse.json({ success: true, data });
+      return NextResponse.json({
+        success: true,
+        data,
+        indexing,
+        ...(indexing.ok ? {} : { warning: indexing.error || "Falha ao indexar documento no RAG." }),
+      });
     }
 
     if (action === "update") {
@@ -133,23 +152,54 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       }
 
-      // Re-indexa no RAG vetorial
+      // Re-indexa no RAG vetorial com chaves do agente + globais
       const aiKeys = await getAiKeys().catch(() => null);
-      const apiKey = aiKeys?.gemini || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+      let agentOpts: Record<string, unknown> = {};
+      try {
+        const agentRowRes = await supabaseAdmin
+          .from("agent_settings")
+          .select("options")
+          .eq("id", data.agent_id)
+          .maybeSingle();
+        if (agentRowRes?.data && typeof (agentRowRes.data as { options?: unknown }).options === "object") {
+          agentOpts = ((agentRowRes.data as { options?: Record<string, unknown> | null }).options || {});
+        }
+      } catch {
+        /* fallback chaves globais */
+      }
+      const geminiApiKey = (agentOpts.gemini_api_key as string | undefined) || aiKeys?.gemini || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
+      const openrouterApiKey = (agentOpts.openrouter_api_key as string | undefined) || aiKeys?.openrouter || null;
+      const nvidiaApiKey = (agentOpts.nvidia_api_key as string | undefined) || aiKeys?.nvidia || null;
 
       invalidateAgentConfigCache(data.agent_id);
       // Reindexa com o agent_id REAL da row (o do body poderia apontar pra
       // agente de outro tenant mesmo com o update escopado por client_id).
-      indexKnowledgeDocument({
-        knowledgeId: data.id,
-        agentId: data.agent_id,
-        clientId: auth.clientId,
-        title: titleToUse,
-        content: contentToUse,
-        apiKey,
-      }).catch(() => {});
+      let indexing: { ok: boolean; chunks: number; skipped?: boolean; error?: string } = { ok: true, chunks: 0 };
+      try {
+        const res = await indexKnowledgeDocument({
+          knowledgeId: data.id,
+          agentId: data.agent_id,
+          clientId: auth.clientId,
+          title: titleToUse,
+          content: contentToUse,
+          apiKey: geminiApiKey,
+          geminiApiKey,
+          openrouterApiKey,
+          nvidiaApiKey,
+        });
+        if (res && typeof res === "object") {
+          indexing = { ok: Boolean(res.ok), chunks: res.chunks || 0, skipped: res.skipped, error: res.error };
+        }
+      } catch (idxErr: unknown) {
+        indexing = { ok: false, chunks: 0, error: idxErr instanceof Error ? idxErr.message : String(idxErr) };
+      }
 
-      return NextResponse.json({ success: true, data });
+      return NextResponse.json({
+        success: true,
+        data,
+        indexing,
+        ...(indexing.ok ? {} : { warning: indexing.error || "Falha ao re-indexar documento no RAG." }),
+      });
     }
 
     if (action === "delete") {

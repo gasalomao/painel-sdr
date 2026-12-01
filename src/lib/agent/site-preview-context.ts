@@ -1,4 +1,10 @@
 import { cleanShortCompanyName } from "@/lib/lead-name-hygiene";
+import { sanitizePromptSignal } from "@/lib/crm-lead-profile";
+
+export interface SitePreviewContextOptions {
+  /** Emite apenas estado objetivo compacto no turnContextBlock (regras estáticas vivem no promptMaster). */
+  compactForTurnContext?: boolean;
+}
 
 /**
  * Anexa apenas fatos objetivos sobre o estado da prévia no `<lead_context>` (Fase 1, em produção ou Fase 2),
@@ -9,17 +15,47 @@ export function appendSitePreviewContextLines(
   lead: Record<string, unknown>,
   agentConfig: Record<string, unknown> | null,
   sitePreviewAutoDetect: boolean,
+  opts?: SitePreviewContextOptions,
 ): void {
-  const previaStatus = typeof lead.previa_status === "string" ? lead.previa_status.trim() : "";
-  const linkPrevia = typeof lead.link_previa === "string" ? lead.link_previa.trim() : "";
+  const previaStatus = sanitizePromptSignal(typeof lead.previa_status === "string" ? lead.previa_status.trim() : "", 60);
+  const linkPrevia = sanitizePromptSignal(typeof lead.link_previa === "string" ? lead.link_previa.trim() : "", 260);
   const companyName =
-    cleanShortCompanyName(typeof lead.nome_negocio === "string" ? lead.nome_negocio : "") ||
+    cleanShortCompanyName(sanitizePromptSignal(typeof lead.nome_negocio === "string" ? lead.nome_negocio : "", 120)) ||
     "sua empresa";
+
+  const agentOpts = (agentConfig?.options || {}) as Record<string, unknown>;
+  if (opts?.compactForTurnContext) {
+    const pingEnviado = Boolean(lead.previa_ping_enviado_em);
+    const confirmBeforeLink = Boolean(agentOpts.site_preview_confirm_before_link ?? true);
+    if (previaStatus === "PREVIA_PRONTA" && linkPrevia) {
+      lines.push(`Prévia de Site: PREVIA_PRONTA | Link: ${linkPrevia}`);
+      lines.push(
+        `Envio do link da prévia: ${
+          confirmBeforeLink
+            ? pingEnviado
+              ? "confirmado_liberar_link"
+              : "confirmar_disponibilidade_antes"
+            : "envio_direto_liberado"
+        }`,
+      );
+      return;
+    }
+    if (previaStatus === "PREVIA_SOLICITADA") {
+      lines.push("Prévia de Site: PREVIA_SOLICITADA (em produção)");
+      return;
+    }
+    if (previaStatus) {
+      lines.push(`Prévia de Site: ${previaStatus}${linkPrevia ? ` | Link: ${linkPrevia}` : ""}`);
+      return;
+    }
+    if (sitePreviewAutoDetect) {
+      lines.push("Prévia de Site: NAO_SOLICITADA");
+    }
+    return;
+  }
 
   if (previaStatus) lines.push(`Status da Prévia de Site: ${previaStatus}`);
   if (linkPrevia) lines.push(`Link da Prévia: ${linkPrevia}`);
-
-  const agentOpts = (agentConfig?.options || {}) as Record<string, unknown>;
 
   if (previaStatus === "PREVIA_PRONTA" && linkPrevia) {
     const pingEnviado = Boolean(lead.previa_ping_enviado_em);

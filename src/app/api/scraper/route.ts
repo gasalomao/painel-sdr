@@ -135,6 +135,7 @@ export async function POST(req: NextRequest) {
         ["excludeFranchises", "excludeFranchises"],
         ["huntPartnerDirectPhone", "huntPartnerDirectPhone"],
         ["expandNeighborhoods", "expandNeighborhoods"],
+        ["discoverInstagram", "discoverInstagram"],
       ] as const;
       for (const [key, label] of optionalBooleanFields) {
         if (body[key] !== undefined && typeof body[key] !== "boolean") {
@@ -160,6 +161,7 @@ export async function POST(req: NextRequest) {
         filterLandlines: body.filterLandlines,
         filterWithWebsite: body.filterWithWebsite === true,
         filterWithInstagram: body.filterWithInstagram === true,
+        ...(body.discoverInstagram !== undefined ? { discoverInstagram: body.discoverInstagram } : {}),
         captureAllReviews: body.captureAllReviews === true,
         ...(body.turboMode !== undefined ? { turboMode: body.turboMode } : {}),
         ...(body.filterClosedBusinesses !== undefined ? { filterClosedBusinesses: body.filterClosedBusinesses } : {}),

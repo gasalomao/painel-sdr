@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { isInstagramProvider } from "@/lib/providers/types";
 
 export const dynamic = "force-dynamic";
 
@@ -77,7 +78,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .in("status", ["confirmed", "tentative"]),
       supabaseAdmin
         .from("channel_connections")
-        .select("*", { count: "exact", head: true })
+        .select("provider", { count: "exact" })
         .eq("client_id", clientId)
         .eq("status", "open"),
       supabaseAdmin
@@ -105,7 +106,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .limit(6),
       supabaseAdmin
         .from("channel_connections")
-        .select("*", { count: "exact", head: true })
+        .select("provider", { count: "exact" })
         .eq("client_id", clientId)
         .neq("status", "open"),
       supabaseAdmin
@@ -153,6 +154,28 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const leadsFilaX1Pendentes = x1QueueRes?.error ? 0 : (x1QueueRes?.count || 0);
     const chipsComAvisoDatacenter = datacenterChipsRes?.error ? 0 : (datacenterChipsRes?.count || 0);
 
+    // Contagem separada WhatsApp vs Instagram (Trap #32) reusando as 2 queries existentes de channel_connections
+    const onlineRows = Array.isArray(onlineInstancesRes?.data)
+      ? (onlineInstancesRes.data as Array<{ provider?: string | null }>)
+      : [];
+    const offlineRows = Array.isArray(errorInstancesRes?.data)
+      ? (errorInstancesRes.data as Array<{ provider?: string | null }>)
+      : [];
+    const igOnline = onlineRows.filter((c) => isInstagramProvider(c.provider)).length;
+    const igOffline = offlineRows.filter((c) => isInstagramProvider(c.provider)).length;
+    const totalOnline = onlineInstancesRes.count ?? onlineRows.length;
+    const totalOffline = instanciasComErro;
+    const whatsappConnections = {
+      online: Math.max(0, totalOnline - igOnline),
+      offline: Math.max(0, totalOffline - igOffline),
+      total: Math.max(0, totalOnline - igOnline) + Math.max(0, totalOffline - igOffline),
+    };
+    const instagramConnections = {
+      online: igOnline,
+      offline: igOffline,
+      total: igOnline + igOffline,
+    };
+
     return NextResponse.json({
       success: true,
       metrics: {
@@ -168,7 +191,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         campanhasComFalha,
         leadsFilaX1Pendentes,
         chipsComAvisoDatacenter,
+        whatsappConnections,
+        instagramConnections,
       },
+      whatsappConnections,
+      instagramConnections,
       recentLeads: recentLeadsRes.data || [],
     });
   } catch (err) {

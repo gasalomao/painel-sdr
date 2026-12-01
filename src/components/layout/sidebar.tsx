@@ -45,7 +45,14 @@ import {
 // Cada item tem `feature` — chave que bate com client.features no DB. Quando
 // o cliente não tem aquela feature true, o item some do menu. Items SEM
 // feature key (admin) são sempre visíveis pra quem tem acesso.
-type NavItem = { href: string; label: string; icon: LucideIcon; feature?: string; adminOnly?: boolean };
+type NavItem = {
+  href: string;
+  label: string;
+  sublabel?: string;
+  icon: LucideIcon;
+  feature?: string;
+  adminOnly?: boolean;
+};
 
 // Items admin-only — aparecem no topo do menu, com destaque visual.
 // "Clientes" é EXCLUSIVO de admin (cliente nunca vê, mesmo com feature marcada).
@@ -57,22 +64,22 @@ const adminItems: NavItem[] = [
 // "Configurações" voltou pra cá: cliente só vê se admin marcar features.configuracoes.
 // Admin (não-impersonando) sempre vê tudo.
 const navItems: NavItem[] = [
-  { href: "/",               label: "Dashboard",        icon: LayoutDashboard, feature: "dashboard" },
-  { href: "/leads",          label: "Clientes (CRM)",      icon: Users,           feature: "leads" },
-  { href: "/chat",           label: "Chat",             icon: MessageSquare,   feature: "chat" },
-  { href: "/calendario",     label: "Calendário",       icon: CalendarDays,    feature: "calendario" },
-  { href: "/agente",         label: "Agente IA",        icon: Bot,             feature: "agente" },
-  { href: "/automacao",      label: "Automação",        icon: Cpu,             feature: "automacao" },
-  { href: "/disparo",        label: "Disparo em Massa", icon: Zap,             feature: "disparo" },
-  { href: "/prospeccao-sites", label: "Prospecção Sites", icon: Globe,        feature: "prospeccao_sites" },
-  { href: "/sites",           label: "Sites IA",          icon: LayoutTemplate, feature: "sites" },
-  { href: "/follow-up",      label: "Follow-up",        icon: Repeat,          feature: "followup" },
-  { href: "/captador",       label: "Captador Maps",    icon: MapPin,          feature: "captador" },
-  { href: "/whatsapp",       label: "WhatsApp",         icon: Smartphone,      feature: "whatsapp" },
-  { href: "/aquecer-chips",   label: "Aquecer Chips",    icon: Flame,           feature: "aquecer_chips", adminOnly: true },
-  { href: "/tokens",         label: "Tokens IA",        icon: Coins,           feature: "tokens" },
-  { href: "/organizador",    label: "Organizador IA",   icon: BookOpen,        feature: "organizador" },
-  { href: "/configuracoes",  label: "Configurações",    icon: Settings2,       feature: "configuracoes" },
+  { href: "/", label: "Dashboard", icon: LayoutDashboard, feature: "dashboard" },
+  { href: "/leads", label: "Clientes (CRM)", icon: Users, feature: "leads" },
+  { href: "/chat", label: "Chat", icon: MessageSquare, feature: "chat" },
+  { href: "/calendario", label: "Calendário", icon: CalendarDays, feature: "calendario" },
+  { href: "/agente", label: "Agente IA", icon: Bot, feature: "agente" },
+  { href: "/automacao", label: "Automação", icon: Cpu, feature: "automacao" },
+  { href: "/disparo", label: "Disparo em Massa", icon: Zap, feature: "disparo" },
+  { href: "/prospeccao-sites", label: "Prospecção Sites", icon: Globe, feature: "prospeccao_sites" },
+  { href: "/sites", label: "Sites IA", icon: LayoutTemplate, feature: "sites" },
+  { href: "/follow-up", label: "Follow-up", icon: Repeat, feature: "followup" },
+  { href: "/captador", label: "Captador Maps", icon: MapPin, feature: "captador" },
+  { href: "/whatsapp", label: "Conexões", sublabel: "WhatsApp · Instagram", icon: Smartphone, feature: "whatsapp" },
+  { href: "/aquecer-chips", label: "Aquecer Chips", icon: Flame, feature: "aquecer_chips", adminOnly: true },
+  { href: "/tokens", label: "Tokens IA", icon: Coins, feature: "tokens" },
+  { href: "/organizador", label: "Organizador IA", icon: BookOpen, feature: "organizador" },
+  { href: "/configuracoes", label: "Configurações", icon: Settings2, feature: "configuracoes" },
 ];
 
 type SessionData = {
@@ -221,7 +228,16 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
               className={cn(styles.navLink, isActive && styles.active)}
             >
               <ItemIcon className={cn("w-[18px] h-[18px] shrink-0", isActive && "text-primary")} />
-              {!collapsed && <span>{item.label}</span>}
+              {!collapsed && (
+                <span className="min-w-0 flex flex-col leading-tight">
+                  <span className="truncate">{item.label}</span>
+                  {item.sublabel && (
+                    <span className="text-[10px] font-normal text-muted-foreground/80 truncate mt-0.5">
+                      {item.sublabel}
+                    </span>
+                  )}
+                </span>
+              )}
             </Link>
           );
 
@@ -230,7 +246,7 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
               <Tooltip key={item.href}>
                 <TooltipTrigger render={linkContent} />
                 <TooltipContent side="right" className="font-medium">
-                  {item.label}
+                  {item.sublabel ? `${item.label} (${item.sublabel})` : item.label}
                 </TooltipContent>
               </Tooltip>
             );
@@ -406,7 +422,14 @@ function MobileBottomNav() {
                   )}>
                     <ItemIcon className={cn("w-4 h-4", isActive ? "text-primary" : "text-muted-foreground")} />
                   </div>
-                  <span className={cn(isActive && "text-primary font-bold")}>{item.label}</span>
+                  <span className="min-w-0 flex flex-col leading-tight">
+                    <span className={cn(isActive && "text-primary font-bold")}>{item.label}</span>
+                    {item.sublabel && (
+                      <span className="text-[11px] font-normal text-muted-foreground/80">
+                        {item.sublabel}
+                      </span>
+                    )}
+                  </span>
                   {isActive && <div className="ml-auto w-2 h-2 rounded-full bg-primary" />}
                 </Link>
               );

@@ -267,13 +267,50 @@ export async function getRagEmbeddingRef(): Promise<string> {
 
 export function invalidateRagEmbeddingCache() { RAG_MODEL_CACHE = null; }
 
+interface EmbedBatchResult {
+  vectors: number[][];
+  promptTokens?: number;
+  totalTokens?: number;
+}
+
+async function logEmbeddingUsage(params: {
+  provider: string;
+  model: string;
+  inputTokens: number;
+  totalTokens?: number;
+  clientId?: string | null;
+  durationMs?: number;
+  kind: "rag_embed_batch" | "rag_embed_query";
+}): Promise<void> {
+  if (process.env.VITEST === "true" && !params.clientId) return;
+  try {
+    const { logTokenUsage } = await import("@/lib/token-usage");
+    await logTokenUsage({
+      source: "other",
+      sourceLabel: params.kind,
+      provider: params.provider,
+      model: params.model,
+      promptTokens: Math.max(0, Math.round(params.inputTokens)),
+      completionTokens: 0,
+      totalTokens: Math.max(0, Math.round(params.totalTokens ?? params.inputTokens)),
+      clientId: params.clientId ?? undefined,
+      metadata: {
+        kind: params.kind,
+        durationMs: params.durationMs,
+      },
+    });
+  } catch {
+    /* logging best-effort */
+  }
+}
+
 /** Chamada de embeddings da NVIDIA NIM (OpenAI-compatible), forçando 768 dims. */
 async function nvidiaEmbed(
   model: string,
   inputs: string[],
   apiKey: string,
   inputType: "passage" | "query" = "passage"
-): Promise<number[][]> {
+): Promise<EmbedBatchResult> {
   const res = await fetch("https://integrate.api.nvidia.com/v1/embeddings", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -285,19 +322,24 @@ async function nvidiaEmbed(
     const msg = json?.error?.message || json?.error || `NVIDIA embeddings HTTP ${res.status}`;
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }
-  const data: any[] = Array.isArray(json?.data) ? json.data : [];
+  const data: Array<{ index?: number; embedding?: unknown }> = Array.isArray(json?.data) ? json.data : [];
   data.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-  return data.map((d) => {
+  const vectors = data.map((d) => {
     const v = d.embedding;
     if (!Array.isArray(v) || v.length !== EMBEDDING_DIMS) {
       throw new Error(`Embedding NVIDIA com dim errada: esperado ${EMBEDDING_DIMS}, veio ${Array.isArray(v) ? v.length : "?"}. Escolha um modelo que suporte 768 dimensões.`);
     }
-    return v;
+    return v as number[];
   });
+  return {
+    vectors,
+    promptTokens: typeof json?.usage?.prompt_tokens === "number" ? json.usage.prompt_tokens : undefined,
+    totalTokens: typeof json?.usage?.total_tokens === "number" ? json.usage.total_tokens : undefined,
+  };
 }
 
 /** Chamada de embeddings do OpenRouter (OpenAI-compatible), forçando 768 dims. */
-async function openRouterEmbed(model: string, inputs: string[], apiKey: string): Promise<number[][]> {
+async function openRouterEmbed(model: string, inputs: string[], apiKey: string): Promise<EmbedBatchResult> {
   const res = await fetch("https://openrouter.ai/api/v1/embeddings", {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -309,57 +351,100 @@ async function openRouterEmbed(model: string, inputs: string[], apiKey: string):
     const msg = json?.error?.message || json?.error || `OpenRouter embeddings HTTP ${res.status}`;
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }
-  const data: any[] = Array.isArray(json?.data) ? json.data : [];
+  const data: Array<{ index?: number; embedding?: unknown }> = Array.isArray(json?.data) ? json.data : [];
   // Ordena por index pra garantir a MESMA ordem dos inputs.
   data.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-  return data.map((d) => {
+  const vectors = data.map((d) => {
     const v = d.embedding;
     if (!Array.isArray(v) || v.length !== EMBEDDING_DIMS) {
       throw new Error(`Embedding OpenRouter com dim errada: esperado ${EMBEDDING_DIMS}, veio ${Array.isArray(v) ? v.length : "?"}. Escolha um modelo que suporte 768 dimensões.`);
     }
     return v as number[];
   });
+  return {
+    vectors,
+    promptTokens: typeof json?.usage?.prompt_tokens === "number" ? json.usage.prompt_tokens : undefined,
+    totalTokens: typeof json?.usage?.total_tokens === "number" ? json.usage.total_tokens : undefined,
+  };
+}
+
+export interface EmbedApiKeyOverrides {
+  geminiApiKey?: string | null;
+  openrouterApiKey?: string | null;
+  nvidiaApiKey?: string | null;
+  clientId?: string | null;
 }
 
 /**
- * Gera embeddings em batch. Roteia Gemini OU OpenRouter conforme o modelo
+ * Gera embeddings em batch. Roteia Gemini, OpenRouter ou NVIDIA conforme o modelo
  * configurado. Retorna vetores 768-dim na MESMA ORDEM dos textos.
  *
- * @param apiKey chave Gemini (fallback). A chave OpenRouter é lida da config.
+ * @param apiKey chave Gemini (fallback). Chaves por agente podem ser passadas em `opts`.
  */
-export async function embedTexts(texts: string[], apiKey?: string | null): Promise<number[][]> {
+export async function embedTexts(
+  texts: string[],
+  apiKey?: string | null,
+  opts?: EmbedApiKeyOverrides,
+): Promise<number[][]> {
   if (texts.length === 0) return [];
 
+  const startedAt = Date.now();
   const { parseModelRef } = await import("@/lib/ai-provider");
   const { getAiKeys } = await import("@/lib/ai-keys");
   const ref = await getRagEmbeddingRef();
   const { provider, model } = parseModelRef(ref);
   const keys = await getAiKeys();
+  const estTokens = (slice: string[]) =>
+    Math.max(1, Math.ceil(slice.reduce((acc, s) => acc + s.length, 0) / APPROX_CHARS_PER_TOKEN));
 
   if (provider === "nvidia") {
-    const nvKey = keys.nvidia;
+    const nvKey = opts?.nvidiaApiKey || keys.nvidia;
     if (!nvKey) throw new Error("Modelo de embeddings é da NVIDIA mas a chave NVIDIA NIM não está configurada.");
     const BATCH = 50;
     const out: number[][] = [];
+    let promptToks = 0;
     for (let i = 0; i < texts.length; i += BATCH) {
-      out.push(...(await nvidiaEmbed(model, texts.slice(i, i + BATCH), nvKey)));
+      const slice = texts.slice(i, i + BATCH);
+      const res = await nvidiaEmbed(model, slice, nvKey);
+      out.push(...res.vectors);
+      promptToks += res.promptTokens ?? estTokens(slice);
     }
+    void logEmbeddingUsage({
+      provider: "nvidia",
+      model,
+      inputTokens: promptToks,
+      clientId: opts?.clientId,
+      durationMs: Date.now() - startedAt,
+      kind: "rag_embed_batch",
+    });
     return out;
   }
 
   if (provider === "openrouter") {
-    const orKey = keys.openrouter;
+    const orKey = opts?.openrouterApiKey || keys.openrouter;
     if (!orKey) throw new Error("Modelo de embeddings é do OpenRouter mas a chave OpenRouter não está configurada.");
     const BATCH = 100;
     const out: number[][] = [];
+    let promptToks = 0;
     for (let i = 0; i < texts.length; i += BATCH) {
-      out.push(...(await openRouterEmbed(model, texts.slice(i, i + BATCH), orKey)));
+      const slice = texts.slice(i, i + BATCH);
+      const res = await openRouterEmbed(model, slice, orKey);
+      out.push(...res.vectors);
+      promptToks += res.promptTokens ?? estTokens(slice);
     }
+    void logEmbeddingUsage({
+      provider: "openrouter",
+      model,
+      inputTokens: promptToks,
+      clientId: opts?.clientId,
+      durationMs: Date.now() - startedAt,
+      kind: "rag_embed_batch",
+    });
     return out;
   }
 
   // Gemini
-  const gKey = apiKey || keys.gemini;
+  const gKey = opts?.geminiApiKey || apiKey || keys.gemini;
   if (!gKey) throw new Error("apiKey Gemini vazia — configure em /configuracoes");
   const { GoogleGenerativeAI } = await import("@google/generative-ai");
   const genAI = new GoogleGenerativeAI(gKey);
@@ -372,11 +457,11 @@ export async function embedTexts(texts: string[], apiKey?: string | null): Promi
     const res = await gModel.batchEmbedContents({
       requests: slice.map((t) => ({
         content: { role: "user", parts: [{ text: t }] },
-        taskType: "RETRIEVAL_DOCUMENT" as any,
+        taskType: "RETRIEVAL_DOCUMENT" as never,
         // Força 768 em modelos que suportam (ex: gemini-embedding-001). Modelos
         // fixos em 768 (text-embedding-004) ignoram.
         outputDimensionality: EMBEDDING_DIMS,
-      })) as any,
+      })) as never,
     });
     for (const e of res.embeddings) {
       if (!e.values || e.values.length !== EMBEDDING_DIMS) {
@@ -385,6 +470,14 @@ export async function embedTexts(texts: string[], apiKey?: string | null): Promi
       out.push(e.values);
     }
   }
+  void logEmbeddingUsage({
+    provider: "gemini",
+    model,
+    inputTokens: estTokens(texts),
+    clientId: opts?.clientId,
+    durationMs: Date.now() - startedAt,
+    kind: "rag_embed_batch",
+  });
   return out;
 }
 
@@ -403,7 +496,7 @@ export function clearRagQueryCache(): void {
 export async function embedQuery(
   text: string,
   apiKey?: string | null,
-  opts?: { forceCacheInTests?: boolean },
+  opts?: { forceCacheInTests?: boolean } & EmbedApiKeyOverrides,
 ): Promise<number[]> {
   const { parseModelRef } = await import("@/lib/ai-provider");
   const { getAiKeys } = await import("@/lib/ai-keys");
@@ -420,36 +513,49 @@ export async function embedQuery(
     }
   }
 
+  const startedAt = Date.now();
   const keys = await getAiKeys();
   let vec: number[];
+  let measuredTokens: number | undefined;
 
   if (provider === "nvidia") {
-    const nvKey = keys.nvidia;
+    const nvKey = opts?.nvidiaApiKey || keys.nvidia;
     if (!nvKey) throw new Error("Modelo de embeddings é da NVIDIA mas a chave NVIDIA NIM não está configurada.");
-    const [v] = await nvidiaEmbed(model, [text], nvKey, "query");
-    vec = v;
+    const res = await nvidiaEmbed(model, [text], nvKey, "query");
+    vec = res.vectors[0];
+    measuredTokens = res.promptTokens;
   } else if (provider === "openrouter") {
-    const orKey = keys.openrouter;
+    const orKey = opts?.openrouterApiKey || keys.openrouter;
     if (!orKey) throw new Error("Modelo de embeddings é do OpenRouter mas a chave OpenRouter não está configurada.");
-    const [v] = await openRouterEmbed(model, [text], orKey);
-    vec = v;
+    const res = await openRouterEmbed(model, [text], orKey);
+    vec = res.vectors[0];
+    measuredTokens = res.promptTokens;
   } else {
-    const gKey = apiKey || keys.gemini;
+    const gKey = opts?.geminiApiKey || apiKey || keys.gemini;
     if (!gKey) throw new Error("apiKey Gemini vazia — configure em /configuracoes");
     const { GoogleGenerativeAI } = await import("@google/generative-ai");
     const genAI = new GoogleGenerativeAI(gKey);
     const gModel = genAI.getGenerativeModel({ model });
     const res = await gModel.embedContent({
       content: { role: "user", parts: [{ text }] },
-      taskType: "RETRIEVAL_QUERY" as any,
+      taskType: "RETRIEVAL_QUERY" as never,
       outputDimensionality: EMBEDDING_DIMS,
-    } as any);
+    } as never);
     vec = res.embedding.values;
   }
 
   if (!vec || vec.length !== EMBEDDING_DIMS) {
     throw new Error(`embedQuery: dimensão ${vec?.length} ≠ ${EMBEDDING_DIMS} (modelo "${model}"). Reindexe a base ou troque o modelo.`);
   }
+
+  void logEmbeddingUsage({
+    provider,
+    model,
+    inputTokens: measuredTokens ?? Math.max(1, Math.ceil(text.length / APPROX_CHARS_PER_TOKEN)),
+    clientId: opts?.clientId,
+    durationMs: Date.now() - startedAt,
+    kind: "rag_embed_query",
+  });
 
   if (cacheEnabled) {
     if (ragQueryCache.size >= RAG_QUERY_CACHE_MAX) {
@@ -493,10 +599,13 @@ export async function indexKnowledgeDocument(opts: {
   title: string;
   content: string;
   apiKey?: string | null;
+  geminiApiKey?: string | null;
+  openrouterApiKey?: string | null;
+  nvidiaApiKey?: string | null;
   /** Força re-indexação mesmo se o conteúdo não mudou (ex: trocou o modelo de embeddings). */
   force?: boolean;
 }): Promise<IndexResult> {
-  const { knowledgeId, agentId, clientId, title, content, apiKey, force } = opts;
+  const { knowledgeId, agentId, clientId, title, content, apiKey, geminiApiKey, openrouterApiKey, nvidiaApiKey, force } = opts;
   if (!supabaseAdmin) return { ok: false, chunks: 0, error: "DB indisponível" };
   const embeddingModel = await getRagEmbeddingRef();
 
@@ -531,7 +640,12 @@ export async function indexKnowledgeDocument(opts: {
     const chunks = chunkText(fullText);
     if (chunks.length === 0) return { ok: true, chunks: 0 };
 
-    const embeddings = await embedTexts(chunks, apiKey);
+    const embeddings = await embedTexts(chunks, apiKey, {
+      geminiApiKey,
+      openrouterApiKey,
+      nvidiaApiKey,
+      clientId,
+    });
 
     // Atômico: delete + insert numa transação? Supabase JS não dá transação
     // nativa, mas a janela de inconsistência é mínima e o pior caso é a IA
@@ -631,10 +745,13 @@ export async function searchKnowledge(opts: {
   agentId: number;
   clientId: string | null;
   apiKey: string;
+  geminiApiKey?: string | null;
+  openrouterApiKey?: string | null;
+  nvidiaApiKey?: string | null;
   topK?: number;
   minSimilarity?: number;
 }): Promise<RagMatch[]> {
-  const { query, agentId, clientId, apiKey, topK = 5, minSimilarity = 0.20 } = opts;
+  const { query, agentId, clientId, apiKey, geminiApiKey, openrouterApiKey, nvidiaApiKey, topK = 5, minSimilarity = 0.20 } = opts;
   if (!query || !query.trim()) return [];
   if (!supabaseAdmin) return [];
 
@@ -647,7 +764,12 @@ export async function searchKnowledge(opts: {
     crypto.createHash("sha1").update((c || "").trim()).digest("hex").slice(0, 16);
 
   try {
-    const qEmbed = await embedQuery(query.trim(), apiKey);
+    const qEmbed = await embedQuery(query.trim(), apiKey, {
+      geminiApiKey,
+      openrouterApiKey,
+      nvidiaApiKey,
+      clientId,
+    });
 
     const { data, error } = await supabaseAdmin.rpc("match_knowledge_chunks", {
       query_embedding: qEmbed as any,

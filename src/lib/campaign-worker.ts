@@ -16,6 +16,7 @@
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import * as channel from "@/lib/channel";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
 import { webSearch, formatResultsForAI } from "@/lib/web-search";
 import { logTokenUsage } from "@/lib/token-usage";
@@ -37,7 +38,19 @@ import {
   selectCampaignAbVariant,
   type AbVariantKey,
 } from "@/lib/campaign-ab-testing";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import {
+  extractInstagramPendingHandle,
+  getBrazilPhoneVariants,
+  isInstagramJid,
+} from "@/lib/jid-utils";
+import { normalizeInstagramProfile } from "@/lib/scraper-instagram";
+import {
+  enqueueInstagramDmLeads,
+  evaluateInstagramGovernor,
+  generateSarahInstagramInviteCopy,
+  validateInstagramInviteCopy,
+  type EnqueueInstagramDmLeadInput,
+} from "@/lib/instagram-outreach";
 import { isChatRowInbound } from "@/lib/chat-direction";
 import { calculateChunkTypingMs, calculateTypingDelayMs, DEFAULT_TYPING_DELAY_CONFIG } from "@/lib/agent-delay";
 import {
@@ -1150,6 +1163,81 @@ async function addCampaignLog(campaignId: string, message: string, level: "info"
   }
 }
 
+function getCampaignWhatsappProviders(): string[] {
+  return [...WHATSAPP_PROVIDERS];
+}
+
+function isCampaignWhatsappProvider(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (isInstagramProvider(raw)) return false;
+  return getCampaignWhatsappProviders().includes(raw);
+}
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
+
+function extractValidIgHandleFromAny(raw: string | null | undefined): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  if (isInstagramJidSafe(trimmed)) {
+    const h =
+      typeof extractInstagramPendingHandle === "function"
+        ? extractInstagramPendingHandle(trimmed)
+        : trimmed.toLowerCase().startsWith("ig-pending:")
+          ? trimmed.slice("ig-pending:".length).toLowerCase()
+          : null;
+    return h || null;
+  }
+  const url = normalizeInstagramProfile(trimmed);
+  if (!url) return null;
+  const match = url.match(/instagram\.com\/([a-z0-9._]{1,30})/i);
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+type CampaignChannelMode = "whatsapp" | "instagram" | "cascade";
+
+async function resolveCampaignChannelMode(
+  c: Record<string, unknown>,
+): Promise<CampaignChannelMode> {
+  const explicit = String(c.channel || "").trim().toLowerCase();
+  if (explicit === "instagram" || explicit === "cascade") return explicit;
+  if (explicit === "whatsapp") return "whatsapp";
+
+  const campId = String(c.id || "").trim();
+  if (campId) {
+    try {
+      const { data } = await supabase
+        .from("app_settings")
+        .select("value")
+        .eq("key", `campaign_channel:${campId}`)
+        .maybeSingle();
+      const val = String((data as { value?: string } | null)?.value || "").trim().toLowerCase();
+      if (val === "instagram" || val === "cascade") return val;
+    } catch { /* ignore */ }
+  }
+
+  const inst = String(c.instance_name || "").trim();
+  if (inst && !isAutoPoolInstance(inst) && c.client_id) {
+    try {
+      const { data: conn } = await supabase
+        .from("channel_connections")
+        .select("provider")
+        .eq("client_id", String(c.client_id))
+        .eq("instance_name", inst)
+        .maybeSingle();
+      if (!isCampaignWhatsappProvider((conn as { provider?: string | null } | null)?.provider)) {
+        return "instagram";
+      }
+    } catch { /* ignore */ }
+  }
+
+  return "whatsapp";
+}
+
 /**
  * Diagnostica PRÉ-envio: falha cedo e claro se Evolution/instância/API estiver capenga.
  * Chamado por startCampaign antes de agendar o primeiro envio.
@@ -1159,17 +1247,21 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
   if (!c) return { ok: false, error: "Campanha não encontrada no banco." };
   if (!c.client_id) return { ok: false, error: "Campanha sem client_id — vincule a campanha a um cliente antes de disparar." };
 
+  const campaignChannel = await resolveCampaignChannelMode(c as Record<string, unknown>);
+
   // Proteção Anti-Ban desligada nesta campanha? Então o preflight não bloqueia
   // por cota, quarentena ou chip em berçário.
   const coldShieldEnabled = await resolveCampaignColdShield(c);
 
-  // Checa env
-  const evoUrl = process.env.EVOLUTION_API_URL || "";
-  if (!evoUrl || evoUrl.includes("url_aqui")) {
-    return { ok: false, error: "EVOLUTION_API_URL não configurada em .env.local — impossível disparar." };
-  }
-  if (!process.env.EVOLUTION_API_KEY) {
-    return { ok: false, error: "EVOLUTION_API_KEY não configurada em .env.local." };
+  // Checa env (somente para campanhas WhatsApp / Cascata com perna WA)
+  if (campaignChannel !== "instagram") {
+    const evoUrl = process.env.EVOLUTION_API_URL || "";
+    if (!evoUrl || evoUrl.includes("url_aqui")) {
+      return { ok: false, error: "EVOLUTION_API_URL não configurada em .env.local — impossível disparar." };
+    }
+    if (!process.env.EVOLUTION_API_KEY) {
+      return { ok: false, error: "EVOLUTION_API_KEY não configurada em .env.local." };
+    }
   }
 
   // Checa se tem targets pending
@@ -1202,6 +1294,17 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
     }
   }
 
+  // Campanhas puramente Instagram não usam Evolution nem pool WA (entram na Fila DM 1-Clique ou Browser Worker Fase 3)
+  if (campaignChannel === "instagram") {
+    if (c.instance_name && !isAutoPoolInstance(c.instance_name)) {
+      const owned = await isInstanceOwnedByClient(c.instance_name, c.client_id);
+      if (!owned) {
+        return { ok: false, error: `Conexão Instagram "${c.instance_name}" não pertence a este cliente.` };
+      }
+    }
+    return { ok: true };
+  }
+
   // Checa se a instância existe e está conectada (ou se usa Pool Automático multi-chip)
   if (isAutoPoolInstance(c.instance_name)) {
     const poolCheck = await resolveHealthyCampaignChip(c.client_id, c.instance_name, {
@@ -1217,6 +1320,12 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
   } else {
     try {
       const ch = await channel.resolveChannel(c.instance_name, { fresh: true });
+      if (!isCampaignWhatsappProvider(ch.provider)) {
+        return {
+          ok: false,
+          error: `A conexão "${c.instance_name}" é do canal Instagram e não pode disparar campanha WhatsApp. Altere o canal para Instagram ou Cascata.`,
+        };
+      }
       if (ch.provider === "whatsapp_cloud") {
         if (!ch.cloud?.access_token || !ch.cloud?.phone_number_id) {
           return { ok: false, error: `Conexão Cloud "${c.instance_name}" sem token/phone_number_id. Configure em /whatsapp.` };
@@ -1338,7 +1447,9 @@ function normalizeJid(jid: string): string {
  */
 export async function findOrCreateContactSession(clientId: string, remoteJidRaw: string, instanceName: string, nomeNegocio?: string | null, agentId?: number | null): Promise<{ contactId: string; sessionId: string | null } | null> {
   const remoteJid = normalizeJid(remoteJidRaw);
-  const phone = remoteJid.replace(/@.*$/, "").replace(/\D/g, "");
+  const phone = isInstagramJidSafe(remoteJid)
+    ? null
+    : remoteJid.replace(/@.*$/, "").replace(/\D/g, "");
 
   const { data: chan } = await supabase
     .from("channel_connections")
@@ -1597,10 +1708,22 @@ export async function resolveHealthyCampaignChip(
       error = baseRes.error;
     }
 
-    const { data: connRows } = await supabase
+    // Trap #24: filtrar estritamente WHATSAPP_PROVIDERS no __auto_pool__ WA
+    const waProviders = getCampaignWhatsappProviders();
+    const connBaseQuery = supabase
       .from("channel_connections")
-      .select("instance_name, status, provider_config")
+      .select("instance_name, status, provider, provider_config")
       .eq("client_id", clientId);
+    const connScopedQuery =
+      typeof (connBaseQuery as unknown as { or?: unknown }).or === "function"
+        ? connBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : connBaseQuery;
+    const { data: rawConnRows } = await connScopedQuery;
+    const connRows = Array.isArray(rawConnRows)
+      ? rawConnRows.filter((r) =>
+          isCampaignWhatsappProvider((r as { provider?: string | null })?.provider),
+        )
+      : rawConnRows;
 
     const openConns: string[] = [];
     const openSet = new Set<string>();
@@ -3594,10 +3717,22 @@ export async function resolvePreValidationChip(
       error = legacy.error;
     }
 
-    const { data: connRows } = await supabase
+    // Trap #24: filtrar WHATSAPP_PROVIDERS também no chip de pré-validação USyncQuery
+    const waProviders = getCampaignWhatsappProviders();
+    const preConnBase = supabase
       .from("channel_connections")
-      .select("instance_name, status")
+      .select("instance_name, status, provider")
       .eq("client_id", clientId);
+    const preConnScoped =
+      typeof (preConnBase as unknown as { or?: unknown }).or === "function"
+        ? preConnBase.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : preConnBase;
+    const { data: rawConnRows } = await preConnScoped;
+    const connRows = Array.isArray(rawConnRows)
+      ? rawConnRows.filter((r) =>
+          isCampaignWhatsappProvider((r as { provider?: string | null })?.provider),
+        )
+      : rawConnRows;
 
     const openSet = new Set<string>();
     for (const r of connRows || []) {
@@ -3787,6 +3922,250 @@ export async function preValidateCampaignNumbers(
   return { checked, skippedInvalid, instanceUsed: checkInstance };
 }
 
+/**
+ * Processa a perna Instagram de uma campanha (`channel = "instagram"` ou `"cascade"`):
+ * - Fase 1 (padrão `assisted_1click`): enfileira leads elegíveis com `@instagram` na Fila DM 1-Clique
+ *   via `enqueueInstagramDmLeads` com copy Sarah v3 validada contra links.
+ * - Fase 3 opt-in (`browser_worker`): consulta `evaluateInstagramGovernor` e despacha 1ª DM fria
+ *   para `IG_BROWSER_WORKER_URL` (com proxy residencial/4G obrigatório + circuit breaker).
+ * - REGRA INVIOLÁVEL: JAMAIS chama `instagram_official` para 1ª DM fria!
+ */
+async function processInstagramOutreachForCampaign(
+  campaignId: string,
+  camp: Record<string, unknown>,
+  mode: "instagram" | "cascade",
+): Promise<{ queuedCount: number; browserSentCount: number; skippedNoIg: number; pausedReason?: string }> {
+  const clientId = String(camp.client_id || "").trim();
+  const instanceName = String(camp.instance_name || "").trim();
+  const templateRaw = String(camp.message_template || "").trim();
+
+  const { data: pendingTargets } = await supabase
+    .from("campaign_targets")
+    .select("id, remote_jid, nome_negocio, ramo_negocio, status")
+    .eq("campaign_id", campaignId)
+    .eq("client_id", clientId)
+    .eq("status", "pending")
+    .limit(500);
+
+  const targets = (pendingTargets || []) as Array<{
+    id: string;
+    remote_jid: string;
+    nome_negocio?: string | null;
+    ramo_negocio?: string | null;
+    status: string;
+  }>;
+  if (targets.length === 0) {
+    return { queuedCount: 0, browserSentCount: 0, skippedNoIg: 0 };
+  }
+
+  // Busca leads do tenant para obter @instagram, nota e avaliações
+  const targetJids = Array.from(new Set(targets.map((t) => t.remote_jid).filter(Boolean)));
+  const leadByJid = new Map<string, Record<string, unknown>>();
+  if (targetJids.length > 0) {
+    try {
+      const { data: leadRows } = await supabase
+        .from("leads_extraidos")
+        .select("id, remoteJid, nome_negocio, ramo_negocio, instagram, avaliacao, reviews, endereco")
+        .eq("client_id", clientId)
+        .in("remoteJid", targetJids);
+      for (const lr of (leadRows || []) as Array<Record<string, unknown>>) {
+        if (lr.remoteJid) leadByJid.set(String(lr.remoteJid), lr);
+      }
+    } catch { /* fallback só com dados do target */ }
+  }
+
+  // Verifica se a conexão IG está em modo Fase 3 (`browser_worker`) + config de governança
+  let outreachMode: "assisted_1click" | "browser_worker" = "assisted_1click";
+  let igConnConfig: Record<string, unknown> = {};
+  if (instanceName && !isAutoPoolInstance(instanceName)) {
+    try {
+      const { data: conn } = await supabase
+        .from("channel_connections")
+        .select("provider, provider_config")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      const typedConn = conn as { provider?: string | null; provider_config?: Record<string, unknown> | null } | null;
+      igConnConfig = typedConn?.provider_config || {};
+      if (
+        typedConn?.provider === "instagram_browser" ||
+        String(igConnConfig.outreach_mode || "").toLowerCase() === "browser_worker"
+      ) {
+        outreachMode = "browser_worker";
+      }
+    } catch { /* default assisted_1click */ }
+  }
+
+  const eligible: Array<{
+    target: (typeof targets)[number];
+    input: EnqueueInstagramDmLeadInput;
+  }> = [];
+  let skippedNoIg = 0;
+
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const lead = leadByJid.get(t.remote_jid);
+    const handle =
+      extractValidIgHandleFromAny(lead?.instagram as string | null | undefined) ||
+      extractValidIgHandleFromAny(t.remote_jid);
+    if (!handle) {
+      skippedNoIg++;
+      continue;
+    }
+
+    const companyName = String(t.nome_negocio || lead?.nome_negocio || handle).trim();
+    const category = String(t.ramo_negocio || lead?.ramo_negocio || "").trim() || null;
+    const ratingVal = lead?.avaliacao != null ? Number(lead.avaliacao) : null;
+    const reviewsVal = lead?.reviews != null ? Number(lead.reviews) : null;
+    const generated = generateSarahInstagramInviteCopy({
+      companyName,
+      rating: Number.isFinite(ratingVal) ? ratingVal : null,
+      reviewsCount: Number.isFinite(reviewsVal) ? reviewsVal : null,
+      category,
+      variantSeed: i,
+    });
+    const customCheck = templateRaw ? validateInstagramInviteCopy(templateRaw) : { ok: false };
+    const finalCopy = customCheck.ok ? templateRaw : generated.text;
+
+    eligible.push({
+      target: t,
+      input: {
+        leadId: (lead?.id as number | string | null | undefined) ?? null,
+        campaignId,
+        instanceName: instanceName || null,
+        igUsername: handle,
+        companyName,
+        category,
+        rating: Number.isFinite(ratingVal) ? ratingVal : null,
+        reviewsCount: Number.isFinite(reviewsVal) ? reviewsVal : null,
+        copyText: finalCopy,
+        archetype: generated.archetype,
+      },
+    });
+  }
+
+  let browserSentCount = 0;
+  let pausedReason: string | undefined;
+  let remainingForQueue = eligible;
+
+  // Fase 3 Opt-In: ig-browser-worker (somente se explicitamente habilitado + Governor aprovado)
+  const workerUrl = String(process.env.IG_BROWSER_WORKER_URL || "").trim().replace(/\/$/, "");
+  const workerToken = String(process.env.IG_BROWSER_WORKER_TOKEN || "").trim();
+  if (mode === "instagram" && outreachMode === "browser_worker" && workerUrl && eligible.length > 0) {
+    const gov = evaluateInstagramGovernor({
+      accountAgeDays: Number(igConnConfig.account_age_days ?? 0),
+      sentToday: Number(igConnConfig.sent_today ?? 0),
+      sentLastHour: Number(igConnConfig.sent_last_hour ?? 0),
+      recentChallenges24h: Number(igConnConfig.recent_challenges_24h ?? 0),
+      actionBlockedUntil: (igConnConfig.action_blocked_until as string | null) ?? null,
+      selfieBlocked: Boolean(igConnConfig.selfie_blocked),
+    });
+
+    if (!gov.allowed) {
+      pausedReason = `Instagram Reputation Governor bloqueou envio autônomo (${gov.reason || gov.tier}) — leads mantidos na Fila DM 1-Clique segura.`;
+      await addCampaignLog(campaignId, `🛡️ ${pausedReason}`, "warning");
+    } else {
+      const budget = Math.max(
+        0,
+        Math.min(
+          gov.dailyCap - Number(igConnConfig.sent_today ?? 0),
+          gov.hourlyCap - Number(igConnConfig.sent_last_hour ?? 0),
+          5,
+        ),
+      );
+      const toSendNow = eligible.slice(0, budget);
+      remainingForQueue = eligible.slice(toSendNow.length);
+
+      for (let idx = 0; idx < toSendNow.length; idx++) {
+        const item = toSendNow[idx];
+        try {
+          const resp = await fetch(`${workerUrl}/send-first-dm`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(workerToken ? { "x-ig-worker-token": workerToken } : {}),
+            },
+            body: JSON.stringify({
+              accountId: instanceName,
+              clientId,
+              handle: item.input.igUsername,
+              message: item.input.copyText,
+              proxyUrl: String(igConnConfig.proxy_url || "").trim() || null,
+              proxyType: String(igConnConfig.proxy_type || "").trim() || null,
+              slowMode: true,
+              preInteract: igConnConfig.pre_interact !== false,
+              accountAgeDays: Number(igConnConfig.account_age_days ?? 0),
+              sentToday: Number(igConnConfig.sent_today ?? 0) + browserSentCount,
+              sentLastHour: Number(igConnConfig.sent_last_hour ?? 0) + browserSentCount,
+            }),
+            signal: AbortSignal.timeout(90_000),
+          });
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            code?: string;
+            error?: string;
+          };
+          if (resp.ok && data.ok) {
+            browserSentCount++;
+            await supabase
+              .from("campaign_targets")
+              .update({ status: "sent", sent_at: new Date().toISOString() })
+              .eq("id", item.target.id)
+              .eq("client_id", clientId);
+          } else {
+            const code = String(data.code || "worker_rejected");
+            if (
+              code === "action_blocked" ||
+              code === "checkpoint_required" ||
+              code === "selfie_required" ||
+              code === "proxy_required"
+            ) {
+              pausedReason = `ig-browser-worker acionou Circuit Breaker (${code}): ${data.error || "envio pausado"}`;
+              await addCampaignLog(campaignId, `🛑 ${pausedReason}`, "error");
+              remainingForQueue = [...toSendNow.slice(idx), ...remainingForQueue];
+              break;
+            }
+            remainingForQueue = [item, ...remainingForQueue];
+          }
+        } catch (err: unknown) {
+          pausedReason = `ig-browser-worker indisponível (${err instanceof Error ? err.message : String(err)}) — fallback para Fila 1-Clique.`;
+          await addCampaignLog(campaignId, `⚠️ ${pausedReason}`, "warning");
+          remainingForQueue = [...toSendNow.slice(idx), ...remainingForQueue];
+          break;
+        }
+      }
+    }
+  }
+
+  let queuedCount = 0;
+  if (remainingForQueue.length > 0) {
+    const enq = await enqueueInstagramDmLeads(
+      clientId,
+      remainingForQueue.map((e) => e.input),
+    );
+    queuedCount = enq.inserted.length;
+
+    const nowIso = new Date().toISOString();
+    for (const item of remainingForQueue) {
+      // Em campanha exclusivamente IG, marca target como enfileirado na Fila 1-Clique;
+      // em cascata, pula apenas targets sem WhatsApp (ig:* / ig-pending:*) para não bater na Evolution.
+      if (mode === "instagram" || isInstagramJidSafe(item.target.remote_jid)) {
+        await supabase
+          .from("campaign_targets")
+          .update({
+            status: mode === "instagram" ? "sent" : "skipped",
+            sent_at: mode === "instagram" ? nowIso : null,
+            error_message: "Enfileirado na Fila DM 1-Clique do Instagram (Fase 1).",
+          })
+          .eq("id", item.target.id)
+          .eq("client_id", clientId);
+      }
+    }
+  }
+
+  return { queuedCount, browserSentCount, skippedNoIg, pausedReason };
+}
+
 export async function startCampaign(campaignId: string): Promise<{ ok: boolean; error?: string }> {
   // Preflight — falha cedo com mensagem clara, em vez de deixar a campanha sofrer em silêncio.
   const check = await preflightCheck(campaignId);
@@ -3799,6 +4178,57 @@ export async function startCampaign(campaignId: string): Promise<{ ok: boolean; 
       updated_at: new Date().toISOString(),
     }).eq("id", campaignId);
     return { ok: false, error: check.error };
+  }
+
+  const { data: campMeta } = await supabase
+    .from("campaigns")
+    .select("*")
+    .eq("id", campaignId)
+    .maybeSingle();
+
+  const campaignChannel = campMeta
+    ? await resolveCampaignChannelMode(campMeta as Record<string, unknown>)
+    : "whatsapp";
+
+  if (campMeta && campaignChannel === "instagram") {
+    const igOutcome = await processInstagramOutreachForCampaign(
+      campaignId,
+      campMeta as Record<string, unknown>,
+      "instagram",
+    );
+    const nowIso = new Date().toISOString();
+    const finalStatus = igOutcome.pausedReason ? "paused" : "completed";
+    await supabase
+      .from("campaigns")
+      .update({
+        status: finalStatus,
+        started_at: nowIso,
+        updated_at: nowIso,
+        last_error: igOutcome.pausedReason || null,
+        last_error_at: igOutcome.pausedReason ? nowIso : null,
+      })
+      .eq("id", campaignId);
+    await addCampaignLog(
+      campaignId,
+      `📸 Campanha Instagram processada: ${igOutcome.queuedCount} na Fila DM 1-Clique · ${igOutcome.browserSentCount} via Browser Worker · ${igOutcome.skippedNoIg} sem @instagram.`,
+      igOutcome.pausedReason ? "warning" : "success",
+    );
+    return { ok: true };
+  }
+
+  if (campMeta && campaignChannel === "cascade") {
+    const cascadeOutcome = await processInstagramOutreachForCampaign(
+      campaignId,
+      campMeta as Record<string, unknown>,
+      "cascade",
+    );
+    if (cascadeOutcome.queuedCount > 0) {
+      await addCampaignLog(
+        campaignId,
+        `🔀 Cascata IG → WhatsApp: ${cascadeOutcome.queuedCount} lead(s) com @instagram adicionados à Fila DM 1-Clique; leads com WhatsApp seguem no disparo WA.`,
+        "info",
+      );
+    }
   }
 
   await supabase.from("campaigns").update({

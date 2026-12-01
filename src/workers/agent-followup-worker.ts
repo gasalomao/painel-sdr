@@ -4,17 +4,21 @@ import { renderTemplate } from "@/lib/template-vars";
 import { getEvolutionConfig } from "@/lib/evolution";
 import { checkSchedulesSync, computeNextBusinessWindowAt } from "@/lib/agent-format";
 import { isLeadOptedOut } from "@/lib/opt-out";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
-import { isChatRowOutbound } from "@/lib/chat-direction";
+import { getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
+import { isInstagramProvider } from "@/lib/providers/types";
+import { isChatRowInbound, isChatRowOutbound } from "@/lib/chat-direction";
 import { personalizeFollowupWithAI } from "@/lib/followup-worker";
 import {
+  computeFollowupStepDelayDays,
   evaluateIntelligentFollowupFull,
+  extractPreviewTrackingStatus,
   loadScheduledCallbackForLead,
   normalizeIntelligentFollowupStrategy,
   readIntelligentFollowupDailyCounters,
   recordIntelligentFollowupDailySend,
   type FollowupChipHealthSnapshot,
   type FollowupHistoryMessage,
+  type FollowupStage,
 } from "@/lib/intelligent-followup";
 import {
   canDispatchOnInstance,
@@ -33,6 +37,138 @@ export function computeAgentFollowupComposingMs(messageLength: number): number {
 
 export function computeAgentFollowupBatchDelayMs(): number {
   return 3500 + Math.floor(Math.random() * 5001);
+}
+
+export interface PostPreviewFollowupStep {
+  step?: number;
+  day_offset?: number;
+  template?: string;
+}
+
+export interface PostPreviewFollowupBranchConfig {
+  trackToken: string | null;
+  stepsUnopened: PostPreviewFollowupStep[];
+  stepsOpened: PostPreviewFollowupStep[];
+}
+
+function normalizeTrackingStatusSafe(
+  bd: Record<string, unknown> | null | undefined,
+): { opened: boolean; firstOpenedAt: string | null; openCount: number; token: string | null } {
+  if (typeof extractPreviewTrackingStatus === "function") {
+    return extractPreviewTrackingStatus(bd);
+  }
+  const tracking =
+    bd && typeof bd.preview_tracking === "object" && bd.preview_tracking !== null
+      ? (bd.preview_tracking as Record<string, unknown>)
+      : null;
+  const rawFirst = tracking?.first_opened_at ?? tracking?.firstOpenedAt;
+  const firstOpenedAt = typeof rawFirst === "string" && rawFirst.trim() ? rawFirst.trim() : null;
+  const openCount = Number(tracking?.open_count ?? tracking?.openCount ?? 0) || 0;
+  const token = typeof tracking?.token === "string" && tracking.token.trim() ? tracking.token.trim() : null;
+  return { opened: Boolean(firstOpenedAt) || openCount > 0, firstOpenedAt, openCount, token };
+}
+
+async function loadPostPreviewFollowupBranch(
+  clientId: string,
+  remoteJid: string,
+  leadId?: number | null,
+): Promise<PostPreviewFollowupBranchConfig | null> {
+  if (!supabaseAdmin || !clientId || !remoteJid) return null;
+  try {
+    const { data: row } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", `post_preview_followup:${clientId}`)
+      .maybeSingle();
+    if (!row?.value) return null;
+    const parsed: unknown = JSON.parse(String(row.value));
+    if (!Array.isArray(parsed)) return null;
+
+    const jidVariants = new Set<string>([remoteJid]);
+    for (const digits of getBrazilPhoneVariants(remoteJid)) {
+      if (digits.length >= 10) {
+        jidVariants.add(digits);
+        jidVariants.add(`${digits}@s.whatsapp.net`);
+      }
+    }
+
+    const match = (parsed as Array<Record<string, unknown>>).find((entry) => {
+      const entryJid = typeof entry?.remote_jid === "string" ? entry.remote_jid.trim() : "";
+      if (entryJid && jidVariants.has(entryJid)) return true;
+      if (leadId != null && entry?.lead_id != null && Number(entry.lead_id) === Number(leadId)) return true;
+      return false;
+    });
+    if (!match) return null;
+
+    const branches =
+      match.branches && typeof match.branches === "object"
+        ? (match.branches as Record<string, unknown>)
+        : {};
+    const rawUnopened = branches.unopened ?? match.steps_unopened;
+    const rawOpened = branches.opened_silent ?? match.steps_opened;
+    const toSteps = (val: unknown): PostPreviewFollowupStep[] =>
+      Array.isArray(val)
+        ? val.filter((s): s is PostPreviewFollowupStep => Boolean(s && typeof s === "object"))
+        : [];
+    const trackToken =
+      typeof match.track_token === "string" && match.track_token.trim() ? match.track_token.trim() : null;
+    return {
+      trackToken,
+      stepsUnopened: toSteps(rawUnopened),
+      stepsOpened: toSteps(rawOpened),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Calcula o atraso (em minutos) para o passo `stepNumber` (1..6),
+ * suportando `post_preview_delays_days`, `cold_delays_days` e campanhas legadas de 4 passos.
+ */
+export function computeAgentFollowupStepDelayMinutes(
+  agentOptions: Record<string, unknown> | null | undefined,
+  stepNumber: number,
+  stage?: FollowupStage | null,
+): number {
+  const clampedStep = Math.min(6, Math.max(1, Math.floor(stepNumber || 1)));
+  const rawStrategy = agentOptions?.followup_strategy;
+  if (rawStrategy && typeof rawStrategy === "object" && (rawStrategy as { enabled?: unknown }).enabled === true) {
+    const strategy = normalizeIntelligentFollowupStrategy(rawStrategy);
+    const days =
+      typeof computeFollowupStepDelayDays === "function"
+        ? computeFollowupStepDelayDays(strategy, clampedStep, stage)
+        : 3;
+    return Math.min(43200, Math.max(60, Math.round(days * 1440)));
+  }
+
+  const followUpOpts =
+    agentOptions?.follow_up && typeof agentOptions.follow_up === "object"
+      ? (agentOptions.follow_up as Record<string, unknown>)
+      : {};
+  const isPostPreview =
+    stage === "preview_sent_not_opened" ||
+    stage === "preview_opened_silent" ||
+    stage === "proposal_sent_silent";
+  if (isPostPreview && Array.isArray(followUpOpts.post_preview_delays_days)) {
+    const strategy = normalizeIntelligentFollowupStrategy({
+      post_preview_delays_days: followUpOpts.post_preview_delays_days,
+      cold_delays_days: followUpOpts.cold_delays_days,
+    });
+    const days =
+      typeof computeFollowupStepDelayDays === "function"
+        ? computeFollowupStepDelayDays(strategy, clampedStep, stage)
+        : 2;
+    return Math.min(43200, Math.max(60, Math.round(days * 1440)));
+  }
+
+  const key = ["", "1h", "4h", "24h", "48h", "step5", "step6"][clampedStep];
+  const configured = Number(followUpOpts[`follow_up_${key}_delay_minutes`]);
+  if (Number.isFinite(configured) && configured > 0) {
+    return Math.min(43200, Math.max(1, Math.round(configured)));
+  }
+  const fallbackMinutes = [0, 60, 240, 1440, 2880, 4320, 7200];
+  return fallbackMinutes[clampedStep] || 1440;
 }
 
 async function isAgentFollowupInstanceGovernedByMeta(
@@ -74,8 +210,97 @@ export interface ClaimedFollowUp {
 
 const CONTEXTUAL_FOLLOWUP_AI_TIMEOUT_MS = 12_000;
 
+const IG_FOLLOWUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+const IG_FOLLOWUP_SAFE_MARGIN_MS = 30 * 60 * 1000;
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
+
+function isInstagramProviderSafe(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  if (typeof isInstagramProvider === "function") return isInstagramProvider(provider);
+  return String(provider).trim().toLowerCase().startsWith("instagram");
+}
+
+export function isValidFollowupJid(remoteJid: string | null | undefined): boolean {
+  const clean = String(remoteJid || "").trim();
+  if (!clean) return false;
+  return /^[1-9]\d{5,19}@s\.whatsapp\.net$/.test(clean) || /^ig:\d{5,30}$/i.test(clean);
+}
+
+async function resolveInstagramWindowStatus(
+  clientId: string,
+  remoteJid: string,
+  nowMs = Date.now(),
+): Promise<{ open: boolean; lastInboundIso: string | null; expiresAtIso: string | null }> {
+  if (!supabaseAdmin || !clientId || !remoteJid) {
+    return { open: false, lastInboundIso: null, expiresAtIso: null };
+  }
+  let explicitExpiryMs = NaN;
+  let lastInboundMs = NaN;
+
+  try {
+    const { data: sess, error } = await supabaseAdmin
+      .from("sessions")
+      .select("last_customer_message_at, ig_window_expires_at")
+      .eq("client_id", clientId)
+      .eq("remote_jid", remoteJid)
+      .order("last_message_at", { ascending: false, nullsFirst: false })
+      .limit(1)
+      .maybeSingle();
+    if (!error && sess) {
+      const s = sess as { last_customer_message_at?: string | null; ig_window_expires_at?: string | null };
+      if (s.ig_window_expires_at) {
+        const ms = new Date(s.ig_window_expires_at).getTime();
+        if (Number.isFinite(ms)) explicitExpiryMs = ms;
+      }
+      if (s.last_customer_message_at) {
+        const ms = new Date(s.last_customer_message_at).getTime();
+        if (Number.isFinite(ms)) lastInboundMs = ms;
+      }
+    }
+  } catch { /* coluna pode não existir antes da migration 037 */ }
+
+  if (!Number.isFinite(explicitExpiryMs) && !Number.isFinite(lastInboundMs)) {
+    try {
+      const { data: rows } = await supabaseAdmin
+        .from("chats_dashboard")
+        .select("sender_type, is_from_me, created_at")
+        .eq("client_id", clientId)
+        .eq("remote_jid", remoteJid)
+        .order("created_at", { ascending: false })
+        .limit(20);
+      for (const r of (rows || []) as Array<{ sender_type?: string | null; is_from_me?: boolean | null; created_at?: string | null }>) {
+        if (isChatRowInbound(r) && r.created_at) {
+          const ms = new Date(r.created_at).getTime();
+          if (Number.isFinite(ms)) {
+            lastInboundMs = ms;
+            break;
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const expiryMs = Number.isFinite(explicitExpiryMs)
+    ? explicitExpiryMs
+    : Number.isFinite(lastInboundMs)
+      ? lastInboundMs + IG_FOLLOWUP_WINDOW_MS
+      : NaN;
+
+  const open = Number.isFinite(expiryMs) && nowMs < expiryMs - IG_FOLLOWUP_SAFE_MARGIN_MS;
+  return {
+    open,
+    lastInboundIso: Number.isFinite(lastInboundMs) ? new Date(lastInboundMs).toISOString() : null,
+    expiresAtIso: Number.isFinite(expiryMs) ? new Date(expiryMs).toISOString() : null,
+  };
+}
+
 function expandJidVariants(remoteJid: string): string[] {
-  if (!remoteJid || remoteJid.includes("@g.us") || remoteJid.includes("@lid")) {
+  if (!remoteJid || isInstagramJidSafe(remoteJid) || remoteJid.includes("@g.us") || remoteJid.includes("@lid")) {
     return remoteJid ? [remoteJid] : [];
   }
   const variants = new Set<string>([remoteJid]);
@@ -323,11 +548,19 @@ export async function messageFor(
 
     let pushName: string | null = null;
     let hasActiveFutureAppointment = false;
-    let sessionData: { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null } | null = null;
+    let sessionData: {
+      bot_status?: string | null;
+      paused_by?: string | null;
+      paused_at?: string | null;
+      resume_at?: string | null;
+      last_customer_message_at?: string | null;
+      ig_window_expires_at?: string | null;
+    } | null = null;
     let chipHealth: FollowupChipHealthSnapshot | null = null;
+    let isInstagramChannel = isInstagramJidSafe(row.remote_jid);
 
     try {
-      const [contactRes, apptRes, connRes, warmupRes] = await Promise.all([
+      const [contactRes, apptRes, connRes] = await Promise.all([
         supabaseAdmin
           .from("contacts")
           .select("id, push_name")
@@ -344,17 +577,25 @@ export async function messageFor(
           .limit(1),
         supabaseAdmin
           .from("channel_connections")
-          .select("status")
-          .eq("client_id", row.client_id)
-          .eq("instance_name", row.instance_name)
-          .maybeSingle(),
-        supabaseAdmin
-          .from("whatsapp_warmup_configs")
-          .select("is_quarantined, quarantine_until, health_score, stage, days_active, career_mode, cold_outreach_locked_until")
+          .select("status, provider")
           .eq("client_id", row.client_id)
           .eq("instance_name", row.instance_name)
           .maybeSingle(),
       ]);
+
+      const connRow = connRes.data as { status?: string | null; provider?: string | null } | null;
+      if (isInstagramProviderSafe(connRow?.provider)) {
+        isInstagramChannel = true;
+      }
+
+      const warmupRes = isInstagramChannel
+        ? { data: null }
+        : await supabaseAdmin
+            .from("whatsapp_warmup_configs")
+            .select("is_quarantined, quarantine_until, health_score, stage, days_active, career_mode, cold_outreach_locked_until")
+            .eq("client_id", row.client_id)
+            .eq("instance_name", row.instance_name)
+            .maybeSingle();
 
       const cRow = Array.isArray(contactRes.data) ? (contactRes.data[0] as { id?: string; push_name?: string | null } | undefined) : undefined;
       if (cRow?.push_name) pushName = cRow.push_name;
@@ -378,57 +619,130 @@ export async function messageFor(
               .maybeSingle();
         const sessRes = await sessQuery;
         if (sessRes.data) {
-          sessionData = sessRes.data as { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null };
+          sessionData = sessRes.data as {
+            bot_status?: string | null;
+            paused_by?: string | null;
+            paused_at?: string | null;
+            resume_at?: string | null;
+            last_customer_message_at?: string | null;
+            ig_window_expires_at?: string | null;
+          };
         }
       }
 
-      const connStatus = String((connRes.data as { status?: string | null } | null)?.status || "open").toLowerCase();
-      const w = warmupRes.data as Record<string, unknown> | null;
-      const nowMs = now.getTime();
-      const quarantined = Boolean(w?.is_quarantined && w?.quarantine_until && new Date(String(w.quarantine_until)).getTime() > nowMs);
-      const inRehab =
-        w?.career_mode === "rehab" ||
-        Boolean(w?.cold_outreach_locked_until && new Date(String(w.cold_outreach_locked_until)).getTime() > nowMs);
-      const isNursery = Boolean(w && (Number(w.stage ?? 2) <= 1 || (w.days_active != null && Number(w.days_active) < 7)));
-      const lowHealth = Boolean(w && Number(w.health_score ?? 100) < 40);
-      chipHealth = {
-        connected: connStatus === "open" || connStatus === "connected",
-        quarantined,
-        inRehab,
-        isNursery,
-        lowHealth,
-        reason:
-          connStatus !== "open" && connStatus !== "connected"
-            ? `Chip "${row.instance_name}" desconectado (${connStatus}).`
-            : quarantined
-              ? "Chip em quarentena."
-              : inRehab
-                ? "Chip em reabilitação."
-                : isNursery
-                  ? "Chip em berçário."
-                  : lowHealth
-                    ? "Saúde do chip crítica."
-                    : null,
-      };
+      const connStatus = String(connRow?.status || "open").toLowerCase();
+      if (isInstagramChannel) {
+        chipHealth = {
+          connected: connStatus === "open" || connStatus === "connected",
+          reason:
+            connStatus !== "open" && connStatus !== "connected"
+              ? `Conexão Instagram "${row.instance_name}" desconectada (${connStatus}).`
+              : null,
+        };
+      } else {
+        const w = warmupRes.data as Record<string, unknown> | null;
+        const nowMs = now.getTime();
+        const quarantined = Boolean(w?.is_quarantined && w?.quarantine_until && new Date(String(w.quarantine_until)).getTime() > nowMs);
+        const inRehab =
+          w?.career_mode === "rehab" ||
+          Boolean(w?.cold_outreach_locked_until && new Date(String(w.cold_outreach_locked_until)).getTime() > nowMs);
+        const isNursery = Boolean(w && (Number(w.stage ?? 2) <= 1 || (w.days_active != null && Number(w.days_active) < 7)));
+        const lowHealth = Boolean(w && Number(w.health_score ?? 100) < 40);
+        chipHealth = {
+          connected: connStatus === "open" || connStatus === "connected",
+          quarantined,
+          inRehab,
+          isNursery,
+          lowHealth,
+          reason:
+            connStatus !== "open" && connStatus !== "connected"
+              ? `Chip "${row.instance_name}" desconectado (${connStatus}).`
+              : quarantined
+                ? "Chip em quarentena."
+                : inRehab
+                  ? "Chip em reabilitação."
+                  : isNursery
+                    ? "Chip em berçário."
+                    : lowHealth
+                      ? "Saúde do chip crítica."
+                      : null,
+        };
+      }
     } catch {
       /* degradação segura se mocks/tabelas opcionais faltarem */
     }
 
+    const igWindow = isInstagramChannel
+      ? await resolveInstagramWindowStatus(row.client_id, row.remote_jid, now.getTime())
+      : null;
+    const channelSettings =
+      typedAgent.options?.channel_settings && typeof typedAgent.options.channel_settings === "object"
+        ? (typedAgent.options.channel_settings as Record<string, unknown>)
+        : null;
+
     const bd = lead?.business_details && typeof lead.business_details === "object"
       ? (lead.business_details as Record<string, unknown>)
       : null;
-    const previewTracking = bd?.preview_tracking && typeof bd.preview_tracking === "object"
-      ? (bd.preview_tracking as Record<string, unknown>)
-      : null;
+    const trackingStatus = normalizeTrackingStatusSafe(bd);
+    const postPreviewBranch = await loadPostPreviewFollowupBranch(
+      row.client_id,
+      row.remote_jid,
+      typeof lead?.id === "number" ? lead.id : row.lead_id,
+    );
+
+    let resolvedPreviewOpenedAt = trackingStatus.firstOpenedAt;
+    if (!trackingStatus.opened && (postPreviewBranch?.trackToken || trackingStatus.token)) {
+      try {
+        const { getPreviewTrackRecord } = await import("@/lib/preview-tracking");
+        if (typeof getPreviewTrackRecord === "function") {
+          const trackRec = await getPreviewTrackRecord(
+            String(postPreviewBranch?.trackToken || trackingStatus.token),
+          );
+          if (trackRec && (trackRec.firstOpenedAt || trackRec.openCount > 0)) {
+            resolvedPreviewOpenedAt = trackRec.firstOpenedAt || new Date().toISOString();
+          }
+        }
+      } catch {
+        /* non-fatal */
+      }
+    }
+
+    const effectiveStrategy = {
+      ...strategy,
+      templates: {
+        ...strategy.templates,
+        ...(postPreviewBranch?.stepsOpened.length
+          ? {
+              post_preview_opened: postPreviewBranch.stepsOpened
+                .map((s) => (typeof s.template === "string" ? s.template.trim() : ""))
+                .filter(Boolean),
+            }
+          : {}),
+        ...(postPreviewBranch?.stepsUnopened.length
+          ? {
+              post_preview_not_opened: postPreviewBranch.stepsUnopened
+                .map((s) => (typeof s.template === "string" ? s.template.trim() : ""))
+                .filter(Boolean),
+            }
+          : {}),
+      },
+    };
+    if (effectiveStrategy.templates.post_preview_opened.length === 0) {
+      effectiveStrategy.templates.post_preview_opened = strategy.templates.post_preview_opened;
+    }
+    if (effectiveStrategy.templates.post_preview_not_opened.length === 0) {
+      effectiveStrategy.templates.post_preview_not_opened = strategy.templates.post_preview_not_opened;
+    }
 
     const evalRes = await evaluateIntelligentFollowupFull({
       clientId: row.client_id,
       agentName: typedAgent.name,
       agentMainPrompt: typedAgent.main_prompt,
       agentTargetModel: typedAgent.target_model,
-      strategy,
+      strategy: effectiveStrategy,
       now,
       remoteJid: row.remote_jid,
+      channel: isInstagramChannel ? "instagram" : "whatsapp",
       pushName,
       isRegisteredActiveLead: Boolean(lead?.id),
       lead: lead
@@ -437,6 +751,7 @@ export async function messageFor(
             nome_negocio: typeof lead.nome_negocio === "string" ? lead.nome_negocio : null,
             ramo_negocio: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : null,
             categoria: typeof lead.categoria === "string" ? lead.categoria : null,
+            telefone: typeof lead.telefone === "string" ? lead.telefone : null,
             status: typeof lead.status === "string" ? lead.status : null,
             previa_status: typeof lead.previa_status === "string" ? lead.previa_status : null,
             link_previa: typeof lead.link_previa === "string" ? lead.link_previa : null,
@@ -455,7 +770,17 @@ export async function messageFor(
       dailyInstanceCount: dailyCounters.instanceCount,
       dailyTenantCount: dailyCounters.tenantCount,
       chipHealth,
-      previewOpenedAt: typeof previewTracking?.first_opened_at === "string" ? previewTracking.first_opened_at : null,
+      previewOpenedAt: resolvedPreviewOpenedAt,
+      lastCustomerInboundAt: igWindow?.lastInboundIso ?? null,
+      igWindowExpiresAt: igWindow?.expiresAtIso ?? null,
+      instagramFollowupBefore24h:
+        typeof channelSettings?.instagram_followup_before_24h === "boolean"
+          ? channelSettings.instagram_followup_before_24h
+          : true,
+      instagramFollowupWaFallback:
+        typeof channelSettings?.instagram_followup_wa_fallback === "boolean"
+          ? channelSettings.instagram_followup_wa_fallback
+          : true,
     });
 
     if (evalRes.action === "cancel" || evalRes.action === "vetoed") {
@@ -494,6 +819,23 @@ export async function messageFor(
     };
   }
 
+  // Modo legado: se for Instagram, exige janela 24h da Meta aberta (23.5h margem) e máx. 1 toque
+  if (isInstagramJidSafe(row.remote_jid)) {
+    const igWindow = await resolveInstagramWindowStatus(row.client_id, row.remote_jid);
+    if (!igWindow.open) {
+      return {
+        text: "",
+        cancelReason: "ig_window_24h_expired: janela de 24h do Instagram encerrada.",
+      };
+    }
+    if (row.current_step > 1) {
+      return {
+        text: "",
+        cancelReason: "ig_window_24h_single_touch_used: máximo de 1 follow-up por janela de 24h no Instagram.",
+      };
+    }
+  }
+
   // Respeita expediente do agente (evita disparar follow-up de madrugada quando !is_24h).
   if (typedAgent.is_24h === false && Array.isArray(typedAgent.schedules) && typedAgent.schedules.length > 0) {
     if (checkSchedulesSync(typedAgent.schedules)) {
@@ -507,13 +849,17 @@ export async function messageFor(
   }
 
   const options = typedAgent.options?.follow_up as Record<string, unknown> | undefined;
-  const key = ["", "1h", "4h", "24h", "48h"][row.current_step];
-  const template = options?.[`follow_up_${key}_template`];
-  if (options?.[`follow_up_${key}_enabled`] === false) return { text: "" };
-  if (typeof template !== "string" || !template.trim() || template.length > 4000) throw new Error("Template de follow-up inválido.");
+  const stepKey = ["", "1h", "4h", "24h", "48h", "step5", "step6"][row.current_step];
+  if (stepKey && options?.[`follow_up_${stepKey}_enabled`] === false) return { text: "" };
+
   let lead: Record<string, unknown> | null = null;
   if (row.lead_id) {
-    const result = await supabaseAdmin.from("leads_extraidos").select("nome_negocio,ramo_negocio,categoria,endereco,telefone,opt_out").eq("id", row.lead_id).eq("client_id", row.client_id).maybeSingle();
+    const result = await supabaseAdmin
+      .from("leads_extraidos")
+      .select("id,nome_negocio,ramo_negocio,categoria,endereco,telefone,opt_out,business_details")
+      .eq("id", row.lead_id)
+      .eq("client_id", row.client_id)
+      .maybeSingle();
     if (result.error) throw new Error("Dados de follow-up indisponíveis.");
     lead = result.data;
     if (lead?.opt_out === true) return null;
@@ -521,6 +867,42 @@ export async function messageFor(
     // Mesmo sem lead_id vinculado na fila, respeita opt-out por JID / variantes BR.
     return null;
   }
+
+  let template: unknown = stepKey ? options?.[`follow_up_${stepKey}_template`] : undefined;
+  // Conecta cadência bifurcada pós-prévia (app_settings post_preview_followup:${clientId}) também no modo legado
+  const legacyPostPreview = await loadPostPreviewFollowupBranch(
+    row.client_id,
+    row.remote_jid,
+    typeof lead?.id === "number" ? lead.id : row.lead_id,
+  );
+  if (legacyPostPreview) {
+    const legacyBd =
+      lead?.business_details && typeof lead.business_details === "object"
+        ? (lead.business_details as Record<string, unknown>)
+        : null;
+    const legacyTrack = normalizeTrackingStatusSafe(legacyBd);
+    let opened = legacyTrack.opened;
+    if (!opened && (legacyPostPreview.trackToken || legacyTrack.token)) {
+      try {
+        const { getPreviewTrackRecord } = await import("@/lib/preview-tracking");
+        if (typeof getPreviewTrackRecord === "function") {
+          const rec = await getPreviewTrackRecord(String(legacyPostPreview.trackToken || legacyTrack.token));
+          if (rec && (rec.firstOpenedAt || rec.openCount > 0)) opened = true;
+        }
+      } catch { /* non-fatal */ }
+    }
+    const branchSteps = opened ? legacyPostPreview.stepsOpened : legacyPostPreview.stepsUnopened;
+    const stepIdx = Math.max(0, row.current_step - 1);
+    const branchTemplate = branchSteps[stepIdx]?.template;
+    if (typeof branchTemplate === "string" && branchTemplate.trim()) {
+      template = branchTemplate.trim();
+    }
+  }
+  if ((typeof template !== "string" || !template.trim()) && row.current_step >= 5 && row.current_step <= 6) {
+    const fallback4 = options?.follow_up_48h_template;
+    if (typeof fallback4 === "string" && fallback4.trim()) template = fallback4;
+  }
+  if (typeof template !== "string" || !template.trim() || template.length > 4000) throw new Error("Template de follow-up inválido.");
 
   const nomeEmpresa = String(lead?.nome_negocio || "sua empresa");
   const ramoNegocio = String(lead?.ramo_negocio || lead?.categoria || "seu ramo");
@@ -588,7 +970,8 @@ function reportFollowupDeliveryFeedback(
 async function processClaim(row: ClaimedFollowUp): Promise<void> {
   let hasIntent = false;
   try {
-    if (!/^[1-9]\d{5,19}@s\.whatsapp\.net$/.test(row.remote_jid) || !row.instance_name) throw new Error("Destino de follow-up inválido.");
+    // Trap #2: aceitar JID WhatsApp válido + Instagram ativo (`ig:<digits>`)
+    if (!isValidFollowupJid(row.remote_jid) || !row.instance_name) throw new Error("Destino de follow-up inválido.");
     const rendered = await messageFor(row);
     if (rendered === null) {
       await rpc("release_agent_followup", { ...ownership(row), p_status: "cancelled", p_error: "Lead solicitou opt-out." });
@@ -623,6 +1006,33 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
     }
     const message = rendered.text;
 
+    let connProvider: string | null = null;
+    try {
+      const { data: conn } = await supabaseAdmin!
+        .from("channel_connections")
+        .select("provider")
+        .eq("instance_name", row.instance_name)
+        .eq("client_id", row.client_id)
+        .maybeSingle();
+      connProvider = conn?.provider || null;
+    } catch { /* fallback para Evolution HTTP */ }
+
+    const isInstagramSend =
+      isInstagramJidSafe(row.remote_jid) || isInstagramProviderSafe(connProvider);
+
+    // Defesa em profundidade (Trap #4): checa janela 24h da Meta antes de enviar no Instagram
+    if (isInstagramSend) {
+      const igWin = await resolveInstagramWindowStatus(row.client_id, row.remote_jid);
+      if (!igWin.open) {
+        await rpc("release_agent_followup", {
+          ...ownership(row),
+          p_status: "cancelled",
+          p_error: "ig_window_24h_expired: janela de 24h da Meta encerrada.",
+        });
+        return;
+      }
+    }
+
     const deferFollowupForGovernor = async (waitMs: number, reason: string): Promise<void> => {
       const nextIso = new Date(Date.now() + Math.max(60_000, waitMs)).toISOString();
       try {
@@ -641,7 +1051,9 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
       });
     };
 
-    const governedByMeta = await isAgentFollowupInstanceGovernedByMeta(row.client_id, row.instance_name);
+    const governedByMeta = isInstagramSend
+      ? false
+      : await isAgentFollowupInstanceGovernedByMeta(row.client_id, row.instance_name);
     let outboundSlot: ReserveSlotResult | null = null;
     if (governedByMeta) {
       const govDecision = await canDispatchOnInstance({
@@ -686,48 +1098,41 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
         registerPendingAutomatedSend(row.instance_name, row.remote_jid, message);
       } catch { /* ignore */ }
 
-      let connProvider: string | null = null;
-      try {
-        const { data: conn } = await supabaseAdmin!
-          .from("channel_connections")
-          .select("provider")
-          .eq("instance_name", row.instance_name)
-          .eq("client_id", row.client_id)
-          .maybeSingle();
-        connProvider = conn?.provider || null;
-      } catch { /* fallback para Evolution HTTP */ }
-
-      // C6: Envia presença "digitando..." proporcional ao texto antes do disparo real
-      const composingMs = computeAgentFollowupComposingMs(message.length);
-      try {
-        if (connProvider === "evolution_go") {
-          const { sendPresence } = await import("@/lib/channel");
-          await sendPresence(row.remote_jid, "composing", row.instance_name, composingMs).catch(() => false);
-        } else if (connProvider !== "whatsapp_cloud") {
-          const evoMod = (await import("@/lib/evolution")) as {
-            evolution?: {
-              sendPresence?: (
-                remoteJid: string,
-                presence: "composing" | "recording" | "paused",
-                instanceName: string,
-                delayMs?: number
-              ) => Promise<unknown>;
+      // C6: Envia presença "digitando..." proporcional ao texto antes do disparo real (somente WhatsApp!)
+      if (!isInstagramSend) {
+        const composingMs = computeAgentFollowupComposingMs(message.length);
+        try {
+          if (connProvider === "evolution_go") {
+            const { sendPresence } = await import("@/lib/channel");
+            await sendPresence(row.remote_jid, "composing", row.instance_name, composingMs).catch(() => false);
+          } else if (connProvider !== "whatsapp_cloud") {
+            const evoMod = (await import("@/lib/evolution")) as {
+              evolution?: {
+                sendPresence?: (
+                  remoteJid: string,
+                  presence: "composing" | "recording" | "paused",
+                  instanceName: string,
+                  delayMs?: number
+                ) => Promise<unknown>;
+              };
             };
-          };
-          if (evoMod.evolution && typeof evoMod.evolution.sendPresence === "function") {
-            await evoMod.evolution
-              .sendPresence(row.remote_jid, "composing", row.instance_name, composingMs)
-              .catch(() => false);
+            if (evoMod.evolution && typeof evoMod.evolution.sendPresence === "function") {
+              await evoMod.evolution
+                .sendPresence(row.remote_jid, "composing", row.instance_name, composingMs)
+                .catch(() => false);
+            }
           }
-        }
-      } catch { /* presença é best-effort */ }
+        } catch { /* presença é best-effort */ }
+      }
 
       let providerId: unknown = null;
-      if (connProvider === "whatsapp_cloud" || connProvider === "evolution_go") {
+      if (isInstagramSend || connProvider === "whatsapp_cloud" || connProvider === "evolution_go") {
         const { sendMessage } = await import("@/lib/channel");
         const sendRes = await sendMessage(row.remote_jid, message, row.instance_name);
         if (!sendRes.ok) {
-          reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
+          if (!isInstagramSend) {
+            reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
+          }
           throw new Error(sendRes.error || "Resultado de follow-up não confirmado pelo provider.");
         }
         providerId = sendRes.messageId || null;

@@ -55,7 +55,20 @@ const RESERVED_PATHS = new Set([
   "about",
   "legal",
   "developer",
+  "developers",
   "api",
+  "login",
+  "logout",
+  "signup",
+  "share",
+  "privacy",
+  "terms",
+  "challenge",
+  "graphql",
+  "oauth",
+  "download",
+  "web",
+  "emails",
 ]);
 
 /**
@@ -156,9 +169,21 @@ export function normalizeInstagramTarget(
       return { ok: false, error: "Somente URLs públicas do domínio instagram.com são permitidas." };
     }
 
-    const firstSegment = parsed.pathname.split("/").map((s) => s.trim()).filter(Boolean)[0] || "";
-    const cleanHandle = firstSegment.replace(/^@+/, "");
-    if (!cleanHandle || RESERVED_PATHS.has(cleanHandle.toLowerCase()) || !INSTAGRAM_HANDLE_REGEX.test(cleanHandle)) {
+    const segments = parsed.pathname.split("/").map((s) => s.trim()).filter(Boolean);
+    let rawSegment = segments[0] || "";
+    // Suporta URLs canônicas do app/agregadores no formato `instagram.com/_u/<handle>`
+    if (rawSegment.toLowerCase() === "_u" && segments[1]) {
+      rawSegment = segments[1];
+    }
+    const cleanHandle = rawSegment.replace(/^@+/, "");
+    if (
+      !cleanHandle ||
+      cleanHandle.startsWith(".") ||
+      cleanHandle.endsWith(".") ||
+      cleanHandle.includes("..") ||
+      RESERVED_PATHS.has(cleanHandle.toLowerCase()) ||
+      !INSTAGRAM_HANDLE_REGEX.test(cleanHandle)
+    ) {
       return { ok: false, error: "Perfil do Instagram inválido na URL informada." };
     }
     return {
@@ -170,7 +195,14 @@ export function normalizeInstagramTarget(
 
   // Caso seja @handle direto
   const cleanHandle = raw.replace(/^@+/, "").trim();
-  if (!cleanHandle || !INSTAGRAM_HANDLE_REGEX.test(cleanHandle)) {
+  if (
+    !cleanHandle ||
+    cleanHandle.startsWith(".") ||
+    cleanHandle.endsWith(".") ||
+    cleanHandle.includes("..") ||
+    RESERVED_PATHS.has(cleanHandle.toLowerCase()) ||
+    !INSTAGRAM_HANDLE_REGEX.test(cleanHandle)
+  ) {
     return { ok: false, error: "Handle do Instagram inválido." };
   }
   return {
@@ -178,6 +210,43 @@ export function normalizeInstagramTarget(
     handle: cleanHandle,
     profileUrl: `https://www.instagram.com/${cleanHandle}/`,
   };
+}
+
+/**
+ * Extrai perfis válidos do Instagram (`instagram.com/<handle>` e `instagram.com/_u/<handle>`)
+ * a partir de HTML, JSON-LD `sameAs` ou JSON embutido (`__NEXT_DATA__`), já deduplicados e normalizados.
+ */
+export function extractInstagramTargetsFromHtml(
+  html: string,
+): Array<{ handle: string; profileUrl: string }> {
+  const source = String(html || "");
+  if (!source) return [];
+
+  const unescaped = source
+    .replace(/\\\//g, "/")
+    .replace(/\\u002F/gi, "/")
+    .replace(/&amp;/g, "&");
+
+  const rx =
+    /https?:\/\/(?:www\.|m\.)?instagram\.com\/(?:_u\/)?([a-zA-Z0-9._]{1,30})(?:\/|\?|#|"|'|\s|\\|<|$)/gi;
+  const seen = new Set<string>();
+  const results: Array<{ handle: string; profileUrl: string }> = [];
+
+  let match: RegExpExecArray | null = rx.exec(unescaped);
+  while (match !== null) {
+    const candidate = `https://www.instagram.com/${match[1]}/`;
+    const normalized = normalizeInstagramTarget(candidate);
+    if (normalized.ok) {
+      const key = normalized.handle.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        results.push({ handle: normalized.handle, profileUrl: normalized.profileUrl });
+      }
+    }
+    match = rx.exec(unescaped);
+  }
+
+  return results;
 }
 
 /**
@@ -450,8 +519,8 @@ export async function enrichAndPersistLeadInstagram(
     if (!fetchErr && leadRow?.id) {
       const currentBd =
         leadRow.business_details &&
-        typeof leadRow.business_details === "object" &&
-        !Array.isArray(leadRow.business_details)
+          typeof leadRow.business_details === "object" &&
+          !Array.isArray(leadRow.business_details)
           ? (leadRow.business_details as Record<string, unknown>)
           : {};
 

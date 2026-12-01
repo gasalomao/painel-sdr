@@ -1,12 +1,35 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { Clock, Users, Mic, ArrowUp, ArrowDown, X, Plus, ShieldCheck, Sparkles, Play, Loader2 } from "lucide-react";
+import {
+  Clock,
+  Users,
+  Mic,
+  ArrowUp,
+  ArrowDown,
+  X,
+  Plus,
+  ShieldCheck,
+  ShieldAlert,
+  Sparkles,
+  Play,
+  PauseCircle,
+  RefreshCw,
+  UserCheck,
+  Loader2,
+} from "lucide-react";
+import { toast } from "sonner";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { Toggle } from "../_components/toggle";
 import { SaveButton } from "../_components/save-button";
+import {
+  DEFAULT_AGENT_CHANNEL_SETTINGS,
+  normalizeAgentChannelSettings,
+  type AgentChannelSettings,
+} from "@/components/instagram/types";
 
 export type WeekendGuardSetting = "sunday_only" | "sat_sun" | "none";
 
@@ -370,6 +393,47 @@ interface DryRunPreviewResult {
   totalChecks: number;
 }
 
+interface HumanPauseConfigState {
+  enabled: boolean;
+  minutes: number;
+  mode: "timed" | "manual";
+}
+
+interface ControlInstanceState {
+  instance_name: string;
+  provider: string | null;
+  status: string | null;
+  agent_id: number | null;
+  paused: boolean;
+  until: string | null;
+}
+
+interface ControlPausedSession {
+  id: string;
+  instance_name: string;
+  agent_id: number | null;
+  bot_status: string;
+  paused_by: string | null;
+  paused_at: string | null;
+  resume_at: string | null;
+  pause_reason: string | null;
+  contact_name: string | null;
+  remote_jid: string | null;
+  phone_number: string | null;
+}
+
+interface ControlOverviewState {
+  global_pause: {
+    paused: boolean;
+    all_paused?: boolean;
+    until: string | null;
+    legacy_paused?: boolean;
+    instances: ControlInstanceState[];
+  };
+  paused_sessions: ControlPausedSession[];
+  paused_sessions_count: number;
+}
+
 export function AjustesTab({
   is24h,
   setIs24h,
@@ -385,6 +449,8 @@ export function AjustesTab({
   setMirrorAudioPtt,
   followupStrategy,
   setFollowupStrategy,
+  channelSettings: sharedChannelSettings,
+  onUpdateChannelSettings,
   agentId,
   onSave,
   saving,
@@ -403,6 +469,8 @@ export function AjustesTab({
   setMirrorAudioPtt?: (v: boolean) => void;
   followupStrategy?: IntelligentFollowupStrategyConfig;
   setFollowupStrategy?: (v: IntelligentFollowupStrategyConfig) => void;
+  channelSettings?: AgentChannelSettings;
+  onUpdateChannelSettings?: (next: AgentChannelSettings) => Promise<boolean>;
   /** Agente ativo — o seletor de modelos salva a ordem por agente. */
   agentId?: number | null;
   onSave: () => void;
@@ -418,6 +486,235 @@ export function AjustesTab({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<DryRunPreviewResult | null>(null);
+  const [localChannelSettings, setLocalChannelSettings] = useState<AgentChannelSettings>(
+    sharedChannelSettings ?? DEFAULT_AGENT_CHANNEL_SETTINGS,
+  );
+  const [savingIgRules, setSavingIgRules] = useState(false);
+
+  // Painel de Segurança Operacional (Pausa Automática + Pausa Global + Sessões Pausadas)
+  const [humanPause, setHumanPause] = useState<HumanPauseConfigState>({
+    enabled: true,
+    minutes: 30,
+    mode: "timed",
+  });
+  const [loadingSafety, setLoadingSafety] = useState(false);
+  const [savingHumanPause, setSavingHumanPause] = useState(false);
+  const [controlBusyKey, setControlBusyKey] = useState<string | null>(null);
+  const [controlOverview, setControlOverview] = useState<ControlOverviewState | null>(null);
+
+  const channelSettings = sharedChannelSettings ?? localChannelSettings;
+
+  useEffect(() => {
+    if (sharedChannelSettings) {
+      setLocalChannelSettings(sharedChannelSettings);
+      return;
+    }
+    if (!agentId) return;
+    let alive = true;
+    fetch(`/api/agent/settings?agent_id=${agentId}`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!alive) return;
+        if (d?.agent?.options?.channel_settings) {
+          setLocalChannelSettings(normalizeAgentChannelSettings(d.agent.options.channel_settings));
+        } else {
+          setLocalChannelSettings(DEFAULT_AGENT_CHANNEL_SETTINGS);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [agentId, sharedChannelSettings]);
+
+  const loadSafetyOverview = useCallback(async () => {
+    setLoadingSafety(true);
+    try {
+      const [pauseRes, ctrlRes] = await Promise.all([
+        fetch("/api/agent/pause-config", { cache: "no-store" }).catch(() => null),
+        fetch("/api/agent/control", { cache: "no-store" }).catch(() => null),
+      ]);
+      if (pauseRes && pauseRes.ok) {
+        const pd = await pauseRes.json().catch(() => null);
+        if (pd && typeof pd === "object") {
+          setHumanPause({
+            enabled: pd.enabled !== false,
+            minutes: Math.max(1, Math.min(1440, Number(pd.minutes) || 30)),
+            mode: pd.mode === "manual" ? "manual" : "timed",
+          });
+        }
+      }
+      if (ctrlRes && ctrlRes.ok) {
+        const cd = await ctrlRes.json().catch(() => null);
+        if (cd?.global_pause && Array.isArray(cd.paused_sessions)) {
+          setControlOverview({
+            global_pause: cd.global_pause,
+            paused_sessions: cd.paused_sessions,
+            paused_sessions_count: Number(cd.paused_sessions_count ?? cd.paused_sessions.length),
+          });
+        }
+      }
+    } finally {
+      setLoadingSafety(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSafetyOverview();
+  }, [loadSafetyOverview]);
+
+  const applyHumanPauseConfig = async () => {
+    setSavingHumanPause(true);
+    try {
+      const res = await fetch("/api/agent/pause-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: humanPause.enabled,
+          minutes: Math.max(1, Math.min(1440, Number(humanPause.minutes) || 30)),
+          mode: humanPause.mode,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false) {
+        toast.error(data?.error || "Não foi possível atualizar a pausa automática.");
+        return;
+      }
+      setHumanPause({
+        enabled: data?.enabled !== false,
+        minutes: Math.max(1, Math.min(1440, Number(data?.minutes) || humanPause.minutes)),
+        mode: data?.mode === "manual" ? "manual" : "timed",
+      });
+      toast.success("Regra de pausa automática atualizada.");
+    } catch {
+      toast.error("Erro de rede ao atualizar a pausa automática.");
+    } finally {
+      setSavingHumanPause(false);
+    }
+  };
+
+  const toggleInstanceEmergencyPause = async (inst: ControlInstanceState) => {
+    setControlBusyKey(`inst:${inst.instance_name}`);
+    try {
+      const res = await fetch("/api/agent/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: inst.paused ? "global_resume" : "global_pause",
+          instanceName: inst.instance_name,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        toast.error(data?.error || "Não foi possível alterar o estado da instância.");
+        return;
+      }
+      toast.success(
+        inst.paused
+          ? `IA retomada na instância ${inst.instance_name}.`
+          : `IA pausada em emergência na instância ${inst.instance_name}.`,
+      );
+      await loadSafetyOverview();
+    } catch {
+      toast.error("Erro de rede ao acionar pausa da instância.");
+    } finally {
+      setControlBusyKey(null);
+    }
+  };
+
+  const toggleAllEmergencyPause = async (pauseAll: boolean) => {
+    setControlBusyKey("tenant_all");
+    try {
+      const res = await fetch("/api/agent/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: pauseAll ? "tenant_global_pause" : "tenant_global_resume",
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        toast.error(data?.error || "Não foi possível alterar a pausa global.");
+        return;
+      }
+      toast.success(
+        pauseAll
+          ? "Pausa global de emergência ativada em todas as conexões."
+          : "Todas as conexões foram retomadas.",
+      );
+      await loadSafetyOverview();
+    } catch {
+      toast.error("Erro de rede ao acionar a pausa global.");
+    } finally {
+      setControlBusyKey(null);
+    }
+  };
+
+  const resumePausedSession = async (session: ControlPausedSession) => {
+    if (!session.remote_jid) {
+      toast.error("Contato sem identificador JID para reativação.");
+      return;
+    }
+    setControlBusyKey(`sess:${session.id}`);
+    try {
+      const res = await fetch("/api/agent/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "resume",
+          remoteJid: session.remote_jid,
+          instanceName: session.instance_name || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        toast.error(data?.error || "Não foi possível reativar a IA nesta conversa.");
+        return;
+      }
+      toast.success("IA reativada na conversa.");
+      await loadSafetyOverview();
+    } catch {
+      toast.error("Erro de rede ao reativar a conversa.");
+    } finally {
+      setControlBusyKey(null);
+    }
+  };
+
+  const updateIgFollowupSetting = async (patch: Partial<AgentChannelSettings>) => {
+    const previous = channelSettings;
+    const next: AgentChannelSettings = { ...previous, ...patch };
+    setLocalChannelSettings(next);
+    if (!agentId) return;
+    setSavingIgRules(true);
+    try {
+      if (onUpdateChannelSettings) {
+        const ok = await onUpdateChannelSettings(next);
+        if (!ok) {
+          setLocalChannelSettings(previous);
+        }
+        return;
+      }
+      const res = await fetch("/api/agent/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_id: agentId,
+          section: "channel_settings",
+          channel_settings: next,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.success === false) {
+        setLocalChannelSettings(previous);
+        toast.error(data?.error || "Não foi possível atualizar as regras do Instagram.");
+      }
+    } catch {
+      setLocalChannelSettings(previous);
+      toast.error("Erro de rede ao atualizar as regras do Instagram.");
+    } finally {
+      setSavingIgRules(false);
+    }
+  };
 
   const [lastStrategyKey, setLastStrategyKey] = useState(
     `${agentId ?? 0}:${strategy.cold_delays_days.join(",")}:${strategy.post_preview_delays_days.join(",")}`,
@@ -793,7 +1090,7 @@ export function AjustesTab({
                     placeholder="3, 6, 9"
                     className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
                   />
-                  <p className="text-[11px] text-muted-foreground">Ex.: D+3, D+6, D+9.</p>
+                  <p className="text-xs text-muted-foreground">Até 6 etapas em dias (ex.: 3, 6, 9).</p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -806,20 +1103,21 @@ export function AjustesTab({
                     onChange={(e) => {
                       const val = e.target.value;
                       setPostPreviewDaysDraft(val);
+                      const parsed = parseDaysCsv(val, strategy.post_preview_delays_days);
                       patchStrategy({
                         preset: "custom",
-                        post_preview_delays_days: parseDaysCsv(val, strategy.post_preview_delays_days),
+                        post_preview_delays_days: parsed,
                       });
                     }}
                     placeholder="1, 3, 6"
                     className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
                   />
-                  <p className="text-[11px] text-muted-foreground">Ex.: D+1, D+3, D+6.</p>
+                  <p className="text-xs text-muted-foreground">Até 6 etapas após prévia (ex.: 1, 3, 6).</p>
                 </div>
 
                 <div className="space-y-1.5">
                   <label htmlFor="fup-max-attempts" className="text-xs font-medium text-foreground">
-                    Máximo de toques
+                    Máximo de toques (1 a 6)
                   </label>
                   <Input
                     id="fup-max-attempts"
@@ -835,7 +1133,12 @@ export function AjustesTab({
                     }
                     className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
                   />
-                  <p className="text-[11px] text-muted-foreground">Recomendado: 3 toques.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {Math.max(strategy.cold_delays_days.length, strategy.post_preview_delays_days.length) >
+                    strategy.max_attempts
+                      ? `Somente os ${strategy.max_attempts} primeiros passos serão enviados.`
+                      : "Alinhado ao motor de até 6 toques."}
+                  </p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -981,6 +1284,69 @@ export function AjustesTab({
                 </div>
               </div>
 
+              {channelSettings.instagram_enabled && (
+                <div className="rounded-xl border border-[#5c3048]/70 bg-[#291722]/25 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Instagram className="w-4 h-4 text-[#f4a8cc] shrink-0" aria-hidden="true" />
+                      <h4 className="text-xs font-semibold text-foreground">
+                        Regra Instagram (Janela 24h Meta)
+                      </h4>
+                      <span className="inline-flex items-center rounded-md border border-[#5c3048] bg-[#291722] px-2 py-0.5 text-[10px] font-medium text-[#f4a8cc]">
+                        Trava 9-IG
+                      </span>
+                    </div>
+                    {savingIgRules && (
+                      <span className="text-[10px] text-muted-foreground">Salvando…</span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    A política oficial da Meta libera mensagens apenas dentro de 24h após a última resposta do cliente. Após 24h o sistema bloqueia envios no Instagram sem gerar erro.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-black/25 p-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">
+                          1 toque suave em 18–20h
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          Envia no máximo 1 lembrete antes de encerrar as 24h, respeitando o expediente.
+                        </p>
+                      </div>
+                      <Toggle
+                        checked={channelSettings.instagram_followup_before_24h}
+                        onCheckedChange={(v) =>
+                          void updateIgFollowupSetting({ instagram_followup_before_24h: v })
+                        }
+                        color="green"
+                        size="sm"
+                        aria-label="Enviar 1 toque suave em 18 a 20 horas no Instagram"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-black/25 p-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">
+                          Sugerir continuidade no WhatsApp se expirar 24h
+                        </p>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          Se a janela fechar e o lead tiver telefone no CRM, sinaliza retomada no WhatsApp.
+                        </p>
+                      </div>
+                      <Toggle
+                        checked={channelSettings.instagram_followup_wa_fallback}
+                        onCheckedChange={(v) =>
+                          void updateIgFollowupSetting({ instagram_followup_wa_fallback: v })
+                        }
+                        color="green"
+                        size="sm"
+                        aria-label="Sugerir continuidade no WhatsApp quando janela de 24h expirar"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label htmlFor="fup-tone-instructions" className="text-xs font-medium text-foreground">
                   Diretriz de tom para mensagens deste agente
@@ -1047,6 +1413,284 @@ export function AjustesTab({
           )}
         </div>
       )}
+
+      {/* ============= PAINEL DE SEGURANÇA OPERACIONAL ============= */}
+      <div className="border border-white/[0.08] bg-card/80 rounded-2xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-xl bg-amber-500/15 text-amber-300 shrink-0">
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-semibold text-foreground">Segurança operacional e pausas</h4>
+              <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                Controle a pausa automática quando um humano assume o chat e acione pausa de emergência por conexão.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={loadingSafety}
+            onClick={() => void loadSafetyOverview()}
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-border bg-background/70 text-xs font-medium text-foreground hover:bg-white/[0.06] disabled:opacity-50 transition-colors"
+          >
+            <RefreshCw className={cn("w-3.5 h-3.5", loadingSafety && "animate-spin")} />
+            Atualizar status
+          </button>
+        </div>
+
+        {/* Sub-bloco 1: Pausa Automática ao Humano Responder */}
+        <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <UserCheck className="w-4 h-4 text-primary mt-0.5 shrink-0" />
+              <div>
+                <p className="text-sm font-medium text-foreground">Pausa automática ao humano responder</p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Silencia a IA automaticamente quando você envia uma mensagem pelo painel ou pelo celular conectado.
+                </p>
+              </div>
+            </div>
+            <Toggle
+              checked={humanPause.enabled}
+              onCheckedChange={(v) => setHumanPause((prev) => ({ ...prev, enabled: v }))}
+              color="green"
+              size="md"
+              aria-label="Ativar pausa automática ao humano responder"
+            />
+          </div>
+
+          {humanPause.enabled && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-foreground">Modo da pausa</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={humanPause.mode === "timed"}
+                    onClick={() => setHumanPause((prev) => ({ ...prev, mode: "timed" }))}
+                    className={cn(
+                      "h-10 rounded-lg border text-xs font-medium transition-colors px-3",
+                      humanPause.mode === "timed"
+                        ? "border-primary/40 bg-primary/15 text-primary"
+                        : "border-white/[0.08] bg-background/50 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Temporária (timer)
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={humanPause.mode === "manual"}
+                    onClick={() => setHumanPause((prev) => ({ ...prev, mode: "manual" }))}
+                    className={cn(
+                      "h-10 rounded-lg border text-xs font-medium transition-colors px-3",
+                      humanPause.mode === "manual"
+                        ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                        : "border-white/[0.08] bg-background/50 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Manual (até reativar)
+                  </button>
+                </div>
+              </div>
+
+              {humanPause.mode === "timed" && (
+                <div className="space-y-1.5">
+                  <label htmlFor="human-pause-minutes" className="text-xs font-medium text-foreground">
+                    Duração da pausa (minutos)
+                  </label>
+                  <Input
+                    id="human-pause-minutes"
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={humanPause.minutes}
+                    onChange={(e) =>
+                      setHumanPause((prev) => ({
+                        ...prev,
+                        minutes: Math.max(1, Math.min(1440, Number(e.target.value) || 30)),
+                      }))
+                    }
+                    className="h-10 bg-background/60 border-white/[0.08] text-sm tabular-nums rounded-lg"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={savingHumanPause}
+              onClick={() => void applyHumanPauseConfig()}
+              className="inline-flex items-center justify-center gap-2 h-9 px-4 rounded-lg border border-primary/30 bg-primary/15 text-primary hover:bg-primary/25 text-xs font-medium disabled:opacity-50 transition-colors"
+            >
+              {savingHumanPause && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Aplicar regra de pausa
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-bloco 2: Pausa Global de Emergência */}
+        <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <PauseCircle
+                className={cn(
+                  "w-4 h-4 mt-0.5 shrink-0",
+                  controlOverview?.global_pause.paused ? "text-amber-300" : "text-emerald-400",
+                )}
+              />
+              <div>
+                <p className="text-sm font-medium text-foreground">Pausa global de emergência</p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {controlOverview?.global_pause.paused
+                    ? "Pelo menos uma conexão está com a IA silenciada no momento."
+                    : "IA operando normalmente em todas as conexões ativas."}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={controlBusyKey !== null || !(controlOverview?.global_pause.instances.length)}
+                onClick={() => void toggleAllEmergencyPause(true)}
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-amber-500/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-xs font-medium disabled:opacity-40 transition-colors"
+              >
+                <PauseCircle className="w-3.5 h-3.5" />
+                Pausar todas
+              </button>
+              <button
+                type="button"
+                disabled={controlBusyKey !== null || !controlOverview?.global_pause.paused}
+                onClick={() => void toggleAllEmergencyPause(false)}
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-emerald-500/30 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 text-xs font-medium disabled:opacity-40 transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Retomar todas
+              </button>
+            </div>
+          </div>
+
+          {controlOverview && controlOverview.global_pause.instances.length > 0 ? (
+            <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.06] bg-background/40">
+              {controlOverview.global_pause.instances.map((inst) => {
+                const isBusy = controlBusyKey === `inst:${inst.instance_name}`;
+                return (
+                  <div
+                    key={inst.instance_name}
+                    className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className={cn(
+                          "h-2 w-2 rounded-full shrink-0",
+                          inst.paused ? "bg-amber-400" : "bg-emerald-400",
+                        )}
+                      />
+                      <span className="font-mono text-foreground truncate">{inst.instance_name}</span>
+                      <span
+                        className={cn(
+                          "px-2 py-0.5 rounded-md border text-xs font-medium",
+                          inst.paused
+                            ? "bg-amber-500/10 border-amber-500/25 text-amber-200"
+                            : "bg-emerald-500/10 border-emerald-500/25 text-emerald-300",
+                        )}
+                      >
+                        {inst.paused
+                          ? inst.until
+                            ? `Pausada até ${new Date(inst.until).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                            : "Pausada"
+                          : "IA ativa"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isBusy || controlBusyKey === "tenant_all"}
+                      onClick={() => void toggleInstanceEmergencyPause(inst)}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors disabled:opacity-50",
+                        inst.paused
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                          : "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20",
+                      )}
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : inst.paused ? (
+                        <Play className="w-3.5 h-3.5" />
+                      ) : (
+                        <PauseCircle className="w-3.5 h-3.5" />
+                      )}
+                      {inst.paused ? "Retomar instância" : "Pausar instância"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Nenhuma conexão cadastrada neste cliente para pausa por instância.
+            </p>
+          )}
+
+          {/* Sessões pausadas no momento */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-foreground">
+                Conversas pausadas neste cliente ({controlOverview?.paused_sessions_count ?? 0})
+              </p>
+            </div>
+            {controlOverview && controlOverview.paused_sessions.length > 0 ? (
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                {controlOverview.paused_sessions.map((sess) => {
+                  const isBusy = controlBusyKey === `sess:${sess.id}`;
+                  const statusLabel =
+                    sess.bot_status === "paused_manual"
+                      ? "Handoff Humano / X1"
+                      : sess.bot_status === "human_takeover"
+                        ? "Pausa temporária"
+                        : "Pausa manual";
+                  return (
+                    <div
+                      key={sess.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-background/50 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-medium text-foreground truncate">
+                            {sess.contact_name || sess.phone_number || sess.remote_jid || "Contato"}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs">
+                            {statusLabel}
+                          </span>
+                          {sess.instance_name && (
+                            <span className="font-mono text-muted-foreground">{sess.instance_name}</span>
+                          )}
+                        </div>
+                        {sess.pause_reason && (
+                          <p className="text-xs text-muted-foreground truncate">{sess.pause_reason}</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy || !sess.remote_jid}
+                        onClick={() => void resumePausedSession(sess)}
+                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20 text-xs font-medium disabled:opacity-40 transition-colors"
+                      >
+                        {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                        Reativar IA
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">Nenhuma conversa pausada no momento.</p>
+            )}
+          </div>
+        </div>
+      </div>
 
       <SaveButton label="Salvar Configurações" onSave={onSave} disabled={saving} />
     </section>

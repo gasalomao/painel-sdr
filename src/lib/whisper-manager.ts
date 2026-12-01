@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Whisper.cpp — transcrição de áudio GRATUITA e LOCAL (sem API, sem token).
  *
  * POR QUE EXISTE: o painel transcrevia áudios só com o Gemini (multimodal),
@@ -23,6 +23,7 @@
  */
 
 import fs from "fs";
+import { randomUUID } from "crypto";
 import os from "os";
 import path from "path";
 import { spawn, execFile } from "child_process";
@@ -99,7 +100,9 @@ export function isWhisperInstalled(): boolean {
  * baixa o que falta. Mesmo padrão do installProxy() do gateway-proxy-manager.
  * Pode demorar na 1ª vez (modelo + binário); depois é instantâneo.
  */
-export async function ensureWhisper(): Promise<{ binPath: string; modelPath: string }> {
+let ensureWhisperInFlight: Promise<{ binPath: string; modelPath: string }> | null = null;
+
+async function ensureWhisperInternal(): Promise<{ binPath: string; modelPath: string }> {
   if (WHISPER_DISABLED) throw new Error("Whisper desligado via WHISPER_DISABLED.");
   fs.mkdirSync(BIN_DIR, { recursive: true });
 
@@ -140,9 +143,13 @@ export async function ensureWhisper(): Promise<{ binPath: string; modelPath: str
         return { binPath, modelPath: path.join(/*turbopackIgnore: true*/ DIR, local[0]) };
       }
     } catch { /* cai no download abaixo */ }
+    const modelDownloadTimeoutMs = Math.min(
+      180_000,
+      Math.max(10_000, Number(process.env.WHISPER_DOWNLOAD_TIMEOUT_MS) || 60_000),
+    );
     const res = await fetch(getModelUrl(), {
       headers: { "User-Agent": "painel-sdr" },
-      signal: AbortSignal.timeout(600000),
+      signal: AbortSignal.timeout(modelDownloadTimeoutMs),
     });
     if (!res.ok) throw new Error(`Download do modelo whisper falhou (HTTP ${res.status}).`);
     const buf = Buffer.from(await res.arrayBuffer());
@@ -150,6 +157,15 @@ export async function ensureWhisper(): Promise<{ binPath: string; modelPath: str
   }
 
   return { binPath, modelPath: _modelPath };
+}
+
+export async function ensureWhisper(): Promise<{ binPath: string; modelPath: string }> {
+  if (!ensureWhisperInFlight) {
+    ensureWhisperInFlight = ensureWhisperInternal().finally(() => {
+      ensureWhisperInFlight = null;
+    });
+  }
+  return ensureWhisperInFlight;
 }
 
 /** Extrai tar.gz (Linux/Mac) ou zip (Windows). */
@@ -216,20 +232,115 @@ let whisperActive = 0;
 const whisperWaiters: Array<() => void> = [];
 
 /**
- * Transcreve um áudio (base64) usando whisper.cpp local. Devolve o texto ou
- * `null` em falha (caller cai no fallback Gemini). Formata esperado pelo
- * webhook: recebe o base64 do WhatsApp (audio/ogg; codecs=opus), decodifica,
- * converte pra WAV 16kHz mono (exigência do whisper.cpp), roda o binário em CPU.
+ * Mapeia o MIME type de áudio/vídeo para a extensão correta antes da conversão via ffmpeg
+ * ou envio multipart ao Groq Whisper.
+ * Corrige o bug legado em que `audio/mp4`, `video/mp4` e `audio/aac` (áudios de DM do Instagram)
+ * caíam em `.ogg`.
+ */
+export function resolveAudioExtensionFromMime(mimetype: string | null | undefined): string {
+  const mime = String(mimetype || "").toLowerCase();
+  if (mime.includes("mpeg") || mime.includes("mp3")) return ".mp3";
+  if (mime.includes("wav")) return ".wav";
+  if (mime.includes("m4a")) return ".m4a";
+  if (mime.includes("mp4")) return ".mp4";
+  if (mime.includes("aac")) return ".aac";
+  if (mime.includes("webm")) return ".webm";
+  if (mime.includes("flac")) return ".flac";
+  return ".ogg";
+}
+
+const GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
+const GROQ_WHISPER_MODEL = "whisper-large-v3-turbo";
+
+/**
+ * Transcrição turbo gratuita opcional via Groq Free Tier (`whisper-large-v3-turbo`,
+ * até 8h/dia grátis) quando `GROQ_API_KEY` estiver configurada no ambiente.
+ * Timeout padrão de 15s; qualquer falha/ausência de chave retorna `null` para
+ * fallback transparente ao `whisper.cpp` local (R$ 0).
+ */
+export async function transcribeWithGroqFreeIfConfigured(
+  base64: string,
+  mimetype: string,
+  opts?: {
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+    apiKey?: string;
+    language?: string;
+  },
+): Promise<string | null> {
+  const apiKey = String(opts?.apiKey ?? process.env.GROQ_API_KEY ?? "").trim();
+  if (!apiKey) return null;
+
+  const cleanBase64 = String(base64 || "").replace(/^data:.*?;base64,/, "").trim();
+  if (!cleanBase64) return null;
+
+  const ext = resolveAudioExtensionFromMime(mimetype);
+  const cleanMime = String(mimetype || "audio/ogg").split(";")[0].trim() || "audio/ogg";
+  const buffer = Buffer.from(cleanBase64, "base64");
+  if (buffer.byteLength === 0) return null;
+
+  const form = new FormData();
+  const blob = new Blob([buffer], { type: cleanMime });
+  form.append("file", blob, `audio${ext}`);
+  form.append("model", GROQ_WHISPER_MODEL);
+  form.append("language", opts?.language || "pt");
+  form.append("response_format", "json");
+
+  const fetchFn = opts?.fetchImpl || fetch;
+  const timeoutMs = Math.max(2000, Math.min(30_000, opts?.timeoutMs ?? 15_000));
+
+  try {
+    const res = await fetchFn(GROQ_TRANSCRIPTION_URL, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      console.warn(`[whisper/groq] HTTP ${res.status} — caindo para whisper.cpp local`);
+      return null;
+    }
+    const payload: unknown = await res.json().catch(() => null);
+    if (
+      typeof payload === "object" &&
+      payload !== null &&
+      "text" in payload &&
+      typeof (payload as { text?: unknown }).text === "string"
+    ) {
+      const text = (payload as { text: string }).text.trim();
+      return text || null;
+    }
+    return null;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[whisper/groq] falhou (${msg.slice(0, 160)}) — caindo para whisper.cpp local`);
+    return null;
+  }
+}
+
+/**
+ * Transcreve um áudio (base64) usando Groq Free (se `GROQ_API_KEY` configurada) com
+ * fallback transparente para `whisper.cpp` local (R$ 0). Devolve o texto ou `null`
+ * em falha (caller cai no fallback Gemini/OpenRouter).
  *
  * @param base64      Áudio em base64 (pode ter prefixo data:...;base64,)
- * @param mimetype    Mime (audio/ogg, audio/mpeg, etc.)
- * @param timeoutMs   Timeout (default 60s — áudios longos em CPU podem demorar)
+ * @param mimetype    Mime (audio/ogg, audio/mp4, video/mp4, audio/aac, audio/mpeg, etc.)
+ * @param timeoutMs   Timeout do whisper local (default 120s — áudios longos em CPU podem demorar)
  */
 export async function transcribeAudioWithWhisper(
   base64: string,
   mimetype: string,
   timeoutMs = 120000,
 ): Promise<string | null> {
+  if (WHISPER_DISABLED) {
+    console.warn("[whisper] desligado via WHISPER_DISABLED");
+    return null;
+  }
+
+  // Turbo cloud gratuito opcional (Groq Free whisper-large-v3-turbo); se ausente ou falhar, segue pro local.
+  const groqText = await transcribeWithGroqFreeIfConfigured(base64, mimetype);
+  if (groqText) return groqText;
+
   // Hand-off direto de slot: quem espera recebe o slot DO finalizador
   // (active não muda). Um simples "decrementa e espera o próximo incrementar"
   // tinha janela de microtask onde um caller novo entrava e passava do cap.
@@ -258,11 +369,22 @@ async function transcribeAudioWithWhisperUnqueued(
   }
 
   if (!isWhisperInstalled()) {
-    console.log("[whisper] não instalado — tentando ensureWhisper()...");
+    console.log("[whisper] não instalado — iniciando ensureWhisper() com timeout controlado...");
+    const inlineBudgetMs = Math.min(
+      20_000,
+      Math.max(1_000, Number(process.env.WHISPER_INLINE_ENSURE_TIMEOUT_MS) || 12_000),
+    );
     try {
-      await ensureWhisper();
-    } catch (e: any) {
-      console.error("[whisper] ensureWhisper falhou:", e?.message?.slice(0, 200));
+      const ready = await Promise.race([
+        ensureWhisper().then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), inlineBudgetMs)),
+      ]);
+      if (!ready) {
+        console.warn(`[whisper] setup excedeu ${inlineBudgetMs}ms — liberando fallback sem travar webhook.`);
+        return null;
+      }
+    } catch (e: unknown) {
+      console.error("[whisper] ensureWhisper falhou:", e instanceof Error ? e.message.slice(0, 200) : String(e).slice(0, 200));
       return null;
     }
   }
@@ -293,13 +415,10 @@ async function transcribeAudioWithWhisperUnqueued(
     return null;
   }
 
-  // Decodifica base64 → arquivo temporário com extensão certa.
+  // Decodifica base64 → arquivo temporário com extensão certa (inclui .mp4/.aac do Instagram).
   const cleanBase64 = base64.replace(/^data:.*?;base64,/, "");
-  const ext = (mimetype || "").includes("mpeg") ? ".mp3"
-    : (mimetype || "").includes("wav") ? ".wav"
-    : (mimetype || "").includes("m4a") ? ".m4a"
-    : ".ogg";
-  const tmpDir = path.join(os.tmpdir(), `painel-whisper-${Date.now()}`);
+  const ext = resolveAudioExtensionFromMime(mimetype);
+  const tmpDir = path.join(os.tmpdir(), `painel-whisper-${randomUUID()}`);
   fs.mkdirSync(tmpDir, { recursive: true });
   const inputPath = path.join(tmpDir, `input${ext}`);
   const wavPath = path.join(tmpDir, "converted.wav");

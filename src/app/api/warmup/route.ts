@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import * as channel from "@/lib/channel";
+import { isInstagramProvider } from "@/lib/providers/types";
 import { isChatRowInbound, isChatRowOutbound } from "@/lib/chat-direction";
 import { evolution } from "@/lib/evolution";
 import { normalizeJid } from "@/lib/jid-utils";
@@ -220,7 +221,10 @@ async function checkInstanceOwnership(
     readTenantConnections(clientId),
     readTenantWarmupConfigs(clientId),
   ]);
-  const conn = conns.find((c) => c.instance_name === instanceName) || null;
+  const waConns = conns.filter(
+    (c) => !isInstagramProvider((c as { provider?: string | null }).provider),
+  );
+  const conn = waConns.find((c) => c.instance_name === instanceName) || null;
   const cfg =
     configsResult?.configs?.[instanceName] ||
     Object.values(configsResult?.configs || {}).find((c) => c.instance_name === instanceName) ||
@@ -335,10 +339,14 @@ export async function GET(req: NextRequest) {
     // 1. Cadastra automaticamente chips conectados que ainda não têm config.
     const ensured = await ensureWarmupConfigsForTenant(clientId);
 
-    // 2. Lê conexões e configs (tabela é fonte única quando disponível).
-    const connections = ensured.connections.length
+    // 2. Lê conexões e configs (tabela é fonte única quando disponível),
+    //    filtrando estritamente conexões WhatsApp (Trap #6: jamais misturar Instagram no aquecedor WA).
+    const rawConnections = ensured.connections.length
       ? ensured.connections
       : await readTenantConnections(clientId);
+    const connections = rawConnections.filter(
+      (c) => !isInstagramProvider((c as { provider?: string | null }).provider),
+    );
     const { configs: cfgMap } = await readTenantWarmupConfigs(clientId);
     const globalSettings = await getGlobalWarmupSettings(clientId);
 
@@ -719,6 +727,22 @@ async function saveSingleConfig(
   if (!instanceName || typeof instanceName !== "string") {
     return NextResponse.json(
       { success: false, error: "instance_name é obrigatório" },
+      { status: 400 }
+    );
+  }
+
+  // Trap #6: nunca permitir matricular conexão Instagram no aquecedor WhatsApp.
+  let resolvedCh: channel.ResolvedChannel | null = null;
+  try {
+    if (typeof channel.resolveChannel === "function") {
+      resolvedCh = await channel.resolveChannel(instanceName).catch(() => null);
+    }
+  } catch {
+    resolvedCh = null;
+  }
+  if (resolvedCh && isInstagramProvider(resolvedCh.provider)) {
+    return NextResponse.json(
+      { success: false, error: "Conexões Instagram não participam do aquecedor WhatsApp." },
       { status: 400 }
     );
   }

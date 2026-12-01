@@ -25,8 +25,16 @@ import {
   Building2,
   ChevronDown,
   ExternalLink,
+  X,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import type { LeadCrmDossier } from "@/lib/crm-lead-profile";
+import {
+  buildInstagramOpenUrlClient,
+  cleanInstagramHandleClient,
+  extractInstagramPendingHandle,
+  isInstagramJid,
+} from "@/components/instagram/types";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { toast } from "sonner";
@@ -131,6 +139,8 @@ interface ContactSidebarProps {
   sessionId?: string;
   /** Instância ativa associada à conversa/conexão para envio WhatsApp. */
   instanceName?: string | null;
+  /** @handle do Instagram quando a conversa ou lead possuir perfil vinculado. */
+  instagramHandle?: string | null;
 }
 
 export function ContactSidebar(props: ContactSidebarProps): React.JSX.Element {
@@ -138,12 +148,13 @@ export function ContactSidebar(props: ContactSidebarProps): React.JSX.Element {
   return <ContactSidebarContent key={JSON.stringify([clientId, contact?.id, contact?.phone, contact?.remote_jid])} {...props} />;
 }
 
-function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpdate, sessionId, instanceName }: ContactSidebarProps): React.JSX.Element {
+function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpdate, sessionId, instanceName, instagramHandle }: ContactSidebarProps): React.JSX.Element {
   const mounted = useRef(false);
   const latestContact = useRef(contact);
   useEffect(() => { latestContact.current = contact; }, [contact]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [copied, setCopied] = useState(false);
+  const [copiedIg, setCopiedIg] = useState(false);
   // Tags, fotos, anotações e sessão não alteram a identidade do CRM.
   const contactId = contact?.id;
   const contactPhone = contact?.phone;
@@ -262,22 +273,9 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
         throw new Error(data.error || "Falha ao enviar áudio gravado.");
       }
 
-      // Ao enviar áudio de voz gravado manualmente, silencia o robô por 60 min para atendimento humano
-      void fetch("/api/agent/control", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "snooze",
-          durationMinutes: 60,
-          remoteJid: targetJid,
-          instanceName: instanceName || undefined,
-        }),
-      }).catch(() => {});
-
+      // A pausa automática ao enviar mensagem humana é aplicada no servidor (/api/send-message)
+      // conforme a regra configurada em /api/agent/pause-config.
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("agent-session-snoozed", {
-          detail: { remoteJid: targetJid, instanceName, durationMinutes: 60 },
-        }));
         window.dispatchEvent(new CustomEvent("chat-reload-messages", {
           detail: { remoteJid: targetJid },
         }));
@@ -288,8 +286,8 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
       if (audioInputRef.current) {
         audioInputRef.current.value = "";
       }
-    } catch (err: any) {
-      toast.error(err.message || "Erro ao enviar áudio.");
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Erro ao enviar áudio.");
     } finally {
       setSendingAudio(false);
     }
@@ -396,7 +394,13 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
       setAppointments([]);
       return;
     }
-    const jid = contactJid || (contactPhone ? (contactPhone.includes("@") ? contactPhone : `${contactPhone.replace(/\D/g, "")}@s.whatsapp.net`) : "");
+    const jid = contactJid
+      ? contactJid
+      : contactPhone
+        ? contactPhone.includes("@") || isInstagramJid(contactPhone)
+          ? contactPhone
+          : `${contactPhone.replace(/\D/g, "")}@s.whatsapp.net`
+        : "";
     const params = new URLSearchParams();
     if (jid) params.set("remote_jid", jid);
     if (leadIdRef.current) params.set("lead_id", String(leadIdRef.current));
@@ -572,6 +576,19 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
     setTimeout(() => setCopied(false), 2000);
   }, [contact]);
 
+  const resolvedIgHandle = cleanInstagramHandleClient(
+    instagramHandle ||
+    (lead as (ContactCrmLead & { instagram?: string | null }) | null)?.instagram ||
+    extractInstagramPendingHandle(contact?.remote_jid),
+  );
+
+  const handleCopyInstagram = useCallback(async () => {
+    if (!resolvedIgHandle) return;
+    await navigator.clipboard.writeText(`@${resolvedIgHandle}`);
+    setCopiedIg(true);
+    setTimeout(() => setCopiedIg(false), 2000);
+  }, [resolvedIgHandle]);
+
   // Atualizar o Agente de IA responsável por este atendimento
   const handleChangeAiAgent = useCallback(async (newAgentId: string) => {
     if (!contact || !clientId) return;
@@ -592,8 +609,11 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
 
       setAssignedAgentId(newAgentId);
       toast.success(newAgentId ? "Agente de IA atribuído à conversa!" : "Atendimento sem Agente de IA atribuído.");
-    } catch (err: any) {
-      toast.error("Erro ao alterar Agente de IA: " + err.message);
+    } catch (err: unknown) {
+      toast.error(
+        "Erro ao alterar Agente de IA: " +
+          (err instanceof Error ? err.message : "erro desconhecido"),
+      );
     } finally {
       setUpdatingAgent(false);
     }
@@ -775,19 +795,50 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
 
           {/* Dados de Contato */}
           <div className="space-y-1.5">
-            <button
-              onClick={handleCopyPhone}
-              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-colors hover:bg-muted cursor-pointer"
-              title="Clique para copiar telefone"
-            >
-              <Phone className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-              <span className="flex-1 text-left font-mono truncate">{contact.phone}</span>
-              {copied ? (
-                <Check className="h-3 w-3 text-primary shrink-0" />
-              ) : (
-                <Copy className="h-3 w-3 text-muted-foreground shrink-0" />
-              )}
-            </button>
+            {contact.phone && (
+              <button
+                onClick={handleCopyPhone}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs text-muted-foreground transition-colors hover:bg-muted cursor-pointer"
+                title="Clique para copiar telefone"
+              >
+                <Phone className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                <span className="flex-1 text-left font-mono truncate">{contact.phone}</span>
+                {copied ? (
+                  <Check className="h-3 w-3 text-primary shrink-0" />
+                ) : (
+                  <Copy className="h-3 w-3 text-muted-foreground shrink-0" />
+                )}
+              </button>
+            )}
+
+            {resolvedIgHandle && (
+              <div className="flex items-center gap-1 rounded-lg border border-[#5c3048] bg-[#291722]/60 px-2.5 py-1.5 text-xs text-[#f4a8cc]">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyInstagram()}
+                  className="flex flex-1 min-w-0 items-center gap-2 text-left cursor-pointer hover:text-white transition-colors"
+                  title="Clique para copiar @Instagram"
+                >
+                  <Instagram className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate font-medium">@{resolvedIgHandle}</span>
+                  {copiedIg ? (
+                    <Check className="h-3 w-3 text-[#6ee7b7] shrink-0 ml-auto" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3 w-3 opacity-70 shrink-0 ml-auto" aria-hidden="true" />
+                  )}
+                </button>
+                <a
+                  href={buildInstagramOpenUrlClient(resolvedIgHandle, "desktop")}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`Abrir perfil @${resolvedIgHandle} no Instagram`}
+                  title="Abrir perfil no Instagram"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-[#3a2030] text-[#f4a8cc] transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              </div>
+            )}
 
             {contact.email && (
               <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-muted-foreground">
@@ -805,8 +856,8 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
               <Bot className="h-3.5 w-3.5 text-primary" />
               Agente de IA Atribuído
             </div>
-            
-            <div className="mt-2.5">
+
+            <div className="mt-2.5 space-y-1.5">
               <select
                 aria-label="Agente de IA atribuído"
                 value={assignedAgentId}
@@ -821,6 +872,9 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                   </option>
                 ))}
               </select>
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                Substitui o agente padrão da conexão apenas nesta conversa.
+              </p>
             </div>
           </div>
 
@@ -832,7 +886,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
               <DollarSign className="h-3.5 w-3.5" />
               Oportunidade CRM (Kanban)
             </div>
-            
+
             <div className="mt-3" aria-live="polite" aria-busy={crmLoading}>
               {crmLoading ? (
                 <p className="text-xs text-muted-foreground" role="status">Consultando CRM...</p>
@@ -1148,11 +1202,10 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                             data-compact="true"
                             onClick={() => handleAddPresetReminder(chip.min)}
                             disabled={added}
-                            className={`text-[10px] px-2 py-0.5 rounded-full border transition-colors cursor-pointer ${
-                              added
+                            className={`text-[10px] px-2 py-0.5 rounded-full border transition-colors cursor-pointer ${added
                                 ? "bg-muted text-muted-foreground/40 border-border/30 cursor-not-allowed"
                                 : "bg-card text-foreground border-border/70 hover:bg-primary/10 hover:border-primary/40 hover:text-primary"
-                            }`}
+                              }`}
                           >
                             {chip.label}
                           </button>
@@ -1487,7 +1540,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
               <StickyNote className="h-3.5 w-3.5" />
               Anotações do Contato
             </div>
-            
+
             <div className="mt-3 space-y-2">
               <textarea
                 aria-label="Anotações do contato"
@@ -1497,7 +1550,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                 rows={4}
                 className="w-full resize-none rounded-lg border border-border bg-muted p-2.5 text-xs text-foreground placeholder-muted-foreground outline-none focus:border-primary/50"
               />
-              
+
               <Button
                 size="sm"
                 className="w-full bg-primary text-xs font-medium hover:bg-primary/90 cursor-pointer"
@@ -1511,20 +1564,5 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
         </div>
       </ScrollArea>
     </div>
-  );
-}
-
-function X({ className }: { className?: string }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      fill="none"
-      viewBox="0 0 24 24"
-      strokeWidth={2.5}
-      stroke="currentColor"
-      className={className}
-    >
-      <path strokeLinecap="round" strokeLinejoin="round" d="M6 18 18 6M6 6l12 12" />
-    </svg>
   );
 }

@@ -137,6 +137,22 @@ const PROMPT_INJECTION_PATTERNS = [
 ];
 
 /**
+ * Escapa delimitadores XML `<` e `>` em entradas não confiáveis (nomes, transcrições, mensagens)
+ * impedindo que fechem ou abram tags estruturais do prompt (`</lead_context>`, `<system>`).
+ */
+export function escapePromptDelimiters(raw: unknown, maxLength?: number): string {
+  if (typeof raw !== "string") return "";
+  let cleaned = raw
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g, " ")
+    .replace(/</g, "‹")
+    .replace(/>/g, "›");
+  if (typeof maxLength === "number" && maxLength > 0 && cleaned.length > maxLength) {
+    cleaned = `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
+  }
+  return cleaned;
+}
+
+/**
  * Sanitiza strings vindas de páginas externas / Google Maps antes de injetar em prompts de IA.
  */
 export function sanitizePromptSignal(raw: unknown, maxLength = 180): string {
@@ -148,6 +164,8 @@ export function sanitizePromptSignal(raw: unknown, maxLength = 180): string {
     cleaned = cleaned.replace(re, " ");
   }
   cleaned = cleaned
+    .replace(/</g, "‹")
+    .replace(/>/g, "›")
     .replace(/(?:^|\s)#+\s+/g, " ")
     .replace(/\s+/g, " ")
     .trim();

@@ -118,7 +118,7 @@ export function checkSchedulesSync(schedulesJSON: any, now: Date = new Date()): 
   if (!schedulesJSON || !Array.isArray(schedulesJSON)) return false;
   const TZ = "America/Sao_Paulo";
   const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false,
+    timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false, hourCycle: "h23",
   }).formatToParts(now);
   const get = (t: string) => fmt.find((p) => p.type === t)?.value || "";
   const dayMap: Record<string, string> = {
@@ -222,18 +222,12 @@ export function normalizeSplitIntensity(value: unknown): SplitIntensity {
   return DEFAULT_SPLIT_INTENSITY;
 }
 
-/**
- * Picota uma mensagem longa em pedaços lógicos (humanização).
- * Nível 3 (padrão) mantém o comportamento original: divide por parágrafos e
- * quebra por frase os pedaços > 400 chars. Níveis menores juntam parágrafos
- * (menos mensagens); níveis maiores quebram também por linha e por frase.
- */
-export function splitMessage(text: string, intensity: SplitIntensity = DEFAULT_SPLIT_INTENSITY): string[] {
-  if (!text) return [];
-  const profile = SPLIT_PROFILES[normalizeSplitIntensity(intensity)];
+const MEDIA_TAG_ANY_RE = /\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\s*https?:\/\/[^\s\]]+\]/i;
+const MEDIA_TAG_STANDALONE_RE = /^\s*\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\s*https?:\/\/[^\s\]]+\]\s*$/i;
 
+function splitTextSegment(segment: string, profile: SplitProfile): string[] {
   const separator = profile.splitOnLineBreak ? /\n+/ : /\n\n+/;
-  const initialChunks = text.split(separator).map((c) => c.trim()).filter(Boolean);
+  const initialChunks = segment.split(separator).map((c) => c.trim()).filter(Boolean);
   const pieces: string[] = [];
 
   for (const chunk of initialChunks) {
@@ -253,14 +247,97 @@ export function splitMessage(text: string, intensity: SplitIntensity = DEFAULT_S
       pieces.push(chunk);
     }
   }
+  return pieces;
+}
+
+function splitParagraphWithMedia(paragraph: string, profile: SplitProfile): string[] {
+  const globalTagRe = /\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\s*https?:\/\/[^\s\]]+\]/gi;
+  const blocks: string[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = globalTagRe.exec(paragraph)) !== null) {
+    const before = paragraph.slice(cursor, match.index).trim();
+    const tag = match[0].trim();
+    if (before) {
+      const lines = before.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+      if (lines.length <= 3 && before.length <= 250) {
+        blocks.push(`${before}\n${tag}`);
+      } else {
+        const captionLines: string[] = [];
+        let captionLen = 0;
+        for (let idx = lines.length - 1; idx >= 0 && captionLines.length < 3; idx--) {
+          const line = lines[idx];
+          const nextLen = captionLen + line.length + (captionLines.length > 0 ? 1 : 0);
+          if (nextLen > 250 && captionLines.length > 0) break;
+          captionLines.unshift(line);
+          captionLen = nextLen;
+        }
+        const prefixLines = lines.slice(0, lines.length - captionLines.length);
+        if (prefixLines.length > 0) {
+          blocks.push(...splitTextSegment(prefixLines.join("\n"), profile));
+        }
+        const caption = captionLines.join("\n").trim();
+        blocks.push(caption ? `${caption}\n${tag}` : tag);
+      }
+    } else {
+      blocks.push(tag);
+    }
+    cursor = match.index + match[0].length;
+  }
+
+  const tail = paragraph.slice(cursor).trim();
+  if (tail) {
+    blocks.push(...splitTextSegment(tail, profile));
+  }
+  return blocks;
+}
+
+/**
+ * Picota uma mensagem longa em pedaços lógicos (humanização).
+ * Nível 3 (padrão) mantém o comportamento original: divide por parágrafos e
+ * quebra por frase os pedaços > 400 chars. Níveis menores juntam parágrafos
+ * (menos mensagens); níveis maiores quebram também por linha e por frase.
+ * Preserva blocos `[IMAGEM: URL]` associados à respectiva legenda.
+ */
+export function splitMessage(text: string, intensity: SplitIntensity = DEFAULT_SPLIT_INTENSITY): string[] {
+  if (!text) return [];
+  const profile = SPLIT_PROFILES[normalizeSplitIntensity(intensity)];
+
+  let pieces: string[];
+  if (!MEDIA_TAG_ANY_RE.test(text)) {
+    pieces = splitTextSegment(text, profile);
+  } else {
+    pieces = [];
+    const paragraphs = text.split(/\n\n+/).map((p) => p.trim()).filter(Boolean);
+    for (const para of paragraphs) {
+      if (!MEDIA_TAG_ANY_RE.test(para)) {
+        pieces.push(...splitTextSegment(para, profile));
+        continue;
+      }
+      const mediaPieces = splitParagraphWithMedia(para, profile);
+      for (const piece of mediaPieces) {
+        if (MEDIA_TAG_STANDALONE_RE.test(piece) && pieces.length > 0) {
+          const prev = pieces[pieces.length - 1];
+          const prevLines = prev.split(/\n+/).filter(Boolean);
+          if (!MEDIA_TAG_ANY_RE.test(prev) && prevLines.length <= 3 && prev.length <= 250) {
+            pieces[pieces.length - 1] = `${prev}\n${piece.trim()}`;
+            continue;
+          }
+        }
+        pieces.push(piece);
+      }
+    }
+  }
 
   if (profile.mergeUpTo <= 0) return pieces.filter((c) => c.length > 0);
 
-  // Picote baixo: junta pedaços vizinhos para enviar menos mensagens.
+  // Picote baixo: junta pedaços vizinhos para enviar menos mensagens (preservando cards com [IMAGEM:]).
   const merged: string[] = [];
   for (const piece of pieces) {
     const last = merged[merged.length - 1];
-    if (last && last.length + piece.length + 2 <= profile.mergeUpTo) {
+    const involvesMedia = Boolean(last && (MEDIA_TAG_ANY_RE.test(last) || MEDIA_TAG_ANY_RE.test(piece)));
+    if (last && !involvesMedia && last.length + piece.length + 2 <= profile.mergeUpTo) {
       merged[merged.length - 1] = `${last}\n\n${piece}`;
     } else {
       merged.push(piece);

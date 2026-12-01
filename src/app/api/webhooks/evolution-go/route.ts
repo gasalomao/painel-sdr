@@ -32,7 +32,7 @@ import {
 
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { isAiSend, isManualSend, isPendingAutomatedSend, isPendingAutomatedMedia } from "@/lib/manual-send-registry";
-import { safeSecretEqual, shouldLogOnce } from "@/lib/webhook-security";
+import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import { shouldSkipGroupActions, resolveTranscriptionConfig } from "@/lib/bot-status";
 import { evolution } from "@/lib/evolution";
@@ -100,22 +100,102 @@ const seenMessageIds = new Set<string>();
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => null);
-    if (!body) return NextResponse.json({ ok: false, error: "Body inválido" }, { status: 400 });
+    // Lê raw body com limite de bytes ANTES de JSON.parse (evita DoS pre-auth).
+    const bodyRead = await (async () => {
+      try {
+        if (typeof webhookSecurity.readBoundedRawBody === "function") {
+          return await webhookSecurity.readBoundedRawBody(req);
+        }
+      } catch {
+        // Fallback para mocks parciais de "@/lib/webhook-security"
+      }
+      const maxBytes = 5 * 1024 * 1024;
+      const cl = Number(req.headers.get("content-length") || "0");
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+      }
+      try {
+        const rawText = await req.text();
+        const rawBuf = Buffer.from(rawText, "utf8");
+        if (rawBuf.byteLength > maxBytes) {
+          return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+        }
+        return { ok: true as const, rawBuf, rawText };
+      } catch {
+        return { ok: false as const, status: 400 as const, error: "Body inválido" };
+      }
+    })();
+    if (!bodyRead.ok) {
+      return NextResponse.json({ ok: false, error: bodyRead.error }, { status: bodyRead.status });
+    }
+
+    let body;
+    try {
+      body = JSON.parse(bodyRead.rawText);
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== "object") return NextResponse.json({ ok: false, error: "Body inválido" }, { status: 400 });
 
     // O Evolution GO envia: { event, instance, data } ou o payload direto.
-    const eventTypeRaw = String(body.event || "");
-    const eventType = eventTypeRaw.toUpperCase();
     const instanceName = String(body.instance || body.instanceName || "");
-    const raw = body.data || body;
     if (!instanceName) {
       return NextResponse.json({ ok: false, error: "Instância ausente" }, { status: 400 });
     }
 
     let clientId: string | null = null;
+    let channelAgentId: number | null = null;
+
+    // ===== VALIDAÇÃO DE ORIGEM ANTES DE ROTEAR/CLASSIFICAR QUALQUER EVENTO =====
+    try {
+      const { data: conn, error: connError } = await supabase
+        .from("channel_connections")
+        .select("client_id, agent_id, provider_config")
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      if (connError || !conn?.client_id) throw connError || new Error("connection_not_found");
+      clientId = conn.client_id;
+      channelAgentId = typeof (conn as { agent_id?: unknown }).agent_id === "number"
+        ? (conn as { agent_id: number }).agent_id
+        : null;
+      const cfg = (conn.provider_config || {}) as Record<string, unknown>;
+      const expected = typeof cfg.webhook_secret === "string" ? cfg.webhook_secret : undefined;
+      const strict = cfg.webhook_strict !== false;
+      const got = req.headers.get("x-webhook-secret") || req.headers.get("x-internal-secret");
+      if (!expected && strict) {
+        return NextResponse.json({ ok: false, error: "Webhook secret não configurado" }, { status: 401 });
+      }
+      if (expected && !webhookSecurity.safeSecretEqual(got, expected)) {
+        const reason = got ? "header_mismatch" : "header_absent";
+        console.warn(`>>> evo-go webhook secret mismatch em ${instanceName}: ${reason} (strict=${strict})`);
+        await supabase.from("webhook_logs").insert({
+          client_id: clientId,
+          instance_name: instanceName,
+          event: strict ? "WEBHOOK_SECRET_REJECTED" : "WEBHOOK_SECRET_MISMATCH",
+          payload: { reason, strict },
+          created_at: new Date().toISOString(),
+        }).then(() => {}, () => {});
+        if (strict) {
+          return NextResponse.json({ ok: false, error: "Não autorizado" }, { status: 401 });
+        }
+      }
+      if (!expected && webhookSecurity.shouldLogOnce("no-secret", instanceName)) {
+        console.warn(`>>> evo-go webhook sem secret em ${instanceName} (strict=false)`);
+      }
+    } catch {
+      return NextResponse.json({ ok: false, error: "Instância não cadastrada" }, { status: 401 });
+    }
+
+    if (!clientId) {
+      return NextResponse.json({ ok: false, error: "Instância não cadastrada" }, { status: 401 });
+    }
+
+    const eventTypeRaw = String(body.event || "");
+    const eventType = eventTypeRaw.toUpperCase();
+    const raw = body.data || body;
 
     // C7: Classifica eventos de conexão, status de entrega (`MESSAGES_UPDATE`) e `send.message`
-    // deixando todos passarem pela autenticação de secret antes de responder/ignorar.
+    // somente APÓS a validação do segredo acima.
     const isMessagesUpdateEvent =
       /MESSAGES?[._](UPDATE|STATUS)|MESSAGE[._]STATUS[._]UPDATE/i.test(eventType) ||
       eventTypeRaw.toLowerCase() === "messages.update";
@@ -134,53 +214,6 @@ export async function POST(req: NextRequest) {
       (eventType && isOtherIgnoredEvent && !isMessagesUpdateEvent && !isSendMessageEvent)
     ) {
       return NextResponse.json({ ok: true, skipped: true, reason: `event ${eventType || "(sem tipo)"}` });
-    }
-
-    // ===== VALIDAÇÃO DE ORIGEM (mesma política do webhook whatsapp/route.ts) =====
-    // Secret per-instância em channel_connections.provider_config.webhook_secret.
-    // SEC-C3: com secret configurado, divergência retorna 401 por padrão.
-    // Sem secret, registra risco; webhook_strict=false permite migração sem bloqueio.
-    const secretInstance = String(body.instance || body.instanceName || "");
-    if (secretInstance) {
-      try {
-        const { data: conn, error: connError } = await supabase
-          .from("channel_connections")
-          .select("client_id, provider_config")
-          .eq("instance_name", secretInstance)
-          .maybeSingle();
-        if (connError || !conn?.client_id) throw connError || new Error("connection_not_found");
-        clientId = conn.client_id;
-        const cfg = (conn.provider_config || {}) as any;
-        const expected = cfg.webhook_secret as string | undefined;
-        const strict = cfg.webhook_strict !== false;
-        const got = req.headers.get("x-webhook-secret") || req.headers.get("x-internal-secret");
-        if (!expected && strict) {
-          return NextResponse.json({ ok: false, error: "Webhook secret não configurado" }, { status: 401 });
-        }
-        if (expected && !safeSecretEqual(got, expected)) {
-          const reason = got ? "header_mismatch" : "header_absent";
-          console.warn(`>>> evo-go webhook secret mismatch em ${secretInstance}: ${reason} (strict=${strict})`);
-          await supabase.from("webhook_logs").insert({
-            client_id: clientId,
-            instance_name: secretInstance,
-            event: strict ? "WEBHOOK_SECRET_REJECTED" : "WEBHOOK_SECRET_MISMATCH",
-            payload: { reason, strict },
-            created_at: new Date().toISOString(),
-          }).then(() => {}, () => {});
-          if (strict) {
-            return NextResponse.json({ ok: false, error: "Não autorizado" }, { status: 401 });
-          }
-        }
-        if (!expected && shouldLogOnce("no-secret", secretInstance)) {
-          console.warn(`>>> evo-go webhook sem secret em ${secretInstance} (strict=false)`);
-        }
-      } catch {
-        return NextResponse.json({ ok: false, error: "Instância não cadastrada" }, { status: 401 });
-      }
-    }
-
-    if (!clientId) {
-      return NextResponse.json({ ok: false, error: "Instância não cadastrada" }, { status: 401 });
     }
 
     if (isConnectionEvent) {
@@ -475,13 +508,15 @@ export async function POST(req: NextRequest) {
     }
 
     // ===== Criar/atualizar contato + sessão =====
-    const contact = await findOrCreateContact(remoteJid, pushName || undefined, clientId);
-    if (contact) {
-      healLeadNameFromPushName(remoteJid, pushName || undefined, clientId);
-      if (altWhatsappJid) healLeadNameFromPushName(altWhatsappJid, pushName || undefined, clientId);
+    // Em mensagens fromMe, pushName é o nome do remetente (nós), não do cliente.
+    const inboundPushName = fromMe ? undefined : (pushName || undefined);
+    const contact = await findOrCreateContact(remoteJid, inboundPushName, clientId);
+    if (!fromMe && contact && inboundPushName) {
+      healLeadNameFromPushName(remoteJid, inboundPushName, clientId);
+      if (altWhatsappJid) healLeadNameFromPushName(altWhatsappJid, inboundPushName, clientId);
     }
     const session = contact
-      ? await findOrCreateSession(contact.id, instanceName, remoteJid, clientId)
+      ? await findOrCreateSession(contact.id, instanceName, remoteJid, clientId, channelAgentId)
       : null;
 
     // Verifica se grupos estão desativados para este agente/cliente.
@@ -534,7 +569,14 @@ export async function POST(req: NextRequest) {
         : await checkTenantAiQuota(clientId, false);
     const aiQuotaAllowed = aiQuotaResult.allowed;
 
-    if (sender !== "ai" && msgType === "audio" && !base64Media && messageId && clientActive && aiQuotaAllowed) {
+    const shouldFetchMediaBase64 =
+      sender !== "ai" &&
+      !base64Media &&
+      Boolean(messageId) &&
+      clientActive &&
+      aiQuotaAllowed &&
+      (msgType === "audio" || (!fromMe && !groupDisabled && (msgType === "image" || msgType === "document")));
+    if (shouldFetchMediaBase64 && messageId) {
       try {
         const got = await evolution.getBase64FromMedia(messageId, instanceName, remoteJid, fromMe);
         base64Media = got?.base64 || got?.data?.base64 || got?.message?.base64 || null;
@@ -543,8 +585,8 @@ export async function POST(req: NextRequest) {
           const retryGot = await evolution.getBase64FromMedia(messageId, instanceName, remoteJid, fromMe);
           base64Media = retryGot?.base64 || retryGot?.data?.base64 || retryGot?.message?.base64 || null;
         }
-      } catch (fErr: any) {
-        console.warn("[evo-go-webhook] getBase64FromMedia falhou:", fErr?.message);
+      } catch (fErr: unknown) {
+        console.warn("[evo-go-webhook] getBase64FromMedia falhou:", fErr instanceof Error ? fErr.message : String(fErr));
       }
     }
 
@@ -603,7 +645,7 @@ export async function POST(req: NextRequest) {
       sender_type: sender,
       content: placeholderContent,
       created_at: new Date().toISOString(),
-      contact_name: pushName || null,
+      contact_name: fromMe ? null : (pushName || null),
       client_id: clientId,
     };
     const { encodeTranscriptionMime } = await import("@/lib/transcription-label");
@@ -649,6 +691,27 @@ export async function POST(req: NextRequest) {
 
     seenMessageIds.add(dedupeKey);
 
+    import("@/lib/realtime-hub")
+      .then((m) => {
+        m.publishTenantRealtimeEvent?.(clientId!, "chats_dashboard", "INSERT", {
+          id: inserted?.id,
+          client_id: clientId,
+          instance_name: instanceName,
+          message_id: messageId,
+          remote_jid: remoteJid,
+          sender_type: sender,
+          content: placeholderContent,
+          status_envio: fromMe ? "sent" : "received",
+          media_type: insertData.media_type ?? null,
+          media_url: mediaUrl ?? null,
+          mimetype: goMime ?? null,
+          contact_name: insertData.contact_name ?? null,
+          quoted_text: insertData.quoted_text ?? null,
+          created_at: insertData.created_at,
+        });
+      })
+      .catch(() => {});
+
     // ===== Salvar também em messages (V2) + bump session (igual ao legado) =====
     if (session?.id) {
       supabase
@@ -667,11 +730,28 @@ export async function POST(req: NextRequest) {
         })
         .then(() => {}, () => {});
 
-      const bumpPayload: any = { last_message_at: new Date().toISOString() };
+      const bumpPayload: Record<string, unknown> = { last_message_at: new Date().toISOString() };
       if (!fromMe) {
-        bumpPayload.unread_count = (session as any).unread_count ? (session as any).unread_count + 1 : 1;
+        bumpPayload.unread_count = (session as { unread_count?: number }).unread_count
+          ? (session as { unread_count: number }).unread_count + 1
+          : 1;
       }
-      supabase.from("sessions").update(bumpPayload).eq("id", session.id).eq("client_id", clientId).then(() => {}, () => {});
+      supabase
+        .from("sessions")
+        .update(bumpPayload)
+        .eq("id", session.id)
+        .eq("client_id", clientId)
+        .then(() => {
+          import("@/lib/realtime-hub")
+            .then((m) => {
+              m.publishTenantRealtimeEvent?.(clientId!, "sessions", "UPDATE", {
+                id: session.id,
+                instance_name: instanceName,
+                _signal_only: true,
+              });
+            })
+            .catch(() => {});
+        }, () => {});
     }
 
     // ===== Auto-pausa só quando HUMANO responde (eco da IA não pausa) =====
@@ -770,7 +850,7 @@ export async function POST(req: NextRequest) {
     // ===== Disparar agente IA (mensagens do cliente com texto/mídia; reações ou opt-out NÃO disparam IA) =====
     if (!fromMe && !optedOutInTurn && msgType !== "reaction" && (text || msgType === "audio" || msgType === "image" || msgType === "document") && session?.id && !groupDisabled) {
       if (!clientActive) {
-        if (shouldLogOnce("inactive_go", clientId)) {
+        if (webhookSecurity.shouldLogOnce("inactive_go", clientId)) {
           supabase.from("webhook_logs").insert({
             instance_name: instanceName,
             client_id: clientId,
@@ -780,7 +860,7 @@ export async function POST(req: NextRequest) {
           }).then(() => {}, () => {});
         }
       } else if (!aiQuotaAllowed) {
-        if (shouldLogOnce("quota_go", clientId)) {
+        if (webhookSecurity.shouldLogOnce("quota_go", clientId)) {
           supabase.from("webhook_logs").insert({
             instance_name: instanceName,
             client_id: clientId,
@@ -815,34 +895,69 @@ export async function POST(req: NextRequest) {
             .then(() => {}, () => {});
         } else {
           try {
-            const agentMod = await import("@/app/api/agent/process/route");
-            const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
-            const fakeReq = new NextRequest("http://internal/api/agent/process", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                [INTERNAL_SECRET_HEADER]: internalSecret,
-              },
-              body: JSON.stringify({
-                instanceName,
-                remoteJid,
-                ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
-                // Áudio: manda a TRANSCRIÇÃO (contexto real p/ IA). Placeholder
-                // só quando a transcrição falhou de verdade.
-                text: text || enrichedContent || mediaPlaceholder(msgType),
-                sessionId: session.id,
-              }),
-            });
-            await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq));
-          } catch (e: any) {
-            console.warn("[evo-go-webhook] agente falhou:", e?.message);
+            const effectiveAgentId = session?.agent_id ?? channelAgentId ?? null;
+            const agentText = text || enrichedContent || mediaPlaceholder(msgType);
+            let dispatchedViaQueue = false;
+            if (process.env.AGENT_ASYNC_QUEUE_ENABLED === "true") {
+              try {
+                const { enqueueAgentJob } = await import("@/lib/agent/agent-job-queue");
+                if (typeof enqueueAgentJob === "function") {
+                  const qRes = await enqueueAgentJob({
+                    clientId,
+                    instanceName,
+                    remoteJid,
+                    messageId: messageId || null,
+                    payload: {
+                      instanceName,
+                      remoteJid,
+                      ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
+                      text: agentText,
+                      inboundMessageType: msgType,
+                      messageId: messageId || null,
+                      sessionId: session.id,
+                      ...(effectiveAgentId != null ? { overrideAgentId: String(effectiveAgentId) } : {}),
+                    },
+                  });
+                  if (qRes.queued && !qRes.fallbackInline) {
+                    dispatchedViaQueue = true;
+                  }
+                }
+              } catch { /* fallback inline */ }
+            }
+            if (!dispatchedViaQueue) {
+              const agentMod = await import("@/app/api/agent/process/route");
+              const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
+              const fakeReq = new NextRequest("http://internal/api/agent/process", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  [INTERNAL_SECRET_HEADER]: internalSecret,
+                  ...(effectiveAgentId != null ? { "x-test-agent-id": String(effectiveAgentId) } : {}),
+                },
+                body: JSON.stringify({
+                  instanceName,
+                  remoteJid,
+                  ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
+                  // Áudio: manda a TRANSCRIÇÃO (contexto real p/ IA). Placeholder
+                  // só quando a transcrição falhou de verdade.
+                  text: agentText,
+                  inboundMessageType: msgType,
+                  messageId: messageId || null,
+                  sessionId: session.id,
+                }),
+              });
+              await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq));
+            }
+          } catch (e: unknown) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            console.warn("[evo-go-webhook] agente falhou:", errMsg);
             await supabase
               .from("webhook_logs")
               .insert({
                 instance_name: instanceName,
                 client_id: clientId,
                 event: "AGENT_DISPATCH_FETCH_FAIL",
-                payload: { error: String(e?.message || e), via: "direct-call" },
+                payload: { error: errMsg, via: "direct-call" },
                 created_at: new Date().toISOString(),
               })
               .then(() => {}, () => {});

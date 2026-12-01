@@ -9,10 +9,12 @@ import { checkTenantAiQuota, checkTenantRateLimit, isClientAdminCached } from "@
 import { hasInternalSecret } from "@/lib/internal-auth";
 import { shouldLogOnce } from "@/lib/webhook-security";
 import { maskJid } from "@/lib/pii";
-import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, splitMessage, normalizeSplitIntensity, minifyPromptMaster } from "@/lib/agent-format";
+import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, splitMessage, normalizeSplitIntensity, minifyPromptMaster, type FunnelStage } from "@/lib/agent-format";
 import { detectBotOrUraLoop, isExplicitOptOutRequest, shouldAutoPauseAfterClosing, type GuardHistoryMessage } from "@/lib/agent-guards";
 import { isLeadOptedOut, recordLeadOptOut } from "@/lib/opt-out";
-import { buildLeadJidCandidates } from "@/lib/jid-utils";
+import { buildLeadJidCandidates, isInstagramJid } from "@/lib/jid-utils";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
+import { resolveContactLead } from "@/lib/inbox/contact-crm";
 import { dropTrailingCurrentMessage, extractUnansweredCustomerMessagesAfterAi, windowHistory, historyMessageContent, senderPrefix, historyRole, toGeminiTurns } from "@/lib/agent-history";
 import { parseAgendaDateTime } from "@/lib/agenda-logic";
 import { getAiKeys } from "@/lib/ai-keys";
@@ -24,10 +26,10 @@ import { promoteLeadBySystemSignal, scheduleRealtimeLeadEvaluation } from "@/lib
 import { getCachedAgentStaticBundle } from "@/lib/agent-config-cache";
 import { buildAgentFunctionDeclarations } from "@/lib/agent/tool-declarations";
 import { isSitePreviewAllowedForLead } from "@/lib/sites/preview-policy";
-import { buildAgentPromptBundle } from "@/lib/agent/prompt-builder";
+import { buildAgentPromptBundle, type AgentChannelContext } from "@/lib/agent/prompt-builder";
 import { appendSitePreviewContextLines } from "@/lib/agent/site-preview-context";
 import { buildSdrLeadDossierBlock } from "@/lib/agent/sdr-enrichment-dossier";
-import { resolveEffectiveAiDossierMode } from "@/lib/crm-lead-profile";
+import { escapePromptDelimiters, resolveEffectiveAiDossierMode } from "@/lib/crm-lead-profile";
 import { collectValidImageUrls, sanitizeHallucinatedImages, splitChunkSegmentsWithCaptions } from "@/lib/agent/image-whitelist";
 import { executeSearchKnowledgeBase, executeUpdateProductStock } from "@/lib/agent/rag-tool";
 import {
@@ -107,6 +109,18 @@ const CHAT_BUFFER_CLEANUP_INTERVAL_MS = 10 * 60_000;
 const CHAT_BUFFER_STALE_AGE_MS = 5 * 60_000;
 let lastChatBufferCleanupAt = 0;
 
+function isMissingChatBufferClientIdError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown };
+  const code = String(rec.code || "");
+  const msg = String(rec.message || "");
+  return (
+    code === "PGRST204" ||
+    code === "42703" ||
+    /client_id/i.test(msg) && (/does not exist|Could not find the .* column|column .* not found/i.test(msg))
+  );
+}
+
 async function cleanupStaleChatBuffers(): Promise<void> {
   const now = Date.now();
   if (now - lastChatBufferCleanupAt < CHAT_BUFFER_CLEANUP_INTERVAL_MS) return;
@@ -116,6 +130,113 @@ async function cleanupStaleChatBuffers(): Promise<void> {
     await supabase.from("chat_buffers").delete().lt("expires_at", staleBeforeIso);
   } catch {
     // Limpeza best-effort — nunca bloqueia o turno do agente
+  }
+}
+
+async function insertChatBufferLock(
+  remoteJid: string,
+  instanceName: string,
+  clientId: string,
+  expiresAt: string,
+): Promise<{ error: { code?: string; message?: string } | null }> {
+  const res = await supabase.from("chat_buffers").insert({
+    remote_jid: remoteJid,
+    instance_name: instanceName,
+    client_id: clientId,
+    expires_at: expiresAt,
+  });
+  if (res.error && isMissingChatBufferClientIdError(res.error)) {
+    return await supabase.from("chat_buffers").insert({
+      remote_jid: remoteJid,
+      instance_name: instanceName,
+      expires_at: expiresAt,
+    });
+  }
+  return res;
+}
+
+async function selectChatBufferExpiry(
+  remoteJid: string,
+  instanceName: string,
+  clientId: string,
+): Promise<string | null> {
+  const res = await supabase
+    .from("chat_buffers")
+    .select("expires_at")
+    .eq("remote_jid", remoteJid)
+    .eq("instance_name", instanceName)
+    .eq("client_id", clientId)
+    .maybeSingle();
+  if (res.error && isMissingChatBufferClientIdError(res.error)) {
+    const fb = await supabase
+      .from("chat_buffers")
+      .select("expires_at")
+      .eq("remote_jid", remoteJid)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    return (fb.data as { expires_at?: string | null } | null)?.expires_at ?? null;
+  }
+  return (res.data as { expires_at?: string | null } | null)?.expires_at ?? null;
+}
+
+async function stealExpiredChatBufferLock(
+  remoteJid: string,
+  instanceName: string,
+  clientId: string,
+  nowIso: string,
+  expiresAt: string,
+): Promise<boolean> {
+  const upd = await supabase
+    .from("chat_buffers")
+    .update({ expires_at: expiresAt })
+    .eq("remote_jid", remoteJid)
+    .eq("instance_name", instanceName)
+    .eq("client_id", clientId)
+    .lt("expires_at", nowIso)
+    .select("expires_at")
+    .maybeSingle();
+  if (!upd.error) {
+    return Boolean(upd.data);
+  }
+  if (isMissingChatBufferClientIdError(upd.error)) {
+    const fb = await supabase
+      .from("chat_buffers")
+      .update({ expires_at: expiresAt })
+      .eq("remote_jid", remoteJid)
+      .eq("instance_name", instanceName)
+      .lt("expires_at", nowIso)
+      .select("expires_at")
+      .maybeSingle();
+    if (!fb.error) return Boolean(fb.data);
+  }
+  // Fallback legado caso tabela/mock não suporte update atômico
+  await supabase
+    .from("chat_buffers")
+    .delete()
+    .eq("remote_jid", remoteJid)
+    .eq("instance_name", instanceName)
+    .lt("expires_at", nowIso);
+  const retry = await insertChatBufferLock(remoteJid, instanceName, clientId, expiresAt);
+  return !retry.error;
+}
+
+async function deleteChatBufferLock(
+  remoteJid: string,
+  instanceName: string,
+  clientId: string,
+): Promise<void> {
+  const res = await supabase
+    .from("chat_buffers")
+    .delete()
+    .eq("remote_jid", remoteJid)
+    .eq("instance_name", instanceName)
+    .eq("client_id", clientId);
+  if (res.error && isMissingChatBufferClientIdError(res.error)) {
+    await supabase
+      .from("chat_buffers")
+      .delete()
+      .eq("remote_jid", remoteJid)
+      .eq("instance_name", instanceName);
   }
 }
 
@@ -227,21 +348,75 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, ignored: true });
     }
 
-    let initialSessionData: { variables?: Record<string, any> | null; current_stage_id?: number | null; client_id?: string | null } | null = null;
-    // 1. GATE de pausa: consulta DB (única fonte de verdade) — global + sessão
-    if (!isTestMode && sessionId && !forceActive) {
-      const { data: sessionRow } = await supabase
-        .from("sessions")
-        .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, variables, current_stage_id, client_id")
-        .eq("id", sessionId)
-        .single();
-      if (sessionRow) {
-        initialSessionData = {
-          variables: (sessionRow as any).variables ?? null,
-          current_stage_id: (sessionRow as any).current_stage_id ?? null,
-          client_id: (sessionRow as any).client_id ?? null,
-        };
-        const eff = await getEffectiveStatus(sessionRow as any);
+    let initialSessionData: {
+      variables?: Record<string, unknown> | null;
+      current_stage_id?: number | null;
+      client_id?: string | null;
+      agent_id?: number | null;
+    } | null = null;
+
+    // 1. Leituras Paralelas Iniciais: Sessão, Conexão e Chaves Globais de IA.
+    const sessionQuery =
+      !isTestMode && sessionId
+        ? (() => {
+            let q = supabase
+              .from("sessions")
+              .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, variables, current_stage_id, client_id, agent_id")
+              .eq("id", sessionId);
+            if (tenantCtx) q = q.eq("client_id", tenantCtx.clientId);
+            return q.single();
+          })()
+        : Promise.resolve({ data: null });
+
+    const [sessionRes, channelRes, orgRes] = await Promise.all([
+      sessionQuery,
+      isUiSandbox && !reqInstanceName
+        ? Promise.resolve({ data: null })
+        : supabase
+            .from("channel_connections")
+            .select("agent_id, client_id, provider, provider_config")
+            .eq("instance_name", instanceName)
+            .maybeSingle(),
+      // Chaves de IA via cache (30s) — era um select(*) a cada mensagem recebida.
+      getAiKeys().catch(() => null),
+    ]);
+
+    const channel = channelRes.data as
+      | {
+          agent_id?: number | null;
+          client_id?: string | null;
+          provider?: string | null;
+          provider_config?: Record<string, unknown> | null;
+        }
+      | null;
+    const isInstagramChannel = isInstagramProvider(channel?.provider) || isInstagramJid(remoteJid);
+    const channelFamily: "whatsapp" | "instagram" = isInstagramChannel ? "instagram" : "whatsapp";
+
+    // POSSE ESTRITA DA INSTÂNCIA (anti IDOR / cross-tenant por cookie):
+    // - Fora do sandbox: EXIGE canal existente pertencente ao tenant da sessão.
+    // - No sandbox com instância explicitamente informada: bloqueia se pertencer a outro tenant.
+    if (tenantCtx) {
+      if (!isUiSandbox) {
+        if (!channel || channel.client_id !== tenantCtx.clientId) {
+          console.warn(`[AGENT] Instância "${instanceName}" inexistente ou não pertence ao cliente da sessão — bloqueado (403).`);
+          return NextResponse.json({ success: false, error: "Instância não vinculada a este cliente." }, { status: 403 });
+        }
+      } else if (channel?.client_id && channel.client_id !== tenantCtx.clientId) {
+        console.warn(`[AGENT] Instância "${instanceName}" não pertence ao cliente da sessão (sandbox) — bloqueado (403).`);
+        return NextResponse.json({ success: false, error: "Instância não vinculada a este cliente." }, { status: 403 });
+      }
+    }
+
+    const sessionRow = (sessionRes as { data?: Record<string, unknown> | null } | null)?.data ?? null;
+    if (!isTestMode && sessionId && sessionRow) {
+      initialSessionData = {
+        variables: (sessionRow.variables as Record<string, unknown> | null) ?? null,
+        current_stage_id: (sessionRow.current_stage_id as number | null) ?? null,
+        client_id: (sessionRow.client_id as string | null) ?? null,
+        agent_id: (sessionRow.agent_id as number | null) ?? null,
+      };
+      if (!forceActive) {
+        const eff = await getEffectiveStatus(sessionRow as unknown as Parameters<typeof getEffectiveStatus>[0]);
         if (!eff.isActive) {
           console.log(`[AGENT] IA pausada (${eff.reason}) para ${maskJid(remoteJid)}. Mensagem já foi salva.`);
           await supabase.from("webhook_logs").insert({
@@ -277,25 +452,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 2. Buscas Paralelas Iniciais: Conexão e Config Global.
-    // (Lead e contato mudaram pro 2º Promise.all — precisam do client_id do
-    // channel pra ficarem escopados no tenant. Mesmo paralelismo de antes.)
-    const [channelRes, orgRes] = await Promise.all([
-      isUiSandbox && !reqInstanceName
-        ? Promise.resolve({ data: null })
-        : supabase.from("channel_connections").select("agent_id, client_id").eq("instance_name", instanceName).maybeSingle(),
-      // Chaves de IA via cache (30s) — era um select(*) a cada mensagem recebida.
-      getAiKeys().catch(() => null),
-    ]);
-
-    const channel = channelRes.data;
-    // POSSE DA INSTÂNCIA (anti cross-tenant por cookie): chamada autenticada
-    // via UI só pode processar instância do próprio cliente. Worker interno
-    // (X-Internal-Secret) não passa por aqui.
-    if (tenantCtx && channel?.client_id && channel.client_id !== tenantCtx.clientId) {
-      console.warn(`[AGENT] Instância "${instanceName}" não pertence ao cliente da sessão — bloqueado.`);
-      return NextResponse.json({ success: false, error: "Instância não vinculada a este cliente." }, { status: 403 });
-    }
     // Shape compatível com a leitura antiga de ai_organizer_config (chaves
     // consumidas pelo pipeline: Gemini, OpenRouter e NVIDIA).
     const orgConfig = orgRes
@@ -308,9 +464,23 @@ export async function POST(req: NextRequest) {
     // Fora dele, override continua restrito a dev/test ou segredo interno válido.
     const isInternalOrDev = process.env.NODE_ENV !== "production" || hasInternalSecret(req);
     const testAgentHeader = isUiSandbox || isInternalOrDev ? selectedAgentId : 0;
-    const agentId = (Number.isSafeInteger(testAgentHeader) && testAgentHeader > 0 ? testAgentHeader : null) || channel?.agent_id || 1;
+    const explicitHeaderAgentId = Number.isSafeInteger(testAgentHeader) && testAgentHeader > 0 ? testAgentHeader : null;
+    const sessionAgentId =
+      initialSessionData?.agent_id && Number.isSafeInteger(Number(initialSessionData.agent_id)) && Number(initialSessionData.agent_id) > 0
+        ? Number(initialSessionData.agent_id)
+        : null;
+    const channelAgentId =
+      channel?.agent_id && Number.isSafeInteger(Number(channel.agent_id)) && Number(channel.agent_id) > 0
+        ? Number(channel.agent_id)
+        : null;
+    const resolvedAgentId =
+      explicitHeaderAgentId || sessionAgentId || channelAgentId || (tenantCtx ? null : 1);
+    if (!resolvedAgentId) {
+      return NextResponse.json({ success: false, error: "Instância sem agente vinculado." }, { status: 403 });
+    }
+    const agentId = resolvedAgentId;
     diagnosticAgentId = agentId;
-    const clientId: string = isUiSandbox && tenantCtx
+    const clientId: string = tenantCtx
       ? tenantCtx.clientId
       : channel?.client_id || "00000000-0000-0000-0000-000000000001";
     diagnosticClientId = clientId;
@@ -372,6 +542,28 @@ export async function POST(req: NextRequest) {
     leadRow = (leadRes as any).data || null;
     contactRow = (contactRes as any).data || null;
 
+    // Fallback CRM para Instagram: se o lead já tem WhatsApp como remoteJid principal,
+    // resolve via ig_scoped_id / @instagram para trazer o dossiê completo para a Sarah.
+    if (isInstagramChannel && !leadRow && !isTestMode && remoteJid) {
+      try {
+        const crmRes = await resolveContactLead(supabase, clientId, {
+          remote_jid: remoteJid,
+          instagram_username: contactRow?.push_name || null,
+        });
+        if (crmRes.lead?.id) {
+          const { data: fullIgLead } = await supabase
+            .from("leads_extraidos")
+            .select("*")
+            .eq("client_id", clientId)
+            .eq("id", crmRes.lead.id)
+            .maybeSingle();
+          if (fullIgLead) leadRow = fullIgLead;
+        }
+      } catch {
+        // Fallback best-effort
+      }
+    }
+
     // Política de prévia de site desacoplada em 2 flags independentes:
     // 1. effectiveSitePreviewAutoGenerate: controlada por isSitePreviewAllowedForLead()
     //    (mantém bloqueada a geração automática de site para leads de prospeccao_sites).
@@ -392,6 +584,9 @@ export async function POST(req: NextRequest) {
 
     let previaSiteRequestedInTurn = false;
     let meetingScheduledInTurn = false;
+    let meetingPauseMinutes = 0;
+    let meetingPauseIndefinite = false;
+    let meetingPauseReason: string | null = null;
     let callbackScheduledInTurn = false;
 
     if (isTestMode && testLeadData) {
@@ -412,6 +607,7 @@ export async function POST(req: NextRequest) {
         link_previa: testState?.link_previa || testLeadData.link_previa || null,
         previa_ping_enviado_em: testState?.previa_ping_enviado_em || testLeadData.previa_ping_enviado_em || null,
         previa_link_enviado_em: testState?.previa_link_enviado_em || testLeadData.previa_link_enviado_em || null,
+        intelligence: testLeadData.intelligence || null,
       };
       contactRow = {
         push_name: testLeadData.push_name || null,
@@ -422,6 +618,8 @@ export async function POST(req: NextRequest) {
     let historico = histRes.data || [];
     const knowledgeTopics = staticBundle.knowledgeTopics;
     const hasCatalogOrPhotoKb = staticBundle.hasCatalogOrPhotoKb;
+    const hasPhotoKb = Boolean(staticBundle.hasPhotoKb);
+    const hasStockKb = Boolean(staticBundle.hasStockKb);
 
     if (!agentConfig || (!agentConfig.is_active && !isTestMode)) {
       console.log(`[AGENT] Agent ID ${agentId} is INACTIVE or not found.`);
@@ -457,6 +655,38 @@ export async function POST(req: NextRequest) {
     }
     if (isTestMode && agentConfig && !agentConfig.is_active) {
       console.log(`[AGENT] Agent ID ${agentId} is INACTIVE but running in TEST MODE — bypassing gate.`);
+    }
+
+    // GATE de canal (WhatsApp / Instagram) + Master Switch da conexão (`provider_config.enabled`)
+    const agentChannelSettings =
+      agentConfig?.options?.channel_settings &&
+      typeof agentConfig.options.channel_settings === "object" &&
+      !Array.isArray(agentConfig.options.channel_settings)
+        ? (agentConfig.options.channel_settings as Record<string, unknown>)
+        : {};
+    if (!isTestMode) {
+      const connDisabled = isInstagramChannel && channel?.provider_config?.enabled === false;
+      const igToggleOff = isInstagramChannel && agentChannelSettings.instagram_enabled !== true;
+      const waToggleOff = !isInstagramChannel && agentChannelSettings.whatsapp_enabled === false;
+      if (connDisabled || igToggleOff || waToggleOff) {
+        const skipReason = connDisabled
+          ? "connection_master_switch_off"
+          : igToggleOff
+            ? "instagram_enabled_false"
+            : "whatsapp_enabled_false";
+        console.log(`[AGENT] Canal ${channelFamily} desabilitado (${skipReason}) — pulando IA para ${maskJid(remoteJid)}`);
+        await supabase
+          .from("webhook_logs")
+          .insert({
+            instance_name: instanceName,
+            client_id: clientId,
+            event: "AGENT_SKIP_CHANNEL_DISABLED",
+            payload: { remote_jid: maskJid(remoteJid), agent_id: agentId, channel: channelFamily, reason: skipReason },
+            created_at: new Date().toISOString(),
+          })
+          .then(() => {}, () => {});
+        return NextResponse.json({ success: true, status: "channel_disabled", channel: channelFamily, reason: skipReason });
+      }
     }
 
     // ISOLAMENTO TENANT DO AGENTE — agent_settings.client_id (100% preenchido
@@ -621,9 +851,16 @@ export async function POST(req: NextRequest) {
     let skipBufferWait = false;
     let waitedInBuffer = false;
     let finalProcessText = text;
+    const batchMessageIds = new Set<string>();
+    if (currentMessageId) batchMessageIds.add(currentMessageId);
 
     if (!isTestMode) {
       cleanupStaleChatBuffers().catch(() => { });
+      const latestOutboundInHist = (Array.isArray(historico) ? historico : []).find((m: Record<string, unknown>) => {
+        const sk = String(m?.sender_type || m?.sender || "").toLowerCase();
+        return sk !== "" && sk !== "customer";
+      }) as { created_at?: string | null } | undefined;
+      batchStartTime = latestOutboundInHist?.created_at || new Date(Date.now() - 5 * 60_000).toISOString();
     }
 
     if (!isTestMode && bufferSeconds > 0) {
@@ -641,44 +878,32 @@ export async function POST(req: NextRequest) {
         .maybeSingle();
 
       // Lote inclui tudo enviado pelo cliente desde a última resposta do assistente (ou últimos 60s)
-      batchStartTime = lastOutbound?.created_at || new Date(Date.now() - 60000).toISOString();
+      batchStartTime = lastOutbound?.created_at || batchStartTime || new Date(Date.now() - 60000).toISOString();
       const expiresAt = new Date(Date.now() + (bufferSeconds + 10) * 1000).toISOString();
 
-      // Tenta ser o "Líder" do lote
-      const { error: lockErr } = await supabase.from("chat_buffers").insert({
-        remote_jid: remoteJid, instance_name: instanceName, expires_at: expiresAt
-      });
+      // Tenta ser o "Líder" do lote (escopado por client_id quando coluna existe)
+      const { error: lockErr } = await insertChatBufferLock(remoteJid, instanceName, clientId, expiresAt);
 
       if (lockErr) {
-        // Se for erro de conflito (23505), outro processo já é o líder —
-        // MAS se o lock dele EXPIROU (líder morreu no meio do sleep: deploy,
-        // crash, OOM), a conversa ficaria muda pra sempre. Rouba a liderança.
         if (lockErr.code === "23505") {
-          const { data: stale } = await supabase
-            .from("chat_buffers")
-            .select("expires_at")
-            .eq("remote_jid", remoteJid)
-            .eq("instance_name", instanceName)
-            .maybeSingle();
-          const orphan = !!stale?.expires_at && new Date(stale.expires_at as any).getTime() < Date.now();
+          const staleExpiresAt = await selectChatBufferExpiry(remoteJid, instanceName, clientId);
+          const orphan = !!staleExpiresAt && new Date(staleExpiresAt).getTime() < Date.now();
           if (!orphan) {
             console.log(`[BUFFER] Outro processo já é o líder para ${maskJid(remoteJid)}. Este encerra e cede ao lote.`);
             return NextResponse.json({ success: true, status: "batching_active" });
           }
           console.warn(`[BUFFER] Lock ÓRFÃO expirado de ${maskJid(remoteJid)} — assumindo liderança.`);
-          await supabase.from("chat_buffers")
-            .delete()
-            .eq("remote_jid", remoteJid)
-            .eq("instance_name", instanceName)
-            .lt("expires_at", new Date().toISOString());
-          const retry = await supabase.from("chat_buffers").insert({
-            remote_jid: remoteJid, instance_name: instanceName, expires_at: expiresAt
-          });
-          if (retry.error) {
+          const stolen = await stealExpiredChatBufferLock(
+            remoteJid,
+            instanceName,
+            clientId,
+            new Date().toISOString(),
+            expiresAt,
+          );
+          if (!stolen) {
             // Outro request roubou junto — ele venceu.
             return NextResponse.json({ success: true, status: "batching_active" });
           }
-          // Venceu o roubo → segue como líder abaixo.
         } else {
           console.error("[BUFFER] Erro inesperado ao criar lock:", lockErr);
           // Não-conflito: pula o buffer e processa AGORA (não trava).
@@ -690,31 +915,43 @@ export async function POST(req: NextRequest) {
         // Eu sou o Líder (insert direto OU roubo de lock órfão)
         waitedInBuffer = true;
         console.log(`[BUFFER] LÍDER: Aguardando ${bufferSeconds}s para consolidar mensagens de ${maskJid(remoteJid)}...`);
-        await new Promise(resolve => setTimeout(resolve, bufferSeconds * 1000));
+        try {
+          await new Promise(resolve => setTimeout(resolve, bufferSeconds * 1000));
 
-        const { isSessionMessageHandled } = await import("@/lib/session-lock");
-        const { data: batchMsgs } = await supabase.from("chats_dashboard")
-          .select("message_id, content")
-          .eq("remote_jid", remoteJid)
-          .eq("instance_name", instanceName)
-          .eq("client_id", clientId)
-          .eq("sender_type", "customer")
-          .gte("created_at", batchStartTime!)
-          .order("created_at", { ascending: true });
+          const { isSessionMessageHandled } = await import("@/lib/session-lock");
+          const { data: batchMsgs } = await supabase.from("chats_dashboard")
+            .select("message_id, content")
+            .eq("remote_jid", remoteJid)
+            .eq("instance_name", instanceName)
+            .eq("client_id", clientId)
+            .eq("sender_type", "customer")
+            .gte("created_at", batchStartTime!)
+            .order("created_at", { ascending: true });
 
-        const rawContents = (batchMsgs || [])
-          .filter((m: { message_id?: string | null }) => !isSessionMessageHandled(sessionLockKey, m.message_id))
-          .map((m: { content?: string | null }) => m.content)
-          .filter(Boolean) as string[];
-        if (text && !rawContents.includes(text) && !isSessionMessageHandled(sessionLockKey, currentMessageId)) {
-          rawContents.unshift(text);
+          const rawContents: string[] = [];
+          const seenBatchIds = new Set<string>();
+          for (const m of (batchMsgs || []) as Array<{ message_id?: string | null; content?: string | null }>) {
+            if (m.message_id && isSessionMessageHandled(sessionLockKey, m.message_id)) continue;
+            if (m.message_id) {
+              if (seenBatchIds.has(m.message_id)) continue;
+              seenBatchIds.add(m.message_id);
+              batchMessageIds.add(m.message_id);
+            }
+            if (m.content) rawContents.push(m.content);
+          }
+          const currentAlreadyIncluded = currentMessageId
+            ? seenBatchIds.has(currentMessageId)
+            : rawContents.includes(text);
+          if (text && !currentAlreadyIncluded && !isSessionMessageHandled(sessionLockKey, currentMessageId)) {
+            rawContents.push(text);
+          }
+          if (rawContents.length > 0) {
+            finalProcessText = rawContents.join("\n");
+            console.log(`[BUFFER] Lote FINAL consolidado com ${rawContents.length} mensagens para ${maskJid(remoteJid)}`);
+          }
+        } finally {
+          await deleteChatBufferLock(remoteJid, instanceName, clientId).catch(() => {});
         }
-        if (rawContents.length > 0) {
-          finalProcessText = rawContents.join("\n");
-          console.log(`[BUFFER] Lote FINAL consolidado com ${rawContents.length} mensagens para ${maskJid(remoteJid)}`);
-        }
-
-        await supabase.from("chat_buffers").delete().eq("remote_jid", remoteJid).eq("instance_name", instanceName);
       }
     }
 
@@ -743,6 +980,7 @@ export async function POST(req: NextRequest) {
             .from("sessions")
             .select("id, bot_status, resume_at, paused_by, instance_name")
             .eq("id", sessionId)
+            .eq("client_id", clientId)
             .maybeSingle();
           if (sessAfterWait) {
             const effAfterWait = await getEffectiveStatus(sessAfterWait as any);
@@ -794,8 +1032,31 @@ export async function POST(req: NextRequest) {
               }).then(() => { }, () => { });
               return NextResponse.json({ success: true, status: "already_handled_in_batch" });
             }
+            for (const m of turnGuard.unansweredCustomerMessages) {
+              if (m.message_id) batchMessageIds.add(m.message_id);
+            }
             finalProcessText = remainingTexts.join("\n");
             console.log(`[AGENT] Reconstruído texto pós-lock com ${remainingTexts.length} msg(s) ainda não respondidas para ${maskJid(remoteJid)}.`);
+          } else if (turnGuard.unansweredCustomerMessages.length > 0) {
+            // Tail-scan pós-lock: garante inclusão de mensagens de seguidores que entraram
+            // durante a janela entre consolidar o lote e remover o lock em chat_buffers.
+            const tailTexts: string[] = [];
+            const seenTailIds = new Set<string>();
+            for (const m of turnGuard.unansweredCustomerMessages) {
+              if (m.message_id) {
+                if (seenTailIds.has(m.message_id)) continue;
+                seenTailIds.add(m.message_id);
+                batchMessageIds.add(m.message_id);
+              }
+              const c = String(m.content || "").trim();
+              if (c) tailTexts.push(c);
+            }
+            if (text && (!currentMessageId || !seenTailIds.has(currentMessageId)) && !tailTexts.includes(text)) {
+              tailTexts.push(text);
+            }
+            if (tailTexts.length > 0) {
+              finalProcessText = tailTexts.join("\n");
+            }
           }
         }
       }
@@ -826,6 +1087,7 @@ export async function POST(req: NextRequest) {
     let currentStageIndex = isTestMode ? (testState?.currentStageIndex || 0) : 0;
     let currentVariables: Record<string, any> = isTestMode ? (testState?.variables || {}) : {};
     const skippedStages = isTestMode ? (testState?.skippedStages || []) : [];
+    let sessionCurrentStageId: number | null = null;
 
     if (!isTestMode && sessionId) {
       const sessionData = initialSessionData ?? (
@@ -833,6 +1095,7 @@ export async function POST(req: NextRequest) {
       ).data;
       if (sessionData) {
         if (sessionData.variables) currentVariables = sessionData.variables;
+        sessionCurrentStageId = sessionData.current_stage_id ?? null;
         if (sessionData.current_stage_id) {
           const idx = leadStages?.findIndex((s: any) => s.id === sessionData.current_stage_id);
           if (idx !== -1) currentStageIndex = idx;
@@ -860,7 +1123,9 @@ export async function POST(req: NextRequest) {
       seenPromptVars.add(normKey);
       const rendered = renderTemplate(`{{${rawKey}}}`, promptTemplateCtx);
       if (rendered && rendered !== `{{${rawKey}}}`) {
-        promptVariablesLines.push(`- ${fullTag}: ${rendered}`);
+        promptVariablesLines.push(`- ${fullTag}: ${escapePromptDelimiters(rendered)}`);
+      } else {
+        promptVariablesLines.push(`- ${fullTag}: (não informado)`);
       }
     }
 
@@ -869,56 +1134,62 @@ export async function POST(req: NextRequest) {
     let capturedVariablesPrompt = "";
 
     if (leadStages && leadStages.length > 0) {
-      // Lógica pura extraída (testada em agent-helpers.test.ts).
-      const funnel = resolveFunnelStage(leadStages as any, currentVariables, currentStageIndex, skippedStages);
-      activeStage = funnel.activeStage;
-      currentStageIndex = funnel.currentStageIndex;
-      // resolveFunnelStage clona skippedStages — re-sincroniza a ref usada adiante.
-      skippedStages.length = 0;
-      skippedStages.push(...funnel.skippedStages);
+      const funnelAlreadyCompleted = Boolean(currentVariables?._funnel_completed) && !sessionCurrentStageId && !isTestMode;
+      if (funnelAlreadyCompleted) {
+        currentStageIndex = leadStages.length;
+        funilInstrucao = `### ETAPAS DO FUNIL: O cliente já passou por todas as etapas. Apenas mantenha a conversa.`;
+      } else {
+        // Lógica pura extraída (testada em agent-helpers.test.ts).
+        const funnel = resolveFunnelStage(leadStages as unknown as FunnelStage[], currentVariables, currentStageIndex, skippedStages);
+        activeStage = funnel.activeStage;
+        currentStageIndex = funnel.currentStageIndex;
+        // resolveFunnelStage clona skippedStages — re-sincroniza a ref usada adiante.
+        skippedStages.length = 0;
+        skippedStages.push(...funnel.skippedStages);
 
-      // Salvar stage atual na DB se avançou
-      if (!isTestMode && sessionId && activeStage) {
-        await supabase.from("sessions").update({ current_stage_id: activeStage.id }).eq("id", sessionId);
-      }
+        // Salvar stage atual na DB somente se mudou
+        if (!isTestMode && sessionId && activeStage && activeStage.id !== sessionCurrentStageId) {
+          await supabase.from("sessions").update({ current_stage_id: activeStage.id }).eq("id", sessionId).eq("client_id", clientId);
+        }
 
-      if (activeStage) {
-        funilInstrucao = `### ETAPA ATUAL DO CLIENTE: ${activeStage.title}\nSua missão imediata nesta etapa: ${activeStage.goal_prompt}`;
+        if (activeStage) {
+          funilInstrucao = `### ETAPA ATUAL DO CLIENTE: ${activeStage.title}\nSua missão imediata nesta etapa: ${activeStage.goal_prompt}`;
 
-        const varsToCapture = activeStage.captured_variables;
-        if (Array.isArray(varsToCapture) && varsToCapture.length > 0) {
-          const captureInstructions: string[] = [];
-          let hasPending = false;
+          const varsToCapture = activeStage.captured_variables;
+          if (Array.isArray(varsToCapture) && varsToCapture.length > 0) {
+            const captureInstructions: string[] = [];
+            let hasPending = false;
 
-          varsToCapture.forEach((v: any) => {
-            const val = currentVariables[v.name];
-            const hasValue = !!val;
+            varsToCapture.forEach((v: { name: string; description?: string; type?: string }) => {
+              const val = currentVariables[v.name];
+              const hasValue = !!val;
 
-            if (v.type === 'reconfirmar' && hasValue) {
-              hasPending = true;
-              captureInstructions.push(`- ${v.name} (${v.description}): Você JÁ TEM o valor '${val}'. Você DEVE confirmar com o cliente se este valor ainda está correto (se ele corrigir, atualize).`);
-            } else if (v.type === 'volatil' && hasValue) {
-              // Não é pendente, não trava o avanço, mas a IA é instruída a manter os ouvidos abertos
-              captureInstructions.push(`- ${v.name} (${v.description}): O valor atual é '${val}'. (Pode ser atualizado se o cliente mencionar mudança)`);
-            } else if (!hasValue) {
-              hasPending = true;
-              captureInstructions.push(`- ${v.name}: ${v.description}`);
+              if (v.type === 'reconfirmar' && hasValue) {
+                hasPending = true;
+                captureInstructions.push(`- ${v.name} (${v.description}): Você JÁ TEM o valor '${val}'. Você DEVE confirmar com o cliente se este valor ainda está correto (se ele corrigir, atualize).`);
+              } else if (v.type === 'volatil' && hasValue) {
+                // Não é pendente, não trava o avanço, mas a IA é instruída a manter os ouvidos abertos
+                captureInstructions.push(`- ${v.name} (${v.description}): O valor atual é '${val}'. (Pode ser atualizado se o cliente mencionar mudança)`);
+              } else if (!hasValue) {
+                hasPending = true;
+                captureInstructions.push(`- ${v.name}: ${v.description}`);
+              }
+            });
+
+            if (hasPending) {
+              capturedVariablesPrompt = `\nNesta etapa, você DEVE extrair/confirmar as seguintes informações do cliente:\n` +
+                captureInstructions.join('\n') +
+                `\nQuando obtiver ou confirmar essas informações de forma clara, CHAME A TOOL \`save_variables\` para salvá-las no sistema.`;
+            } else {
+              capturedVariablesPrompt = `\nVocê já coletou todas as variáveis obrigatórias desta etapa. CHAME A TOOL \`complete_current_stage\` para avançar o cliente para a próxima etapa.\n` +
+                (captureInstructions.length > 0 ? `(Lembrete: ${captureInstructions.join(' | ')})` : "");
             }
-          });
-
-          if (hasPending) {
-            capturedVariablesPrompt = `\nNesta etapa, você DEVE extrair/confirmar as seguintes informações do cliente:\n` +
-              captureInstructions.join('\n') +
-              `\nQuando obtiver ou confirmar essas informações de forma clara, CHAME A TOOL \`save_variables\` para salvá-las no sistema.`;
           } else {
-            capturedVariablesPrompt = `\nVocê já coletou todas as variáveis obrigatórias desta etapa. CHAME A TOOL \`complete_current_stage\` para avançar o cliente para a próxima etapa.\n` +
-              (captureInstructions.length > 0 ? `(Lembrete: ${captureInstructions.join(' | ')})` : "");
+            capturedVariablesPrompt = `\nQuando concluir sua missão nesta etapa, CHAME A TOOL \`complete_current_stage\` para avançar o cliente no funil.`;
           }
         } else {
-          capturedVariablesPrompt = `\nQuando concluir sua missão nesta etapa, CHAME A TOOL \`complete_current_stage\` para avançar o cliente no funil.`;
+          funilInstrucao = `### ETAPAS DO FUNIL: O cliente já passou por todas as etapas. Apenas mantenha a conversa.`;
         }
-      } else {
-        funilInstrucao = `### ETAPAS DO FUNIL: O cliente já passou por todas as etapas. Apenas mantenha a conversa.`;
       }
     }
 
@@ -948,7 +1219,11 @@ export async function POST(req: NextRequest) {
         chronoRaw as any,
         String(finalProcessText || text || ""),
         finalProcessText !== text,
-        { currentMessageId, allowTrailingOutbound: true },
+        {
+          currentMessageId,
+          batchMessageIds: Array.from(batchMessageIds),
+          allowTrailingOutbound: true,
+        },
       ) as any;
       historyForLoopGuard = chronoForWindow;
     }
@@ -1003,9 +1278,7 @@ export async function POST(req: NextRequest) {
       let windowed: any[] = chrono;
       if (chrono.length > KEEP_HEAD + KEEP_TAIL) {
         const middle = chrono.slice(KEEP_HEAD, chrono.length - KEEP_TAIL);
-        // RESUMO REAL do meio (antes era placeholder vazio — IA esquecia dados).
-        // Gera com modelo barato + reasoningMode=0, cacheado por conteúdo (hash).
-        // Se falhar, cai no placeholder legado como fallback (não-fatal).
+        // Checkpointing em blocos fixos de 8 msgs para não invalidar prefix cache a cada turno
         const { summarizeMiddleMessages } = await import("@/lib/history-summary");
         const summary = await summarizeMiddleMessages(clientId, remoteJid, middle, {
           preferredModelRef: (agentConfig?.target_model || "").trim() || null,
@@ -1014,6 +1287,7 @@ export async function POST(req: NextRequest) {
           nvidiaApiKey,
           sessionId: isTestMode ? null : sessionId,
           sessionVariables: currentVariables,
+          checkpointOnly: true,
         }).catch(() => null);
         const skipped = chrono.length - KEEP_HEAD - KEEP_TAIL;
         const middleContent = summary
@@ -1027,12 +1301,11 @@ export async function POST(req: NextRequest) {
       }
 
       windowed.forEach((m: any) => {
-        // ECONOMIA DE TOKENS: URLs de imagem ([IMAGEM: ...], ![](url)) são
-        // ruído caro no histórico — viram "[foto enviada]". A URL completa
-        // segue no chats_dashboard e na resposta ATUAL.
+        const role = historyRole(m);
+        const msgTxt = senderPrefix(m) + historyMessageContent(m);
         rawGeminiHistory.push({
-          role: historyRole(m),
-          parts: [{ text: senderPrefix(m) + historyMessageContent(m) }],
+          role,
+          parts: [{ text: role === "user" ? escapePromptDelimiters(msgTxt) : msgTxt }],
         });
       });
     }
@@ -1049,10 +1322,48 @@ export async function POST(req: NextRequest) {
     // pra IA NÃO recomeçar do zero ("Olá, sou da empresa X" quando o lead já
     // recebeu disparo dizendo isso 2 dias atrás). Tudo via JOIN leve.
     // ============================================================
+    const appendLeadIntelligenceLines = (targetLines: string[], rawIntel: unknown): void => {
+      const intel = rawIntel as {
+        lead_type?: unknown;
+        icp_score?: unknown;
+        dores?: unknown[];
+        abordagem?: unknown;
+        decisor?: unknown;
+        alerta?: unknown;
+        concorrente_local?: unknown;
+      } | null;
+      if (!intel || typeof intel !== "object") return;
+      const intelLines: string[] = ["", "# 🎯 BRIEFING ESTRATÉGICO (Lead Intelligence)"];
+      intelLines.push(`Tipo de lead: ${escapePromptDelimiters(String(intel.lead_type || ""))} | ICP score: ${intel.icp_score}/100`);
+      if (Array.isArray(intel.dores) && intel.dores.length > 0) {
+        intelLines.push(`Dores prováveis: ${escapePromptDelimiters(intel.dores.slice(0, 3).map(String).join("; "))}`);
+      }
+      if (intel.abordagem) intelLines.push(`Ângulo recomendado: ${escapePromptDelimiters(String(intel.abordagem))}`);
+      if (intel.decisor && intel.decisor !== "não identificado") {
+        intelLines.push(`Decisor: ${escapePromptDelimiters(String(intel.decisor))}`);
+      }
+      if (intel.alerta) intelLines.push(`⚠ ${escapePromptDelimiters(String(intel.alerta))}`);
+      if (intel.concorrente_local) {
+        intelLines.push(`Concorrente local: ${escapePromptDelimiters(String(intel.concorrente_local))}`);
+      }
+      intelLines.push("(Use ESSE contexto pra adaptar tom e proposta. NÃO mencione literalmente que tem briefing.)");
+      targetLines.push(intelLines.join("\n"));
+    };
+
+    const intelligenceEnabled = Boolean(
+      agentConfig?.lead_intelligence_enabled === true || agentConfig?.options?.lead_intelligence_enabled === true,
+    );
+    const bridgeEnabled = agentChannelSettings.instagram_to_whatsapp_bridge !== false;
+    let resolvedWaBridgePhone =
+      typeof agentChannelSettings.instagram_bridge_whatsapp_phone === "string"
+        ? agentChannelSettings.instagram_bridge_whatsapp_phone.trim()
+        : "";
+    const shouldQueryWaBridge = isInstagramChannel && !isTestMode && bridgeEnabled && !resolvedWaBridgePhone;
+
     let leadContextBlock = "";
     if (!isTestMode) {
       try {
-        const [leadRes2, lastCampaignTargetRes, lastFollowupTargetRes] = await Promise.all([
+        const [leadRes2, lastCampaignTargetRes, lastFollowupTargetRes, waBridgeRes] = await Promise.all([
           leadRow
             ? Promise.resolve({ data: leadRow })
             : supabase
@@ -1078,34 +1389,63 @@ export async function POST(req: NextRequest) {
             .order("last_sent_at", { ascending: false })
             .limit(1)
             .maybeSingle(),
+          shouldQueryWaBridge
+            ? supabase
+                .from("channel_connections")
+                .select("agent_id, provider, provider_config, status")
+                .eq("client_id", clientId)
+                .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`)
+                .in("status", ["open", "CONNECTED", "connected"])
+                .limit(10)
+            : Promise.resolve({ data: null }),
         ]);
 
+        if (shouldQueryWaBridge && Array.isArray(waBridgeRes?.data)) {
+          const waList = (waBridgeRes.data as Array<{
+            agent_id?: number | null;
+            provider?: string | null;
+            provider_config?: Record<string, unknown> | null;
+          }>).filter((c) => !isInstagramProvider(c.provider));
+          const preferred = waList.find((c) => c.agent_id === agentId) || waList[0];
+          const ownerPhone =
+            preferred?.provider_config && typeof preferred.provider_config.owner_phone === "string"
+              ? preferred.provider_config.owner_phone.trim()
+              : "";
+          if (ownerPhone) resolvedWaBridgePhone = ownerPhone;
+        }
+
         const lead = leadRes2.data;
+        if (!leadRow && lead) leadRow = lead;
         const camp = lastCampaignTargetRes.data as any;
         const fup = lastFollowupTargetRes.data as any;
 
         const lines: string[] = [];
         if (lead) {
-          if (lead.nome_negocio) lines.push(`Empresa: ${lead.nome_negocio}`);
-          if (lead.ramo_negocio) lines.push(`Ramo: ${lead.ramo_negocio}`);
-          if (lead.categoria) lines.push(`Categoria: ${lead.categoria}`);
-          if (lead.endereco) lines.push(`Endereço: ${lead.endereco}`);
-          if (lead.website) lines.push(`Website: ${lead.website}`);
-          if (lead.telefone) lines.push(`Telefone: ${lead.telefone}`);
-          if (lead.status) lines.push(`Status no CRM: ${lead.status}`);
-          if (lead.primeiro_contato_source) lines.push(`Origem do contato: ${lead.primeiro_contato_source}`);
-          if (lead.primeiro_contato_at) {
-            const dias = Math.floor((Date.now() - new Date(lead.primeiro_contato_at).getTime()) / 86400000);
-            lines.push(`Primeiro contato: ${new Date(lead.primeiro_contato_at).toLocaleDateString("pt-BR")} (há ${dias} dia${dias === 1 ? "" : "s"})`);
-          }
-          appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoGenerate);
-
           const effectiveDossierMode = resolveEffectiveAiDossierMode(
             lead as Record<string, unknown>,
             agentConfig?.options as Record<string, unknown> | undefined,
           );
+          if (lead.nome_negocio) lines.push(`Empresa: ${escapePromptDelimiters(String(lead.nome_negocio))}`);
+          if (lead.ramo_negocio) lines.push(`Ramo: ${escapePromptDelimiters(String(lead.ramo_negocio))}`);
+          if (lead.categoria) lines.push(`Categoria: ${escapePromptDelimiters(String(lead.categoria))}`);
+          if (lead.endereco) lines.push(`Endereço: ${escapePromptDelimiters(String(lead.endereco))}`);
+          if (lead.website) lines.push(`Website: ${escapePromptDelimiters(String(lead.website))}`);
+          if (lead.telefone) lines.push(`Telefone: ${escapePromptDelimiters(String(lead.telefone))}`);
+          if (lead.status) lines.push(`Status no CRM: ${escapePromptDelimiters(String(lead.status))}`);
+          if (lead.primeiro_contato_source) lines.push(`Origem do contato: ${escapePromptDelimiters(String(lead.primeiro_contato_source))}`);
+          if (lead.primeiro_contato_at) {
+            const dias = Math.floor((Date.now() - new Date(lead.primeiro_contato_at).getTime()) / 86400000);
+            lines.push(`Primeiro contato: ${new Date(lead.primeiro_contato_at).toLocaleDateString("pt-BR")} (há ${dias} dia${dias === 1 ? "" : "s"})`);
+          }
+          appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoGenerate, {
+            compactForTurnContext: true,
+          });
+
           if (effectiveDossierMode !== "off") {
-            const dossierBlock = buildSdrLeadDossierBlock(lead, effectiveDossierMode);
+            const dossierBlock = buildSdrLeadDossierBlock(lead, effectiveDossierMode, {
+              compactForTurnContext: true,
+              omitDuplicateLeadFields: true,
+            });
             if (dossierBlock) {
               lines.push("", dossierBlock);
             }
@@ -1113,7 +1453,7 @@ export async function POST(req: NextRequest) {
         }
         if (camp?.rendered_message && camp?.sent_at) {
           const dias = Math.floor((Date.now() - new Date(camp.sent_at).getTime()) / 86400000);
-          const campName = camp?.campaigns?.name || "(sem nome)";
+          const campName = escapePromptDelimiters(String(camp?.campaigns?.name || "(sem nome)"));
           // ECONOMIA DE TOKENS: o texto completo do disparo JÁ está no histórico
           // da conversa (chats_dashboard) — repetir 500 chars aqui todo turno é
           // custo duplo. Mantém só os metadados que orientam continuidade.
@@ -1121,7 +1461,7 @@ export async function POST(req: NextRequest) {
         }
         if (fup?.last_rendered && fup?.last_sent_at) {
           const dias = Math.floor((Date.now() - new Date(fup.last_sent_at).getTime()) / 86400000);
-          const fupName = fup?.followup_campaigns?.name || "(sem nome)";
+          const fupName = escapePromptDelimiters(String(fup?.followup_campaigns?.name || "(sem nome)"));
           const totalSteps = Array.isArray(fup?.followup_campaigns?.steps) ? fup.followup_campaigns.steps.length : null;
           const stepInfo = totalSteps != null ? `step ${fup.current_step}/${totalSteps}` : `step ${fup.current_step}`;
           lines.push(`\n>>> Follow-up JÁ enviado (campanha "${fupName}", ${stepInfo}, há ${dias} dia${dias === 1 ? "" : "s"}). Texto completo: veja no histórico da conversa.`);
@@ -1129,24 +1469,14 @@ export async function POST(req: NextRequest) {
 
         // LEAD INTELLIGENCE: respeita a flag dedicada agent_settings.lead_intelligence_enabled
         // e reutiliza `leadRow.intelligence` já carregado acima (sem query extra).
-        if (agentConfig?.lead_intelligence_enabled === true || agentConfig?.options?.lead_intelligence_enabled === true) {
+        if (intelligenceEnabled) {
           try {
-            let intel: any = (lead as any)?.intelligence || null;
+            let intel: unknown = (lead as { intelligence?: unknown } | null)?.intelligence || null;
             if (!intel && !lead) {
               const { getCachedIntelligence } = await import("@/lib/lead-intelligence");
               intel = await getCachedIntelligence(remoteJid, clientId);
             }
-            if (intel) {
-              const intelLines: string[] = ["", "# 🎯 BRIEFING ESTRATÉGICO (Lead Intelligence)"];
-              intelLines.push(`Tipo de lead: ${intel.lead_type} | ICP score: ${intel.icp_score}/100`);
-              if (intel.dores?.length) intelLines.push(`Dores prováveis: ${intel.dores.slice(0, 3).join("; ")}`);
-              if (intel.abordagem) intelLines.push(`Ângulo recomendado: ${intel.abordagem}`);
-              if (intel.decisor && intel.decisor !== "não identificado") intelLines.push(`Decisor: ${intel.decisor}`);
-              if (intel.alerta) intelLines.push(`⚠ ${intel.alerta}`);
-              if (intel.concorrente_local) intelLines.push(`Concorrente local: ${intel.concorrente_local}`);
-              intelLines.push("(Use ESSE contexto pra adaptar tom e proposta. NÃO mencione literalmente que tem briefing.)");
-              lines.push(intelLines.join("\n"));
-            }
+            if (intel) appendLeadIntelligenceLines(lines, intel);
           } catch { /* não-fatal */ }
         }
 
@@ -1158,22 +1488,30 @@ export async function POST(req: NextRequest) {
       }
     } else if (isTestMode && testLeadData) {
       const lines: string[] = [];
-      if (testLeadData.nome_negocio) lines.push(`Empresa: ${testLeadData.nome_negocio}`);
-      if (testLeadData.ramo_negocio) lines.push(`Ramo: ${testLeadData.ramo_negocio}`);
-      if (testLeadData.categoria) lines.push(`Categoria: ${testLeadData.categoria}`);
-      if (testLeadData.endereco) lines.push(`Endereço: ${testLeadData.endereco}`);
-      if (testLeadData.website) lines.push(`Website: ${testLeadData.website}`);
-      if (testLeadData.telefone) lines.push(`Telefone: ${testLeadData.telefone}`);
-      appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoGenerate);
+      if (testLeadData.nome_negocio) lines.push(`Empresa: ${escapePromptDelimiters(String(testLeadData.nome_negocio))}`);
+      if (testLeadData.ramo_negocio) lines.push(`Ramo: ${escapePromptDelimiters(String(testLeadData.ramo_negocio))}`);
+      if (testLeadData.categoria) lines.push(`Categoria: ${escapePromptDelimiters(String(testLeadData.categoria))}`);
+      if (testLeadData.endereco) lines.push(`Endereço: ${escapePromptDelimiters(String(testLeadData.endereco))}`);
+      if (testLeadData.website) lines.push(`Website: ${escapePromptDelimiters(String(testLeadData.website))}`);
+      if (testLeadData.telefone) lines.push(`Telefone: ${escapePromptDelimiters(String(testLeadData.telefone))}`);
+      appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoGenerate, {
+        compactForTurnContext: true,
+      });
       const testEffectiveMode = resolveEffectiveAiDossierMode(
         (leadRow || testLeadData) as Record<string, unknown>,
         agentConfig?.options as Record<string, unknown> | undefined,
       );
       if (testEffectiveMode !== "off") {
-        const dossierBlock = buildSdrLeadDossierBlock(leadRow || testLeadData, testEffectiveMode);
+        const dossierBlock = buildSdrLeadDossierBlock(leadRow || testLeadData, testEffectiveMode, {
+          compactForTurnContext: true,
+          omitDuplicateLeadFields: true,
+        });
         if (dossierBlock) {
           lines.push("", dossierBlock);
         }
+      }
+      if (intelligenceEnabled && testLeadData.intelligence) {
+        appendLeadIntelligenceLines(lines, testLeadData.intelligence);
       }
       if (lines.length > 0) {
         leadContextBlock = lines.join("\n");
@@ -1205,12 +1543,39 @@ export async function POST(req: NextRequest) {
     // REGRAS AUTO-INJETADAS + PROMPT ESTÁVEL + TURN CONTEXT VOLÁTIL
     // (Prefixo estável em promptMaster maximiza implicit caching; voláteis ficam em turnContextBlock.)
     // ============================================================
+    let channelContext: AgentChannelContext | null = null;
+    if (isInstagramChannel) {
+      const leadRawPhone = typeof leadRow?.telefone === "string" ? leadRow.telefone.trim() : "";
+      const leadHasPhone = leadRawPhone.replace(/\D/g, "").length >= 10;
+      channelContext = {
+        channel: "instagram",
+        maxChars: 950,
+        bridgeToWhatsapp: bridgeEnabled,
+        bridgeWhatsappPhone: resolvedWaBridgePhone || null,
+        leadHasPhone,
+        leadPhoneDisplay: leadHasPhone ? leadRawPhone : null,
+      };
+    }
+
+    const sdrDossierEnabled = resolveEffectiveAiDossierMode(
+      ((leadRow || testLeadData || null) as Record<string, unknown> | null),
+      agentConfig?.options as Record<string, unknown> | undefined,
+    ) !== "off";
+    const hasPreviaOrLink = leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa);
+    const sitePreviewEnabled = Boolean(
+      sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink,
+    );
+
     const { promptMaster, turnContextBlock } = buildAgentPromptBundle({
       agentConfig,
       processedMainPrompt,
       knowledgeTopics,
       manuallyInsertedKbTitles,
       hasCatalogOrPhotoKb,
+      hasPhotoKb,
+      hasStockKb,
+      sdrDossierEnabled,
+      sitePreviewEnabled,
       calendarEnabled,
       calendarDuration,
       calendarOptionalFields,
@@ -1218,15 +1583,41 @@ export async function POST(req: NextRequest) {
       promptVariablesLines,
       funilInstrucao,
       capturedVariablesPrompt,
+      channelContext,
     });
 
-    // 8. Tool Calls (MCP + RAG) — declarações DINÂMICAS baseadas em KB + Calendar config
+    // 8. Tool Calls (MCP + RAG) — declarações estáveis para cache de prefixo
     const customTools = (agentConfig.options?.custom_tools || []) as Array<{ name: string; description: string; webhook_url?: string }>;
+    const hasFunnelStages = Boolean(leadStages && leadStages.length > 0);
+    const allStageVariables: Array<{ name?: string; description?: string }> = [];
+    if (hasFunnelStages) {
+      const seenStageVar = new Set<string>();
+      for (const st of leadStages as Array<{ captured_variables?: Array<{ name?: string; description?: string }> }>) {
+        if (!Array.isArray(st?.captured_variables)) continue;
+        for (const v of st.captured_variables) {
+          const vName = String(v?.name || "").trim();
+          if (!vName || seenStageVar.has(vName)) continue;
+          seenStageVar.add(vName);
+          allStageVariables.push(v);
+        }
+      }
+    }
+    const followUpEnabled = Boolean(
+      (agentConfig?.options as { follow_up?: { enabled?: boolean } } | undefined)?.follow_up?.enabled,
+    );
+    const followupCallbackEnabled = Boolean(
+      followUpEnabled ||
+        sitePreviewConfigured ||
+        effectiveSitePreviewAutoGenerate ||
+        hasPreviaOrLink ||
+        hasFunnelStages,
+    );
     const functionDeclarations = buildAgentFunctionDeclarations({
       knowledgeTopics,
       hasCatalogOrPhotoKb,
+      hasStockKb,
       sitePreviewAutoDetect: effectiveSitePreviewAutoGenerate,
-      hasPreviaOrLink: leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa),
+      hasPreviaOrLink,
       webSearchEnabled,
       calendarEnabled,
       calendarDuration,
@@ -1235,44 +1626,21 @@ export async function POST(req: NextRequest) {
       necessidadeLabel,
       customTools,
       activeStage: activeStage as { captured_variables?: Array<{ name?: string; description?: string }> } | null,
-    });
-    functionDeclarations.push({
-      name: "agendar_retorno_followup",
-      description:
-        "Agenda um retorno contextual automático quando o cliente pedir para falar outro dia ou em uma data específica (ex: 'me chama semana que vem', 'fala comigo dia 15', 'mês que vem'). Silencia follow-ups genéricos até a data exata combinada.",
-      parameters: {
-        type: SchemaType.OBJECT,
-        properties: {
-          days_from_now: {
-            type: SchemaType.NUMBER,
-            description: "Quantidade de dias a partir de hoje até o retorno combinado (ex: 7 para semana que vem, 15 para quinzena). Obrigatório se target_date_iso não for informada.",
-          },
-          reason: {
-            type: SchemaType.STRING,
-            description: "Motivo curto do retorno combinado para retomar com contexto (ex: 'cliente viaja e pediu contato dia 15', 'vai validar com o sócio na segunda').",
-          },
-          target_date_iso: {
-            type: SchemaType.STRING,
-            description: "Opcional. Data exata combinada em formato YYYY-MM-DD ou ISO8601 quando o cliente mencionar uma data específica.",
-          },
-        },
-        required: ["days_from_now", "reason"],
-      },
+      hasFunnelStages,
+      allStageVariables,
+      followupCallbackEnabled,
     });
 
-    // Inicializa o roteamento de provedor (Gemini ou OpenRouter) pelo modelo.
-    const { resolveModel } = await import("@/lib/ai-default-model");
-    // target_model do agente é setado pelo admin em /agente (info-tab admin-only).
-    // resolveModel ignora optsModel se clientId non-admin — burlaria controle custo.
-    // Mas agente é recurso do tenant: target_model amarrado ao agente é decisão
-    // admin explícita, não override arbitrário do caller. Logo: se target_model
-    // estiver setado, usa direto (mapModelAsync valida/faz fallback); senão cai
-    // no resolveModel com clientId (default do cliente ou global).
-    const { mapModelAsync } = await import("@/lib/ai-default-model");
+    // Inicializa o roteamento de provedor (Gemini ou OpenRouter) pelo modelo em paralelo.
+    const { resolveModel, mapModelAsync } = await import("@/lib/ai-default-model");
     const agentTarget = (agentConfig.target_model || "").trim();
-    const modelId = agentTarget
-      ? await mapModelAsync(agentTarget)
-      : await resolveModel(null, clientId);
+    const rawAgentFallback = String(agentConfig.options?.fallback_model || "").trim();
+    const [modelId, resolvedAgentFallback] = await Promise.all([
+      agentTarget ? mapModelAsync(agentTarget) : resolveModel(null, clientId),
+      rawAgentFallback && rawAgentFallback !== agentTarget
+        ? mapModelAsync(rawAgentFallback).catch(() => null)
+        : Promise.resolve(null),
+    ]);
     if (!modelId) {
       await supabase.from("webhook_logs").insert({
         instance_name: instanceName,
@@ -1283,11 +1651,6 @@ export async function POST(req: NextRequest) {
       }).then(() => { }, () => { });
       return NextResponse.json({ success: false, error: "Modelo IA não configurado pelo admin" }, { status: 400 });
     }
-    const rawAgentFallback = String(agentConfig.options?.fallback_model || "").trim();
-    const resolvedAgentFallback =
-      rawAgentFallback && rawAgentFallback !== agentTarget
-        ? await mapModelAsync(rawAgentFallback).catch(() => null)
-        : null;
     const agentFallbackModelRef =
       resolvedAgentFallback && resolvedAgentFallback !== modelId ? resolvedAgentFallback : null;
     const agentProvider = providerOf(modelId);
@@ -1319,12 +1682,13 @@ export async function POST(req: NextRequest) {
       const t = Number(agentConfig.options.temperature);
       if (Number.isFinite(t)) temperature = t;
     }
-    // ECONOMIA DE TOKENS (opt-in): admin pode limitar completion tokens por agente
-    // (options.max_output_tokens). WhatsApp raramente precisa > 800. Default:
-    // sem limite (comportamento atual preservado).
-    const maxOutputTokens = Number(agentConfig.options?.max_output_tokens) > 0
-      ? Number(agentConfig.options.max_output_tokens)
-      : undefined;
+    const configuredMaxOut = Number(agentConfig.options?.max_output_tokens);
+    const maxOutputTokens =
+      Number.isFinite(configuredMaxOut) && configuredMaxOut > 0
+        ? configuredMaxOut
+        : isInstagramChannel
+          ? 500
+          : 1000;
 
     const timeContext = `[Sistema: Hoje é ${agora.toLocaleDateString("pt-BR")}, ${agora.toLocaleTimeString("pt-BR")}]`;
     let prefetchedWebResearch = "";
@@ -1348,7 +1712,7 @@ export async function POST(req: NextRequest) {
 
     // O contexto volátil do turno (lead/funil/metas) + horário vão no FIM, junto
     // da mensagem do cliente — fora do systemInstruction estável (implicit cache).
-    const firstTurnMessage = `${turnContextBlock}\n\n${prefetchedWebResearch}\n\n=== MENSAGEM ATUAL DO CLIENTE ===\n${finalProcessText}\n\n${timeContext}`;
+    const firstTurnMessage = `${turnContextBlock}\n\n${prefetchedWebResearch}\n\n=== MENSAGEM ATUAL DO CLIENTE ===\n${escapePromptDelimiters(String(finalProcessText || ""))}\n\n${timeContext}`;
 
     // Histórico no formato neutro da camada de provedores.
     const neutralHistory = geminiHistory.map((m: any) => ({
@@ -1396,7 +1760,9 @@ export async function POST(req: NextRequest) {
       reasoningMode,
       geminiApiKey,
       openrouterApiKey,
+      openrouterKeys: orgRes?.openrouterKeys || undefined,
       nvidiaApiKey,
+      nvidiaAccounts: orgRes?.nvidiaAccounts || undefined,
       fallbackModelRef: agentFallbackModelRef,
     });
 
@@ -1453,6 +1819,9 @@ export async function POST(req: NextRequest) {
             agentId,
             clientId,
             apiKey: finalApiKey,
+            geminiApiKey,
+            openrouterApiKey,
+            nvidiaApiKey,
             onValidText: collectImageUrls,
             callLogs,
           });
@@ -1463,6 +1832,9 @@ export async function POST(req: NextRequest) {
             agentId,
             clientId,
             apiKey: finalApiKey,
+            geminiApiKey,
+            openrouterApiKey,
+            nvidiaApiKey,
             isTestMode,
             callLogs,
           });
@@ -1525,7 +1897,7 @@ export async function POST(req: NextRequest) {
                     previa_solicitada_em: new Date().toISOString(),
                   })
                   .eq("client_id", clientId)
-                  .eq("remoteJid", remoteJid);
+                  .in("remoteJid", leadJidCandidates);
 
                 await promoteLeadBySystemSignal({
                   clientId,
@@ -1567,7 +1939,7 @@ export async function POST(req: NextRequest) {
                   reuniao_resumo: resumo,
                 })
                 .eq("client_id", clientId)
-                .eq("remoteJid", remoteJid);
+                .in("remoteJid", leadJidCandidates);
 
               await promoteLeadBySystemSignal({
                 clientId,
@@ -1577,24 +1949,10 @@ export async function POST(req: NextRequest) {
                 summary: resumo || `Reunião de fechamento agendada para ${horario}.`,
               });
 
+              // Pausa só será aplicada APÓS o Gate Final e o envio bem-sucedido da resposta
               meetingScheduledInTurn = true;
-              if (sessionId) {
-                await supabase
-                  .from("sessions")
-                  .update({
-                    bot_status: "bot_paused",
-                    paused_by: "system",
-                    paused_at: new Date().toISOString(),
-                    resume_at: null,
-                  })
-                  .eq("id", sessionId)
-                  .eq("client_id", clientId);
-                const { setSessionPauseReason } = await import("@/lib/bot-status");
-                await setSessionPauseReason(
-                  sessionId,
-                  `Reunião de fechamento agendada (${horario || "horário confirmado"})`,
-                );
-              }
+              meetingPauseIndefinite = true;
+              meetingPauseReason = `Reunião de fechamento agendada (${horario || "horário confirmado"})`;
 
               // Reaproveitamento central da tabela appointments
               try {
@@ -1631,60 +1989,101 @@ export async function POST(req: NextRequest) {
               const adminPhone = sched.owner_phone || process.env.ADMIN_WHATSAPP_PHONE || process.env.OWNER_PHONE;
               if (adminPhone) {
                 const adminJid = `${String(adminPhone).replace(/\D/g, "")}@s.whatsapp.net`;
-                const notifyMsg = `🎉 *REUNIÃO AGENDADA PELA SARAH!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || "Lead"}\n📱 WhatsApp: ${remoteJid.replace(/@.*$/, "")}\n⏰ Horário: ${horario}\n🔗 Prévia: ${leadRow?.link_previa || "Ver no painel"}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
-                const governedAdmin = !isTestMode
-                  ? await isAgentProcessInstanceGovernedByMeta(clientId, instanceName)
-                  : false;
-                let adminSlot: ReserveSlotResult | null = null;
-                let allowAdminNotify = true;
-                if (governedAdmin) {
-                  const govAdmin = await canDispatchOnInstance({
-                    clientId,
-                    instanceName,
-                    kind: "followup",
-                  });
-                  if (!govAdmin.allowed) {
-                    allowAdminNotify = false;
-                  } else {
-                    adminSlot = await reserveOutboundSlot({
-                      clientId,
-                      instanceName,
-                      kind: "followup",
-                      remoteJid: adminJid,
-                    });
-                    if (!adminSlot.granted) allowAdminNotify = false;
+                const contactChannelLine = isInstagramChannel
+                  ? `📸 Instagram: ${contactRow?.push_name || remoteJid}`
+                  : `📱 WhatsApp: ${remoteJid.replace(/@.*$/, "")}`;
+                const notifyMsg = `🎉 *REUNIÃO AGENDADA PELA SARAH!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || "Lead"}\n${contactChannelLine}\n⏰ Horário: ${horario}\n🔗 Prévia: ${leadRow?.link_previa || "Ver no painel"}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
+
+                // Trap #22: quando a conversa aconteceu no Instagram, resolve explicitamente uma conexão WhatsApp `open` do tenant para avisar o dono!
+                let ownerNotifyInstance: string | null = instanceName;
+                if (isInstagramChannel) {
+                  ownerNotifyInstance = null;
+                  try {
+                    const { data: waOpenConns } = await supabase
+                      .from("channel_connections")
+                      .select("instance_name, agent_id, provider, status")
+                      .eq("client_id", clientId)
+                      .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`)
+                      .in("status", ["open", "CONNECTED", "connected"])
+                      .limit(10);
+                    const waList = (waOpenConns || []) as Array<{
+                      instance_name: string;
+                      agent_id?: number | null;
+                      provider?: string | null;
+                    }>;
+                    const validWa = waList.filter((c) => !isInstagramProvider(c.provider));
+                    const preferredWa =
+                      validWa.find((c) => c.agent_id === agentId) || validWa[0] || null;
+                    ownerNotifyInstance = preferredWa?.instance_name || null;
+                  } catch {
+                    ownerNotifyInstance = null;
                   }
                 }
-                if (allowAdminNotify) {
-                  try {
-                    try {
-                      const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
-                      registerPendingAutomatedSend(instanceName, adminJid, notifyMsg);
-                    } catch { /* ignore */ }
-                    const { sendMessage } = await import("@/lib/channel");
-                    const notifyRes: any = await sendMessage(adminJid, notifyMsg, instanceName).catch((e: any) => {
-                      console.warn("[Agent/NotifyAdmin] falhou:", e?.message);
-                      return null;
+
+                if (ownerNotifyInstance) {
+                  const governedAdmin = !isTestMode
+                    ? await isAgentProcessInstanceGovernedByMeta(clientId, ownerNotifyInstance)
+                    : false;
+                  let adminSlot: ReserveSlotResult | null = null;
+                  let allowAdminNotify = true;
+                  if (governedAdmin) {
+                    const govAdmin = await canDispatchOnInstance({
+                      clientId,
+                      instanceName: ownerNotifyInstance,
+                      kind: "followup",
                     });
-                    const notifyMsgId = notifyRes?.messageId || notifyRes?.key?.id || notifyRes?.data?.key?.id;
-                    if (governedAdmin && notifyMsgId) {
-                      await recordMessageAck({
+                    if (!govAdmin.allowed) {
+                      allowAdminNotify = false;
+                    } else {
+                      adminSlot = await reserveOutboundSlot({
                         clientId,
-                        instanceName,
-                        messageId: String(notifyMsgId),
+                        instanceName: ownerNotifyInstance,
+                        kind: "followup",
                         remoteJid: adminJid,
-                        ackLevel: "sent",
-                      }).catch(() => null);
+                      });
+                      if (!adminSlot.granted) allowAdminNotify = false;
                     }
-                    if (notifyMsgId) {
-                      try {
-                        const { registerAiSend } = await import("@/lib/manual-send-registry");
-                        registerAiSend(notifyMsgId);
-                      } catch { /* ignore */ }
-                    }
-                  } finally {
-                    adminSlot?.release();
                   }
+                  if (allowAdminNotify) {
+                    try {
+                      try {
+                        const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
+                        registerPendingAutomatedSend(ownerNotifyInstance, adminJid, notifyMsg);
+                      } catch { /* ignore */ }
+                      const { sendMessage } = await import("@/lib/channel");
+                      type NotifySendResult = {
+                        messageId?: string;
+                        key?: { id?: string };
+                        data?: { key?: { id?: string } };
+                      } | null;
+                      const notifyRes: NotifySendResult = await sendMessage(adminJid, notifyMsg, ownerNotifyInstance)
+                        .then((r) => r as NotifySendResult)
+                        .catch((e: unknown) => {
+                          console.warn("[Agent/NotifyAdmin] falhou:", e instanceof Error ? e.message : String(e));
+                          return null;
+                        });
+                      const notifyMsgId = notifyRes?.messageId || notifyRes?.key?.id || notifyRes?.data?.key?.id;
+                      if (governedAdmin && notifyMsgId) {
+                        await recordMessageAck({
+                          clientId,
+                          instanceName: ownerNotifyInstance,
+                          messageId: String(notifyMsgId),
+                          remoteJid: adminJid,
+                          ackLevel: "sent",
+                        }).catch(() => null);
+                      }
+                      if (notifyMsgId) {
+                        try {
+                          const { registerAiSend } = await import("@/lib/manual-send-registry");
+                          registerAiSend(notifyMsgId);
+                        } catch { /* ignore */ }
+                      }
+                    } finally {
+                      adminSlot?.release();
+                    }
+                  }
+                } else {
+                  console.warn("[Agent/NotifyAdmin] Nenhuma conexão WhatsApp conectada para notificar o dono sobre reunião vinda do Instagram.");
                 }
               }
 
@@ -1712,14 +2111,18 @@ export async function POST(req: NextRequest) {
             necessidadeLabel,
             leadRow,
             callLogs,
-            onMeetingScheduled: () => {
+            onMeetingScheduled: (pauseMin) => {
               meetingScheduledInTurn = true;
+              if (typeof pauseMin === "number" && pauseMin > 0) {
+                meetingPauseMinutes = pauseMin;
+              }
             },
           });
         } else if (call.name === "check_google_calendar_availability") {
           functionResultRes = await executeCheckGoogleCalendarAvailability({
             callArgs,
             agentConfig,
+            clientId,
             calendarDuration,
             callLogs,
           });
@@ -1836,8 +2239,16 @@ export async function POST(req: NextRequest) {
           const completedTitle = activeStage?.title || "";
           console.log("[MCP] Completando Etapa Atual ->", completedTitle);
           try {
-            currentStageIndex++; // Avança
-            const nextStage = leadStages && leadStages[currentStageIndex] ? leadStages[currentStageIndex] : null;
+            const funnel = resolveFunnelStage(
+              leadStages as unknown as FunnelStage[],
+              currentVariables,
+              currentStageIndex + 1,
+              skippedStages,
+            );
+            currentStageIndex = funnel.currentStageIndex;
+            skippedStages.length = 0;
+            skippedStages.push(...funnel.skippedStages);
+            const nextStage = funnel.activeStage;
             activeStage = nextStage;
             if (nextStage) {
               if (!isTestMode && sessionId) {
@@ -1853,8 +2264,13 @@ export async function POST(req: NextRequest) {
                 message: `Etapa "${completedTitle}" concluída! Próxima etapa: "${nextStage.title}". Missão imediata: ${nextStage.goal_prompt}`,
               };
             } else {
+              currentVariables = { ...currentVariables, _funnel_completed: true };
               if (!isTestMode && sessionId) {
-                await supabase.from("sessions").update({ current_stage_id: null }).eq("id", sessionId).eq("client_id", clientId);
+                await supabase
+                  .from("sessions")
+                  .update({ current_stage_id: null, variables: currentVariables })
+                  .eq("id", sessionId)
+                  .eq("client_id", clientId);
               }
               functionResultRes = {
                 success: true,
@@ -1939,8 +2355,12 @@ export async function POST(req: NextRequest) {
             return { tool: r.name, result: r.response };
           }),
         ).slice(0, 8000);
+        const rawUsedModel = session.modelUsed();
+        const synthModelRef = rawUsedModel
+          ? (rawUsedModel.includes(":") || session.provider === "gemini" ? rawUsedModel : `${session.provider}:${rawUsedModel}`)
+          : modelId;
         const synthSession = await startAiChat({
-          modelRef: modelId,
+          modelRef: synthModelRef,
           systemInstruction: minifiedPromptMaster,
           history: [
             ...neutralHistory,
@@ -1952,7 +2372,9 @@ export async function POST(req: NextRequest) {
           reasoningMode: 0,
           geminiApiKey,
           openrouterApiKey,
+          openrouterKeys: orgRes?.openrouterKeys || undefined,
           nvidiaApiKey,
+          nvidiaAccounts: orgRes?.nvidiaAccounts || undefined,
           fallbackModelRef: agentFallbackModelRef,
         });
         const synthTurn = await synthSession.sendUser(
@@ -1970,6 +2392,15 @@ export async function POST(req: NextRequest) {
           callLogs.push({ role: "system", content: "[Loop Tools] Limite atingido — resposta sintetizada em turno final sem tools." });
         }
       } catch (synthErr: any) {
+        const synthErrUsage = aiUsageFromError(synthErr);
+        if (synthErrUsage && synthErrUsage.totalTokens > 0) {
+          totalPrompt += synthErrUsage.promptTokens;
+          totalCompletion += synthErrUsage.completionTokens;
+          totalAll += synthErrUsage.totalTokens;
+          totalCached += synthErrUsage.cachedTokens || 0;
+          if (synthErrUsage.estimated) usageEstimated = true;
+          diagnosticUsage = diagnosticUsage ? addAiUsage(diagnosticUsage, synthErrUsage) : synthErrUsage;
+        }
         console.warn("[AGENT] Síntese final sem tools falhou:", synthErr?.message);
       }
     }
@@ -2099,7 +2530,7 @@ export async function POST(req: NextRequest) {
         }
       }
       if (!isTestMode && Object.keys(updates).length > 0) {
-        supabase.from("leads_extraidos").update(updates).eq("client_id", clientId).eq("remoteJid", remoteJid).then(() => { }, () => { });
+        supabase.from("leads_extraidos").update(updates).eq("client_id", clientId).in("remoteJid", leadJidCandidates).then(() => { }, () => { });
       }
     }
 
@@ -2154,11 +2585,23 @@ export async function POST(req: NextRequest) {
         content: String(h.content || ""),
       }));
 
-    // Evita chamar IA avaliadora à toa no Turno 1 quando ainda não houve menção/oferta de prévia ou site
-    const hasPreviewOfferContext =
-      historyForEval.some((m) => /\b(pr[eé]via|rascunho|modelo|site|p[aá]gina|link)\b/i.test(m.content)) ||
-      /\b(pr[eé]via|fazer\s+(?:um|uma|o)\s+site|quero\s+(?:um\s+)?site|criar\s+(?:um\s+)?site|manda\s+o\s+link)\b/i.test(effectiveCustomerText);
-    const runPreviewEval = needsPreviewEval && hasPreviewOfferContext;
+    // Evita chamar IA avaliadora à toa no Turno 1 ou em rejeição explícita sem sinal de aceite
+    const hasExplicitPreviewOfferContext =
+      historyForEval.some((m) =>
+        /\b(pr[eé]via|rascunho|demonstra[çc][aã]o|amostra|prot[oó]tipo|montar\s+(?:uma?\s+)?(?:site|p[aá]gina)|criar\s+(?:um|uma)?\s*(?:site|p[aá]gina)|fazer\s+(?:uma?\s+)?(?:pr[eé]via|site))\b/i.test(
+          m.content,
+        ),
+      ) ||
+      /\b(pr[eé]via|fazer\s+(?:um|uma|o)\s+site|quero\s+(?:um\s+)?site|criar\s+(?:um\s+)?site|manda\s+o\s+link)\b/i.test(
+        effectiveCustomerText,
+      );
+    const hasClearPreviewRejectionWithoutAcceptCue =
+      /\b(n[aã]o\s+(?:quero|preciso|tenho\s+interesse)|dispenso|sem\s+interesse|agora\s+n[aã]o|n[aã]o\s+obrigad[oa]|para\s+de\s+mandar|pare\s+de\s+mandar)\b/i.test(
+        effectiveCustomerText,
+      ) &&
+      !/\b(sim|pode|quero|aceito|manda|envia|faz|bora|fechado|gostaria)\b/i.test(effectiveCustomerText);
+    const runPreviewEval =
+      needsPreviewEval && hasExplicitPreviewOfferContext && !hasClearPreviewRejectionWithoutAcceptCue;
 
     const recentHistoryForGoal = historyForEval.slice(-2);
     const goalMessages = [
@@ -2207,8 +2650,25 @@ export async function POST(req: NextRequest) {
           geminiApiKey,
           openrouterApiKey,
           nvidiaApiKey,
-        }).catch((evalErr: any) => {
-          console.warn("[AGENT] Falha na avaliação automática de aceite de prévia:", evalErr?.message);
+        }).catch(async (evalErr: unknown) => {
+          const errUsage = aiUsageFromError(evalErr);
+          if (errUsage && errUsage.totalTokens > 0) {
+            await logAgentUsage(errUsage, {
+              agentId,
+              agentLabel: agentConfig?.name || `Agente #${agentId}`,
+              clientId,
+              fallbackModel: session.modelUsed(),
+              fallbackProvider: session.provider,
+              remoteJid,
+              instanceName,
+              isTestMode,
+              extraMetadata: { evaluator: "site_preview_agreement", failed: true },
+            }).catch(() => { });
+          }
+          console.warn(
+            "[AGENT] Falha na avaliação automática de aceite de prévia:",
+            evalErr instanceof Error ? evalErr.message : String(evalErr),
+          );
           return null;
         })
         : Promise.resolve(null),
@@ -2220,8 +2680,25 @@ export async function POST(req: NextRequest) {
           geminiApiKey,
           openrouterApiKey,
           nvidiaApiKey,
-        }).catch((goalErr: any) => {
-          console.warn("[AGENT] Falha na avaliação de objetivo personalizado:", goalErr?.message);
+        }).catch(async (goalErr: unknown) => {
+          const errUsage = aiUsageFromError(goalErr);
+          if (errUsage && errUsage.totalTokens > 0) {
+            await logAgentUsage(errUsage, {
+              agentId,
+              agentLabel: agentConfig?.name || `Agente #${agentId}`,
+              clientId,
+              fallbackModel: session.modelUsed(),
+              fallbackProvider: session.provider,
+              remoteJid,
+              instanceName,
+              isTestMode,
+              extraMetadata: { evaluator: "custom_goal", failed: true },
+            }).catch(() => { });
+          }
+          console.warn(
+            "[AGENT] Falha na avaliação de objetivo personalizado:",
+            goalErr instanceof Error ? goalErr.message : String(goalErr),
+          );
           return null;
         })
         : Promise.resolve(null),
@@ -2264,7 +2741,7 @@ export async function POST(req: NextRequest) {
                 previa_solicitada_em: acceptedAtIso,
               })
               .eq("client_id", clientId)
-              .eq("remoteJid", remoteJid);
+              .in("remoteJid", leadJidCandidates);
             await promoteLeadBySystemSignal({
               clientId,
               remoteJid,
@@ -2433,8 +2910,9 @@ export async function POST(req: NextRequest) {
       try {
         const { data: sessNow } = await supabase
           .from("sessions")
-          .select("id, bot_status, resume_at, instance_name")
+          .select("id, bot_status, resume_at, paused_by, instance_name")
           .eq("id", sessionId)
+          .eq("client_id", clientId)
           .maybeSingle();
         if (sessNow) {
           const { getEffectiveStatus } = await import("@/lib/bot-status");
@@ -2457,100 +2935,21 @@ export async function POST(req: NextRequest) {
       } catch { /* gate é best-effort — falha não bloqueia o reply */ }
     }
 
-    // PAUSA AUTOMÁTICA POR OBJETIVO PERSONALIZADO (apenas para este contato).
-    // Executada logo após passar pelo Gate Final de Pausa para que a última
-    // resposta da IA seja enviada normalmente no WhatsApp, mas qualquer nova
-    // mensagem futura deste contato já encontre a sessão pausada com 0 tokens.
-    if (!isTestMode && customGoalAchievedInTurn && sessionId) {
-      try {
-        const { pauseSession, snoozeSession, setSessionPauseReason } = await import("@/lib/bot-status");
-        if (customGoalCfg.pauseMode === "indefinite") {
-          await pauseSession(sessionId, "system");
-        } else {
-          await snoozeSession(sessionId, customGoalCfg.pauseMinutes, "system");
-        }
-        await setSessionPauseReason(
-          sessionId,
-          `Objetivo alcançado: ${customGoalCfg.goalText.slice(0, 120)}`,
-        );
-        supabase.from("webhook_logs").insert({
-          instance_name: instanceName,
-          client_id: clientId,
-          event: "AGENT_CUSTOM_GOAL_PAUSED",
-          payload: {
-            remote_jid: maskJid(remoteJid),
-            session_id: sessionId,
-            goal: customGoalCfg.goalText,
-            pause_mode: customGoalCfg.pauseMode,
-            pause_minutes: customGoalCfg.pauseMode === "timed" ? customGoalCfg.pauseMinutes : null,
-            resume_at: customGoalResumeAtIso,
-          },
-          created_at: new Date().toISOString(),
-        }).then(() => { }, () => { });
-        console.log(
-          `[AGENT] Objetivo personalizado alcançado p/ ${maskJid(remoteJid)} — IA pausada (${customGoalCfg.pauseMode === "indefinite" ? "indeterminado" : `${customGoalCfg.pauseMinutes}min`
-          }).`,
-        );
-        if (!previaSiteRequestedInTurn && !meetingScheduledInTurn) {
-          await promoteLeadBySystemSignal({
-            clientId,
-            remoteJid,
-            signal: "custom_goal_reached",
-            reason: `Objetivo alcançado: "${customGoalCfg.goalText}".`,
-            summary: `Meta do agente atingida ("${customGoalCfg.goalText}"). Atendimento IA pausado para ação da equipe.`,
-          });
-        }
-
-        const { triggerGoalTaskGeneration } = await import("@/lib/goal-task-generator");
-        triggerGoalTaskGeneration({
-          clientId,
-          leadId: leadRow?.id ?? null,
-          remoteJid,
-          goalText: customGoalCfg.goalText,
-          conversationHistory: goalMessagesForTask,
-          contactName: contactRow?.push_name || null,
-          businessName: leadRow?.nome_negocio || null,
-          agentName: agentConfig?.name || null,
-        }).catch((taskErr: any) => {
-          console.warn("[AGENT] Falha na geração automática de tarefa por objetivo:", taskErr?.message);
-        });
-      } catch (pauseErr: any) {
-        console.warn("[AGENT] Falha ao pausar sessão por objetivo personalizado:", pauseErr?.message);
-      }
-    }
-
-    if (!isTestMode && !customGoalAchievedInTurn && closingAutoPaused && sessionId) {
-      try {
-        const { pauseSession, setSessionPauseReason } = await import("@/lib/bot-status");
-        await pauseSession(sessionId, "system");
-        await setSessionPauseReason(sessionId, "Encerramento / recusa confirmada pela IA");
-        supabase.from("webhook_logs").insert({
-          instance_name: instanceName,
-          client_id: clientId,
-          event: "AGENT_CLOSING_AUTO_PAUSED",
-          payload: {
-            agent_id: agentId,
-            remote_jid: maskJid(remoteJid),
-            session_id: sessionId,
-            reason: closingPauseCheck.reason,
-          },
-          created_at: new Date().toISOString(),
-        }).then(() => { }, () => { });
-        console.log(`[AGENT] Sessão pausada automaticamente pós-despedida (${closingPauseCheck.reason}) para ${maskJid(remoteJid)}.`);
-      } catch (closeErr: any) {
-        console.warn("[AGENT] Falha ao pausar sessão pós-despedida:", closeErr?.message);
-      }
-    }
-
     const messageChunks = humanize ? splitMessage(finalAnswer, splitIntensity) : [finalAnswer];
     console.log(`[AGENT] Enviando ${messageChunks.length} chunks para ${maskJid(remoteJid)} (Humanize: ${humanize}, picote: ${splitIntensity})`);
+
+    const parsedChunks = messageChunks.map((chunk) => ({
+      chunkText: chunk,
+      parsed: splitChunkSegmentsWithCaptions(chunk),
+    }));
+    const answerHasAnyImages = parsedChunks.some((item) => item.parsed.hasImages);
 
     const dedupProductMedia = agentConfig?.options?.dedup_product_media ?? true;
     const dedupWindowMs = Number(agentConfig?.options?.dedup_media_window_minutes) > 0
       ? Number(agentConfig?.options?.dedup_media_window_minutes) * 60_000
       : 5 * 60_000;
     const sentMediaRecently = await loadRecentlySentMediaUrls({
-      enabled: dedupProductMedia,
+      enabled: Boolean(dedupProductMedia && answerHasAnyImages),
       windowMs: dedupWindowMs,
       sessionId,
       remoteJid,
@@ -2571,10 +2970,11 @@ export async function POST(req: NextRequest) {
       typingDelaySeconds,
       customerInboundCount,
       sentMediaRecently,
+      channelFamily,
     });
 
     const governedDelivery =
-      !isTestMode && Boolean(instanceName)
+      !isTestMode && !isInstagramChannel && Boolean(instanceName)
         ? await isAgentProcessInstanceGovernedByMeta(clientId, instanceName)
         : false;
     let deliverySlot: ReserveSlotResult | null = null;
@@ -2635,10 +3035,11 @@ export async function POST(req: NextRequest) {
 
     try {
       let sentAsAudioPtt = false;
-      const answerHasAnyImages = messageChunks.some((chunk) => splitChunkSegmentsWithCaptions(chunk).hasImages);
+      const sentAckIds: string[] = [];
       // REGRA ESTRITA DE ÁUDIO: por padrão em todo o sistema, áudios são SOMENTE transcritos e
-      // respondidos em texto. Espelhamento TTS só ativa se `options.mirror_audio_ptt === true` explicitamente.
-      const explicitMirrorAudioPtt = agentConfig?.options?.mirror_audio_ptt === true;
+      // respondidos em texto. Espelhamento TTS só ativa se `options.mirror_audio_ptt === true` explicitamente
+      // e NUNCA no Instagram (Trap #23: transcription-only no IG).
+      const explicitMirrorAudioPtt = agentConfig?.options?.mirror_audio_ptt === true && !isInstagramChannel;
       if (!isTestMode && !answerHasAnyImages && explicitMirrorAudioPtt) {
         try {
           const mirrorPttCfg = await resolveMirrorAudioPttConfig(
@@ -2672,6 +3073,7 @@ export async function POST(req: NextRequest) {
               });
               if (pttMsgId) {
                 sentAsAudioPtt = true;
+                sentAckIds.push(pttMsgId);
                 console.log(`[AGENT] Resposta espelhada em áudio PTT (${tts.chars} chars, uso diário ${tts.dailyCount}/${tts.dailyCap}) para ${maskJid(remoteJid)}.`);
               }
             } else {
@@ -2684,17 +3086,19 @@ export async function POST(req: NextRequest) {
       }
 
       if (!sentAsAudioPtt) {
-        for (let i = 0; i < messageChunks.length; i++) {
-          const chunkText = messageChunks[i];
-          const { segments, hasImages } = splitChunkSegmentsWithCaptions(chunkText);
+        for (let i = 0; i < parsedChunks.length; i++) {
+          const { chunkText, parsed } = parsedChunks[i];
+          const { segments, hasImages } = parsed;
 
           if (!hasImages) {
             if (i > 0) {
               const chunkDelayMs = calculateChunkTypingMs(chunkText.length);
               await new Promise((r) => setTimeout(r, chunkDelayMs));
-              await delivery.sendAndPersistText(chunkText, 1000);
+              const chunkId = await delivery.sendAndPersistText(chunkText, 1000);
+              if (chunkId) sentAckIds.push(chunkId);
             } else {
-              await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
+              const chunkId = await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
+              if (chunkId) sentAckIds.push(chunkId);
             }
             continue;
           }
@@ -2706,7 +3110,8 @@ export async function POST(req: NextRequest) {
               if (s.consumed || !s.content.trim()) continue;
               const chunkDelayMs = calculateChunkTypingMs(s.content.length);
               await new Promise((r) => setTimeout(r, chunkDelayMs));
-              await delivery.sendAndPersistText(s.content, 1000);
+              const segId = await delivery.sendAndPersistText(s.content, 1000);
+              if (segId) sentAckIds.push(segId);
             } else {
               if (photosSent >= MAX_PHOTOS_PER_TURN) {
                 console.warn(`[AGENT] Limite de ${MAX_PHOTOS_PER_TURN} fotos/turno atingido — pulando FOTO; textos restantes ainda são enviados.`);
@@ -2727,7 +3132,8 @@ export async function POST(req: NextRequest) {
                 photosSent++;
               } else if (s.caption) {
                 console.warn("[AGENT] Foto falhou — enviando caption como texto.");
-                await delivery.sendAndPersistText(s.caption);
+                const capId = await delivery.sendAndPersistText(s.caption);
+                if (capId) sentAckIds.push(capId);
               }
             }
           }
@@ -2741,8 +3147,9 @@ export async function POST(req: NextRequest) {
 
       if (governedDelivery && !anySendError) {
         const sentObj = lastSendResult as { messageId?: string; key?: { id?: string } } | null;
-        const ackMsgId = sentObj?.messageId || sentObj?.key?.id || null;
-        if (ackMsgId) {
+        const fallbackAckId = sentObj?.messageId || sentObj?.key?.id || null;
+        if (fallbackAckId) sentAckIds.push(String(fallbackAckId));
+        for (const ackMsgId of Array.from(new Set(sentAckIds))) {
           await recordMessageAck({
             clientId,
             instanceName,
@@ -2756,10 +3163,134 @@ export async function POST(req: NextRequest) {
       deliverySlot?.release();
     }
 
+    // PAUSAS PÓS-ENVIO: só aplicadas APÓS o Gate Final e o envio bem-sucedido ao cliente
+    // (evita auto-supressão `paused_before_send` e garante entrega do link/confirmação).
+    if (!isTestMode && !anySendError && sessionId) {
+      if (meetingScheduledInTurn && (meetingPauseIndefinite || meetingPauseMinutes > 0)) {
+        try {
+          const { pauseSession, snoozeSession, setSessionPauseReason } = await import("@/lib/bot-status");
+          if (meetingPauseIndefinite) {
+            await pauseSession(sessionId, "system");
+          } else {
+            await snoozeSession(sessionId, meetingPauseMinutes, "system");
+          }
+          await setSessionPauseReason(
+            sessionId,
+            meetingPauseReason || `Pausa pós-agendamento (${meetingPauseMinutes}min)`,
+          );
+          supabase.from("webhook_logs").insert({
+            instance_name: instanceName,
+            client_id: clientId,
+            event: "AGENT_SCHEDULE_PAUSE",
+            payload: {
+              remote_jid: maskJid(remoteJid),
+              session_id: sessionId,
+              pause_minutes: meetingPauseIndefinite ? null : meetingPauseMinutes,
+              indefinite: meetingPauseIndefinite,
+            },
+            created_at: new Date().toISOString(),
+          }).then(() => { }, () => { });
+        } catch (meetPauseErr: unknown) {
+          console.warn("[Agent/Schedule] pausa pós-envio falhou (não-fatal):", meetPauseErr instanceof Error ? meetPauseErr.message : String(meetPauseErr));
+        }
+      }
+
+      if (customGoalAchievedInTurn) {
+        try {
+          const { pauseSession, snoozeSession, setSessionPauseReason } = await import("@/lib/bot-status");
+          if (customGoalCfg.pauseMode === "indefinite") {
+            await pauseSession(sessionId, "system");
+          } else {
+            await snoozeSession(sessionId, customGoalCfg.pauseMinutes, "system");
+          }
+          await setSessionPauseReason(
+            sessionId,
+            `Objetivo alcançado: ${customGoalCfg.goalText.slice(0, 120)}`,
+          );
+          supabase.from("webhook_logs").insert({
+            instance_name: instanceName,
+            client_id: clientId,
+            event: "AGENT_CUSTOM_GOAL_PAUSED",
+            payload: {
+              remote_jid: maskJid(remoteJid),
+              session_id: sessionId,
+              goal: customGoalCfg.goalText,
+              pause_mode: customGoalCfg.pauseMode,
+              pause_minutes: customGoalCfg.pauseMode === "timed" ? customGoalCfg.pauseMinutes : null,
+              resume_at: customGoalResumeAtIso,
+            },
+            created_at: new Date().toISOString(),
+          }).then(() => { }, () => { });
+          console.log(
+            `[AGENT] Objetivo personalizado alcançado p/ ${maskJid(remoteJid)} — IA pausada (${customGoalCfg.pauseMode === "indefinite" ? "indeterminado" : `${customGoalCfg.pauseMinutes}min`
+            }).`,
+          );
+          if (!previaSiteRequestedInTurn && !meetingScheduledInTurn) {
+            await promoteLeadBySystemSignal({
+              clientId,
+              remoteJid,
+              signal: "custom_goal_reached",
+              reason: `Objetivo alcançado: "${customGoalCfg.goalText}".`,
+              summary: `Meta do agente atingida ("${customGoalCfg.goalText}"). Atendimento IA pausado para ação da equipe.`,
+            });
+          }
+
+          const { triggerGoalTaskGeneration } = await import("@/lib/goal-task-generator");
+          triggerGoalTaskGeneration({
+            clientId,
+            leadId: leadRow?.id ?? null,
+            remoteJid,
+            goalText: customGoalCfg.goalText,
+            conversationHistory: goalMessagesForTask,
+            contactName: contactRow?.push_name || null,
+            businessName: leadRow?.nome_negocio || null,
+            agentName: agentConfig?.name || null,
+          }).catch((taskErr: unknown) => {
+            console.warn(
+              "[AGENT] Falha na geração automática de tarefa por objetivo:",
+              taskErr instanceof Error ? taskErr.message : String(taskErr),
+            );
+          });
+        } catch (pauseErr: unknown) {
+          console.warn(
+            "[AGENT] Falha ao pausar sessão por objetivo personalizado:",
+            pauseErr instanceof Error ? pauseErr.message : String(pauseErr),
+          );
+        }
+      } else if (!meetingScheduledInTurn && closingAutoPaused) {
+        try {
+          const { pauseSession, setSessionPauseReason } = await import("@/lib/bot-status");
+          await pauseSession(sessionId, "system");
+          await setSessionPauseReason(sessionId, "Encerramento / recusa confirmada pela IA");
+          supabase.from("webhook_logs").insert({
+            instance_name: instanceName,
+            client_id: clientId,
+            event: "AGENT_CLOSING_AUTO_PAUSED",
+            payload: {
+              agent_id: agentId,
+              remote_jid: maskJid(remoteJid),
+              session_id: sessionId,
+              reason: closingPauseCheck.reason,
+            },
+            created_at: new Date().toISOString(),
+          }).then(() => { }, () => { });
+          console.log(`[AGENT] Sessão pausada automaticamente pós-despedida (${closingPauseCheck.reason}) para ${maskJid(remoteJid)}.`);
+        } catch (closeErr: unknown) {
+          console.warn(
+            "[AGENT] Falha ao pausar sessão pós-despedida:",
+            closeErr instanceof Error ? closeErr.message : String(closeErr),
+          );
+        }
+      }
+    }
+
     if (!isTestMode && !anySendError) {
       try {
         const { markSessionMessagesHandled } = await import("@/lib/session-lock");
-        const handledIds: Array<string | null | undefined> = [currentMessageId];
+        const handledIds: Array<string | null | undefined> = [
+          currentMessageId,
+          ...Array.from(batchMessageIds),
+        ];
         const chronoDone = [...historico].reverse();
         let lastOutboundIdx = -1;
         for (let idx = chronoDone.length - 1; idx >= 0; idx--) {
@@ -2797,7 +3328,7 @@ export async function POST(req: NextRequest) {
     // 2. Agente tem follow-ups habilitados e objetivo ainda não foi concluído
     // 3. Ainda não existe follow-up ativo para este lead
     // ============================================================
-    if (process.env.AGENT_FOLLOWUP_WORKER_ENABLED === "true" && !isTestMode && !anySendError && !customGoalAchievedInTurn && !callbackScheduledInTurn && sessionId && clientId) {
+    if (process.env.AGENT_FOLLOWUP_WORKER_ENABLED === "true" && !isTestMode && !anySendError && !customGoalAchievedInTurn && !callbackScheduledInTurn && !previaSiteRequestedInTurn && sessionId && clientId) {
       try {
         const followUpConfig = agentConfig?.options?.follow_up;
 
@@ -2886,7 +3417,10 @@ export async function POST(req: NextRequest) {
         created_at: new Date().toISOString()
       });
     } catch { /* ignore logging errors */ }
-    return NextResponse.json({ success: false, error: err.message });
+    return NextResponse.json(
+      { success: false, error: "Erro interno ao processar mensagem do agente." },
+      { status: 500 },
+    );
   } finally {
     releaseSessionLock?.();
   }

@@ -37,6 +37,8 @@ export function AgentSwitcher({
   const [cloneInstance, setCloneInstance] = useState("");
   const [cloneKnowledge, setCloneKnowledge] = useState(true);
   const [cloneStages, setCloneStages] = useState(true);
+  const [cloneCalendarConfig, setCloneCalendarConfig] = useState(false);
+  const [cloneAutomation, setCloneAutomation] = useState(false);
   const [cloning, setCloning] = useState(false);
 
   const handleOpenClone = () => {
@@ -45,6 +47,10 @@ export function AgentSwitcher({
     const normalized = allInstances.map(normalizeInstanceOption);
     const freeInst = normalized.find((i) => !i.agent_id)?.instance_name || "";
     setCloneInstance(freeInst);
+    setCloneKnowledge(true);
+    setCloneStages(true);
+    setCloneCalendarConfig(false);
+    setCloneAutomation(false);
     setCloneOpen(true);
   };
 
@@ -65,6 +71,8 @@ export function AgentSwitcher({
           target_instance_name: cloneInstance || null,
           clone_knowledge: cloneKnowledge,
           clone_stages: cloneStages,
+          clone_calendar_config: cloneCalendarConfig,
+          clone_automation: cloneAutomation,
         }),
       });
       const json = await res.json().catch(() => null);
@@ -187,57 +195,83 @@ export function AgentSwitcher({
       </div>
 
       <Dialog open={cloneOpen} onOpenChange={setCloneOpen}>
-        <DialogContent className="bg-neutral-950 border border-white/10 text-neutral-100 sm:max-w-md">
-          <DialogTitle className="text-base font-semibold">
+        <DialogContent className="bg-card border border-border text-foreground sm:max-w-md">
+          <DialogTitle className="text-base font-semibold text-foreground">
             Duplicar Agente para Outro Número
           </DialogTitle>
-          <DialogDescription className="text-xs text-neutral-400">
-            Copia prompt, modelo, base de conhecimento e etapas de funil sem afetar o agente original.
+          <DialogDescription className="text-xs text-muted-foreground">
+            Copia prompt, modelo e recursos selecionados sem afetar o agente original.
           </DialogDescription>
 
           <div className="space-y-3 pt-2">
             <div className="space-y-1">
-              <label className="text-xs text-neutral-300">Nome do novo agente</label>
+              <label htmlFor="clone-agent-name" className="text-xs font-medium text-foreground">
+                Nome do novo agente
+              </label>
               <input
+                id="clone-agent-name"
                 type="text"
                 value={cloneName}
                 onChange={(e) => setCloneName(e.target.value)}
-                className="w-full h-10 rounded-lg border border-white/15 bg-neutral-900 px-3 text-sm text-white"
+                className="w-full h-10 rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
               />
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs text-neutral-300">Vincular ao WhatsApp (opcional)</label>
+              <label htmlFor="clone-agent-instance" className="text-xs font-medium text-foreground">
+                Vincular ao WhatsApp (opcional)
+              </label>
               <select
+                id="clone-agent-instance"
                 value={cloneInstance}
                 onChange={(e) => setCloneInstance(e.target.value)}
-                className="w-full h-10 rounded-lg border border-white/15 bg-neutral-900 px-3 text-sm text-white"
+                className="w-full h-10 rounded-lg border border-border bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
               >
                 <option value="">Sem número por enquanto</option>
                 {allInstances.map(normalizeInstanceOption).map((inst) => (
                   <option key={inst.instance_name} value={inst.instance_name}>
-                    {inst.instance_name} {inst.agent_id ? `(em uso)` : `(livre)`}
+                    {inst.instance_name} {inst.agent_id ? "(em uso)" : "(livre)"}
                   </option>
                 ))}
               </select>
             </div>
 
-            <div className="flex flex-col gap-2 text-xs text-neutral-300 pt-1">
-              <label className="flex items-center gap-2 cursor-pointer">
+            <div className="flex flex-col gap-2.5 text-xs text-foreground/90 pt-1 rounded-lg border border-border/70 bg-background/60 p-3">
+              <label className="flex items-center gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={cloneKnowledge}
                   onChange={(e) => setCloneKnowledge(e.target.checked)}
+                  className="h-4 w-4 rounded border-border accent-primary"
                 />
-                Copiar Base de Conhecimento
+                <span>Copiar Base de Conhecimento</span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer">
+              <label className="flex items-center gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={cloneStages}
                   onChange={(e) => setCloneStages(e.target.checked)}
+                  className="h-4 w-4 rounded border-border accent-primary"
                 />
-                Copiar Etapas do Funil
+                <span>Copiar Etapas do Funil</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cloneCalendarConfig}
+                  onChange={(e) => setCloneCalendarConfig(e.target.checked)}
+                  className="h-4 w-4 rounded border-border accent-primary"
+                />
+                <span>Copiar configuração de Agenda (horários e lembretes)</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cloneAutomation}
+                  onChange={(e) => setCloneAutomation(e.target.checked)}
+                  className="h-4 w-4 rounded border-border accent-primary"
+                />
+                <span>Clonar automação vinculada (em pausa)</span>
               </label>
             </div>
 

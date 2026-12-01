@@ -11,6 +11,7 @@
  */
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { extractDigits, getBrazilPhoneVariants } from "@/lib/jid-utils";
 import type {
   ExternalWarmupMode,
@@ -769,18 +770,32 @@ export async function reconcileWarmupIdentityByPhone(params: {
     const activeConnectionInstances = new Set<string>([instanceName]);
 
     try {
+      const waProviders =
+        Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+          ? [...WHATSAPP_PROVIDERS]
+          : ["evolution", "evolution_go", "whatsapp_cloud"];
+      const connBaseQuery = supabaseAdmin
+        .from("channel_connections")
+        .select("instance_name, provider")
+        .eq("client_id", clientId);
+      const connScopedQuery =
+        typeof (connBaseQuery as unknown as { or?: unknown }).or === "function"
+          ? connBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+          : connBaseQuery;
+
       const [{ data: cfgRows }, { data: connRows }] = await Promise.all([
         supabaseAdmin
           .from("whatsapp_warmup_configs")
           .select("*")
           .eq("client_id", clientId),
-        supabaseAdmin
-          .from("channel_connections")
-          .select("instance_name")
-          .eq("client_id", clientId),
+        connScopedQuery,
       ]);
 
-      for (const c of (connRows || []) as Array<{ instance_name?: string }>) {
+      for (const c of (connRows || []) as Array<{ instance_name?: string; provider?: string | null }>) {
+        const prov = String(c?.provider || "").trim().toLowerCase();
+        if (prov && ((typeof isInstagramProvider === "function" && isInstagramProvider(prov)) || prov.startsWith("instagram") || !waProviders.includes(prov))) {
+          continue;
+        }
         if (c?.instance_name) activeConnectionInstances.add(c.instance_name);
       }
 

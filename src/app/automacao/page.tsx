@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { NumberInput } from "@/components/ui/number-input";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
-import { supabase } from "@/lib/supabase";
+import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { useClientSession } from "@/lib/use-session";
 import { cn } from "@/lib/utils";
 import { Switch } from "@/components/ui/switch";
@@ -37,6 +37,12 @@ import { MediaUploader } from "@/components/media-uploader";
 import { LeadIntelligenceBatch } from "@/components/lead-intelligence-batch";
 import { ModelOptions } from "@/components/ai-module-shared";
 import { AUTO_POOL_INSTANCE, formatInstanceLabel } from "@/lib/campaign-pool";
+import { ChannelStrategyPicker } from "@/components/instagram/channel-strategy-picker";
+import {
+  isInstagramProviderClient,
+  type InstagramConnectionSummary,
+  type OutreachChannelStrategy,
+} from "@/components/instagram/types";
 import styles from "./automacao.module.css";
 
 type FollowupStep = { day_offset: number; template: string };
@@ -46,6 +52,9 @@ type Automation = {
   name: string;
   agent_id: number | null;
   instance_name: string;
+  channel?: OutreachChannelStrategy;
+  outreach_channel?: OutreachChannelStrategy;
+  instagram_instance_name?: string | null;
   niches: string[];
   regions: string[];
   scrape_filters: any;
@@ -149,6 +158,7 @@ export default function AutomacaoPage() {
   const [automations, setAutomations] = useState<Automation[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
+  const [igConnections, setIgConnections] = useState<InstagramConnectionSummary[]>([]);
   const [aiModels, setAiModels] = useState<GeminiModel[]>(FALLBACK_MODELS);
   const [isAdmin, setIsAdmin] = useState(false);
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
@@ -225,6 +235,7 @@ export default function AutomacaoPage() {
       filterLandlines: Boolean(sf.filterLandlines),
       filterWithWebsite: Boolean(sf.filterWithWebsite),
       filterWithInstagram: Boolean(sf.filterWithInstagram),
+      discoverInstagram: Boolean(sf.discoverInstagram),
       captureAllReviews: Boolean(sf.captureAllReviews),
       reviewsAiEnabled: Boolean(sf.reviews_ai?.enabled),
       turboMode: sf.turboMode !== false,
@@ -269,6 +280,7 @@ export default function AutomacaoPage() {
               filterLandlines: next.filterLandlines,
               filterWithWebsite: next.filterWithWebsite,
               filterWithInstagram: next.filterWithInstagram,
+              discoverInstagram: Boolean(next.discoverInstagram),
               captureAllReviews: next.captureAllReviews,
               turboMode: next.turboMode,
               filterClosedBusinesses: next.filterClosedBusinesses,
@@ -298,6 +310,9 @@ export default function AutomacaoPage() {
     return {
       name: "",
       instance_name: "",
+      channel: "whatsapp",
+      outreach_channel: "whatsapp",
+      instagram_instance_name: "",
       agent_id: null,
       niches: [],
       regions: [],
@@ -307,6 +322,8 @@ export default function AutomacaoPage() {
         filterLandlines: true,
         minReviews: 0,
         filterWithInstagram: false,
+        discoverInstagram: false,
+        outreach_channel: "whatsapp",
         filterWithWebsite: false,
         captureAllReviews: false,
         turboMode: true,
@@ -367,12 +384,45 @@ export default function AutomacaoPage() {
       const [autoRes, agRes, instRes, evoRes] = await Promise.all([
         safeJson("/api/automations"),
         safeJson("/api/agent/settings"),
-        safeJson("/api/instances?scope=tenant"),
+        safeJson("/api/instances?scope=tenant&channel=all"),
         safeJson("/api/whatsapp?instances=true"),
       ]);
       if (autoRes.success) setAutomations(autoRes.automations || []);
       if (Array.isArray(agRes.agents)) setAgents(agRes.agents as Agent[]);
-      const fromDb = ((instRes?.instances || []) as Array<{ instance_name?: string; instanceName?: string }>)
+      const rawInstList = (instRes?.instances || []) as Array<{
+        id?: string;
+        instance_name?: string;
+        instanceName?: string;
+        provider?: string | null;
+        status?: string | null;
+        agent_id?: number | null;
+        ig_username?: string | null;
+        ig_account_id?: string | null;
+        token_expires_at?: string | null;
+        enabled?: boolean;
+        outreach_mode?: "assisted_1click" | "browser_worker";
+        hasAccessToken?: boolean;
+        hasWebhookSecret?: boolean;
+      }>;
+      const igOnly = rawInstList
+        .filter((c) => isInstagramProviderClient(c.provider))
+        .map((c) => ({
+          id: String(c.id || c.instance_name || ""),
+          instance_name: String(c.instance_name || c.instanceName || ""),
+          provider: String(c.provider || "instagram_official"),
+          status: String(c.status || "disconnected"),
+          agent_id: c.agent_id ?? null,
+          ig_account_id: c.ig_account_id ?? null,
+          ig_username: c.ig_username ?? null,
+          token_expires_at: c.token_expires_at ?? null,
+          enabled: c.enabled !== false,
+          outreach_mode: c.outreach_mode || "assisted_1click",
+          hasAccessToken: Boolean(c.hasAccessToken),
+          hasWebhookSecret: Boolean(c.hasWebhookSecret),
+        }));
+      setIgConnections(igOnly);
+      const fromDb = rawInstList
+        .filter((c) => !isInstagramProviderClient(c.provider))
         .map((c) => ({ instanceName: c.instance_name || c.instanceName || "" }))
         .filter((x) => Boolean(x.instanceName));
       
@@ -435,35 +485,36 @@ export default function AutomacaoPage() {
 
   useEffect(() => { loadAiModels(); }, [loadAiModels]);
 
-  // Realtime: qualquer mudança em automations → recarrega lista SEM piscar.
+  // Realtime SSE autenticado: qualquer mudança em automations → recarrega lista SEM piscar.
   // Debounced 300ms pra agrupar updates em rajada (start dispara várias UPDATEs em sequência).
   useEffect(() => {
-    let timer: NodeJS.Timeout | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const debouncedLoad = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => loadAll(false), 300);
     };
-    const ch = clientId && typeof supabase?.channel === "function"
-      ? supabase
-          .channel(`automations-live-${clientId}`)
-          .on(
-            "postgres_changes",
-            { event: "*", schema: "public", table: "automations", filter: `client_id=eq.${clientId}` },
-            (payload: any) => {
-              if (payload?.new?.client_id && payload.new.client_id !== clientId) return;
-              debouncedLoad();
-            }
-          )
-          .subscribe()
-      : null;
-    // Fallback de polling suave caso o canal Realtime seja bloqueado por RLS/rede
+    let unsubscribe = () => {};
+    if (clientId) {
+      try {
+        unsubscribe = subscribeTenantStream({
+          topics: ["automations"],
+          enabled: Boolean(clientId),
+          onEvent: () => {
+            debouncedLoad();
+          },
+        });
+      } catch {
+        unsubscribe = () => {};
+      }
+    }
+    // Fallback de polling suave caso o stream SSE oscile
     const pollId = setInterval(() => {
       if (!document.hidden) loadAll(false);
     }, 15_000);
     return () => {
       if (timer) clearTimeout(timer);
       clearInterval(pollId);
-      if (ch) supabase.removeChannel(ch);
+      unsubscribe();
     };
   }, [loadAll, clientId]);
 
@@ -600,8 +651,14 @@ export default function AutomacaoPage() {
       changeStep(1);
       return;
     }
-    if (!formData.name?.trim() || !formData.instance_name) {
-      alert("Preenche nome e instância antes de salvar.");
+    const resolvedOutreachChannel: OutreachChannelStrategy =
+      (formData.outreach_channel || formData.channel || formData.scrape_filters?.outreach_channel || "whatsapp") as OutreachChannelStrategy;
+    if (!formData.name?.trim() || (resolvedOutreachChannel !== "instagram" && !formData.instance_name)) {
+      alert(
+        resolvedOutreachChannel === "instagram"
+          ? "Preencha o nome da automação antes de salvar."
+          : "Preenche nome e instância antes de salvar.",
+      );
       return;
     }
     setCreating(true);
@@ -627,6 +684,12 @@ export default function AutomacaoPage() {
         else delete scrape_filters.googleYearTo;
         if (parsedMinCapital && parsedMinCapital > 0) scrape_filters.minCapitalSocial = parsedMinCapital;
         else delete scrape_filters.minCapitalSocial;
+        if (resolvedOutreachChannel !== "whatsapp" || formData.scrape_filters?.outreach_channel !== undefined) {
+          scrape_filters.outreach_channel = resolvedOutreachChannel;
+        }
+        if (Boolean(formData.scrape_filters?.discoverInstagram) || formData.scrape_filters?.discoverInstagram !== undefined) {
+          scrape_filters.discoverInstagram = Boolean(formData.scrape_filters?.discoverInstagram);
+        }
       }
       if (formData.scrape_filters?.typing_delay || formData.scrape_filters?.typing_delay_mode) {
         scrape_filters.typing_delay_mode = typingDelayMode;
@@ -640,7 +703,16 @@ export default function AutomacaoPage() {
           max_seconds: typingDelayMaxSeconds,
         };
       }
-      const payload = { ...formData, niches, regions, scrape_filters };
+      const payload = {
+        ...formData,
+        channel: resolvedOutreachChannel,
+        outreach_channel: resolvedOutreachChannel,
+        instagram_instance_name: formData.instagram_instance_name || null,
+        instance_name: formData.instance_name || (resolvedOutreachChannel === "instagram" ? (formData.instagram_instance_name || "ig_queue") : ""),
+        niches,
+        regions,
+        scrape_filters,
+      };
 
       const url = editingId ? `/api/automations/${editingId}` : "/api/automations";
       const method = editingId ? "PATCH" : "POST";
@@ -828,7 +900,29 @@ export default function AutomacaoPage() {
                 </div>
               </div>
 
-              <p className={styles.fieldHint}>Nome e instância WhatsApp são obrigatórios para salvar. As demais configurações estão nas próximas etapas.</p>
+              <ChannelStrategyPicker
+                disabled={captureLocked}
+                value={((formData.outreach_channel || formData.channel || formData.scrape_filters?.outreach_channel || "whatsapp") as OutreachChannelStrategy)}
+                onChange={(next) =>
+                  setFormData((prev) => ({
+                    ...prev,
+                    channel: next,
+                    outreach_channel: next,
+                    scrape_filters: {
+                      ...(prev.scrape_filters || {}),
+                      outreach_channel: next,
+                      ...(next !== "whatsapp" ? { discoverInstagram: true } : {}),
+                    },
+                  }))
+                }
+                instagramConnections={igConnections}
+                selectedInstagramInstance={formData.instagram_instance_name || ""}
+                onSelectedInstagramInstanceChange={(inst) =>
+                  setFormData((prev) => ({ ...prev, instagram_instance_name: inst }))
+                }
+              />
+
+              <p className={styles.fieldHint}>Nome e conexão do canal escolhido são obrigatórios para salvar. As demais configurações estão nas próximas etapas.</p>
               </section>
 
               <section id="automation-step-1" tabIndex={-1} hidden={formStep !== 1} className={styles.stepPanel} aria-label="Captação e análise">
@@ -1115,8 +1209,23 @@ export default function AutomacaoPage() {
                         id="automation-with-instagram"
                         type="checkbox"
                         checked={!!formData.scrape_filters?.filterWithInstagram}
-                        onChange={e => setFormData({ ...formData, scrape_filters: { ...formData.scrape_filters, filterWithInstagram: e.target.checked } })}
+                        onChange={e => applyAutomationFilterSync({ type: "filterWithInstagram", value: e.target.checked })}
                         aria-describedby="automation-with-instagram-help"
+                        className={styles.toggleInput}
+                      />
+                    </div>
+                    <div className={styles.optionRow}>
+                      <div className={styles.optionCopy}>
+                        <label htmlFor="automation-discover-instagram" className={styles.optionTitle}>Descobrir @Instagram automaticamente (R$ 0)</label>
+                        <p id="automation-discover-instagram-help" className={styles.optionDesc}>Busca o @ real no Maps, agregadores de bio e web com pontuação anti-falso positivo — funciona mesmo sem site.</p>
+                      </div>
+                      <input
+                        id="automation-discover-instagram"
+                        type="checkbox"
+                        checked={!!formData.scrape_filters?.discoverInstagram}
+                        disabled={captureLocked}
+                        onChange={e => applyAutomationFilterSync({ type: "discoverInstagram", value: e.target.checked })}
+                        aria-describedby="automation-discover-instagram-help"
                         className={styles.toggleInput}
                       />
                     </div>

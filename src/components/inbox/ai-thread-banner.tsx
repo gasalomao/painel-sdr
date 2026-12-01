@@ -15,7 +15,7 @@ import {
 
 interface AiThreadBannerProps {
   conversationId: string; // remoteJid
-  botStatus: "bot_active" | "bot_paused" | string;
+  botStatus: "bot_active" | "bot_paused" | "human_takeover" | "paused_manual" | string;
   resumeAt: string | null;
   pausedBy?: string | null;
   pauseReason?: string | null;
@@ -55,7 +55,10 @@ export function AiThreadBanner({
       countdownIntervalRef.current = null;
     }
 
-    if (!resumeAt || botStatus !== "bot_paused") {
+    const supportsCountdown =
+      botStatus === "bot_paused" || botStatus === "human_takeover";
+
+    if (!resumeAt || !supportsCountdown) {
       setCountdown(null);
       return;
     }
@@ -113,6 +116,8 @@ export function AiThreadBanner({
       resume_at: null,
     });
 
+    const previousStatus = botStatus || "bot_paused";
+    const previousResumeAt = resumeAt ?? null;
     setBusy(true);
     try {
       const res = await fetch("/api/agent/control", {
@@ -129,8 +134,8 @@ export function AiThreadBanner({
       if (!res.ok || !data.success) {
         // Reverte estado se o backend retornar erro
         onChange?.({
-          bot_status: "bot_paused",
-          resume_at: null,
+          bot_status: previousStatus,
+          resume_at: previousResumeAt,
         });
         toast.error(data.error || "Erro ao ativar o agente.");
         return;
@@ -141,14 +146,14 @@ export function AiThreadBanner({
       console.error("Erro ao ativar controle de IA:", err);
       // Reverte estado em caso de falha de rede
       onChange?.({
-        bot_status: "bot_paused",
-        resume_at: null,
+        bot_status: previousStatus,
+        resume_at: previousResumeAt,
       });
       toast.error("Falha de rede ao configurar o agente.");
     } finally {
       setBusy(false);
     }
-  }, [conversationId, instanceName, onChange]);
+  }, [botStatus, conversationId, instanceName, onChange, resumeAt]);
 
   // Função para Silenciar/Pausar a IA (com atualização OTIMISTA instantânea)
   const handlePauseAi = useCallback(
@@ -174,9 +179,11 @@ export function AiThreadBanner({
 
       const tempResumeAt = minutes ? new Date(Date.now() + minutes * 60 * 1000).toISOString() : null;
 
+      const optimisticStatus = minutes ? "human_takeover" : "bot_paused";
+
       // 1. Atualização OTIMISTA imediata
       onChange?.({
-        bot_status: "bot_paused",
+        bot_status: optimisticStatus,
         resume_at: tempResumeAt,
       });
 
@@ -205,7 +212,10 @@ export function AiThreadBanner({
           return;
         }
 
-        const newStatus = "bot_paused";
+        const newStatus =
+          typeof data.bot_status === "string" && data.bot_status
+            ? data.bot_status
+            : optimisticStatus;
         const newResumeAt = data.resumeAt || data.resume_at || tempResumeAt;
 
         onChange?.({
@@ -233,7 +243,9 @@ export function AiThreadBanner({
     [conversationId, instanceName, onChange]
   );
 
-  const isPaused = botStatus === "bot_paused" || botStatus === "human_takeover";
+  const isPausedManual = botStatus === "paused_manual";
+  const isPaused =
+    botStatus === "bot_paused" || botStatus === "human_takeover" || isPausedManual;
 
   return (
     <div
@@ -258,7 +270,9 @@ export function AiThreadBanner({
           {isPaused ? (
             <>
               <UserCheck className="h-3.5 w-3.5" />
-              <span>Atendimento humano</span>
+              <span>
+                {isPausedManual ? "Pausado para Handoff Humano / X1" : "Atendimento humano"}
+              </span>
             </>
           ) : (
             <>
@@ -280,8 +294,8 @@ export function AiThreadBanner({
                       ? `${formatPauseOrigin(pausedBy)}. Tempo restante para a IA reativar:`
                       : "Pausa humana ativa. Tempo restante para a IA reativar:"}
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-md bg-amber-600/20 border border-amber-600/30 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-900 dark:text-amber-100 shrink-0">
-                  <Timer className="h-3.5 w-3.5 text-amber-600 dark:text-amber-300 animate-spin" style={{ animationDuration: '4s' }} />
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-600/20 border border-amber-600/30 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-100 shrink-0">
+                  <Timer className="h-3.5 w-3.5 text-amber-300 animate-spin" style={{ animationDuration: '4s' }} />
                   {countdown}
                 </span>
               </div>
@@ -289,9 +303,11 @@ export function AiThreadBanner({
               <span className="font-medium truncate" title={pauseReason || undefined}>
                 {pauseReason
                   ? `IA pausada: ${pauseReason}`
-                  : formatPauseOrigin(pausedBy)
-                    ? `IA pausada (${formatPauseOrigin(pausedBy)}). Atendimento mantido pelo operador humano.`
-                    : "IA silenciada indefinidamente. Atendimento mantido pelo operador humano."}
+                  : isPausedManual
+                    ? "Pausado para Handoff Humano / X1. Atendimento mantido pelo operador humano até você reativar a IA."
+                    : formatPauseOrigin(pausedBy)
+                      ? `IA pausada (${formatPauseOrigin(pausedBy)}). Atendimento mantido pelo operador humano.`
+                      : "IA silenciada indefinidamente. Atendimento mantido pelo operador humano."}
               </span>
             )
           ) : (

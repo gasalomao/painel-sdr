@@ -33,7 +33,27 @@ export async function POST(req: NextRequest) {
       .select("id, agent_id, client_id, title, content");
     if (error) throw error;
 
-    const all = docs || [];
+    const all = (docs || []) as Array<{
+      id: string;
+      agent_id: number;
+      client_id: string | null;
+      title: string | null;
+      content: string | null;
+    }>;
+    const agentIds = Array.from(new Set(all.map((d) => Number(d.agent_id)).filter((n) => Number.isFinite(n) && n > 0)));
+    const agentOptionsById = new Map<number, Record<string, unknown>>();
+    if (agentIds.length > 0) {
+      const { data: agentRows } = await supabaseAdmin
+        .from("agent_settings")
+        .select("id, options")
+        .in("id", agentIds);
+      for (const a of (agentRows || []) as Array<{ id: number; options?: Record<string, unknown> | null }>) {
+        if (a?.options && typeof a.options === "object") {
+          agentOptionsById.set(Number(a.id), a.options);
+        }
+      }
+    }
+
     let ok = 0, failed = 0, totalChunks = 0;
     const errors: { id: string; error: string }[] = [];
 
@@ -42,15 +62,24 @@ export async function POST(req: NextRequest) {
     for (let i = 0; i < all.length; i += CHUNK) {
       const batch = all.slice(i, i + CHUNK);
       const results = await Promise.allSettled(
-        batch.map((d: any) => indexKnowledgeDocument({
-          knowledgeId: d.id,
-          agentId: d.agent_id,
-          clientId: d.client_id || null,
-          title: d.title || "",
-          content: d.content || "",
-          apiKey: keys.gemini,
-          force: true,
-        }))
+        batch.map((d) => {
+          const agentOpts = agentOptionsById.get(Number(d.agent_id)) || {};
+          const geminiApiKey = (agentOpts.gemini_api_key as string | undefined) || keys.gemini || null;
+          const openrouterApiKey = (agentOpts.openrouter_api_key as string | undefined) || keys.openrouter || null;
+          const nvidiaApiKey = (agentOpts.nvidia_api_key as string | undefined) || keys.nvidia || null;
+          return indexKnowledgeDocument({
+            knowledgeId: d.id,
+            agentId: d.agent_id,
+            clientId: d.client_id || null,
+            title: d.title || "",
+            content: d.content || "",
+            apiKey: geminiApiKey,
+            geminiApiKey,
+            openrouterApiKey,
+            nvidiaApiKey,
+            force: true,
+          });
+        })
       );
       results.forEach((r, idx) => {
         if (r.status === "fulfilled" && r.value.ok) { ok++; totalChunks += r.value.chunks; }

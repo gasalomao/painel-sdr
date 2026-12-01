@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { Header } from "@/components/layout/header";
-import { supabase } from "@/lib/supabase";
+import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NumberInput } from "@/components/ui/number-input";
@@ -12,8 +12,16 @@ import styles from "./disparo.module.css";
 import {
   Send, Play, Pause, Square, Trash2, Loader2, Plus, Search, Users,
   Clock, ShieldAlert, Smartphone, CheckCircle2, XCircle, ChevronRight, Zap, Globe, BarChart3,
-  Pencil, Bot, MessageSquare, Save, Paperclip, RefreshCw, ArrowLeft
+  Pencil, Bot, MessageSquare, Save, Paperclip, RefreshCw, ArrowLeft,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
+import Link from "next/link";
+import { ChannelStrategyPicker } from "@/components/instagram/channel-strategy-picker";
+import {
+  isInstagramProviderClient,
+  type InstagramConnectionSummary,
+  type OutreachChannelStrategy,
+} from "@/components/instagram/types";
 import { TEMPLATE_VARIABLES, renderTemplate, greetingFor } from "@/lib/template-vars";
 import { MediaUploader } from "@/components/media-uploader";
 import { cn } from "@/lib/utils";
@@ -39,12 +47,18 @@ type Lead = {
   ramo_negocio: string | null;
   status: string | null;
   instance_name: string | null;
+  instagram?: string | null;
+  instagram_confidence?: number | null;
+  instagram_source?: string | null;
 };
 
 type Campaign = {
   id: string;
   name: string;
   instance_name: string;
+  channel?: OutreachChannelStrategy;
+  outreach_channel?: OutreachChannelStrategy;
+  instagram_instance_name?: string | null;
   message_template: string;
   status: string;
   total_targets: number;
@@ -131,13 +145,16 @@ export default function DisparoPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(true);
 
-  // Lista de instâncias da Evolution
+  // Lista de instâncias da Evolution + contas Instagram
   const [instances, setInstances] = useState<{ instanceName: string; profileName?: string }[]>([]);
+  const [igConnections, setIgConnections] = useState<InstagramConnectionSummary[]>([]);
   const [loadingInstances, setLoadingInstances] = useState(true);
   const [instancesError, setInstancesError] = useState<string | null>(null);
 
   // Form de criação
   const [name, setName] = useState("");
+  const [campaignChannel, setCampaignChannel] = useState<OutreachChannelStrategy>("whatsapp");
+  const [instagramInstanceName, setInstagramInstanceName] = useState("");
   const [instanceName, setInstanceName] = useState("");
   const [template, setTemplate] = useState("{{saudacao}}! Tudo bem? {{nome_empresa}}?");
   const [minSec, setMinSec] = useState(30);
@@ -316,7 +333,7 @@ export default function DisparoPage() {
     setInstancesError(null);
     try {
       const [instRes, evoRes] = await Promise.all([
-        fetch("/api/instances?scope=tenant", { cache: "no-store" }).then((x) => x.json()).catch(() => null),
+        fetch("/api/instances?scope=tenant&channel=all", { cache: "no-store" }).then((x) => x.json()).catch(() => null),
         (async () => {
           // Timeout generoso (35s) — Evolution pode levar até 30s em instâncias pesadas
           const ctrl = new AbortController();
@@ -329,8 +346,41 @@ export default function DisparoPage() {
           }
         })(),
       ]);
-      const conns = Array.isArray(instRes?.instances) ? instRes.instances : [];
-      const myInstances = new Set(conns.map((c: { instance_name?: string; instanceName?: string }) => c.instance_name || c.instanceName).filter(Boolean));
+      type RawInstanceRow = {
+        id?: string;
+        instance_name?: string;
+        instanceName?: string;
+        provider?: string | null;
+        status?: string | null;
+        agent_id?: number | null;
+        ig_account_id?: string | null;
+        ig_username?: string | null;
+        token_expires_at?: string | null;
+        enabled?: boolean;
+        outreach_mode?: "assisted_1click" | "browser_worker";
+        hasAccessToken?: boolean;
+        hasWebhookSecret?: boolean;
+      };
+      const conns: RawInstanceRow[] = Array.isArray(instRes?.instances) ? (instRes.instances as RawInstanceRow[]) : [];
+      const waConns = conns.filter((c) => !isInstagramProviderClient(c.provider));
+      const igOnly = conns
+        .filter((c) => isInstagramProviderClient(c.provider))
+        .map((c): InstagramConnectionSummary => ({
+          id: String(c.id || c.instance_name || ""),
+          instance_name: String(c.instance_name || c.instanceName || ""),
+          provider: String(c.provider || "instagram_official"),
+          status: String(c.status || "disconnected"),
+          agent_id: c.agent_id ?? null,
+          ig_account_id: c.ig_account_id ?? null,
+          ig_username: c.ig_username ?? null,
+          token_expires_at: c.token_expires_at ?? null,
+          enabled: c.enabled !== false,
+          outreach_mode: c.outreach_mode || "assisted_1click",
+          hasAccessToken: Boolean(c.hasAccessToken),
+          hasWebhookSecret: Boolean(c.hasWebhookSecret),
+        }));
+      setIgConnections(igOnly);
+      const myInstances = new Set(waConns.map((c: { instance_name?: string; instanceName?: string }) => c.instance_name || c.instanceName).filter(Boolean));
       const d = evoRes || {};
       console.log("[DISPARO] loadInstances() resposta:", d);
       if (d.success && Array.isArray(d.instances)) {
@@ -476,34 +526,38 @@ export default function DisparoPage() {
     };
     document.addEventListener("visibilitychange", onVisibility);
 
-    // Inscrição Realtime
-    const channel = typeof supabase?.channel === "function"
-      ? supabase
-          .channel(`logs-${activeLogCampaignId}`)
-          .on(
-            "postgres_changes",
-            { event: "INSERT", schema: "public", table: "campaign_logs", filter: `campaign_id=eq.${activeLogCampaignId}` },
-            (payload) => {
-              const incoming = payload.new as any;
-              if (clientId && incoming?.client_id && incoming.client_id !== clientId) return;
-              setLogs((prev) => mergeRealtimeLog(prev, incoming, 100));
-            }
-          )
-          .subscribe((status) => {
-            if (status === "SUBSCRIBED") {
-              isRealtimeSubscribed = true;
-              setupLogPoll(30000);
-            } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
-              isRealtimeSubscribed = false;
-              setupLogPoll(4000);
-            }
-          })
-      : null;
+    // Inscrição SSE autenticada
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = subscribeTenantStream({
+        topics: ["campaign_logs"],
+        enabled: Boolean(activeLogCampaignId),
+        onStatusChange: (connected) => {
+          isRealtimeSubscribed = connected;
+          setupLogPoll(connected ? 30000 : 4000);
+        },
+        onEvent: (ev) => {
+          const rec = ev.record;
+          if (!rec) return;
+          const recCampaignId = typeof rec.campaign_id === "string" ? rec.campaign_id : "";
+          if (recCampaignId !== activeLogCampaignId) return;
+          const incoming = {
+            id: Number(rec.id || Date.now()),
+            message: String(rec.message || ""),
+            level: String(rec.level || "info"),
+            created_at: String(rec.created_at || ev.ts),
+          };
+          setLogs((prev) => mergeRealtimeLog(prev, incoming, 100));
+        },
+      });
+    } catch {
+      unsubscribe = () => {};
+    }
 
     return () => {
       if (logPoll !== null) clearInterval(logPoll);
       document.removeEventListener("visibilitychange", onVisibility);
-      if (channel) supabase.removeChannel(channel);
+      unsubscribe();
     };
   }, [activeLogCampaignId, clientId]);
 
@@ -596,27 +650,38 @@ export default function DisparoPage() {
     if (!document.hidden) start();
     document.addEventListener("visibilitychange", onVisibility);
 
-    // Também escuta realtime de INSERT pra cada campanha rodando (fica instantâneo).
-    const channel = clientId && typeof supabase?.channel === "function"
-      ? supabase
-          .channel(`live-log-${clientId}-${runningIds.join("-")}`)
-          .on(
-            "postgres_changes",
-            { event: "INSERT", schema: "public", table: "campaign_logs", filter: `client_id=eq.${clientId}` },
-            (payload) => {
-              const row = payload.new as any;
-              if (row?.client_id !== clientId || !runningIds.includes(row.campaign_id)) return;
-              setLatestLogByCampaign(prev => ({ ...prev, [row.campaign_id]: row }));
-            }
-          )
-          .subscribe()
-      : null;
+    // Também escuta SSE autenticado de INSERT pra cada campanha rodando (fica instantâneo).
+    let unsubscribe = () => {};
+    if (clientId) {
+      try {
+        unsubscribe = subscribeTenantStream({
+          topics: ["campaign_logs"],
+          enabled: Boolean(clientId) && runningIds.length > 0,
+          onEvent: (ev) => {
+            const rec = ev.record;
+            if (!rec) return;
+            const recCampaignId = typeof rec.campaign_id === "string" ? rec.campaign_id : "";
+            if (!recCampaignId || !runningIds.includes(recCampaignId)) return;
+            setLatestLogByCampaign((prev) => ({
+              ...prev,
+              [recCampaignId]: {
+                message: String(rec.message || ""),
+                level: String(rec.level || "info"),
+                created_at: String(rec.created_at || ev.ts),
+              },
+            }));
+          },
+        });
+      } catch {
+        unsubscribe = () => {};
+      }
+    }
 
     return () => {
       cancelled = true;
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
-      if (channel) supabase.removeChannel(channel);
+      unsubscribe();
     };
   }, [campaigns, clientId]);
 
@@ -658,6 +723,8 @@ export default function DisparoPage() {
   function resetForm() {
     setEditingCampaignId(null);
     setName("");
+    setCampaignChannel("whatsapp");
+    setInstagramInstanceName("");
     setInstanceName("");
     setTemplate("{{saudacao}}! Tudo bem? {{nome_empresa}}?");
     setMinSec(30); setMaxSec(60);
@@ -681,6 +748,8 @@ export default function DisparoPage() {
   function openEdit(c: Campaign) {
     setEditingCampaignId(c.id);
     setName(c.name);
+    setCampaignChannel((c.outreach_channel || c.channel || "whatsapp") as OutreachChannelStrategy);
+    setInstagramInstanceName(c.instagram_instance_name || "");
     setInstanceName(c.instance_name);
     setTemplate(c.message_template);
     setMinSec(c.min_interval_seconds);
@@ -709,8 +778,13 @@ export default function DisparoPage() {
   }
 
   async function handleCreate(startImmediately: boolean = false) {
-    if (!name || !instanceName || !template) {
-      return alert("Preencha nome, instância e template.");
+    const needsWaInstance = campaignChannel !== "instagram";
+    if (!name || (needsWaInstance && !instanceName) || !template) {
+      return alert(
+        needsWaInstance
+          ? "Preencha nome, instância e template."
+          : "Preencha nome e template da campanha.",
+      );
     }
     if (!editingCampaignId && selectedLeadIds.size === 0) {
       return alert("Selecione pelo menos 1 lead.");
@@ -728,7 +802,12 @@ export default function DisparoPage() {
     setCreating(true);
     try {
       const payload: Record<string, any> = {
-        name, instance_name: instanceName, message_template: template,
+        name,
+        instance_name: instanceName || (campaignChannel === "instagram" ? (instagramInstanceName || "ig_queue") : ""),
+        channel: campaignChannel,
+        outreach_channel: campaignChannel,
+        instagram_instance_name: instagramInstanceName || null,
+        message_template: template,
         min_interval_seconds: minSec, max_interval_seconds: maxSec,
         allowed_start_hour: startHour, allowed_end_hour: endHour,
         personalize_with_ai: personalizeWithAI,
@@ -1036,6 +1115,15 @@ export default function DisparoPage() {
                       </div>
                     </div>}
                     <div className={styles.campaignActions}>
+                      {(c.channel === "instagram" || c.channel === "cascade" || c.outreach_channel === "instagram" || c.outreach_channel === "cascade") && (
+                        <Link
+                          href={`/prospeccao-sites?tab=fila-ig&campaignId=${encodeURIComponent(c.id)}`}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#5c3048] bg-[#291722] px-3 text-xs font-semibold text-[#f4a8cc] hover:bg-[#351e2c] transition-[background-color] duration-150"
+                        >
+                          <Instagram className="w-3.5 h-3.5" aria-hidden="true" />
+                          Fila DM 1-Clique
+                        </Link>
+                      )}
                       {c.status === "running" ? <Button size="sm" className={styles.pauseAction} onClick={() => controlCampaign(c.id, "pause")}><Pause className="w-3.5 h-3.5" />Pausar</Button>
                         : c.status === "paused" || c.status === "draft" ? <Button size="sm" className={styles.startAction} onClick={() => controlCampaign(c.id, "start")}>
                           <Play className="w-3.5 h-3.5" />
@@ -1170,9 +1258,19 @@ export default function DisparoPage() {
                     <label className={styles.fieldLabel} htmlFor="campaign-name">Nome da campanha</label>
                     <Input id="campaign-name" value={name} onChange={e => setName(e.target.value)} placeholder="Ex.: Prospecção de escritórios · Outubro" className={styles.field} />
                   </div>
+                  <ChannelStrategyPicker
+                    value={campaignChannel}
+                    onChange={setCampaignChannel}
+                    instagramConnections={igConnections}
+                    selectedInstagramInstance={instagramInstanceName}
+                    onSelectedInstagramInstanceChange={setInstagramInstanceName}
+                    compact
+                  />
                   <div>
                     <div className={styles.fieldHeading}>
-                      <label className={styles.fieldLabel} htmlFor="campaign-instance">Conta do WhatsApp</label>
+                      <label className={styles.fieldLabel} htmlFor="campaign-instance">
+                        {campaignChannel === "instagram" ? "Conta do WhatsApp (opcional para fallback)" : "Conta do WhatsApp"}
+                      </label>
                       <button type="button" onClick={loadInstances} disabled={loadingInstances} className={styles.inlineAction}>
                         <RefreshCw className={cn(loadingInstances && "animate-spin")} />
                         {loadingInstances ? "Carregando…" : "Atualizar"}

@@ -4,7 +4,7 @@ import { logTokenUsage } from "@/lib/token-usage";
 import { requireClientId } from "@/lib/tenant";
 import { checkTenantAiQuota, checkTenantRateLimit } from "@/lib/saas-limits";
 import { getAiKeys } from "@/lib/ai-keys";
-import { startAiChat, providerOf, providerDisplayName } from "@/lib/ai-provider";
+import { startAiChat, providerOf, providerDisplayName, aiUsageFromError, addAiUsage, type AiProvider, type AiUsage } from "@/lib/ai-provider";
 
 export async function POST(req: NextRequest) {
   // AUTH: precisa de sessão. Sem auth qualquer um queimava a Gemini API key.
@@ -27,9 +27,24 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  let usageLogged = false;
+  let trackedModel = "unknown";
+  let trackedProvider: AiProvider = "gemini";
+  let trackedUsage: AiUsage | null = null;
+  let trackedMeta: { useWebSearch: boolean; nomeEmpresa: string | null; ramo: string | null } = {
+    useWebSearch: false,
+    nomeEmpresa: null,
+    ramo: null,
+  };
+
   try {
     const { baseMessage, model, customPrompt, nomeEmpresa, ramo, useWebSearch: rawUseWebSearch } = await req.json();
     const useWebSearch = ctx.isAdmin ? Boolean(rawUseWebSearch) : false;
+    trackedMeta = {
+      useWebSearch: Boolean(useWebSearch),
+      nomeEmpresa: nomeEmpresa || null,
+      ramo: ramo || null,
+    };
 
     if (!baseMessage) {
       return NextResponse.json({ success: false, error: "baseMessage é obrigatório" }, { status: 400 });
@@ -39,7 +54,9 @@ export async function POST(req: NextRequest) {
     const keys = await getAiKeys().catch(() => null);
     const geminiApiKey = keys?.gemini || null;
     const openrouterApiKey = keys?.openrouter || null;
+    const openrouterKeys = keys?.openrouterKeys?.length ? keys.openrouterKeys : undefined;
     const nvidiaApiKey = keys?.nvidia || null;
+    const nvidiaAccounts = keys?.nvidiaAccounts?.length ? keys.nvidiaAccounts : undefined;
 
     const { resolveModel } = await import("@/lib/ai-default-model");
     const aiModelName = await resolveModel(model, ctx.clientId);
@@ -47,13 +64,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: "Modelo IA não configurado pelo admin." }, { status: 400 });
     }
     const provider = providerOf(aiModelName);
+    trackedProvider = provider;
+    trackedModel = aiModelName;
     if (provider === "gemini" && !geminiApiKey) {
       return NextResponse.json({ success: false, error: "Sem API key Gemini configurada no sistema. Salve em Configurações." }, { status: 400 });
     }
-    if (provider === "openrouter" && !openrouterApiKey) {
+    if (provider === "openrouter" && !openrouterApiKey && !openrouterKeys?.length) {
       return NextResponse.json({ success: false, error: "Sem API key OpenRouter configurada no sistema. Salve em Configurações." }, { status: 400 });
     }
-    if (provider === "nvidia" && !nvidiaApiKey) {
+    if (provider === "nvidia" && !nvidiaApiKey && !nvidiaAccounts?.length) {
       return NextResponse.json({ success: false, error: "Sem API key NVIDIA NIM configurada no sistema. Salve em Configurações." }, { status: 400 });
     }
 
@@ -81,11 +100,15 @@ export async function POST(req: NextRequest) {
       tools,
       geminiApiKey,
       openrouterApiKey,
+      openrouterKeys,
       nvidiaApiKey,
+      nvidiaAccounts,
     });
 
     let turn = await session.sendUser("Gere a mensagem final agora.");
-    const effectiveModel = session.modelUsed();
+    trackedModel = session.modelUsed();
+    trackedProvider = session.provider;
+    trackedUsage = turn.usage;
 
     // Acumula tokens
     let tp = turn.usage.promptTokens, tc = turn.usage.completionTokens, tt = turn.usage.totalTokens;
@@ -112,6 +135,9 @@ export async function POST(req: NextRequest) {
           }),
         );
         turn = await session.sendToolResults(toolResults);
+        trackedModel = session.modelUsed();
+        trackedProvider = session.provider;
+        trackedUsage = trackedUsage ? addAiUsage(trackedUsage, turn.usage) : turn.usage;
         tp += turn.usage.promptTokens;
         tc += turn.usage.completionTokens;
         tt += turn.usage.totalTokens;
@@ -120,31 +146,33 @@ export async function POST(req: NextRequest) {
           tCost = (tCost ?? 0) + turn.usage.costUsd;
         }
         finalText = turn.text.replace(/^["']|["']$/g, "");
-      } catch {
-        // Mantém finalText anterior
+      } catch (toolErr: unknown) {
+        const errUsage = aiUsageFromError(toolErr);
+        if (errUsage) {
+          trackedUsage = trackedUsage ? addAiUsage(trackedUsage, errUsage) : errUsage;
+          tp += errUsage.promptTokens;
+          tc += errUsage.completionTokens;
+          tt += errUsage.totalTokens;
+          tCached += errUsage.cachedTokens || 0;
+        }
       }
     }
 
-    // Tracking — antes só devolvia `usage` no JSON sem gravar em ai_token_usage.
-    // Resultado: gastos do Agent Rewrite invisíveis no painel /tokens.
+    // Tracking — grava o provedor e modelo REAIS após eventual failover cross-provider.
     await logTokenUsage({
       source: "agent",
       sourceLabel: "Agent Rewrite",
-      // Loga o modelo que REALMENTE foi cobrado (pode diferir do pedido se houve fallback)
-      model: effectiveModel,
-      provider: providerDisplayName(provider),
+      model: trackedModel,
+      provider: providerDisplayName(trackedProvider),
       promptTokens: tp,
       completionTokens: tc,
       totalTokens: tt,
       cachedTokens: tCached > 0 ? tCached : undefined,
       costUsd: tCost ?? undefined,
       clientId: ctx.clientId,
-      metadata: {
-        useWebSearch: !!useWebSearch,
-        nomeEmpresa: nomeEmpresa || null,
-        ramo: ramo || null,
-      },
+      metadata: trackedMeta,
     });
+    usageLogged = true;
 
     return NextResponse.json({
       success: true,
@@ -152,6 +180,22 @@ export async function POST(req: NextRequest) {
       usage: { promptTokens: tp, completionTokens: tc, totalTokens: tt }
     });
   } catch (error: any) {
+    const errUsage = aiUsageFromError(error) || trackedUsage;
+    if (!usageLogged && errUsage && errUsage.totalTokens > 0) {
+      await logTokenUsage({
+        source: "agent",
+        sourceLabel: "Agent Rewrite",
+        model: trackedModel,
+        provider: providerDisplayName(trackedProvider),
+        promptTokens: errUsage.promptTokens,
+        completionTokens: errUsage.completionTokens,
+        totalTokens: errUsage.totalTokens,
+        cachedTokens: errUsage.cachedTokens || undefined,
+        costUsd: typeof errUsage.costUsd === "number" ? errUsage.costUsd : undefined,
+        clientId: ctx.clientId,
+        metadata: { ...trackedMeta, failed: true },
+      }).catch(() => {});
+    }
     console.error("[AGENT REWRITE API ERROR]", error);
     return NextResponse.json({ success: false, error: error.message || String(error) }, { status: 500 });
   }

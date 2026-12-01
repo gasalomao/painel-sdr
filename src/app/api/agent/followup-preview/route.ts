@@ -43,6 +43,49 @@ function expandJidVariants(remoteJid: string): string[] {
   return Array.from(set);
 }
 
+function normalizeFollowupStepPayload(
+  rawSource: Record<string, unknown>,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...rawSource };
+
+  const postPreview =
+    body.post_preview_delays_days !== undefined
+      ? body.post_preview_delays_days
+      : merged.post_preview_delays_days;
+  if (Array.isArray(postPreview)) {
+    merged.post_preview_delays_days = postPreview.slice(0, 6);
+  }
+
+  const rawSteps = body.steps !== undefined ? body.steps : merged.steps;
+  if (typeof rawSteps === "number" && Number.isFinite(rawSteps)) {
+    merged.max_attempts = Math.min(6, Math.max(1, Math.floor(rawSteps)));
+  } else if (Array.isArray(rawSteps)) {
+    const extracted = rawSteps
+      .slice(0, 6)
+      .map((item) => {
+        if (typeof item === "number") return item;
+        if (item && typeof item === "object") {
+          const obj = item as Record<string, unknown>;
+          return Number(obj.delay_days ?? obj.days ?? obj.day);
+        }
+        return Number(item);
+      })
+      .filter((n) => Number.isFinite(n) && n >= 1);
+
+    if (extracted.length > 0) {
+      if (merged.cold_delays_days === undefined) {
+        merged.cold_delays_days = extracted;
+      }
+      if (merged.max_attempts === undefined) {
+        merged.max_attempts = extracted.length;
+      }
+    }
+  }
+
+  return merged;
+}
+
 /**
  * POST /api/agent/followup-preview
  * Simulação (dry-run) 100% segura do motor de Follow-up Inteligente de 12 travas.
@@ -84,13 +127,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ? (agent.options as Record<string, unknown>)
       : {});
 
-    const rawStrategy =
+    const rawStrategyBase =
       body.strategy_override && typeof body.strategy_override === "object"
-        ? body.strategy_override
-        : agentOpts.followup_strategy ?? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY;
+        ? (body.strategy_override as Record<string, unknown>)
+        : ((agentOpts.followup_strategy as Record<string, unknown> | undefined) ??
+            (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>));
 
     const strategy = normalizeIntelligentFollowupStrategy({
-      ...(rawStrategy as Record<string, unknown>),
+      ...normalizeFollowupStepPayload(rawStrategyBase, body),
       ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
     });
 
@@ -149,10 +193,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     let pushName: string | null = typeof body.push_name === "string" ? body.push_name : null;
     let previewOpenedAt: string | null = null;
-    let sessionRow: { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null } | null = null;
+    let sessionRow: {
+      bot_status?: string | null;
+      paused_by?: string | null;
+      paused_at?: string | null;
+      resume_at?: string | null;
+      last_customer_message_at?: string | null;
+      ig_window_expires_at?: string | null;
+    } | null = null;
     let hasActiveFutureAppointment = false;
     let chipHealth: FollowupChipHealthSnapshot | null = null;
     let instanceName = "";
+    const resolvedChannel: "whatsapp" | "instagram" =
+      body.channel === "instagram" || remoteJid.startsWith("ig:") ? "instagram" : "whatsapp";
 
     const { data: connRow } = await supabaseAdmin
       .from("channel_connections")
@@ -196,24 +249,50 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (contact?.id) {
         const { data: sess } = await supabaseAdmin
           .from("sessions")
-          .select("bot_status, paused_by, paused_at, resume_at")
+          .select("bot_status, paused_by, paused_at, resume_at, last_customer_message_at, ig_window_expires_at")
           .eq("client_id", auth.clientId)
           .eq("contact_id", contact.id)
           .order("last_message_at", { ascending: false, nullsFirst: false })
           .limit(1)
           .maybeSingle();
         if (sess) {
-          sessionRow = sess as { bot_status?: string | null; paused_by?: string | null; paused_at?: string | null; resume_at?: string | null };
+          sessionRow = sess as {
+            bot_status?: string | null;
+            paused_by?: string | null;
+            paused_at?: string | null;
+            resume_at?: string | null;
+            last_customer_message_at?: string | null;
+            ig_window_expires_at?: string | null;
+          };
         }
       }
     }
 
-    const bd = leadRow?.business_details && typeof leadRow.business_details === "object"
-      ? (leadRow.business_details as Record<string, unknown>)
-      : null;
-    if (bd?.preview_tracking && typeof bd.preview_tracking === "object") {
-      const pt = bd.preview_tracking as Record<string, unknown>;
-      if (typeof pt.first_opened_at === "string") previewOpenedAt = pt.first_opened_at;
+    const rawBd =
+      leadRow?.business_details && typeof leadRow.business_details === "object"
+        ? (leadRow.business_details as Record<string, unknown>)
+        : null;
+    let bd: Record<string, unknown> | null = rawBd;
+    if (rawBd?.preview_tracking && typeof rawBd.preview_tracking === "object") {
+      const pt = rawBd.preview_tracking as Record<string, unknown>;
+      const firstOpenedRaw =
+        pt.first_opened_at ?? pt.firstOpenedAt ?? pt.last_opened_at ?? pt.lastOpenedAt ?? null;
+      const openCountRaw = pt.open_count ?? pt.openCount;
+      const normalizedOpenCount = Number.isFinite(Number(openCountRaw))
+        ? Math.max(0, Math.floor(Number(openCountRaw)))
+        : 0;
+
+      if (typeof firstOpenedRaw === "string" && firstOpenedRaw.trim()) {
+        previewOpenedAt = firstOpenedRaw.trim();
+      }
+      bd = {
+        ...rawBd,
+        preview_tracking: {
+          ...pt,
+          first_opened_at: previewOpenedAt,
+          open_count: normalizedOpenCount,
+        },
+      };
     }
 
     const [scheduledCallback, dailyCounters] = await Promise.all([
@@ -242,6 +321,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       strategy,
       now,
       remoteJid: remoteJid || "5511999990000@s.whatsapp.net",
+      channel: resolvedChannel,
       pushName,
       isRegisteredActiveLead: Boolean(leadRow?.id),
       lead: leadRow
@@ -268,6 +348,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       dailyTenantCount: dailyCounters.tenantCount,
       chipHealth,
       previewOpenedAt,
+      igWindowExpiresAt: sessionRow?.ig_window_expires_at ?? null,
     });
 
     return NextResponse.json({
@@ -331,8 +412,19 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
 
     const nextOpts: Record<string, unknown> = { ...existingOpts };
 
-    if (body.followup_strategy !== undefined) {
-      const normalized = normalizeIntelligentFollowupStrategy(body.followup_strategy);
+    if (
+      body.followup_strategy !== undefined ||
+      body.post_preview_delays_days !== undefined ||
+      body.steps !== undefined
+    ) {
+      const baseStrategy =
+        body.followup_strategy && typeof body.followup_strategy === "object"
+          ? (body.followup_strategy as Record<string, unknown>)
+          : existingOpts.followup_strategy && typeof existingOpts.followup_strategy === "object"
+            ? (existingOpts.followup_strategy as Record<string, unknown>)
+            : (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>);
+      const mergedStrategy = normalizeFollowupStepPayload(baseStrategy, body);
+      const normalized = normalizeIntelligentFollowupStrategy(mergedStrategy);
       nextOpts.followup_strategy = normalized;
       nextOpts.follow_up = buildLegacyFollowUpConfigFromStrategy(normalized);
     }

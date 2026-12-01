@@ -5,8 +5,31 @@
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
+import { getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
 import { isWarmupSend } from "@/lib/manual-send-registry";
+
+const DEFAULT_WHATSAPP_PROVIDERS = ["evolution", "evolution_go", "whatsapp_cloud"] as const;
+
+function getWhatsappProviderList(): string[] {
+  return Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+    ? [...WHATSAPP_PROVIDERS]
+    : [...DEFAULT_WHATSAPP_PROVIDERS];
+}
+
+function isWhatsappProviderSafe(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (typeof isInstagramProvider === "function" && isInstagramProvider(raw)) return false;
+  if (raw.startsWith("instagram")) return false;
+  return getWhatsappProviderList().includes(raw);
+}
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 export interface WarmupPeerEntry {
   instanceName: string;
@@ -41,7 +64,8 @@ export function extractCandidatePhones(jids: Array<string | null | undefined>): 
   const result = new Set<string>();
   for (const raw of jids) {
     if (!raw || typeof raw !== "string") continue;
-    // Ignora JIDs LID puros sem dígito telefônico; usa apenas @s.whatsapp.net / @c.us / dígitos.
+    // Ignora JIDs Instagram e LID puros sem dígito telefônico; usa apenas @s.whatsapp.net / @c.us / dígitos.
+    if (isInstagramJidSafe(raw)) continue;
     if (raw.includes("@lid")) continue;
     for (const v of getBrazilPhoneVariants(raw)) {
       if (v.length >= 10) result.add(v);
@@ -78,10 +102,14 @@ export async function persistResolvedChipPhone(
   try {
     const { data: conn } = await supabaseAdmin
       .from("channel_connections")
-      .select("provider_config")
+      .select("provider, provider_config")
       .eq("client_id", clientId)
       .eq("instance_name", instanceName)
       .maybeSingle();
+
+    if (!isWhatsappProviderSafe((conn as { provider?: string | null } | null)?.provider)) {
+      return;
+    }
 
     const pConfig = (conn?.provider_config || {}) as Record<string, unknown>;
     if (!pConfig.owner_phone) {
@@ -126,15 +154,22 @@ async function loadTenantWarmupPeers(clientId: string): Promise<WarmupPeerEntry[
 
   const byInstance = new Map<string, { phone: string | null; warmupEnabled: boolean }>();
 
+  const waProviders = getWhatsappProviderList();
+  const connBaseQuery = supabaseAdmin
+    .from("channel_connections")
+    .select("instance_name, provider, provider_config")
+    .eq("client_id", clientId);
+  const connScopedQuery =
+    typeof (connBaseQuery as unknown as { or?: unknown }).or === "function"
+      ? connBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+      : connBaseQuery;
+
   const [{ data: warmupRows }, { data: connRows }, { data: settingsRow }] = await Promise.all([
     supabaseAdmin
       .from("whatsapp_warmup_configs")
       .select("instance_name, phone_number, enabled")
       .eq("client_id", clientId),
-    supabaseAdmin
-      .from("channel_connections")
-      .select("instance_name, provider_config")
-      .eq("client_id", clientId),
+    connScopedQuery,
     supabaseAdmin
       .from("app_settings")
       .select("value")
@@ -176,6 +211,7 @@ async function loadTenantWarmupPeers(clientId: string): Promise<WarmupPeerEntry[
   if (Array.isArray(connRows)) {
     for (const conn of connRows) {
       if (!conn?.instance_name) continue;
+      if (!isWhatsappProviderSafe((conn as { provider?: string | null }).provider)) continue;
       const pConfig = (conn.provider_config || {}) as Record<string, unknown>;
       const rawPhone = pConfig.owner_phone || pConfig.owner_jid || null;
       const clean = rawPhone ? String(rawPhone).replace(/@.*$/, "").replace(/\D/g, "") : null;
@@ -258,6 +294,9 @@ export async function detectWarmupPeerTraffic(params: {
   remoteJidAlt?: string | null;
   senderPn?: string | null;
 }): Promise<WarmupFirewallDecision> {
+  if (isInstagramJidSafe(params.remoteJid)) {
+    return { blocked: false };
+  }
   if (params.messageId && isWarmupSend(params.messageId)) {
     return { blocked: true, reason: "warmup_message_id" };
   }

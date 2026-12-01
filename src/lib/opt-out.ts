@@ -1,13 +1,25 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import { getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
 import { isExplicitOptOutRequest } from "@/lib/agent-guards";
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 /**
  * Constrói variantes de JID/telefone brasileiro para cruzamento consistente de opt-out.
+ * Trap #31: early-return `[remoteJid]` quando `isInstagramJid(remoteJid)`.
  */
 export function buildOptOutJidVariants(remoteJid: string): string[] {
-  const variants = new Set<string>([remoteJid]);
-  for (const phoneVar of getBrazilPhoneVariants(remoteJid)) {
+  const trimmed = String(remoteJid || "").trim();
+  if (!trimmed) return [];
+  if (isInstagramJidSafe(trimmed)) {
+    return [trimmed];
+  }
+  const variants = new Set<string>([trimmed]);
+  for (const phoneVar of getBrazilPhoneVariants(trimmed)) {
     if (phoneVar.length >= 10) {
       variants.add(phoneVar);
       variants.add(`${phoneVar}@s.whatsapp.net`);
@@ -64,7 +76,7 @@ export async function recordLeadOptOut(params: {
       .eq("client_id", clientId)
       .eq("status", "pending")
       .in("remote_jid", jidList);
-  } catch {}
+  } catch { }
 
   try {
     await supabaseAdmin
@@ -73,7 +85,7 @@ export async function recordLeadOptOut(params: {
       .eq("client_id", clientId)
       .in("status", ["pending", "waiting", "failed"])
       .in("remote_jid", jidList);
-  } catch {}
+  } catch { }
 
   if (sessionId) {
     try {
@@ -87,8 +99,40 @@ export async function recordLeadOptOut(params: {
         })
         .eq("id", sessionId)
         .eq("client_id", clientId);
-    } catch {}
+    } catch { }
+  } else {
+    try {
+      const { data: contacts } = await supabaseAdmin
+        .from("contacts")
+        .select("id")
+        .eq("client_id", clientId)
+        .in("remote_jid", jidList);
+      const contactIds = (Array.isArray(contacts) ? contacts : [])
+        .map((c) => String((c as { id?: string | null }).id || ""))
+        .filter(Boolean);
+      if (contactIds.length > 0) {
+        await supabaseAdmin
+          .from("sessions")
+          .update({
+            bot_status: "bot_paused",
+            paused_by: "opt_out",
+            paused_at: nowIso,
+            resume_at: null,
+          })
+          .eq("client_id", clientId)
+          .in("contact_id", contactIds);
+      }
+    } catch { }
   }
+
+  try {
+    await supabaseAdmin
+      .from("agent_followups")
+      .update({ status: "cancelled", cancel_reason: "opt_out" })
+      .eq("client_id", clientId)
+      .eq("status", "pending")
+      .in("remote_jid", jidList);
+  } catch { }
 
   return { updated };
 }

@@ -28,6 +28,33 @@ import * as channel from "@/lib/channel";
 import { isAutoPoolInstance } from "@/lib/campaign-pool";
 import { computePriority } from "@/lib/prospeccao-priority";
 import { normalizeScraperSettingsForBackend, resolveQualificationObjective } from "@/lib/scraper-lead-filters";
+import { normalizeInstagramProfile } from "@/lib/scraper-instagram";
+import { isInstagramJid, makeInstagramPendingJid } from "@/lib/jid-utils";
+import {
+  enqueueInstagramDmLeads,
+  generateSarahInstagramInviteCopy,
+  validateInstagramInviteCopy,
+  type EnqueueInstagramDmLeadInput,
+} from "@/lib/instagram-outreach";
+
+type AutomationOutreachChannel = "whatsapp" | "instagram" | "cascade";
+
+function resolveAutomationOutreachChannel(a: AutomationRow): AutomationOutreachChannel {
+  const raw = String(
+    a?.scrape_filters?.outreach_channel || a?.channel || "whatsapp",
+  )
+    .trim()
+    .toLowerCase();
+  if (raw === "instagram" || raw === "cascade") return raw;
+  return "whatsapp";
+}
+
+function extractValidIgHandle(raw: string | null | undefined): string | null {
+  const profileUrl = normalizeInstagramProfile(raw || "");
+  if (!profileUrl) return null;
+  const m = profileUrl.match(/instagram\.com\/([a-z0-9._]{1,30})/i);
+  return m?.[1] ? m[1].toLowerCase() : null;
+}
 
 type AutomationRow = any;
 
@@ -270,6 +297,7 @@ async function startScrapingPhase(a: AutomationRow): Promise<void> {
       filterLandlines: filters.filterLandlines === true,
       filterWithWebsite: filters.filterWithWebsite === true,
       filterWithInstagram: (filters.filterWithInstagram === undefined ? false : filters.filterWithInstagram) as boolean,
+      ...(filters.discoverInstagram !== undefined ? { discoverInstagram: filters.discoverInstagram === true } : {}),
       minReviews: (filters.minReviews === undefined ? 0 : filters.minReviews) as number,
       ...(filters.maxReviews !== undefined ? { maxReviews: filters.maxReviews as number } : {}),
       ...(filters.minRating !== undefined ? { minRating: filters.minRating as number } : {}),
@@ -620,6 +648,85 @@ async function startDispatchPhase(
     }
   }
 
+  const outreachChannel = resolveAutomationOutreachChannel(a);
+  const igInstanceName =
+    String(a.scrape_filters?.instagram_instance_name || "").trim() ||
+    (outreachChannel === "instagram" ? String(a.instance_name || "").trim() : "");
+
+  // Quando outreach_channel é "instagram" ou "cascade", encaminha leads com @instagram válido
+  // para a Fila DM 1-Clique (Fase 1) — JAMAIS envia 1ª DM fria pela API Oficial Meta!
+  if (outreachChannel === "instagram" || outreachChannel === "cascade") {
+    const igInputs: EnqueueInstagramDmLeadInput[] = [];
+    for (let i = 0; i < leads.length; i++) {
+      const lead = leads[i];
+      const handle = extractValidIgHandle(lead.instagram);
+      if (!handle) continue;
+      const ratingNum = lead.avaliacao != null ? Number(lead.avaliacao) : null;
+      const reviewsNum = lead.reviews != null ? Number(lead.reviews) : null;
+      const candidateCopy = String(a.dispatch_template || "").trim();
+      const validation = candidateCopy ? validateInstagramInviteCopy(candidateCopy) : { ok: false };
+      const generated = generateSarahInstagramInviteCopy({
+        companyName: String(lead.nome_negocio || handle),
+        rating: Number.isFinite(ratingNum) ? ratingNum : null,
+        reviewsCount: Number.isFinite(reviewsNum) ? reviewsNum : null,
+        category: lead.ramo_negocio,
+        variantSeed: i,
+      });
+      igInputs.push({
+        leadId: lead.id,
+        instanceName: igInstanceName || null,
+        igUsername: handle,
+        companyName: String(lead.nome_negocio || handle),
+        category: lead.ramo_negocio,
+        rating: Number.isFinite(ratingNum) ? ratingNum : null,
+        reviewsCount: Number.isFinite(reviewsNum) ? reviewsNum : null,
+        copyText: validation.ok ? candidateCopy : generated.text,
+        archetype: generated.archetype,
+      });
+    }
+
+    if (igInputs.length > 0) {
+      try {
+        const queued = await enqueueInstagramDmLeads(clientId, igInputs);
+        await log(
+          a.id,
+          "dispatch",
+          "success",
+          `📸 Fila DM Instagram 1-Clique abastecida com ${queued.inserted.length} lead(s) (${queued.skippedDuplicates} duplicado(s) ignorado(s)).`,
+          { metadata: { channel: outreachChannel, queued: queued.inserted.length, storage: queued.storage } },
+        );
+      } catch (igErr: unknown) {
+        await log(
+          a.id,
+          "dispatch",
+          "warning",
+          `⚠️ Falha ao enfileirar leads na Fila DM Instagram: ${igErr instanceof Error ? igErr.message : String(igErr)}`,
+        );
+      }
+    }
+
+    if (outreachChannel === "instagram") {
+      await updateAutomationCapture(clientId, a.id, (current) =>
+        current.status === "running" && current.phase === "dispatching"
+          ? { phase: "done", status: "completed", scraped_count: leads.length, finished_at: new Date().toISOString() }
+          : null,
+      );
+      return;
+    }
+
+    // No modo cascata, mantém apenas leads com WhatsApp real para a campanha WA abaixo
+    const waLeads = leads.filter((l) => Boolean(l.remoteJid) && !isInstagramJid(l.remoteJid));
+    if (waLeads.length === 0) {
+      await updateAutomationCapture(clientId, a.id, (current) =>
+        current.status === "running" && current.phase === "dispatching"
+          ? { phase: "done", status: "completed", scraped_count: leads.length, finished_at: new Date().toISOString() }
+          : null,
+      );
+      return;
+    }
+    leads = waLeads;
+  }
+
   // 1) cria campaigns. Marca `automation_id` pra que o /disparo não exiba
   // essa campanha (ela vive só dentro do card da automação). Se a coluna
   // não existir (DB antigo), tenta sem ela e segue.
@@ -627,7 +734,7 @@ async function startDispatchPhase(
     current.status === "running" && current.phase === "dispatching" && !current.campaign_id &&
     current.scrape_filters._captureSessionId === a.scrape_filters?._captureSessionId &&
     validCaptureIds(current.scrape_filters).length >= captureGoal(current) ? {} : null);
-  if (!ready || leads.length !== captureGoal(a)) return;
+  if (!ready || (outreachChannel === "whatsapp" && leads.length !== captureGoal(a))) return;
   const campInsert: any = {
     client_id: clientId,
     name: `[Auto] ${a.name}`,
@@ -745,6 +852,7 @@ type CapturedLead = {
   remoteJid: string;
   nome_negocio: string | null;
   ramo_negocio: string | null;
+  instagram?: string | null;
   avaliacao?: string | number | null;
   reviews?: string | number | null;
   created_at?: string | null;
@@ -754,32 +862,43 @@ type CapturedLead = {
 /** Só IDs persistidos desta captura, sempre no tenant; nunca uma faixa temporal do CRM. */
 async function selectCapturedLeads(a: AutomationRow): Promise<CapturedLead[]> {
   const clientId = requireAutomationClientId(a);
+  const outreachChannel = resolveAutomationOutreachChannel(a);
+  const allowInstagramOnly = outreachChannel === "instagram" || outreachChannel === "cascade";
   const ids = validCaptureIds(a.scrape_filters);
   const leads: CapturedLead[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < ids.length; i += 500) {
     const chunkIds = ids.slice(i, i + 500);
-    let { data, error } = await supabase
+    let baseQ = supabase
       .from("leads_extraidos")
-      .select("id, remoteJid, nome_negocio, ramo_negocio, status, opt_out, avaliacao, reviews, created_at, business_details")
+      .select("id, remoteJid, nome_negocio, ramo_negocio, instagram, status, opt_out, avaliacao, reviews, created_at, business_details")
       .eq("client_id", clientId)
-      .in("id", chunkIds)
-      .not("remoteJid", "is", null);
-    if (error && (error.code === "PGRST204" || /business_details|avaliacao|reviews/i.test(error.message))) {
-      const retry = await supabase
+      .in("id", chunkIds);
+    if (!allowInstagramOnly) {
+      baseQ = baseQ.not("remoteJid", "is", null);
+    }
+    let { data, error } = await baseQ;
+    if (error && (error.code === "PGRST204" || /business_details|avaliacao|reviews|instagram/i.test(error.message))) {
+      let retryQ = supabase
         .from("leads_extraidos")
         .select("id, remoteJid, nome_negocio, ramo_negocio, status, opt_out")
         .eq("client_id", clientId)
-        .in("id", chunkIds)
-        .not("remoteJid", "is", null);
+        .in("id", chunkIds);
+      if (!allowInstagramOnly) {
+        retryQ = retryQ.not("remoteJid", "is", null);
+      }
+      const retry = await retryQ;
       data = retry.data as typeof data;
       error = retry.error;
     }
     if (error) throw new Error(`Falha lendo leads colhidos: ${error.message}`);
     for (const lead of data || []) {
-      if (!lead.remoteJid || lead.status === "invalid_number" || lead.status === "descartado" || lead.opt_out === true || seen.has(lead.remoteJid)) continue;
-      seen.add(lead.remoteJid);
-      leads.push(lead as CapturedLead);
+      if (lead.status === "invalid_number" || lead.status === "descartado" || lead.opt_out === true) continue;
+      const igHandle = allowInstagramOnly ? extractValidIgHandle((lead as { instagram?: string | null }).instagram) : null;
+      const effectiveJid = lead.remoteJid || (igHandle ? makeInstagramPendingJid(igHandle) : "");
+      if (!effectiveJid || seen.has(effectiveJid)) continue;
+      seen.add(effectiveJid);
+      leads.push({ ...(lead as CapturedLead), remoteJid: effectiveJid });
     }
   }
   return leads;
@@ -787,34 +906,68 @@ async function selectCapturedLeads(a: AutomationRow): Promise<CapturedLead[]> {
 
 /**
  * Validação WhatsApp + unificação de JID canônico. Remove da lista (e marca
- * no CRM) leads cujo número não existe no WhatsApp. Devolve a lista válida e
- * quantos foram removidos.
+ * no CRM) leads cujo número não existe no WhatsApp.
+ * Trap #26: quando `outreach_channel` for `instagram` ou `cascade`, preserva leads
+ * com `@instagram` válido mesmo que não tenham WhatsApp ativo!
  */
 async function canonicalizeAndFilterLeads(
   a: AutomationRow,
   leads: CapturedLead[],
 ): Promise<{ leads: CapturedLead[]; removed: number }> {
   const clientId = requireAutomationClientId(a);
-  const phoneOf = (jid: string): string => jid.replace(/@.*$/, "").replace(/\D/g, "");
+  const outreachChannel = resolveAutomationOutreachChannel(a);
+  const preserveInstagramLeads = outreachChannel === "instagram" || outreachChannel === "cascade";
+  const phoneOf = (jid: string): string =>
+    isInstagramJid(jid) ? "" : jid.replace(/@.*$/, "").replace(/\D/g, "");
+
   let checks: Awaited<ReturnType<typeof channel.checkWhatsAppNumbersDetailed>> = {};
-  try {
-    let checkInstance = String(a.instance_name || "");
-    if (isAutoPoolInstance(checkInstance)) {
-      const { resolveHealthyCampaignChip } = await import("@/lib/campaign-worker");
-      const resolved = await resolveHealthyCampaignChip(clientId, checkInstance);
-      checkInstance = resolved.ok && resolved.instanceName ? resolved.instanceName : "";
+  if (outreachChannel !== "instagram") {
+    try {
+      let checkInstance = String(a.instance_name || "");
+      if (isAutoPoolInstance(checkInstance)) {
+        const { resolveHealthyCampaignChip } = await import("@/lib/campaign-worker");
+        const resolved = await resolveHealthyCampaignChip(clientId, checkInstance);
+        checkInstance = resolved.ok && resolved.instanceName ? resolved.instanceName : "";
+      }
+      const waPhones = leads
+        .map((lead) => phoneOf(lead.remoteJid))
+        .filter((digits) => digits.length >= 10);
+      if (checkInstance && waPhones.length > 0) {
+        checks = await channel.checkWhatsAppNumbersDetailed(waPhones, checkInstance);
+      }
+    } catch (err) {
+      console.warn(`[AUTOMATION ${a.id}] Validação WhatsApp temporariamente indisponível (${(err as Error).message}). Prosseguindo com os números capturados.`);
     }
-    if (checkInstance) {
-      checks = await channel.checkWhatsAppNumbersDetailed(leads.map(lead => phoneOf(lead.remoteJid)), checkInstance);
-    }
-  } catch (err) {
-    console.warn(`[AUTOMATION ${a.id}] Validação WhatsApp temporariamente indisponível (${(err as Error).message}). Prosseguindo com os números capturados.`);
   }
+
   const valid: CapturedLead[] = [];
   const seen = new Set<string>();
   for (const lead of leads) {
-    const entry = checks[phoneOf(lead.remoteJid)];
-    if (entry?.exists === false) {
+    const igHandle = extractValidIgHandle(lead.instagram);
+    const hasValidInstagram = Boolean(igHandle);
+    const digits = phoneOf(lead.remoteJid);
+    const entry = digits ? checks[digits] : undefined;
+
+    if (outreachChannel === "instagram") {
+      if (!hasValidInstagram) {
+        continue;
+      }
+      const key = lead.remoteJid || makeInstagramPendingJid(igHandle!);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      valid.push({ ...lead, remoteJid: key });
+      continue;
+    }
+
+    if (entry?.exists === false || (!digits && !isInstagramJid(lead.remoteJid))) {
+      // Trap #26: em modo cascata, se o lead tem @instagram válido, NÃO descarta!
+      if (preserveInstagramLeads && hasValidInstagram) {
+        const pendingIgJid = makeInstagramPendingJid(igHandle!);
+        if (seen.has(pendingIgJid)) continue;
+        seen.add(pendingIgJid);
+        valid.push({ ...lead, remoteJid: pendingIgJid });
+        continue;
+      }
       const { error } = await supabase
         .from("leads_extraidos")
         .update({
@@ -827,9 +980,10 @@ async function canonicalizeAndFilterLeads(
       if (error) throw new Error(`Falha persistindo número inválido: ${error.message}`);
       continue;
     }
+
     const jid = entry?.jid || lead.remoteJid;
     if (seen.has(jid)) continue;
-    if (jid !== lead.remoteJid) {
+    if (jid !== lead.remoteJid && !isInstagramJid(jid)) {
       const { error } = await supabase.from("leads_extraidos").update({ remoteJid: jid })
         .eq("id", lead.id).eq("client_id", clientId);
       // Colisão com lead pré-existente não transfere sua propriedade para esta captura.

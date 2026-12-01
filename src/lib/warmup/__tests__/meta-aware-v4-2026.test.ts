@@ -1622,12 +1622,18 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
       ).rejects.toThrow();
 
       // Dois tenants com o MESMO instance_name ("chip-shared") para testar isolamento multi-tenant na RPC!
+      // Datas calculadas dinamicamente em relação ao relógio atual (BRT UTC-3) para zero flakiness na virada de dia.
+      const brtNowMs = Date.now() - 3 * 3600_000;
+      const todayBrt = new Date(brtNowMs).toISOString().slice(0, 10);
+      const tomorrowBrt = new Date(brtNowMs + 24 * 3600_000).toISOString().slice(0, 10);
+      const sameDayIso = `${todayBrt}T14:00:00Z`;
+
       await db.query(
         `INSERT INTO public.whatsapp_warmup_configs (client_id, instance_name, sent_today, received_today, health_score, last_activity_at)
          VALUES
-           ($1, 'chip-shared', 4, 2, 90, '2026-11-30T14:00:00Z'),
-           ($2, 'chip-shared', 7, 3, 85, '2026-11-30T14:00:00Z')`,
-        [TENANT_A, TENANT_B]
+           ($1, 'chip-shared', 4, 2, 90, $3::timestamptz),
+           ($2, 'chip-shared', 7, 3, 85, $3::timestamptz)`,
+        [TENANT_A, TENANT_B, sameDayIso]
       );
 
       const rpcRes = await db.query<{
@@ -1637,8 +1643,8 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
         health_score: number;
       }>(
         `SELECT instance_name, sent_today, received_today, health_score
-         FROM public.increment_warmup_daily_counters('chip-shared', 1, 0, '2026-11-30', $1)`,
-        [TENANT_A]
+         FROM public.increment_warmup_daily_counters('chip-shared', 1, 0, $2, $1)`,
+        [TENANT_A, todayBrt]
       );
       expect(rpcRes.rows).toHaveLength(1);
       expect(rpcRes.rows[0]).toEqual({
@@ -1660,8 +1666,8 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
       // Virada de dia BRT na RPC zera corretamente só o Tenant A
       const nextDayRpc = await db.query<{ sent_today: number; received_today: number }>(
         `SELECT sent_today, received_today
-         FROM public.increment_warmup_daily_counters('chip-shared', 2, 1, '2026-12-01', $1)`,
-        [TENANT_A]
+         FROM public.increment_warmup_daily_counters('chip-shared', 2, 1, $2, $1)`,
+        [TENANT_A, tomorrowBrt]
       );
       expect(nextDayRpc.rows[0]).toEqual({ sent_today: 2, received_today: 1 });
 

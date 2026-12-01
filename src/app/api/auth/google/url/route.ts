@@ -50,7 +50,7 @@ export async function GET(req: NextRequest) {
     if (error || !agent) {
       return NextResponse.json({ error: "Agent not found" }, { status: 404 });
     }
-    if (agent.client_id && agent.client_id !== auth.clientId) {
+    if (!auth.isAdmin && agent.client_id && agent.client_id !== auth.clientId) {
       return NextResponse.json({ error: "Agent não pertence a este cliente" }, { status: 403 });
     }
 
@@ -80,7 +80,7 @@ export async function GET(req: NextRequest) {
       access_type: 'offline',
       prompt: 'consent',
       scope: scopes,
-      state: signOauthState(agentId, auth.clientId),
+      state: signOauthState(agentId, agent.client_id || auth.clientId),
     });
 
     return NextResponse.json({ url });

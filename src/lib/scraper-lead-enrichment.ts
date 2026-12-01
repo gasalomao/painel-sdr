@@ -14,6 +14,10 @@ import {
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
 import { webSearch, type SearchResult } from "@/lib/web-search";
 import {
+  discoverInstagramForLead,
+  type InstagramDiscoveryResult,
+} from "@/lib/instagram-discovery";
+import {
   SOCIAL_ONLY_HOSTS,
   IMPROVISED_HOSTS,
   classifyNonOwnWebsiteUrl,
@@ -163,6 +167,9 @@ export interface LeadEnrichmentData {
   recommendedApproach?: string;
   siteQualityScore?: number;
   siteWeaknesses?: string[];
+  extractedInstagram?: string;
+  instagramConfidence?: number;
+  instagramSource?: "maps" | "site" | "aggregator" | "web" | "manual";
   qualificationObjective?: QualificationObjective;
   qualificationScore: number;
   qualificationReasons: string[];
@@ -185,6 +192,7 @@ export interface EnrichLeadInput {
   mapsWhatsAppUrl?: string;
   website?: string;
   instagram?: string;
+  mapsInstagramLinks?: string[];
   categories?: string;
   fullAddress?: string;
   cep?: string;
@@ -203,6 +211,7 @@ export interface EnrichLeadInput {
     prioritizePartnerPhone: boolean;
     validateWhatsApp: boolean;
     huntPartnerDirectPhone?: boolean;
+    discoverInstagram?: boolean;
     qualificationObjective?: QualificationObjective;
   };
   fetchImpl?: FetchLike;
@@ -220,6 +229,9 @@ export interface EnrichLeadOutput {
   usedLandlineWithWhatsApp: boolean;
   noActiveWhatsApp: boolean;
   partnerWhatsAppFound: string;
+  extractedInstagram?: string;
+  instagramConfidence?: number;
+  instagramSource?: "maps" | "site" | "aggregator" | "web" | "manual" | null;
 }
 
 const MAX_CACHE_ENTRIES = 500;
@@ -3189,6 +3201,49 @@ export async function enrichCapturedLead(input: EnrichLeadInput): Promise<Enrich
     objective: qualificationObjective,
   });
 
+  let extractedInstagram: string | undefined =
+    String(input.instagram || "").trim() || siteAudit.extractedInstagram || undefined;
+  let instagramConfidence: number | undefined = extractedInstagram
+    ? String(input.instagram || "").trim()
+      ? 90
+      : 85
+    : undefined;
+  let instagramSource: "maps" | "site" | "aggregator" | "web" | "manual" | null =
+    extractedInstagram
+      ? String(input.instagram || "").trim()
+        ? "maps"
+        : "site"
+      : null;
+
+  if (input.options.discoverInstagram === true && !extractedInstagram) {
+    try {
+      const mapsLinks = [
+        ...(Array.isArray(input.mapsInstagramLinks) ? input.mapsInstagramLinks : []),
+        ...(input.instagram ? [input.instagram] : []),
+      ].filter(Boolean);
+      const discovered: InstagramDiscoveryResult = await discoverInstagramForLead({
+        companyName: input.name,
+        city: input.cidade ?? null,
+        state: input.uf ?? null,
+        phone: bestPhone || mapsPhoneDigits || input.phone || null,
+        category: input.categories ?? null,
+        website: input.website ?? null,
+        mapsInstagramLinks: mapsLinks,
+        enableWebSearch: true,
+        fetchImpl,
+        webSearchImpl: input.searchFn,
+      });
+      if (discovered?.found && (discovered.profileUrl || discovered.handle)) {
+        extractedInstagram =
+          discovered.profileUrl || `https://www.instagram.com/${discovered.handle}/`;
+        instagramConfidence = discovered.confidence;
+        instagramSource = discovered.source;
+      }
+    } catch {
+      // Descoberta gratuita de @ é best-effort e nunca derruba o enriquecimento do lead
+    }
+  }
+
   const enrichment: LeadEnrichmentData = {
     siteHealth: siteAudit.status,
     siteStatusLabel: siteAudit.statusLabel,
@@ -3198,6 +3253,9 @@ export async function enrichCapturedLead(input: EnrichLeadInput): Promise<Enrich
     siteHttpStatus: siteAudit.httpStatus,
     ...(siteAudit.siteQualityScore !== undefined ? { siteQualityScore: siteAudit.siteQualityScore } : {}),
     ...(siteAudit.siteWeaknesses?.length ? { siteWeaknesses: siteAudit.siteWeaknesses } : {}),
+    ...(extractedInstagram ? { extractedInstagram } : {}),
+    ...(instagramConfidence !== undefined ? { instagramConfidence } : {}),
+    ...(instagramSource ? { instagramSource } : {}),
     qualificationObjective,
     cnpj: cnpjResult?.cnpj,
     razaoSocial: cnpjResult?.razaoSocial || undefined,
@@ -3244,6 +3302,9 @@ export async function enrichCapturedLead(input: EnrichLeadInput): Promise<Enrich
     usedLandlineWithWhatsApp,
     noActiveWhatsApp,
     partnerWhatsAppFound,
+    ...(extractedInstagram ? { extractedInstagram } : {}),
+    ...(instagramConfidence !== undefined ? { instagramConfidence } : {}),
+    ...(instagramSource ? { instagramSource } : {}),
   };
 }
 

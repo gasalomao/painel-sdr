@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import * as channel from "@/lib/channel";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
 import {
   getBrazilDayKey,
@@ -87,14 +88,36 @@ async function loadActiveCampaignInstancesForGroups(clientId: string): Promise<S
   return active;
 }
 
+function getGroupWhatsappProviders(): string[] {
+  return [...WHATSAPP_PROVIDERS];
+}
+
+function isGroupWhatsappProvider(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (isInstagramProvider(raw)) return false;
+  return getGroupWhatsappProviders().includes(raw);
+}
+
 async function loadConnectionStatusMapForGroups(clientId: string): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   try {
-    const { data } = await supabaseAdmin
+    const waProviders = getGroupWhatsappProviders();
+    const baseQuery = supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, status")
+      .select("instance_name, status, provider")
       .eq("client_id", clientId);
-    for (const row of (data || []) as Array<{ instance_name?: string | null; status?: string | null }>) {
+    const scopedQuery =
+      typeof (baseQuery as unknown as { or?: unknown }).or === "function"
+        ? baseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : baseQuery;
+    const { data } = await scopedQuery;
+    for (const row of (data || []) as Array<{
+      instance_name?: string | null;
+      status?: string | null;
+      provider?: string | null;
+    }>) {
+      if (!isGroupWhatsappProvider(row?.provider)) continue;
       if (row?.instance_name) {
         map.set(String(row.instance_name), String(row.status || "").trim().toLowerCase());
       }
@@ -1762,8 +1785,9 @@ export async function runInternalSwarmGroupCycle(
           await new Promise((r) => setTimeout(r, pauseMs));
         }
 
-        // Suporte M3 (evolution_go via channel.sendMessage)
+        // Suporte M3 (evolution_go via channel.sendMessage) + proteção contra canal Instagram
         let isGo = false;
+        let isNonWhatsapp = false;
         try {
           const { data: connRow } = await supabaseAdmin
             .from("channel_connections")
@@ -1771,9 +1795,16 @@ export async function runInternalSwarmGroupCycle(
             .eq("client_id", clientId)
             .eq("instance_name", poster.instance_name)
             .maybeSingle();
-          isGo = String((connRow as { provider?: string } | null)?.provider || "") === "evolution_go";
+          const providerStr = String((connRow as { provider?: string } | null)?.provider || "");
+          if (!isGroupWhatsappProvider(providerStr)) {
+            isNonWhatsapp = true;
+          }
+          isGo = providerStr === "evolution_go";
         } catch {
           /* default evolution */
+        }
+        if (isNonWhatsapp) {
+          continue;
         }
 
         const sentRes = (isGo

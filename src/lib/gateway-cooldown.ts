@@ -32,11 +32,43 @@ const DEAD = new Set<string>();
 /** Última vez que cada endpoint foi marcado (evita sondar cooldown recém-criado). */
 const MARKED_AT = new Map<string, number>();
 
+const MAX_TRACKED_ENDPOINTS = 1000;
+const MARKED_AT_TTL_MS = 2 * 60 * 60 * 1000; // 2h
+
 /** Cooldown padrão pós-429 (recuo). Sobrescrevível p/ testes/flexibilidade. */
 const DEFAULT_429_COOLDOWN_MS = 5 * 60 * 1000; // 5 min
 
 /** Idade mínima de um cooldown antes de permitir uma sonda real. */
 const MIN_PROBE_AGE_MS = 3_000;
+
+function sweepAndCapCooldownState(now = Date.now()): void {
+  for (const [id, until] of COOLDOWN.entries()) {
+    if (now >= until) {
+      COOLDOWN.delete(id);
+      MARKED_AT.delete(id);
+    }
+  }
+  for (const [id, ts] of MARKED_AT.entries()) {
+    if (!COOLDOWN.has(id) && now - ts >= MARKED_AT_TTL_MS) {
+      MARKED_AT.delete(id);
+    }
+  }
+  while (COOLDOWN.size > MAX_TRACKED_ENDPOINTS) {
+    const oldest = COOLDOWN.keys().next().value;
+    if (!oldest) break;
+    COOLDOWN.delete(oldest);
+  }
+  while (MARKED_AT.size > MAX_TRACKED_ENDPOINTS) {
+    const oldest = MARKED_AT.keys().next().value;
+    if (!oldest) break;
+    MARKED_AT.delete(oldest);
+  }
+  while (DEAD.size > MAX_TRACKED_ENDPOINTS) {
+    const oldest = DEAD.keys().next().value;
+    if (!oldest) break;
+    DEAD.delete(oldest);
+  }
+}
 
 /**
  * Marca um endpoint em cooldown TEMPORÁRIO (usar após 429/quota). Recuo
@@ -45,8 +77,11 @@ const MIN_PROBE_AGE_MS = 3_000;
 export function markEndpointCooldown(id: string, ms: number = DEFAULT_429_COOLDOWN_MS): void {
   if (!id) return;
   const now = Date.now();
+  sweepAndCapCooldownState(now);
+  if (MARKED_AT.has(id)) MARKED_AT.delete(id);
   MARKED_AT.set(id, now);
   const current = COOLDOWN.get(id);
+  if (COOLDOWN.has(id)) COOLDOWN.delete(id);
   // Recuo: se ainda está em cooldown, estende (até 60min).
   if (current && current > now) {
     const extended = Math.min(60 * 60 * 1000, (current - now) * 2 + now + ms);
@@ -54,11 +89,15 @@ export function markEndpointCooldown(id: string, ms: number = DEFAULT_429_COOLDO
   } else {
     COOLDOWN.set(id, now + ms);
   }
+  sweepAndCapCooldownState(now);
 }
 
 /** Marca um endpoint como MORTO (401/403 — credencial inválida). Pula até restart. */
 export function markEndpointDead(id: string): void {
-  if (id) DEAD.add(id);
+  if (!id) return;
+  if (DEAD.has(id)) DEAD.delete(id);
+  DEAD.add(id);
+  sweepAndCapCooldownState();
 }
 
 /**
@@ -90,7 +129,11 @@ export function isEndpointUnavailable(id: string): boolean {
   if (DEAD.has(id)) return true;
   const until = COOLDOWN.get(id);
   if (!until) return false;
-  if (Date.now() >= until) { COOLDOWN.delete(id); return false; } // expirou → libera
+  if (Date.now() >= until) {
+    COOLDOWN.delete(id);
+    MARKED_AT.delete(id);
+    return false;
+  } // expirou → libera
   return true;
 }
 
@@ -99,7 +142,11 @@ export function isEndpointCooling(id: string): boolean {
   if (!id || DEAD.has(id)) return false;
   const until = COOLDOWN.get(id);
   if (!until) return false;
-  if (Date.now() >= until) { COOLDOWN.delete(id); return false; }
+  if (Date.now() >= until) {
+    COOLDOWN.delete(id);
+    MARKED_AT.delete(id);
+    return false;
+  }
   return true;
 }
 

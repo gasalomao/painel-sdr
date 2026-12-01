@@ -81,6 +81,13 @@ function resolveSiteHealth(
   return website ? "active_site" : "no_site";
 }
 
+export interface BuildSdrDossierOptions {
+  /** Emite apenas fatos e flags compactas no turnContextBlock (regras estáticas vivem no promptMaster). */
+  compactForTurnContext?: boolean;
+  /** Evita repetir Empresa/Especialidade que já constam em <lead_context>. */
+  omitDuplicateLeadFields?: boolean;
+}
+
 /**
  * Gera bloco conciso e acionável de inteligência tática do lead para `<lead_context>`.
  * Suporta 3 modos: `"strategic"` (bastidores discretos), `"full"` (personalização rica) e `"off"`.
@@ -88,8 +95,11 @@ function resolveSiteHealth(
 export function buildSdrLeadDossierBlock(
   lead: SdrLeadDossierInput | null | undefined,
   mode: AgentAiDossierMode = "strategic",
+  opts?: BuildSdrDossierOptions,
 ): string {
   if (!lead || mode === "off") return "";
+  const compact = Boolean(opts?.compactForTurnContext);
+  const omitDup = Boolean(opts?.omitDuplicateLeadFields);
 
   const enr = (lead.business_details?.enrichment || {}) as Partial<LeadEnrichmentData>;
   const overrides = (lead.business_details?.crm_overrides || {}) as Partial<LeadCrmOverrides>;
@@ -174,8 +184,9 @@ export function buildSdrLeadDossierBlock(
 
   const metaParts: string[] = [];
   if (score != null) metaParts.push(`Score ICP: ${Math.round(score)}/100`);
-  if (nomeEmpresa) metaParts.push(`Empresa Curta: ${nomeEmpresa}`);
-  if (especialidade) metaParts.push(`Especialidade: ${especialidade}`);
+  if (!omitDup && nomeEmpresa) metaParts.push(`Empresa Curta: ${nomeEmpresa}`);
+  if (!omitDup && especialidade) metaParts.push(`Especialidade: ${especialidade}`);
+  if (omitDup && hasOverrideServico && especialidade) metaParts.push(`Especialidade foco: ${especialidade}`);
   if (rating != null || reviewsCount != null) {
     const revStr = [
       rating != null ? `Nota ${rating.toFixed(1)}★` : "",
@@ -262,6 +273,23 @@ export function buildSdrLeadDossierBlock(
   }
   if (investSignals.length > 0) {
     dossierLines.push(`- Sinais de investimento atual: ${investSignals.join(" | ")}`);
+  }
+
+  if (compact) {
+    const flags: string[] = [];
+    if (channelType === "recepcao_comercial") {
+      flags.push(`canal=recepcao_comercial(decisor=${primeiroNomeSocio || "responsável"})`);
+    } else if ((channelType === "socio_direto" || channelType === "provavel_socio") && primeiroNomeSocio) {
+      flags.push(`canal=${channelType}(primeiro_nome=${primeiroNomeSocio})`);
+    }
+    const effectiveSiteFlag = auditUncertain ? "waf_protected" : siteHealth;
+    flags.push(`site=${effectiveSiteFlag}`);
+    if (hasPaidTrafficTag) flags.push("ads_ativos=sim");
+    if (managementTools.length > 0) flags.push(`sistemas=${managementTools.join(",")}`);
+    if (flags.length > 0) {
+      dossierLines.push(`- Flags táticas: ${flags.join(" | ")}`);
+    }
+    return dossierLines.join("\n");
   }
 
   dossierLines.push("");

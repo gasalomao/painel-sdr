@@ -63,62 +63,19 @@ export async function GET(req: NextRequest) {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
 
-    // Lê em 3 camadas pra retrocompat: (1) com gateway_endpoints e nvidia_api_key; se a coluna não
-    // existir, (2) com a coluna single legada; se nem essa, (3) só o básico.
-    let cfg: Record<string, any> | null = null;
     if (!adminClient) {
       return NextResponse.json({ success: false, error: "DB indisponível", models: [] }, { status: 500 });
     }
-    const full = await adminClient
-      .from("ai_organizer_config")
-      .select("api_key, openrouter_api_key, gateway_base_url, gateway_api_key, gateway_endpoints, ai_combos, nvidia_api_key")
-      .eq("id", 1)
-      .maybeSingle();
-    if (full.error) {
-      const mid2 = await adminClient
-        .from("ai_organizer_config")
-        .select("api_key, openrouter_api_key, gateway_base_url, gateway_api_key, gateway_endpoints, ai_combos")
-        .eq("id", 1)
-        .maybeSingle();
-      if (mid2.error) {
-        const mid = await adminClient
-          .from("ai_organizer_config")
-          .select("api_key, openrouter_api_key, gateway_base_url")
-          .eq("id", 1)
-          .maybeSingle();
-        if (mid.error) {
-          const base = await adminClient
-            .from("ai_organizer_config")
-            .select("api_key, openrouter_api_key")
-            .eq("id", 1)
-            .maybeSingle();
-          if (base.error) console.warn("[AI-MODELS] Falha ao ler config:", base.error.message);
-          cfg = (base.data as any) || null;
-        } else {
-          cfg = (mid.data as any) || null;
-        }
-      } else {
-        cfg = (mid2.data as any) || null;
-      }
-    } else {
-      cfg = (full.data as any) || null;
-    }
 
-    const { sanitizeCombos } = await import("@/lib/ai-combos");
-    const configuredCombos = sanitizeCombos(cfg?.ai_combos);
-
-    const { getAiKeys, parseGatewayEndpoints } = await import("@/lib/ai-keys");
+    const { getAiKeys } = await import("@/lib/ai-keys");
     const aiKeys = await getAiKeys();
-    const geminiKey = (cfg?.api_key && String(cfg.api_key).trim()) || aiKeys.gemini;
-    const nvidiaKey = (cfg?.nvidia_api_key && String(cfg.nvidia_api_key).trim()) || aiKeys.nvidia;
-    const openrouterKey = (cfg?.openrouter_api_key && String(cfg.openrouter_api_key).trim()) || aiKeys.openrouter;
+    const configuredCombos = aiKeys.aiCombos;
+    const geminiKey = aiKeys.gemini;
+    const nvidiaKey = aiKeys.nvidia;
+    const openrouterKey = aiKeys.openrouter;
     const { countActiveTokens } = await import("@/lib/deepseek-chat-manager");
     const hasDeepSeekTokens = countActiveTokens() > 0;
-    const gatewayConfigured = parseGatewayEndpoints(
-      cfg?.gateway_endpoints,
-      cfg?.gateway_base_url || null,
-      cfg?.gateway_api_key || null,
-    ).length > 0 || hasDeepSeekTokens;
+    const gatewayConfigured = aiKeys.gatewayEndpoints.length > 0 || hasDeepSeekTokens;
 
     if (!geminiKey && !openrouterKey && !gatewayConfigured && !nvidiaKey) {
       return NextResponse.json({

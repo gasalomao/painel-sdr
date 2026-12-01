@@ -32,6 +32,8 @@ const APPENDED_MIGRATIONS = [
   "030_proxy_pool.sql",
   "031_warmup_passport_and_mentor.sql",
   "032_mmzap_browser_governor.sql",
+  "037_instagram_channel.sql",
+  "038_agent_enterprise_hardening_scale.sql",
 ];
 
 let sql = readFileSync(sqlPath, "utf8");

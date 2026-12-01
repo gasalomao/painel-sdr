@@ -8,17 +8,68 @@
  */
 
 /**
+ * Resolve o offset numérico (`±HH:MM`) para uma data `YYYY-MM-DD` no timezone IANA informado.
+ * Usa `Intl.DateTimeFormat` (`shortOffset`) com fallback seguro `-03:00` (Brasília).
+ */
+export function resolveTimezoneOffsetForDate(
+  targetDate: string,
+  timeZone: string = "America/Sao_Paulo",
+): string {
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(targetDate || "").slice(0, 10))
+    ? String(targetDate).slice(0, 10)
+    : "2026-01-15";
+  const tz = String(timeZone || "").trim() || "America/Sao_Paulo";
+  try {
+    const probe = new Date(`${cleanDate}T12:00:00Z`);
+    if (isNaN(probe.getTime())) return "-03:00";
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      timeZoneName: "shortOffset",
+    }).formatToParts(probe);
+    const rawOffset = parts.find((p) => p.type === "timeZoneName")?.value || "";
+    if (/^(GMT|UTC)$/i.test(rawOffset)) return "+00:00";
+    const m = rawOffset.match(/(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?/i);
+    if (m) {
+      const sign = m[1];
+      const hh = m[2].padStart(2, "0");
+      const mm = (m[3] || "00").padStart(2, "0");
+      return `${sign}${hh}:${mm}`;
+    }
+  } catch {
+    /* fallback Brasília */
+  }
+  return "-03:00";
+}
+
+function isValidCalendarDateString(dateStr: string): boolean {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+/**
  * Converte o `start_datetime` que a IA manda (geralmente "naive", sem fuso, ex
- * "2026-06-01T10:00:00") num instante no fuso de Brasília (America/Sao_Paulo,
+ * "2026-06-01T10:00:00") num instante no fuso configurado (padrão America/Sao_Paulo,
  * -03:00). Se já vier com offset (Z ou ±HH:MM), respeita.
  *
  * Bug que isto corrige: num servidor UTC, `new Date("2026-06-01T10:00:00")` era
- * lido como 10:00 UTC → o dono (BRT) via 07:00. Agora 10:00 "naive" = 10:00 BRT.
+ * lido como 10:00 UTC → o dono (BRT) via 07:00. Agora 10:00 "naive" = 10:00 no fuso local.
  */
-export function parseAgendaDateTime(raw: string): Date {
+export function parseAgendaDateTime(raw: string, timeZone: string = "America/Sao_Paulo"): Date {
   const s = String(raw || "").trim();
   const hasTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(s);
-  return new Date(hasTz ? s : `${s}-03:00`);
+  if (hasTz) return new Date(s);
+  const datePart = s.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}/.test(s) && !isValidCalendarDateString(datePart)) {
+    return new Date(NaN);
+  }
+  const offset = resolveTimezoneOffsetForDate(datePart, timeZone);
+  return new Date(`${s}${offset}`);
 }
 
 /** True se a string tem um offset de fuso explícito (Z ou ±HH:MM). */
@@ -217,6 +268,8 @@ export type FreeSlotsOptions = {
   nowDate?: Date;
   /** Margem mínima de antecedência em minutos para agendar no mesmo dia (padrão: 30) */
   minBufferMinutes?: number;
+  /** Fuso horário IANA (padrão: America/Sao_Paulo) */
+  timeZone?: string;
 };
 
 export interface DayScheduleResolution {
@@ -234,9 +287,15 @@ export function resolveDayScheduleForDate(
   targetDate: string,
   schedules?: unknown,
   is24h?: boolean,
+  timeZone: string = "America/Sao_Paulo",
 ): DayScheduleResolution {
   const cleanDate = String(targetDate || "").slice(0, 10);
-  const ref = new Date(`${cleanDate}T12:00:00-03:00`);
+  if (!isValidCalendarDateString(cleanDate)) {
+    return { closed: true, weekdayName: "", startTime: "08:00", endTime: "18:00" };
+  }
+  const tz = String(timeZone || "").trim() || "America/Sao_Paulo";
+  const offset = resolveTimezoneOffsetForDate(cleanDate, tz);
+  const ref = new Date(`${cleanDate}T12:00:00${offset}`);
   const dayMap: Record<string, string> = {
     Sun: "Domingo",
     Mon: "Segunda-feira",
@@ -248,12 +307,21 @@ export function resolveDayScheduleForDate(
   };
   let weekdayName = "";
   if (!isNaN(ref.getTime())) {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: "America/Sao_Paulo",
-      weekday: "short",
-    }).formatToParts(ref);
-    const wd = parts.find((p) => p.type === "weekday")?.value || "";
-    weekdayName = dayMap[wd] || "";
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        weekday: "short",
+      }).formatToParts(ref);
+      const wd = parts.find((p) => p.type === "weekday")?.value || "";
+      weekdayName = dayMap[wd] || "";
+    } catch {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Sao_Paulo",
+        weekday: "short",
+      }).formatToParts(ref);
+      const wd = parts.find((p) => p.type === "weekday")?.value || "";
+      weekdayName = dayMap[wd] || "";
+    }
   }
 
   if (!is24h && Array.isArray(schedules) && schedules.length > 0 && weekdayName) {
@@ -282,7 +350,7 @@ export function resolveDayScheduleForDate(
  * Calcula os horários livres num determinado dia a partir dos intervalos ocupados
  * (Google Calendar freebusy + appointments do banco).
  *
- * Retorna array de strings de horários livres no fuso de Brasília (ex: ["09:00", "09:30", "14:00"]).
+ * Retorna array de strings de horários livres no fuso configurado (ex: ["09:00", "09:30", "14:00"]).
  * Reduz enormemente o consumo de tokens e elimina erros de timezone da IA.
  */
 export function calculateFreeSlots(options: FreeSlotsOptions): string[] {
@@ -297,21 +365,24 @@ export function calculateFreeSlots(options: FreeSlotsOptions): string[] {
     stepMinutes = 30,
     nowDate = new Date(),
     minBufferMinutes = 30,
+    timeZone = "America/Sao_Paulo",
   } = options;
 
-  if (!targetDate || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+  if (!targetDate || !isValidCalendarDateString(targetDate)) {
     return [];
   }
 
+  const tz = String(timeZone || "").trim() || "America/Sao_Paulo";
+  const offset = resolveTimezoneOffsetForDate(targetDate, tz);
   const durationMs = Math.max(15, durationMinutes) * 60_000;
   const stepMs = Math.max(15, stepMinutes) * 60_000;
   const nowThresholdMs = nowDate.getTime() + Math.max(0, minBufferMinutes) * 60_000;
 
-  // Limite final do expediente na data (no fuso de Brasília, -03:00)
+  // Limite final do expediente na data no fuso configurado
   const pad = (n: number) => String(n).padStart(2, "0");
   const startClock = startTime && /^\d{2}:\d{2}$/.test(startTime) ? startTime : `${pad(startHour)}:00`;
   const endClock = endTime && /^\d{2}:\d{2}$/.test(endTime) ? endTime : `${pad(endHour)}:00`;
-  const businessEnd = new Date(`${targetDate}T${endClock}:00-03:00`);
+  const businessEnd = new Date(`${targetDate}T${endClock}:00${offset}`);
   const businessEndMs = businessEnd.getTime();
   if (isNaN(businessEndMs)) return [];
 
@@ -324,8 +395,8 @@ export function calculateFreeSlots(options: FreeSlotsOptions): string[] {
 
   const freeSlots: string[] = [];
 
-  // Itera minuto a minuto do expediente
-  const startDay = new Date(`${targetDate}T${startClock}:00-03:00`);
+  // Itera por step do expediente
+  const startDay = new Date(`${targetDate}T${startClock}:00${offset}`);
   let currentStartMs = startDay.getTime();
   if (isNaN(currentStartMs)) return [];
 
@@ -342,14 +413,24 @@ export function calculateFreeSlots(options: FreeSlotsOptions): string[] {
       );
 
       if (!hasConflict) {
-        // Converte o currentStartMs para HH:MM em America/Sao_Paulo
+        // Converte o currentStartMs para HH:MM no fuso configurado (formato 00:00..23:59)
         const slotDate = new Date(currentStartMs);
-        const timeStr = slotDate.toLocaleTimeString("pt-BR", {
-          hour: "2-digit",
-          minute: "2-digit",
-          timeZone: "America/Sao_Paulo",
-          hour12: false,
-        });
+        let timeStr: string;
+        try {
+          timeStr = slotDate.toLocaleTimeString("pt-BR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: tz,
+            hourCycle: "h23",
+          });
+        } catch {
+          timeStr = slotDate.toLocaleTimeString("pt-BR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: "America/Sao_Paulo",
+            hourCycle: "h23",
+          });
+        }
         freeSlots.push(timeStr);
       }
     }

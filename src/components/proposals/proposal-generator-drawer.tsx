@@ -48,7 +48,7 @@ import {
   type ProposalPlanChoice,
   type ProposalStudioTemplate,
   type PublicProposalView,
-} from "@/lib/proposals";
+} from "@/lib/proposals-shared";
 
 export interface ProposalDrawerLeadSeed {
   leadId?: string | number | null;

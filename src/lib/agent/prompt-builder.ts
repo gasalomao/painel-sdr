@@ -1,3 +1,14 @@
+export interface AgentChannelContext {
+  channel: "whatsapp" | "instagram";
+  maxChars?: number;
+  bridgeToWhatsapp?: boolean;
+  bridgeWhatsappPhone?: string | null;
+  bridgeWhatsappLink?: string | null;
+  leadHasPhone?: boolean;
+  leadPhoneDisplay?: string | null;
+  customInstructions?: string | null;
+}
+
 export interface BuildAgentPromptParams {
   agentConfig: {
     name?: string | null;
@@ -9,6 +20,10 @@ export interface BuildAgentPromptParams {
   knowledgeTopics: Array<{ title: string }>;
   manuallyInsertedKbTitles: Set<string>;
   hasCatalogOrPhotoKb: boolean;
+  hasPhotoKb?: boolean;
+  hasStockKb?: boolean;
+  sdrDossierEnabled?: boolean;
+  sitePreviewEnabled?: boolean;
   calendarEnabled: boolean;
   calendarDuration: number;
   calendarOptionalFields: Record<string, boolean>;
@@ -16,6 +31,59 @@ export interface BuildAgentPromptParams {
   promptVariablesLines: string[];
   funilInstrucao: string;
   capturedVariablesPrompt: string;
+  channelContext?: AgentChannelContext | null;
+}
+
+export function buildChannelContextBlock(channelContext?: AgentChannelContext | null): string {
+  if (!channelContext || channelContext.channel !== "instagram") {
+    return "";
+  }
+
+  const maxChars = Math.max(200, Math.min(950, Number(channelContext.maxChars) || 950));
+  const lines: string[] = [
+    "Canal ativo nesta conversa: Instagram Direct (DM via API Oficial Meta).",
+    `- Responda em mensagens curtas, naturais de DM (2-3 linhas, no máximo ${maxChars} caracteres por balão).`,
+    "- RESPOSTA SEMPRE EM TEXTO: nunca prometa nem tente enviar áudio/voz no Instagram (mesmo quando o cliente enviar áudio transcrito, responda em texto natural).",
+    "- Janela de atendimento de 24h da Meta: seja direto, cordial e objetivo para avançar o atendimento dentro da janela ativa.",
+    "- Não envie arquivos PDF/documentos diretamente pela DM (se precisar enviar prévia interativa ou proposta completa, use link ou convide para o WhatsApp).",
+  ];
+
+  if (channelContext.bridgeToWhatsapp) {
+    const cleanPhone = String(channelContext.bridgeWhatsappPhone || "").replace(/\D/g, "");
+    const bridgeLink =
+      String(channelContext.bridgeWhatsappLink || "").trim() ||
+      (cleanPhone.length >= 10
+        ? `https://wa.me/${cleanPhone.startsWith("55") || cleanPhone.length > 11 ? cleanPhone : `55${cleanPhone}`}?text=${encodeURIComponent("Oi! Vim do Instagram sobre a prévia do site")}`
+        : "");
+
+    lines.push(
+      "- PONTE ESTRATÉGICA INSTAGRAM -> WHATSAPP ATIVA: quando o lead aceitar ver a prévia gratuita ou demonstrar interesse em avançar para material/proposta, convide-o com naturalidade a continuar no WhatsApp (onde a prévia interativa/vídeo abre melhor).",
+    );
+    if (bridgeLink) {
+      lines.push(
+        `  - Link preferencial do nosso WhatsApp para o cliente chamar (gera inbound orgânico): ${bridgeLink}`,
+      );
+    }
+    if (channelContext.leadHasPhone && channelContext.leadPhoneDisplay) {
+      lines.push(
+        `  - O CRM já possui o telefone ${channelContext.leadPhoneDisplay} deste lead: você pode confirmar se pode enviar a prévia nesse WhatsApp ou se ele prefere outro número.`,
+      );
+    } else if (!bridgeLink) {
+      lines.push(
+        "  - Peça de forma leve o número de WhatsApp do cliente para enviar a prévia assim que ficar pronta.",
+      );
+    }
+    lines.push(
+      "  - Se o cliente preferir continuar pelo Instagram mesmo, respeite sem insistir e conduza normalmente por aqui.",
+    );
+  }
+
+  const extra = String(channelContext.customInstructions || "").trim();
+  if (extra) {
+    lines.push(extra);
+  }
+
+  return `\n\n<channel_context>\n${lines.join("\n")}\n</channel_context>`;
 }
 
 export interface AgentPromptBundle {
@@ -34,6 +102,9 @@ export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPro
     knowledgeTopics,
     manuallyInsertedKbTitles,
     hasCatalogOrPhotoKb,
+    hasPhotoKb,
+    sdrDossierEnabled,
+    sitePreviewEnabled,
     calendarEnabled,
     calendarDuration,
     calendarOptionalFields,
@@ -41,7 +112,9 @@ export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPro
     promptVariablesLines,
     funilInstrucao,
     capturedVariablesPrompt,
+    channelContext,
   } = params;
+  const showPhotoRules = hasPhotoKb ?? hasCatalogOrPhotoKb;
 
   const autoRules: string[] = [];
 
@@ -74,7 +147,7 @@ export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPro
 
   const hasKnowledgeBase = knowledgeTopics.length > 0;
 
-  const directiveFotoBlock = hasCatalogOrPhotoKb
+  const directiveFotoBlock = showPhotoRules
     ? `
 7. ENVIO DE FOTO/IMAGEM DE PRODUTO (CRÍTICO):
    - Quando o cliente pedir foto/ver o produto, ou quando você for descrever um produto cuja ficha na base contiver uma linha "- **Foto Oficial**: [IMAGEM: URL]", você DEVE incluir a tag EXATA na sua resposta.
@@ -86,7 +159,7 @@ export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPro
 `
     : "";
 
-  const catalogFormatBlock = hasCatalogOrPhotoKb
+  const catalogFormatBlock = showPhotoRules
     ? `
 
 ## FORMATO DE RESPOSTA COM MÚLTIPLOS PRODUTOS (CATÁLOGO, QUANDO APLICÁVEL):
@@ -142,6 +215,36 @@ NÃO INVENTE informações sobre serviços, planos, produtos, preços, prazos, h
 </anti_hallucination_rules>
 `;
 
+  const sdrPlaybookBlock = sdrDossierEnabled
+    ? `
+<sdr_playbook>
+Regras quando <lead_context> trouxer Dossiê / Flags táticas:
+- LGPD/Sigilo: use porte, tempo de CNPJ, sócios e faixa etária apenas nos bastidores; NUNCA cite CNPJ, Receita Federal, capital social ou idade na conversa.
+- canal=recepcao_comercial: se parecer secretária/recepção, não despeje pitch técnico; cumprimente com leveza e peça encaminhamento para o decisor indicado.
+- canal=socio_direto ou provavel_socio: trate pelo primeiro nome com naturalidade consultiva.
+- site=broken_site: PROIBIDO dizer que "não tem site"; confirme que o endereço vinculado no Google falhou ao abrir (sem siglas DNS/SSL/HTTP) e ofereça prévia gratuita.
+- site=weak_site: reconheça que usam página simples/improvisada (destaque se ads_ativos=sim) e ofereça prévia própria mais rápida para converter no WhatsApp.
+- site=no_site: destaque a presença no Google sem site próprio e ofereça prévia gratuita sob medida.
+- site=waf_protected: PROIBIDO afirmar/insinuar que o site está fora do ar ou quebrado (verificação inconclusiva/WAF); foque em conversão para WhatsApp.
+- site=active_site: foque em aumentar conversão de visitantes do Google para WhatsApp e ofereça mostrar nova proposta visual gratuita.
+- sistemas=...: se pertinente, mencione que o novo site integra aos botões/agenda atuais sem mudar a rotina da equipe.
+</sdr_playbook>`
+    : "";
+
+  const sitePreviewRulesBlock = sitePreviewEnabled
+    ? `
+<site_preview_rules>
+Regras quando <lead_context> trouxer "Prévia de Site":
+- PRIORIDADE DE ROTEIRO: siga sempre as palavras, preços, duração de reunião e política de domínio/contrato definidas em <core_instructions>.
+- NAO_SOLICITADA / PREVIA_FALHOU / novo: quando o cliente aceitar ver a prévia gratuita, chame a tool "solicitar_previa_site" e responda seguindo exatamente o roteiro de <core_instructions>.
+- PREVIA_SOLICITADA: cliente já aceitou e a prévia está em produção (sem repetir oferta nem inventar link).
+- PREVIA_PRONTA:
+  * Se "Envio do link da prévia: confirmar_disponibilidade_antes": confirme primeiro se pode ver no celular agora, SEM enviar o link neste turno.
+  * Se "envio_direto_liberado" ou "confirmado_liberar_link": envie exatamente o Link informado seguindo a Fase 2 de <core_instructions>.
+  * Quando o cliente confirmar horário de reunião, acione a tool de agenda definida em <core_instructions> (ou "agendar_reuniao_fechamento" se Google Calendar estiver desativado).
+</site_preview_rules>`
+    : "";
+
   const promptMaster = `
 <system_identity>
 Nome: ${agentConfig.name}
@@ -166,7 +269,7 @@ ${autoRulesBlock}
 5. CONTINUIDADE — NÃO RECOMECE: Leia o histórico real da conversa e <lead_context> antes de responder. Se já houve disparo/follow-up anterior, NÃO repita saudações já trocadas ("Bom dia", "Tudo bem?") nem perguntas já respondidas — dê continuidade natural ao que o cliente acabou de dizer. Use os dados de CRM apenas para contextualizar com naturalidade.
 6. Seja natural, humano e empático. Quando <core_instructions> mencionar placeholders como {{chave}}, utilize automaticamente o valor correspondente em <prompt_variables> (sem imprimir as chaves {{}}).
 ${directiveFotoBlock}</execution_directives>
-${antiHallucinationBlock}`;
+${antiHallucinationBlock}${sdrPlaybookBlock}${sitePreviewRulesBlock}`;
 
   const promptVariablesBlock =
     promptVariablesLines.length > 0
@@ -179,10 +282,11 @@ ${antiHallucinationBlock}`;
   const dataGoalsBlock = capturedVariablesPrompt.trim()
     ? `\n\n<data_collection_goals>\n${capturedVariablesPrompt}\n</data_collection_goals>`
     : "";
+  const channelContextBlock = buildChannelContextBlock(channelContext);
 
   const turnContextBlock = `<lead_context>
 ${leadContextBlock || "(sem dados de CRM/disparo/follow-up para este lead)"}
-</lead_context>${promptVariablesBlock}${funnelStageBlock}${dataGoalsBlock}`;
+</lead_context>${channelContextBlock}${promptVariablesBlock}${funnelStageBlock}${dataGoalsBlock}`;
 
   return { promptMaster, turnContextBlock };
 }

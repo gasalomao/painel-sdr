@@ -1,6 +1,18 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
+import { isInstagramProvider } from "@/lib/providers/types";
+import { isInstagramJid } from "@/lib/jid-utils";
 import { registerPendingAutomatedSend } from "@/lib/manual-send-registry";
+
+function isInstagramProviderSafe(provider: string | null | undefined): boolean {
+  return isInstagramProvider(provider);
+}
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 export interface NotifyOwnerPreviewAcceptedParams {
   clientId: string;
@@ -30,9 +42,11 @@ function normalizeOwnerJid(raw?: string | null): string | null {
 async function resolveOwnerNotificationTarget(
   clientId: string,
   preferredInstance: string,
-  explicitOwnerPhone?: string | null
+  explicitOwnerPhone?: string | null,
+  sourceRemoteJid?: string | null,
 ): Promise<{ ownerJid: string | null; viaInstance: string }> {
   let ownerRaw = explicitOwnerPhone || null;
+  const sourceIsInstagram = isInstagramJidSafe(sourceRemoteJid);
 
   if (!ownerRaw) {
     try {
@@ -49,21 +63,41 @@ async function resolveOwnerNotificationTarget(
     } catch { /* ignore */ }
   }
 
-  let viaInstance = preferredInstance;
+  let viaInstance = sourceIsInstagram ? "" : preferredInstance;
+  let preferredIsInstagram = sourceIsInstagram;
+
   try {
     const { data: conns } = await supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, status, provider_config")
+      .select("instance_name, status, provider, provider_config")
       .eq("client_id", clientId);
 
     if (Array.isArray(conns)) {
-      const connected = conns.filter((c) => {
-        const st = String((c as { status?: string }).status || "").toLowerCase();
+      type ConnRow = {
+        instance_name?: string;
+        status?: string;
+        provider?: string | null;
+        provider_config?: Record<string, unknown> | null;
+      };
+      const typedConns = conns as ConnRow[];
+
+      const preferredRow = preferredInstance
+        ? typedConns.find((c) => c.instance_name === preferredInstance)
+        : undefined;
+      if (preferredRow && isInstagramProviderSafe(preferredRow.provider)) {
+        preferredIsInstagram = true;
+        viaInstance = "";
+      }
+
+      const whatsappConnected = typedConns.filter((c) => {
+        if (isInstagramProviderSafe(c.provider)) return false;
+        const st = String(c.status || "").toLowerCase();
         return st === "open" || st === "connected" || st === "online";
       });
+
       if (!ownerRaw) {
-        for (const c of conns) {
-          const pCfg = (c as { provider_config?: Record<string, unknown> | null }).provider_config;
+        for (const c of typedConns) {
+          const pCfg = c.provider_config;
           const p = pCfg?.owner_alert_phone || pCfg?.alert_phone;
           if (p) {
             ownerRaw = String(p);
@@ -71,15 +105,18 @@ async function resolveOwnerNotificationTarget(
           }
         }
       }
-      if (!viaInstance && connected[0]) {
-        viaInstance = String((connected[0] as { instance_name?: string }).instance_name || "");
+
+      // Trap #22: se a conversa ocorreu no Instagram (JID ou provider IG), resolver explicitamente
+      // uma conexão WhatsApp aberta do tenant para notificar o dono (nunca enviar @s.whatsapp.net no canal IG).
+      if ((!viaInstance || preferredIsInstagram) && whatsappConnected[0]?.instance_name) {
+        viaInstance = String(whatsappConnected[0].instance_name);
       }
     }
   } catch { /* ignore */ }
 
   return {
     ownerJid: normalizeOwnerJid(ownerRaw),
-    viaInstance: viaInstance || preferredInstance,
+    viaInstance: preferredIsInstagram ? viaInstance : viaInstance || preferredInstance,
   };
 }
 
@@ -137,18 +174,22 @@ export async function notifyOwnerPreviewAccepted(
     } catch { /* non-fatal */ }
   }
 
-  const target = await resolveOwnerNotificationTarget(clientId, instanceName, ownerPhone);
+  const target = await resolveOwnerNotificationTarget(clientId, instanceName, ownerPhone, remoteJid);
   if (!target.ownerJid || !target.viaInstance) {
-    return { notified: false, reason: "owner_phone_not_configured" };
+    return {
+      notified: false,
+      reason: !target.ownerJid ? "owner_phone_not_configured" : "no_whatsapp_connection_for_handoff",
+    };
   }
 
-  const leadPhone = remoteJid.replace(/@.*$/, "");
-  const labelEmpresa = String(companyName || "").trim() || leadPhone;
+  const fromInstagram = isInstagramJidSafe(remoteJid);
+  const leadIdentifier = remoteJid.replace(/@.*$/, "");
+  const labelEmpresa = String(companyName || "").trim() || leadIdentifier;
   const alertLines = [
     `🔔 *NOVA PRÉVIA ACEITA — MODO X1*`,
     `🏢 Empresa: *${labelEmpresa}*`,
-    `📱 WhatsApp do Lead: ${leadPhone}`,
-    `📡 Chip: ${instanceName}`,
+    fromInstagram ? `📸 Instagram do Lead: ${leadIdentifier}` : `📱 WhatsApp do Lead: ${leadIdentifier}`,
+    fromInstagram ? `📡 Canal origem: Instagram (${instanceName})` : `📡 Chip: ${instanceName}`,
     summary ? `📝 Resumo: ${summary.slice(0, 220)}` : "",
     `👉 A IA foi pausada neste lead. Gere e agende a prévia no painel (Prospecção Sites) e assuma no X1!`,
   ].filter(Boolean);
@@ -207,11 +248,20 @@ export async function notifyOwnerPreviewOpened(
     ownerPhone,
   } = params;
 
-  const target = await resolveOwnerNotificationTarget(clientId, String(instanceName || ""), ownerPhone);
+  const target = await resolveOwnerNotificationTarget(
+    clientId,
+    String(instanceName || ""),
+    ownerPhone,
+    remoteJid,
+  );
   if (!target.ownerJid || !target.viaInstance) {
-    return { notified: false, reason: "owner_phone_not_configured" };
+    return {
+      notified: false,
+      reason: !target.ownerJid ? "owner_phone_not_configured" : "no_whatsapp_connection_for_handoff",
+    };
   }
 
+  const fromInstagram = isInstagramJidSafe(remoteJid);
   const leadPhone = String(remoteJid || "").replace(/@.*$/, "");
   const labelEmpresa = String(companyName || "").trim() || leadPhone || "Lead";
   const headline = isReopen
@@ -221,7 +271,11 @@ export async function notifyOwnerPreviewOpened(
   const alertLines = [
     headline,
     `🏢 Empresa: *${labelEmpresa}*`,
-    leadPhone ? `📱 WhatsApp do Lead: ${leadPhone}` : "",
+    leadPhone
+      ? fromInstagram
+        ? `📸 Instagram do Lead: ${leadPhone}`
+        : `📱 WhatsApp do Lead: ${leadPhone}`
+      : "",
     previewUrl ? `🔗 Prévia: ${previewUrl}` : "",
     `👉 Momento quente! Chame agora no X1 enquanto o lead está vendo o site.`,
   ].filter(Boolean);

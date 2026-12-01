@@ -9,7 +9,7 @@ import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { maskJid, truncForLog } from "@/lib/pii";
 import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
 import { describeDocument, describeImage, refreshProfilePicIfStale, sanitizeLogPayload, uploadMediaBase64 } from "../shared-helpers";
-import { safeSecretEqual, shouldLogOnce } from "@/lib/webhook-security";
+import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import {
   processIncomingGroupMessage,
@@ -522,31 +522,42 @@ async function findOrCreateSession(contactId: string, instanceName: string, remo
 export async function POST(req: NextRequest) {
   console.log("\n>>> 🔌 WEBHOOK RECEBIDO:", new Date().toISOString());
 
-  // Lê o body como texto uma vez — precisamos do instance ANTES de validar
-  // o secret per-instância. Depois reparseamos pra usar normalmente.
-  let rawBody: string;
-  try {
-    rawBody = await req.text();
-  } catch {
-    return NextResponse.json({ success: false, error: "Body inválido" }, { status: 400 });
+  // Lê o body com limite rígido de bytes ANTES de JSON.parse (evita DoS pre-auth).
+  const bodyRead = await (async () => {
+    try {
+      if (typeof webhookSecurity.readBoundedRawBody === "function") {
+        return await webhookSecurity.readBoundedRawBody(req);
+      }
+    } catch {
+      // Fallback para mocks parciais de "@/lib/webhook-security"
+    }
+    const maxBytes = 5 * 1024 * 1024;
+    const cl = Number(req.headers.get("content-length") || "0");
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+    }
+    try {
+      const rawText = await req.text();
+      const rawBuf = Buffer.from(rawText, "utf8");
+      if (rawBuf.byteLength > maxBytes) {
+        return { ok: false as const, status: 413 as const, error: "Payload muito grande" };
+      }
+      return { ok: true as const, rawBuf, rawText };
+    } catch {
+      return { ok: false as const, status: 400 as const, error: "Body inválido" };
+    }
+  })();
+  if (!bodyRead.ok) {
+    return NextResponse.json({ success: false, error: bodyRead.error }, { status: bodyRead.status });
   }
+  const rawBody = bodyRead.rawText;
 
   try {
     const body = JSON.parse(rawBody);
-    const eventName = body.event || body.type || "unknown";
 
     // ============================================================
-    // VALIDAÇÃO DE ORIGEM — per-instância (STRICT por padrão)
+    // VALIDAÇÃO DE ORIGEM — per-instância (STRICT por padrão) ANTES de rotear eventos
     // ============================================================
-    // O secret é gerado quando o cliente clica "Registrar Webhook" e fica em
-    // channel_connections.provider_config.webhook_secret. Evolution v2 manda
-    // como X-Webhook-Secret.
-    //
-    // SEC-C3: antes o mismatch só LOGAVA (fail-open) — payload forjado
-    // disparava mensagens e tools do agente. Agora: se a instância TEM
-    // secret configurado, header errado/ausente → 401. Escape explícito pra
-    // migração de instância legada: provider_config.webhook_strict=false.
-    // Instância SEM secret segue aceitando (log 1x) até provisionar.
     const instanceName = String(body.instance || body.instance_name || "");
     if (!instanceName) {
       return NextResponse.json({ success: false, error: "Instância ausente" }, { status: 400 });
@@ -561,14 +572,14 @@ export async function POST(req: NextRequest) {
         .maybeSingle();
       if (connError || !conn?.client_id) throw connError || new Error("connection_not_found");
       clientId = conn.client_id;
-      const cfg = (conn.provider_config || {}) as any;
-      const expected = cfg.webhook_secret as string | undefined;
+      const cfg = (conn.provider_config || {}) as Record<string, unknown>;
+      const expected = typeof cfg.webhook_secret === "string" ? cfg.webhook_secret : undefined;
       const strict = cfg.webhook_strict !== false;
       const got = req.headers.get("x-webhook-secret") || req.headers.get("x-internal-secret");
       if (!expected && strict) {
         return NextResponse.json({ success: false, error: "Webhook secret não configurado" }, { status: 401 });
       }
-      if (expected && !safeSecretEqual(got, expected)) {
+      if (expected && !webhookSecurity.safeSecretEqual(got, expected)) {
         const reason = got ? "header_mismatch" : "header_absent";
         await supabase.from("webhook_logs").insert({
           client_id: clientId,
@@ -581,7 +592,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ success: false, error: "Não autorizado" }, { status: 401 });
         }
       }
-      if (!expected && shouldLogOnce("no-secret", instanceName)) {
+      if (!expected && webhookSecurity.shouldLogOnce("no-secret", instanceName)) {
         console.warn(`>>> webhook sem secret em ${instanceName} (strict=false)`);
       }
     } catch {
@@ -591,6 +602,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: "Instância não cadastrada" }, { status: 401 });
     }
 
+    const eventName = body.event || body.type || "unknown";
     const overrideAgentId = req.nextUrl.searchParams.get("agentId");
 
     console.log(">>> [Evolution API v2] Evento:", eventName, "| Instância:", instanceName);
@@ -603,7 +615,20 @@ export async function POST(req: NextRequest) {
       event: eventName,
       payload: { level: "raw", event: eventName, instance: instanceName, raw: sanitizeLogPayload(body) },
       created_at: new Date().toISOString()
-    }).then(({ error }) => error && console.error("❌ Log error:", error.message));
+    }).then(({ error }) => {
+      if (error) {
+        console.error("❌ Log error:", error.message);
+      } else {
+        import("@/lib/realtime-hub")
+          .then((m) =>
+            m.publishTenantRealtimeEvent?.(clientId!, "webhook_logs", "INSERT", {
+              instance_name: instanceName,
+              event: eventName,
+            }),
+          )
+          .catch(() => {});
+      }
+    });
 
     // ============================================================
     // EVENTO: messages.upsert
@@ -988,6 +1013,26 @@ export async function POST(req: NextRequest) {
         // eterna sem preview nem descrição, IA respondia cega, e vídeo NUNCA
         // tinha upload. Agora é inline, igual áudio/GO/Cloud.
         let mediaUrlInline: string | null = null;
+        if (
+          hasMedia &&
+          !base64Media &&
+          !fromMe &&
+          finalId &&
+          (msgType === "image" || msgType === "document") &&
+          !groupDisabled &&
+          clientActive &&
+          aiQuotaAllowed
+        ) {
+          try {
+            const got = await evolution.getBase64FromMedia(finalId, instanceName, remoteJid, fromMe);
+            base64Media = got?.base64 || got?.data?.base64 || got?.message?.base64 || null;
+          } catch (fetchErr: unknown) {
+            console.warn(
+              "[Media] getBase64FromMedia (imagem/doc) falhou:",
+              fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+            );
+          }
+        }
         if (hasMedia && base64Media && !fromMe && (msgType === "image" || msgType === "document" || msgType === "video")) {
           try {
             mediaUrlInline = await uploadMediaBase64(base64Media, remoteJid, effMimetype, clientId);
@@ -1148,13 +1193,42 @@ export async function POST(req: NextRequest) {
 
         console.log(">>> MESSAGE SALVA:", finalId, "| sender:", sender);
 
+        import("@/lib/realtime-hub")
+          .then((m) => {
+            m.publishTenantRealtimeEvent?.(clientId!, "chats_dashboard", "INSERT", {
+              client_id: clientId,
+              instance_name: instanceName,
+              message_id: finalId,
+              remote_jid: remoteJid,
+              sender_type: sender === "ai" ? "ai" : sender,
+              content: initialContent,
+              status_envio: fromMe ? "sent" : "received",
+              media_type: msgType && msgType !== "text" ? msgType : null,
+              media_url: mediaUrl ?? null,
+              mimetype: finalMime ?? null,
+              created_at: basePayload.created_at,
+            });
+          })
+          .catch(() => {});
+
         // === 3. Atualizar session: last_message_at + unread_count ===
         if (session?.id) {
-          const updatePayload: any = { last_message_at: new Date().toISOString() };
+          const updatePayload: Record<string, unknown> = { last_message_at: new Date().toISOString() };
           if (!fromMe) {
-            updatePayload.unread_count = (session as any).unread_count ? (session as any).unread_count + 1 : 1;
+            const prevUnread = (session as { unread_count?: number }).unread_count;
+            updatePayload.unread_count = prevUnread ? prevUnread + 1 : 1;
           }
-          supabase.from("sessions").update(updatePayload).eq("id", session.id).then(() => { }, () => { });
+          supabase.from("sessions").update(updatePayload).eq("id", session.id).then(() => {
+            import("@/lib/realtime-hub")
+              .then((m) => {
+                m.publishTenantRealtimeEvent?.(clientId!, "sessions", "UPDATE", {
+                  id: session.id,
+                  instance_name: instanceName,
+                  _signal_only: true,
+                });
+              })
+              .catch(() => {});
+          }, () => { });
         }
 
         // === Auto-pausa da IA quando um HUMANO assume a conversa ===
@@ -1437,7 +1511,7 @@ export async function POST(req: NextRequest) {
           console.log(`[Webhook] Resposta de confirmação/remarcação de agendamento tratada diretamente para ${maskJid(remoteJid)}.`);
         } else if (!fromMe && msgType !== "reaction" && agentText && session?.id && !groupDisabled) {
           if (!clientActive) {
-            if (shouldLogOnce("inactive", clientId)) {
+            if (webhookSecurity.shouldLogOnce("inactive", clientId)) {
               supabase.from("webhook_logs").insert({
                 instance_name: instanceName,
                 client_id: clientId,
@@ -1447,7 +1521,7 @@ export async function POST(req: NextRequest) {
               }).then(() => { }, () => { });
             }
           } else if (!aiQuotaAllowed) {
-            if (shouldLogOnce("quota", clientId)) {
+            if (webhookSecurity.shouldLogOnce("quota", clientId)) {
               supabase.from("webhook_logs").insert({
                 instance_name: instanceName,
                 client_id: clientId,
@@ -1488,41 +1562,81 @@ export async function POST(req: NextRequest) {
                 created_at: new Date().toISOString(),
               }).then(() => { }, () => { });
               try {
-                const agentMod = await import("@/app/api/agent/process/route");
-                const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
-                // Mantém o INTERNAL_SECRET_HEADER pra passar pelo gate do agent/process
-                const fakeReq = new Request(`${INTERNAL_BASE}/api/agent/process`, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    [INTERNAL_SECRET_HEADER]: internalSecretValue,
-                    ...(overrideAgentId ? { "x-test-agent-id": overrideAgentId } : {}),
-                  },
-                  body: JSON.stringify({
-                    instanceName,
-                    remoteJid,
-                    ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
-                    text: agentText,
-                    inboundMessageType: msgType,
-                    messageId: finalId || null,
-                    sessionId: session.id,
-                  }),
-                });
-                // Invoca agent/process com orçamento HTTP seguro para evitar retries em buffers longos
-                const dispatch = await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq as any));
-                console.log(
-                  dispatch.timedOut
-                    ? "[Webhook] ⏱ Agent prosseguindo em background para evitar timeout de webhook:"
-                    : "[Webhook] ✓ Agent dispatch concluído pra",
-                  maskJid(remoteJid),
-                );
-              } catch (e: any) {
-                console.error("[Webhook] Erro ao disparar IA:", e?.message);
+                // Alinhado com /chat sidebar: quando a sessão já define agent_id, propaga via x-test-agent-id
+                const effectiveAgentId =
+                  session?.agent_id != null ? String(session.agent_id) : overrideAgentId || null;
+                let dispatchedViaQueue = false;
+                if (process.env.AGENT_ASYNC_QUEUE_ENABLED === "true") {
+                  try {
+                    const { enqueueAgentJob } = await import("@/lib/agent/agent-job-queue");
+                    if (typeof enqueueAgentJob === "function") {
+                      const qRes = await enqueueAgentJob({
+                        clientId,
+                        instanceName,
+                        remoteJid,
+                        messageId: finalId || null,
+                        payload: {
+                          instanceName,
+                          remoteJid,
+                          ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
+                          text: agentText,
+                          inboundMessageType: msgType,
+                          messageId: finalId || null,
+                          sessionId: session.id,
+                          ...(effectiveAgentId ? { overrideAgentId: effectiveAgentId } : {}),
+                        },
+                      });
+                      if (qRes.queued && !qRes.fallbackInline) {
+                        dispatchedViaQueue = true;
+                        console.log("[Webhook] ✓ Turno enfileirado em agent_jobs:", qRes.jobId || "dedup");
+                      }
+                    }
+                  } catch (qErr: unknown) {
+                    console.warn(
+                      "[Webhook] enqueueAgentJob falhou (fallback inline):",
+                      qErr instanceof Error ? qErr.message : String(qErr),
+                    );
+                  }
+                }
+                if (!dispatchedViaQueue) {
+                  const agentMod = await import("@/app/api/agent/process/route");
+                  const { dispatchAgentTurnBounded } = await import("@/lib/webhook-dispatch");
+                  // Mantém o INTERNAL_SECRET_HEADER pra passar pelo gate do agent/process
+                  const fakeReq = new NextRequest(`${INTERNAL_BASE}/api/agent/process`, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      [INTERNAL_SECRET_HEADER]: internalSecretValue,
+                      ...(effectiveAgentId ? { "x-test-agent-id": effectiveAgentId } : {}),
+                    },
+                    body: JSON.stringify({
+                      instanceName,
+                      remoteJid,
+                      ...(altWhatsappJid ? { alternateJid: altWhatsappJid } : {}),
+                      text: agentText,
+                      inboundMessageType: msgType,
+                      messageId: finalId || null,
+                      sessionId: session.id,
+                    }),
+                  });
+                  // Invoca agent/process com orçamento HTTP seguro para evitar retries em buffers longos
+                  const dispatch = await dispatchAgentTurnBounded(() => agentMod.POST(fakeReq));
+                  console.log(
+                    dispatch.timedOut
+                      ? "[Webhook] ⏱ Agent prosseguindo em background para evitar timeout de webhook:"
+                      : "[Webhook] ✓ Agent dispatch concluído pra",
+                    maskJid(remoteJid),
+                  );
+                }
+              } catch (e: unknown) {
+                const errMsg = e instanceof Error ? e.message : String(e);
+                const errStack = e instanceof Error ? String(e.stack || "").slice(0, 500) : "";
+                console.error("[Webhook] Erro ao disparar IA:", errMsg);
                 await supabase.from("webhook_logs").insert({
                   instance_name: instanceName,
                   client_id: clientId,
                   event: "AGENT_DISPATCH_FETCH_FAIL",
-                  payload: { error: String(e?.message || e), stack: String(e?.stack || "").slice(0, 500), via: "direct-call" },
+                  payload: { error: errMsg, stack: errStack, via: "direct-call" },
                   created_at: new Date().toISOString(),
                 }).then(() => { }, () => { });
               }

@@ -76,7 +76,7 @@ export async function resolveAppRedirectUri(): Promise<string> {
         .eq("id", 1)
         .maybeSingle();
       if (config?.app_url) appUrl = config.app_url;
-    } catch {}
+    } catch { }
   }
   if (!appUrl) appUrl = "http://localhost:3000";
   return `${appUrl.replace(/\/+$/, "")}/api/auth/callback/google`;
@@ -112,7 +112,7 @@ export async function resolveGoogleCredentials(
           isCustom: true,
         };
       }
-    } catch {}
+    } catch { }
   }
 
   // 2. Variáveis de ambiente da plataforma (.env / Easypanel)
@@ -146,10 +146,26 @@ export async function resolveGoogleCredentials(
           isCustom: false,
         };
       }
-    } catch {}
+    } catch { }
   }
 
   return null;
+}
+
+export function isInvalidGrantError(err: unknown): boolean {
+  const rec = (err && typeof err === "object" ? err : null) as
+    | {
+      message?: unknown;
+      response?: { data?: { error?: unknown; error_description?: unknown } };
+    }
+    | null;
+  const hay = [
+    err instanceof Error ? err.message : String(err || ""),
+    String(rec?.message || ""),
+    String(rec?.response?.data?.error || ""),
+    String(rec?.response?.data?.error_description || ""),
+  ].join(" ");
+  return /invalid_grant/i.test(hay);
 }
 
 /**
@@ -179,13 +195,21 @@ export async function getOAuthClientForAgentOptions(
 
   oauth2.on("tokens", async (tokens) => {
     try {
-      const merged = { ...opts.google_tokens, ...tokens };
       if (agentId && supabaseAdmin) {
-        const newOptions = { ...opts, google_tokens: merged };
+        const { data: freshAgent } = await supabaseAdmin
+          .from("agent_settings")
+          .select("options")
+          .eq("id", agentId)
+          .maybeSingle();
+        const freshOpts = ((freshAgent?.options as AgentOptions | undefined) || opts) as AgentOptions;
+        const merged = { ...(freshOpts.google_tokens || opts.google_tokens || {}), ...tokens };
+        const newOptions = { ...freshOpts, google_tokens: merged };
         await supabaseAdmin
           .from("agent_settings")
           .update({ options: newOptions })
           .eq("id", agentId);
+        const { invalidateAgentConfigCache } = await import("@/lib/agent-config-cache");
+        invalidateAgentConfigCache(agentId);
       }
       if (onTokenUpdate) await onTokenUpdate(tokens);
     } catch (e) {
@@ -279,19 +303,22 @@ export async function createCalendarEvent(input: CreateEventInput): Promise<Goog
         attendees,
         conferenceData: input.createMeet
           ? {
-              createRequest: {
-                requestId: `meet-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                conferenceSolutionKey: { type: "hangoutsMeet" },
-              },
-            }
+            createRequest: {
+              requestId: `meet-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              conferenceSolutionKey: { type: "hangoutsMeet" },
+            },
+          }
           : undefined,
       },
     });
     return res.data as GoogleCalendarEvent;
   } catch (e: any) {
+    const expired = e?.code === 401 || isInvalidGrantError(e);
     throw new GoogleCalendarError(
-      `Falha ao criar evento no Google: ${e?.message || e}`,
-      e?.code === 401 ? "refresh_failed" : "api_error",
+      expired
+        ? "Token do Google Calendar expirado ou revogado (invalid_grant). Reconecte a conta Google deste agente."
+        : `Falha ao criar evento no Google: ${e?.message || e}`,
+      expired ? "refresh_failed" : "api_error",
       e?.errors
     );
   }
@@ -320,7 +347,14 @@ export async function listCalendarEvents(input: ListEventsInput): Promise<Google
     });
     return (res.data.items || []) as GoogleCalendarEvent[];
   } catch (e: any) {
-    throw new GoogleCalendarError(`Falha ao listar eventos: ${e?.message || e}`, "api_error", e?.errors);
+    const expired = e?.code === 401 || isInvalidGrantError(e);
+    throw new GoogleCalendarError(
+      expired
+        ? "Token do Google Calendar expirado ou revogado (invalid_grant). Reconecte a conta Google deste agente."
+        : `Falha ao listar eventos: ${e?.message || e}`,
+      expired ? "refresh_failed" : "api_error",
+      e?.errors,
+    );
   }
 }
 
@@ -393,7 +427,14 @@ export async function updateCalendarEvent(input: UpdateEventInput): Promise<Goog
     });
     return res.data as GoogleCalendarEvent;
   } catch (e: any) {
-    throw new GoogleCalendarError(`Falha ao atualizar evento: ${e?.message || e}`, "api_error", e?.errors);
+    const expired = e?.code === 401 || isInvalidGrantError(e);
+    throw new GoogleCalendarError(
+      expired
+        ? "Token do Google Calendar expirado ou revogado (invalid_grant). Reconecte a conta Google deste agente."
+        : `Falha ao atualizar evento: ${e?.message || e}`,
+      expired ? "refresh_failed" : "api_error",
+      e?.errors,
+    );
   }
 }
 
@@ -405,7 +446,14 @@ export async function cancelCalendarEvent(agentId: number, eventId: string, cale
   } catch (e: any) {
     // 410 (Gone) = já deletado. Não-fatal.
     if (e?.code === 410) return;
-    throw new GoogleCalendarError(`Falha ao cancelar evento: ${e?.message || e}`, "api_error", e?.errors);
+    const expired = e?.code === 401 || isInvalidGrantError(e);
+    throw new GoogleCalendarError(
+      expired
+        ? "Token do Google Calendar expirado ou revogado (invalid_grant). Reconecte a conta Google deste agente."
+        : `Falha ao cancelar evento: ${e?.message || e}`,
+      expired ? "refresh_failed" : "api_error",
+      e?.errors,
+    );
   }
 }
 

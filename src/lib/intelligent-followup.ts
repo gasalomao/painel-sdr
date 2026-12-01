@@ -1,8 +1,18 @@
 import { detectBotOrUraLoop, isExplicitOptOutRequest, type GuardHistoryMessage } from "@/lib/agent-guards";
 import { isChatRowInbound, isChatRowOutbound } from "@/lib/chat-direction";
-import { getBrazilPhoneVariants } from "@/lib/jid-utils";
+import { getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
 import { leadRowToTemplateContext, renderTemplate, type TemplateContext } from "@/lib/template-vars";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+
+const IG_WINDOW_24H_MS = 24 * 60 * 60 * 1000;
+const IG_WINDOW_SAFE_MARGIN_MS = 30 * 60 * 1000; // 30 min de segurança (23.5h)
+const IG_SOFT_TOUCH_BEFORE_EXPIRY_MS = 6 * 60 * 60 * 1000; // T+18h (6h antes de fechar 24h)
+
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
 
 export type WeekendGuardSetting = "sunday_only" | "sat_sun" | "none";
 
@@ -120,6 +130,7 @@ export interface EvaluateFollowupLocksInput {
   strategy: IntelligentFollowupStrategyConfig;
   now?: Date;
   remoteJid: string;
+  channel?: "whatsapp" | "instagram";
   pushName?: string | null;
   verifiedName?: string | null;
   isVerifiedBusiness?: boolean;
@@ -129,6 +140,7 @@ export interface EvaluateFollowupLocksInput {
     nome_negocio?: string | null;
     ramo_negocio?: string | null;
     categoria?: string | null;
+    telefone?: string | null;
     status?: string | null;
     previa_status?: string | null;
     link_previa?: string | null;
@@ -141,6 +153,8 @@ export interface EvaluateFollowupLocksInput {
     paused_by?: string | null;
     paused_at?: string | null;
     resume_at?: string | null;
+    last_customer_message_at?: string | null;
+    ig_window_expires_at?: string | null;
   } | null;
   messages: FollowupHistoryMessage[];
   attemptsSent: number;
@@ -151,6 +165,10 @@ export interface EvaluateFollowupLocksInput {
   dailyTenantCount?: number;
   chipHealth?: FollowupChipHealthSnapshot | null;
   previewOpenedAt?: string | null;
+  lastCustomerInboundAt?: string | null;
+  igWindowExpiresAt?: string | null;
+  instagramFollowupBefore24h?: boolean;
+  instagramFollowupWaFallback?: boolean;
 }
 
 export interface EvaluateFollowupLocksResult {
@@ -163,6 +181,8 @@ export interface EvaluateFollowupLocksResult {
   reason: string;
   isBreakupStep: boolean;
   callbackContext?: ScheduledCallbackRecord | null;
+  igWindowExpiresAt?: string | null;
+  whatsappFallbackRecommended?: boolean;
 }
 
 export interface ContextualClassifierOutput {
@@ -487,35 +507,148 @@ export function normalizeIntelligentFollowupStrategy(
   };
 }
 
+export interface PreviewTrackingStatus {
+  opened: boolean;
+  firstOpenedAt: string | null;
+  openCount: number;
+  token: string | null;
+}
+
+/**
+ * Normaliza leitura de `business_details.preview_tracking` aceitando tanto
+ * snake_case (`first_opened_at`, `open_count`) quanto camelCase (`firstOpenedAt`, `openCount`).
+ */
+export function extractPreviewTrackingStatus(
+  businessDetails: Record<string, unknown> | null | undefined,
+): PreviewTrackingStatus {
+  const tracking =
+    businessDetails &&
+    typeof businessDetails === "object" &&
+    typeof businessDetails.preview_tracking === "object" &&
+    businessDetails.preview_tracking !== null
+      ? (businessDetails.preview_tracking as Record<string, unknown>)
+      : null;
+
+  if (!tracking) {
+    return { opened: false, firstOpenedAt: null, openCount: 0, token: null };
+  }
+
+  const rawFirst = tracking.first_opened_at ?? tracking.firstOpenedAt;
+  const firstOpenedAt =
+    typeof rawFirst === "string" && rawFirst.trim().length > 0 ? rawFirst.trim() : null;
+  const rawCount = tracking.open_count ?? tracking.openCount;
+  const openCount = Number.isFinite(Number(rawCount)) ? Math.max(0, Number(rawCount)) : 0;
+  const token =
+    typeof tracking.token === "string" && tracking.token.trim().length > 0
+      ? tracking.token.trim()
+      : null;
+
+  return {
+    opened: Boolean(firstOpenedAt) || openCount > 0,
+    firstOpenedAt,
+    openCount,
+    token,
+  };
+}
+
+/**
+ * Calcula o intervalo incremental (em dias) para um passo de follow-up (1..6),
+ * respeitando `post_preview_delays_days` em estágios pós-prévia e `cold_delays_days` nos demais.
+ */
+export function computeFollowupStepDelayDays(
+  strategy: IntelligentFollowupStrategyConfig,
+  stepNumber: number,
+  stage?: FollowupStage | null,
+): number {
+  const clampedStep = Math.min(6, Math.max(1, Math.floor(stepNumber || 1)));
+  const isPostPreviewStage =
+    stage === "preview_sent_not_opened" ||
+    stage === "preview_opened_silent" ||
+    stage === "proposal_sent_silent";
+  const schedule = isPostPreviewStage
+    ? strategy.post_preview_delays_days
+    : strategy.cold_delays_days;
+  const safeSchedule = Array.isArray(schedule) && schedule.length > 0 ? schedule : [3, 6, 9];
+
+  if (clampedStep === 1) {
+    return Math.min(30, Math.max(1, Number(safeSchedule[0]) || 1));
+  }
+  if (clampedStep <= safeSchedule.length) {
+    const prev = Number(safeSchedule[clampedStep - 2]) || 0;
+    const curr = Number(safeSchedule[clampedStep - 1]) || prev + 3;
+    const diff = curr - prev;
+    return Math.min(30, Math.max(1, diff > 0 ? diff : curr));
+  }
+  const last = Number(safeSchedule[safeSchedule.length - 1]) || 3;
+  const prevLast = safeSchedule.length >= 2 ? Number(safeSchedule[safeSchedule.length - 2]) || 0 : 0;
+  const fallbackDelta = last - prevLast > 0 ? last - prevLast : Math.max(1, last);
+  return Math.min(30, Math.max(1, fallbackDelta));
+}
+
 /**
  * Converte a estratégia inteligente para o formato legado `options.follow_up`
  * exigido pelas RPCs SQL `enqueue_agent_followup` / `prepare_agent_followup` (sem migration).
+ * Suporta até 6 passos + `post_preview_delays_days`, mantendo compatibilidade com campanhas de 4 passos.
  */
 export function buildLegacyFollowUpConfigFromStrategy(
   strategy: IntelligentFollowupStrategyConfig,
+  opts?: { stage?: FollowupStage | null },
 ): Record<string, unknown> {
-  const d1 = Math.min(7, Math.max(1, strategy.cold_delays_days[0] ?? 3));
-  const d2 = Math.min(7, Math.max(1, (strategy.cold_delays_days[1] ?? 6) - d1 || 3));
-  const d3 = Math.min(7, Math.max(1, (strategy.cold_delays_days[2] ?? 9) - (d1 + d2) || 3));
+  const stage = opts?.stage ?? null;
+  const isPostPreview =
+    stage === "preview_sent_not_opened" ||
+    stage === "preview_opened_silent" ||
+    stage === "proposal_sent_silent";
+  const tplPool =
+    stage === "preview_opened_silent"
+      ? strategy.templates.post_preview_opened
+      : stage === "preview_sent_not_opened"
+        ? strategy.templates.post_preview_not_opened
+        : stage === "proposal_sent_silent"
+          ? strategy.templates.proposal_sent
+          : strategy.templates.cold;
+  const pickTpl = (idx: number): string =>
+    tplPool[idx] ||
+    tplPool[tplPool.length - 1] ||
+    FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[
+      Math.min(idx, FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold.length - 1)
+    ];
+
   const toSafeMinutes = (days: number): number => Math.min(10080, Math.max(60, Math.round(days * 1440)));
+  const d1 = computeFollowupStepDelayDays(strategy, 1, stage);
+  const d2 = computeFollowupStepDelayDays(strategy, 2, stage);
+  const d3 = computeFollowupStepDelayDays(strategy, 3, stage);
+  const d4 = computeFollowupStepDelayDays(strategy, 4, stage);
+  const d5 = computeFollowupStepDelayDays(strategy, 5, stage);
+  const d6 = computeFollowupStepDelayDays(strategy, 6, stage);
 
   return {
     enabled: strategy.enabled,
     contextual_ai_enabled: strategy.ai_contextual_enabled,
     contextual_ai_prompt: strategy.tone_instructions,
     ...(strategy.ai_model ? { contextual_ai_model: strategy.ai_model } : {}),
+    max_attempts: Math.min(6, Math.max(1, strategy.max_attempts)),
+    cold_delays_days: [...strategy.cold_delays_days],
+    post_preview_delays_days: [...strategy.post_preview_delays_days],
+    ...(isPostPreview ? { is_post_preview_schedule: true } : {}),
     follow_up_1h_enabled: strategy.max_attempts >= 1,
     follow_up_1h_delay_minutes: toSafeMinutes(d1),
-    follow_up_1h_template: strategy.templates.cold[0] || FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[0],
+    follow_up_1h_template: pickTpl(0),
     follow_up_4h_enabled: strategy.max_attempts >= 2,
     follow_up_4h_delay_minutes: toSafeMinutes(d2),
-    follow_up_4h_template: strategy.templates.cold[1] || FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[1],
+    follow_up_4h_template: pickTpl(1),
     follow_up_24h_enabled: strategy.max_attempts >= 3,
     follow_up_24h_delay_minutes: toSafeMinutes(d3),
-    follow_up_24h_template: strategy.templates.cold[2] || FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[2],
+    follow_up_24h_template: pickTpl(2),
     follow_up_48h_enabled: strategy.max_attempts >= 4,
-    follow_up_48h_delay_minutes: toSafeMinutes(3),
-    follow_up_48h_template: strategy.templates.cold[2] || FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[2],
+    follow_up_48h_delay_minutes: toSafeMinutes(d4),
+    follow_up_48h_template: pickTpl(3),
+    follow_up_step5_enabled: strategy.max_attempts >= 5,
+    follow_up_step5_delay_minutes: toSafeMinutes(d5),
+    follow_up_step5_template: pickTpl(4),
+    follow_up_step6_enabled: strategy.max_attempts >= 6,
+    follow_up_step6_delay_minutes: toSafeMinutes(d6),
+    follow_up_step6_template: pickTpl(5),
   };
 }
 
@@ -757,13 +890,8 @@ export function classifyFollowupStage(params: {
 
   if (previewDelivered) {
     const bd = params.lead?.business_details;
-    const tracking = bd && typeof bd.preview_tracking === "object" && bd.preview_tracking !== null
-      ? (bd.preview_tracking as Record<string, unknown>)
-      : null;
-    const opened =
-      Boolean(params.previewOpenedAt) ||
-      Boolean(tracking?.first_opened_at) ||
-      Number(tracking?.open_count || 0) > 0;
+    const trackingStatus = extractPreviewTrackingStatus(bd);
+    const opened = Boolean(params.previewOpenedAt) || trackingStatus.opened;
     return opened ? "preview_opened_silent" : "preview_sent_not_opened";
   }
 
@@ -818,11 +946,53 @@ export function evaluateIntelligentFollowupLocks(
     isScheduledCallbackDue,
   });
 
+  const isInstagramChannel =
+    input.channel === "instagram" || isInstagramJidSafe(input.remoteJid);
+
+  const lastInboundMsg = [...sortedChrono]
+    .reverse()
+    .find((m) => isChatRowInbound(m as { sender_type?: string | null; is_from_me?: boolean | null }));
+  const inboundCandidatesMs = [
+    lastInboundMsg?.created_at ? new Date(lastInboundMsg.created_at).getTime() : NaN,
+    input.lastCustomerInboundAt ? new Date(input.lastCustomerInboundAt).getTime() : NaN,
+    input.session?.last_customer_message_at
+      ? new Date(input.session.last_customer_message_at).getTime()
+      : NaN,
+  ].filter((ms) => Number.isFinite(ms));
+  const lastCustomerInboundMs =
+    inboundCandidatesMs.length > 0 ? Math.max(...inboundCandidatesMs) : NaN;
+
+  const explicitIgExpiryMs = (() => {
+    const raw = input.igWindowExpiresAt || input.session?.ig_window_expires_at || null;
+    if (!raw) return NaN;
+    const ms = new Date(raw).getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  })();
+
+  const igWindowExpiresMs = isInstagramChannel
+    ? Number.isFinite(explicitIgExpiryMs)
+      ? explicitIgExpiryMs
+      : Number.isFinite(lastCustomerInboundMs)
+        ? lastCustomerInboundMs + IG_WINDOW_24H_MS
+        : NaN
+    : NaN;
+  const igWindowExpiresAtIso =
+    isInstagramChannel && Number.isFinite(igWindowExpiresMs)
+      ? new Date(igWindowExpiresMs).toISOString()
+      : null;
+
+  const leadHasPhone =
+    String(input.lead?.telefone || "").replace(/\D/g, "").length >= 10;
+  const waFallbackEnabled = input.instagramFollowupWaFallback !== false;
+
   const isBreakupStep =
     input.strategy.breakup_on_last_step &&
     input.attemptsSent + 1 >= input.strategy.max_attempts;
 
-  const finish = (blocking: FollowupGuardCheck | null): EvaluateFollowupLocksResult => ({
+  const finish = (
+    blocking: FollowupGuardCheck | null,
+    extra?: { whatsappFallbackRecommended?: boolean },
+  ): EvaluateFollowupLocksResult => ({
     allowed: blocking === null,
     action: blocking?.action ?? "send",
     stage: blocking ? (blocking.code === "waiting_our_preview_delivery" ? "do_not_send" : stage) : stage,
@@ -832,6 +1002,8 @@ export function evaluateIntelligentFollowupLocks(
     reason: blocking ? blocking.reason : "all_deterministic_locks_passed",
     isBreakupStep,
     callbackContext: isScheduledCallbackDue ? callbackRecord : null,
+    ...(isInstagramChannel ? { igWindowExpiresAt: igWindowExpiresAtIso } : {}),
+    ...(extra?.whatsappFallbackRecommended ? { whatsappFallbackRecommended: true } : {}),
   });
 
   // TRAVA 1: Stop-on-reply / última mensagem é do lead aguardando nossa resposta
@@ -994,17 +1166,23 @@ export function evaluateIntelligentFollowupLocks(
   }
 
   // TRAVA 6: Limite máximo de tentativas + intervalo mínimo real entre follow-ups
+  // No Instagram (janela 24h Meta): máx. 1 toque suave dentro da janela (T+18h..20h).
   {
-    if (!isScheduledCallbackDue && input.attemptsSent >= input.strategy.max_attempts) {
+    const effectiveMaxAttempts = isInstagramChannel ? 1 : input.strategy.max_attempts;
+    if (!isScheduledCallbackDue && input.attemptsSent >= effectiveMaxAttempts) {
       const check: FollowupGuardCheck = {
         lockNumber: 6,
-        code: "max_attempts_reached",
+        code: isInstagramChannel ? "ig_window_24h_max_attempts" : "max_attempts_reached",
         passed: false,
         action: "cancel",
-        reason: `Limite máximo de ${input.strategy.max_attempts} tentativas atingido.`,
+        reason: isInstagramChannel
+          ? "Limite de 1 toque suave na janela de 24h do Instagram já atingido."
+          : `Limite máximo de ${input.strategy.max_attempts} tentativas atingido.`,
       };
       checks.push(check);
-      return finish(check);
+      return finish(check, {
+        whatsappFallbackRecommended: isInstagramChannel && leadHasPhone && waFallbackEnabled,
+      });
     }
 
     const lastOutboundMsg = [...sortedChrono]
@@ -1014,8 +1192,11 @@ export function evaluateIntelligentFollowupLocks(
       input.lastFollowupSentAt ? new Date(input.lastFollowupSentAt).getTime() : 0,
       lastOutboundMsg?.created_at ? new Date(lastOutboundMsg.created_at).getTime() : 0,
     );
-    const minIntervalMs = Math.max(1, input.strategy.min_interval_hours) * 60 * 60 * 1000;
-    if (!isScheduledCallbackDue && lastOutboundMs > 0 && nowMs - lastOutboundMs < minIntervalMs) {
+    const effectiveMinIntervalHours = isInstagramChannel
+      ? Math.min(Math.max(1, input.strategy.min_interval_hours), 18)
+      : Math.max(1, input.strategy.min_interval_hours);
+    const minIntervalMs = effectiveMinIntervalHours * 60 * 60 * 1000;
+    if (!isScheduledCallbackDue && !isInstagramChannel && lastOutboundMs > 0 && nowMs - lastOutboundMs < minIntervalMs) {
       const nextAt = new Date(lastOutboundMs + minIntervalMs).toISOString();
       const check: FollowupGuardCheck = {
         lockNumber: 6,
@@ -1031,10 +1212,57 @@ export function evaluateIntelligentFollowupLocks(
     checks.push({ lockNumber: 6, code: "max_attempts_and_interval", passed: true, reason: "OK" });
   }
 
+  // TRAVA 9-IG (Pré-check de expiração): se canal Instagram e janela 24h já venceu (ou < 30 min),
+  // cancela imediatamente antes de reagendar pelo expediente, sinalizando fallback WhatsApp.
+  if (isInstagramChannel) {
+    if (input.instagramFollowupBefore24h === false) {
+      const check: FollowupGuardCheck = {
+        lockNumber: 9,
+        code: "ig_window_24h_disabled",
+        passed: false,
+        action: "cancel",
+        reason: "Follow-up automático na janela de 24h do Instagram desativado no agente.",
+      };
+      checks.push(check);
+      return finish(check, { whatsappFallbackRecommended: leadHasPhone && waFallbackEnabled });
+    }
+
+    const safeExpiryMs = Number.isFinite(igWindowExpiresMs)
+      ? igWindowExpiresMs - IG_WINDOW_SAFE_MARGIN_MS
+      : NaN;
+    if (!Number.isFinite(safeExpiryMs) || nowMs >= safeExpiryMs) {
+      const check: FollowupGuardCheck = {
+        lockNumber: 9,
+        code: "ig_window_24h_expired",
+        passed: false,
+        action: "cancel",
+        reason: "ig_window_24h_expired: janela de 24h da Meta no Instagram encerrada (ou margem < 30 min).",
+      };
+      checks.push(check);
+      return finish(check, { whatsappFallbackRecommended: leadHasPhone && waFallbackEnabled });
+    }
+  }
+
   // TRAVA 7: Expediente (08:30–19:30 BRT configurável) + guarda sunday_only / sat_sun
   {
     const win = evaluateBusinessWindow(now, input.strategy.business_hours, input.strategy.weekend_guard);
     if (!win.allowed) {
+      if (isInstagramChannel && Number.isFinite(igWindowExpiresMs)) {
+        const safeExpiryMs = igWindowExpiresMs - IG_WINDOW_SAFE_MARGIN_MS;
+        const nextWinMs = win.nextWindowIso ? new Date(win.nextWindowIso).getTime() : NaN;
+        if (!Number.isFinite(nextWinMs) || nextWinMs >= safeExpiryMs) {
+          const check: FollowupGuardCheck = {
+            lockNumber: 9,
+            code: "ig_window_24h_expired",
+            passed: false,
+            action: "cancel",
+            reason:
+              "ig_window_24h_expired: janela de 24h do Instagram expira antes do próximo expediente comercial.",
+          };
+          checks.push(check);
+          return finish(check, { whatsappFallbackRecommended: leadHasPhone && waFallbackEnabled });
+        }
+      }
       const check: FollowupGuardCheck = {
         lockNumber: 7,
         code: win.reason,
@@ -1082,7 +1310,73 @@ export function evaluateIntelligentFollowupLocks(
   }
 
   // TRAVA 9: Chip desconectado / quarentena / rehab / berçário / external shield
-  {
+  // + TRAVA 9-IG (ig_window_24h): no Instagram permite no máx. 1 toque suave em T+18h..20h clampado ao expediente.
+  if (isInstagramChannel) {
+    const safeExpiryMs = igWindowExpiresMs - IG_WINDOW_SAFE_MARGIN_MS;
+    const softTouchStartMs = igWindowExpiresMs - IG_SOFT_TOUCH_BEFORE_EXPIRY_MS; // T+18h
+
+    if (input.chipHealth && !input.chipHealth.connected) {
+      const check: FollowupGuardCheck = {
+        lockNumber: 9,
+        code: "ig_channel_disconnected",
+        passed: false,
+        action: "defer",
+        reason: input.chipHealth.reason || "Conexão Instagram desconectada.",
+      };
+      checks.push(check);
+      return finish(check);
+    }
+
+    if (!isScheduledCallbackDue && nowMs < softTouchStartMs) {
+      const idealDate = new Date(softTouchStartMs);
+      const idealWin = evaluateBusinessWindow(
+        idealDate,
+        input.strategy.business_hours,
+        input.strategy.weekend_guard,
+      );
+      let targetMs = softTouchStartMs;
+
+      if (!idealWin.allowed) {
+        const nextWinMs = idealWin.nextWindowIso ? new Date(idealWin.nextWindowIso).getTime() : NaN;
+        if (Number.isFinite(nextWinMs) && nextWinMs < safeExpiryMs) {
+          targetMs = nextWinMs;
+        } else {
+          // T+18h cai fora do expediente e o próximo expediente já excederia 23.5h:
+          // antecipa para perto do fechamento do expediente atual (ou libera agora se já próximo).
+          const [endH, endM] = input.strategy.business_hours.end.split(":").map(Number);
+          const brtNow = new Date(nowMs - 3 * 60 * 60 * 1000);
+          const currentMins = brtNow.getUTCHours() * 60 + brtNow.getUTCMinutes();
+          const endMins = (Number.isFinite(endH) ? endH : 19) * 60 + (Number.isFinite(endM) ? endM : 30);
+          const minsUntilClose = endMins - currentMins;
+          if (minsUntilClose > 45) {
+            targetMs = nowMs + (minsUntilClose - 30) * 60 * 1000;
+          } else {
+            targetMs = nowMs;
+          }
+        }
+      }
+
+      if (targetMs > nowMs && targetMs < safeExpiryMs) {
+        const check: FollowupGuardCheck = {
+          lockNumber: 9,
+          code: "ig_window_24h",
+          passed: false,
+          action: "reschedule",
+          rescheduleAtIso: new Date(targetMs).toISOString(),
+          reason: "Aguardando janela ideal de toque suave (T+18h..20h) antes do encerramento das 24h no Instagram.",
+        };
+        checks.push(check);
+        return finish(check);
+      }
+    }
+
+    checks.push({
+      lockNumber: 9,
+      code: "ig_window_24h",
+      passed: true,
+      reason: "OK (toque suave dentro da janela 24h do Instagram)",
+    });
+  } else {
     const health = input.chipHealth;
     if (
       health &&
@@ -1321,6 +1615,22 @@ async function defaultContextualAiRunner(input: {
       openrouterApiKey: keys.openrouter,
       nvidiaApiKey: keys.nvidia,
     });
+    if (out.usage && (out.usage.totalTokens > 0 || out.usage.promptTokens > 0)) {
+      import("@/lib/token-usage")
+        .then(({ logTokenUsage }) =>
+          logTokenUsage({
+            source: "followup",
+            sourceLabel: "Follow-up Contextual IA",
+            clientId: input.clientId,
+            model: out.modelUsed || modelId,
+            provider: out.provider,
+            promptTokens: out.usage?.promptTokens || 0,
+            completionTokens: out.usage?.completionTokens || 0,
+            totalTokens: out.usage?.totalTokens || 0,
+          }),
+        )
+        .catch(() => {});
+    }
     return parseClassifierJson(out.text);
   } catch {
     return null;
@@ -1575,9 +1885,11 @@ export async function loadScheduledCallbackForLead(params: {
     keys.push(getScheduledCallbackAppSettingKey(params.clientId, params.leadId));
   }
   keys.push(getScheduledCallbackAppSettingKey(params.clientId, params.remoteJid));
-  for (const digits of getBrazilPhoneVariants(params.remoteJid)) {
-    if (digits.length >= 10) {
-      keys.push(getScheduledCallbackAppSettingKey(params.clientId, digits));
+  if (!isInstagramJidSafe(params.remoteJid)) {
+    for (const digits of getBrazilPhoneVariants(params.remoteJid)) {
+      if (digits.length >= 10) {
+        keys.push(getScheduledCallbackAppSettingKey(params.clientId, digits));
+      }
     }
   }
 
@@ -1617,10 +1929,12 @@ export async function persistScheduledFollowupCallback(params: {
   if (!supabaseAdmin) return record;
 
   const jidVariants = new Set<string>([params.remoteJid]);
-  for (const digits of getBrazilPhoneVariants(params.remoteJid)) {
-    if (digits.length >= 10) {
-      jidVariants.add(digits);
-      jidVariants.add(`${digits}@s.whatsapp.net`);
+  if (!isInstagramJidSafe(params.remoteJid)) {
+    for (const digits of getBrazilPhoneVariants(params.remoteJid)) {
+      if (digits.length >= 10) {
+        jidVariants.add(digits);
+        jidVariants.add(`${digits}@s.whatsapp.net`);
+      }
     }
   }
   const jidList = Array.from(jidVariants);

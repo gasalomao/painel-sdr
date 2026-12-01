@@ -16,9 +16,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Instance name is required" }, { status: 400 });
     }
 
-    // Ownership: cliente só configura webhook da própria instância.
+    // Ownership: impede adoção cega de instância sem client_id ou pertencente a outro tenant.
     const owner = await clientIdFromInstance(instanceName);
-    if (owner && owner !== auth.clientId) {
+    if (!auth.isAdmin) {
+      if (!owner || owner !== auth.clientId) {
+        return NextResponse.json({ error: "Instância não encontrada ou não pertence a este cliente" }, { status: 403 });
+      }
+    } else if (owner && owner !== auth.clientId) {
       return NextResponse.json({ error: "Instância não pertence a este cliente" }, { status: 403 });
     }
 
@@ -59,24 +63,42 @@ export async function POST(req: NextRequest) {
       try {
         const { data: existing } = await supabaseAdmin
           .from("channel_connections")
-          .select("provider_config")
+          .select("client_id, provider, provider_config")
           .eq("instance_name", instanceName)
           .maybeSingle();
-        webhookSecret = (existing?.provider_config as any)?.webhook_secret || null;
+        if (!auth.isAdmin && (!existing?.client_id || existing.client_id !== auth.clientId)) {
+          return NextResponse.json({ error: "Instância não encontrada ou sem vínculo de cliente" }, { status: 403 });
+        }
+        const cfg = (existing?.provider_config || {}) as Record<string, unknown>;
+        webhookSecret = typeof cfg.webhook_secret === "string" ? cfg.webhook_secret : null;
         if (!webhookSecret) {
           webhookSecret = randomBytes(32).toString("hex");
-          const newConfig = { ...((existing?.provider_config as any) || {}), webhook_secret: webhookSecret };
-          await supabaseAdmin
-            .from("channel_connections")
-            .upsert(
-              {
+          const newConfig = { ...cfg, webhook_secret: webhookSecret };
+          if (existing) {
+            let upd = supabaseAdmin
+              .from("channel_connections")
+              .update({ provider_config: newConfig })
+              .eq("instance_name", instanceName);
+            if (!auth.isAdmin) upd = upd.eq("client_id", auth.clientId);
+            await upd;
+            try {
+              const chMod = await import("@/lib/channel");
+              chMod.invalidateChannelCache?.(instanceName);
+            } catch { /* opcional */ }
+          } else if (auth.isAdmin) {
+            await supabaseAdmin
+              .from("channel_connections")
+              .insert({
                 instance_name: instanceName,
                 provider: "evolution",
                 provider_config: newConfig,
                 client_id: auth.clientId,
-              },
-              { onConflict: "instance_name" }
-            );
+              });
+            try {
+              const chMod = await import("@/lib/channel");
+              chMod.invalidateChannelCache?.(instanceName);
+            } catch { /* opcional */ }
+          }
         }
       } catch (e) {
         console.warn(`[SETUP-WHATSAPP] não persistiu webhook_secret: ${(e as Error).message}`);

@@ -28,10 +28,32 @@ export interface CloneAgentResult {
 const CALENDAR_OPTION_KEYS = [
   "google_tokens",
   "google_credentials",
+  "google_calendar_id",
+  "google_calendar_email",
+  "google_calendar_tokens",
   "calendar_connected_email",
   "calendar_id",
   "calendar_enabled",
+  "calendar_config",
+  "calendar_hours",
+  "calendar_timezone",
+  "calendar_slot_minutes",
+  "calendar_buffer_minutes",
+  "calendar_working_days",
+  "calendar_working_hours",
+  "calendar_event_duration",
+  "calendar_event_title",
+  "calendar_event_description",
+  "calendar_meet_enabled",
+  "scheduler_enabled",
+  "scheduler_config",
+  "appointment_enabled",
+  "booking_enabled",
+  "booking_url",
 ] as const;
+
+const CALENDAR_KEY_PATTERN = /^(?:calendar|google_calendar|google_oauth|google_tokens|google_credentials|scheduler|booking|appointment)/i;
+const CALENDAR_TOOL_PATTERN = /(?:calendar|agenda|schedule|agend|appointment|meeting|reuniao)/i;
 
 /**
  * Clona qualquer agente do tenant (Sarah ou agente customizado), replicando
@@ -113,6 +135,30 @@ export async function cloneAgentForClient(params: CloneAgentParams): Promise<Clo
     for (const calKey of CALENDAR_OPTION_KEYS) {
       delete rawOpts[calKey];
     }
+    for (const optKey of Object.keys(rawOpts)) {
+      if (CALENDAR_KEY_PATTERN.test(optKey)) {
+        delete rawOpts[optKey];
+      }
+    }
+    // Limpa tools de agenda que tenham ficado em options.tools / enabled_tools / active_tools
+    for (const toolsKey of ["tools", "enabled_tools", "active_tools", "allowed_tools"] as const) {
+      const val = rawOpts[toolsKey];
+      if (Array.isArray(val)) {
+        rawOpts[toolsKey] = val.filter((t) => {
+          const name = typeof t === "string" ? t : typeof t === "object" && t !== null ? String((t as { name?: unknown; id?: unknown }).name || (t as { id?: unknown }).id || "") : "";
+          return !CALENDAR_TOOL_PATTERN.test(name);
+        });
+      } else if (val && typeof val === "object") {
+        const nextObj: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (!CALENDAR_TOOL_PATTERN.test(k)) nextObj[k] = v;
+        }
+        rawOpts[toolsKey] = nextObj;
+      }
+    }
+    if ("is_scheduler" in clonedPayload) clonedPayload.is_scheduler = false;
+    if ("scheduler_config" in clonedPayload) clonedPayload.scheduler_config = null;
+    if ("google_calendar_id" in clonedPayload) clonedPayload.google_calendar_id = null;
   }
   clonedPayload.options = rawOpts;
 
@@ -145,8 +191,40 @@ export async function cloneAgentForClient(params: CloneAgentParams): Promise<Clo
         title: String((row as { title?: string }).title || "Conhecimento"),
         content: (row as { content?: string | null }).content ?? null,
       }));
-      const { error: kbErr } = await supabaseAdmin.from("agent_knowledge").insert(inserts);
-      if (!kbErr) clonedKnowledgeCount = inserts.length;
+      const { data: insertedKb, error: kbErr } = await supabaseAdmin
+        .from("agent_knowledge")
+        .insert(inserts)
+        .select("id, title, content");
+      if (!kbErr) {
+        clonedKnowledgeCount = inserts.length;
+        const rowsToIndex = (Array.isArray(insertedKb) ? insertedKb : []) as Array<{
+          id?: string | number | null;
+          title?: string | null;
+          content?: string | null;
+        }>;
+        if (rowsToIndex.length > 0) {
+          try {
+            const { indexKnowledgeDocument } = await import("@/lib/rag");
+            if (typeof indexKnowledgeDocument === "function") {
+              await Promise.allSettled(
+                rowsToIndex
+                  .filter((doc) => doc?.id != null && typeof doc.content === "string" && doc.content.trim().length > 0)
+                  .map((doc) =>
+                    indexKnowledgeDocument({
+                      knowledgeId: String(doc.id),
+                      agentId: newAgentId,
+                      clientId,
+                      title: String(doc.title || "Conhecimento"),
+                      content: String(doc.content),
+                    }),
+                  ),
+              );
+            }
+          } catch {
+            // Best-effort RAG indexing: não derruba a clonagem se embeddings estiverem indisponíveis
+          }
+        }
+      }
     }
   }
 

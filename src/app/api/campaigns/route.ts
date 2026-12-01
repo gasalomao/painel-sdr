@@ -1,15 +1,49 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { enforceClientDefaultModel } from "@/lib/enforce-model";
-import { requireClientId } from "@/lib/tenant";
+import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
 import { requireFeatureAccess } from "@/lib/saas-limits";
 import { validateCampaignInstanceAccess, validateClientAgentAccess } from "@/lib/campaign-instance-access";
 import { computePriority } from "@/lib/prospeccao-priority";
-import { parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
+import { isAutoPoolInstance, parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
 import { saveCampaignAbConfig } from "@/lib/campaign-ab-testing";
 import { isFranchiseLead } from "@/lib/mentor-presets";
+import { makeInstagramJid, makeInstagramPendingJid } from "@/lib/jid-utils";
+import { normalizeInstagramProfile } from "@/lib/scraper-instagram";
 
 export const dynamic = "force-dynamic";
+
+function extractIgHandleSafe(raw: string | null | undefined): string | null {
+  const url = normalizeInstagramProfile(raw || "");
+  if (url) {
+    const m = url.match(/instagram\.com\/([a-z0-9._]{1,30})/i);
+    if (m?.[1]) return m[1].toLowerCase();
+  }
+  const clean = String(raw || "").trim().replace(/^@+/, "").toLowerCase();
+  return /^[a-z0-9._]{1,30}$/.test(clean) && /[a-z]/.test(clean) ? clean : null;
+}
+
+function resolveCampaignTargetJid(
+  lead: { remoteJid?: string | null; instagram?: string | null; ig_scoped_id?: string | null },
+  channelMode: "whatsapp" | "instagram" | "cascade",
+): string | null {
+  const existingJid = typeof lead.remoteJid === "string" ? lead.remoteJid.trim() : "";
+  if (channelMode === "whatsapp") {
+    return existingJid || null;
+  }
+  if (channelMode === "cascade" && existingJid) {
+    return existingJid;
+  }
+  const igsid = typeof lead.ig_scoped_id === "string" ? lead.ig_scoped_id.trim() : "";
+  if (igsid && /^\d{5,30}$/.test(igsid)) {
+    return makeInstagramJid(igsid);
+  }
+  const handle = extractIgHandleSafe(lead.instagram);
+  if (handle) {
+    return makeInstagramPendingJid(handle);
+  }
+  return existingJid || null;
+}
 
 /** GET /api/campaigns — lista campanhas MANUAIS (criadas pelo /disparo).
  *  Filtro: automation_id IS NULL + client_id.
@@ -44,6 +78,8 @@ export async function GET(req: NextRequest) {
       `campaign_cold_shield:${id}`,
       `campaign_ab_config:${id}`,
       `campaign_include_franchises:${id}`,
+      `campaign_channel:${id}`,
+      `campaign_instagram_instance:${id}`,
     ]);
     try {
       const { data: cfgRows } = await supabase
@@ -67,6 +103,14 @@ export async function GET(req: NextRequest) {
     c.weekend_guard = rawWg !== undefined ? parseWeekendB2BGuardMode(rawWg) : false;
     c.cold_shield = readFlag(c.id, "campaign_cold_shield", true);
     c.include_franchises = readFlag(c.id, "campaign_include_franchises", false);
+    const rawChannel = flagMap.get(`campaign_channel:${c.id}`);
+    if (!c.channel) {
+      c.channel = rawChannel === "instagram" || rawChannel === "cascade" ? rawChannel : "whatsapp";
+    }
+    const rawIgInst = flagMap.get(`campaign_instagram_instance:${c.id}`);
+    if (rawIgInst) {
+      c.instagram_instance_name = rawIgInst;
+    }
     const rawAb = flagMap.get(`campaign_ab_config:${c.id}`);
     if (rawAb) {
       try {
@@ -120,9 +164,27 @@ export async function POST(req: NextRequest) {
       approach_strategy = "mentor_2step",
       ab_test = null,
       include_franchises = false,
+      channel: rawChannelBody,
+      outreach_channel: rawOutreachChannelBody,
+      instagram_instance_name = null,
     } = body;
 
-    if (!name || !instance_name || !message_template) {
+    const rawChannelNorm = String(rawChannelBody ?? rawOutreachChannelBody ?? "whatsapp").trim().toLowerCase();
+    if (rawChannelNorm !== "whatsapp" && rawChannelNorm !== "instagram" && rawChannelNorm !== "cascade") {
+      return NextResponse.json(
+        { success: false, error: 'channel inválido. Use "whatsapp", "instagram" ou "cascade".' },
+        { status: 400 },
+      );
+    }
+    const channelMode: "whatsapp" | "instagram" | "cascade" = rawChannelNorm;
+    const igInstanceName = typeof instagram_instance_name === "string" ? instagram_instance_name.trim() : "";
+
+    let effectiveInstanceName = typeof instance_name === "string" ? instance_name.trim() : "";
+    if (channelMode === "instagram" && !effectiveInstanceName) {
+      effectiveInstanceName = igInstanceName || "__auto_pool__";
+    }
+
+    if (!name || !effectiveInstanceName || !message_template) {
       return NextResponse.json({ success: false, error: "Faltam campos: name, instance_name, message_template" }, { status: 400 });
     }
     if (Number(min_interval_seconds) < 1 || Number(max_interval_seconds) < 1) {
@@ -131,9 +193,24 @@ export async function POST(req: NextRequest) {
     if (Number(min_interval_seconds) > Number(max_interval_seconds)) {
       return NextResponse.json({ success: false, error: "min_interval > max_interval" }, { status: 400 });
     }
-    const access = await validateCampaignInstanceAccess(session.clientId, String(instance_name));
-    if (!access.ok) {
-      return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+    if (channelMode === "instagram") {
+      if (!isAutoPoolInstance(effectiveInstanceName)) {
+        const ownsIg = await isInstanceOwnedByClient(effectiveInstanceName, session.clientId);
+        if (!ownsIg) {
+          return NextResponse.json({ success: false, error: "Conexão Instagram não pertence a este cliente" }, { status: 403 });
+        }
+      }
+    } else {
+      const access = await validateCampaignInstanceAccess(session.clientId, effectiveInstanceName);
+      if (!access.ok) {
+        return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+      }
+      if (igInstanceName && !isAutoPoolInstance(igInstanceName)) {
+        const ownsIg = await isInstanceOwnedByClient(igInstanceName, session.clientId);
+        if (!ownsIg) {
+          return NextResponse.json({ success: false, error: "Conexão Instagram não pertence a este cliente" }, { status: 403 });
+        }
+      }
     }
     const agentAccess = await validateClientAgentAccess(session.clientId, agent_id);
     if (!agentAccess.ok) {
@@ -144,25 +221,27 @@ export async function POST(req: NextRequest) {
     const useScorePriority = prioritize_by_score !== false;
     type SelectedCampaignLead = {
       id: number;
-      remoteJid: string;
+      remoteJid: string | null;
       nome_negocio: string | null;
       ramo_negocio: string | null;
       avaliacao?: string | number | null;
       reviews?: string | number | null;
       created_at?: string | null;
       business_details?: Record<string, unknown> | null;
+      instagram?: string | null;
+      ig_scoped_id?: string | null;
     };
     let selectedLeads: SelectedCampaignLead[] = [];
     if (requestedLeadIds.length > 0) {
       let { data: leads, error: leadsError } = await supabase
         .from("leads_extraidos")
-        .select("id, remoteJid, nome_negocio, ramo_negocio, avaliacao, reviews, created_at, business_details")
+        .select("id, remoteJid, nome_negocio, ramo_negocio, avaliacao, reviews, created_at, business_details, instagram, ig_scoped_id")
         .eq("client_id", session.clientId)
         .in("id", requestedLeadIds);
-      if (leadsError && (leadsError.code === "PGRST204" || /business_details|avaliacao|reviews/i.test(leadsError.message))) {
+      if (leadsError && (leadsError.code === "PGRST204" || leadsError.code === "42703" || /business_details|avaliacao|reviews|ig_scoped_id/i.test(leadsError.message))) {
         const retry = await supabase
           .from("leads_extraidos")
-          .select("id, remoteJid, nome_negocio, ramo_negocio")
+          .select("id, remoteJid, nome_negocio, ramo_negocio, instagram")
           .eq("client_id", session.clientId)
           .in("id", requestedLeadIds);
         leads = retry.data as typeof leads;
@@ -192,7 +271,11 @@ export async function POST(req: NextRequest) {
     // Cria campanha
     const insertPayload: Record<string, any> = {
       client_id: session.clientId,
-      name, instance_name, message_template, agent_id: agentAccess.agentId,
+      name,
+      instance_name: effectiveInstanceName,
+      channel: channelMode,
+      message_template,
+      agent_id: agentAccess.agentId,
       min_interval_seconds, max_interval_seconds, allowed_start_hour, allowed_end_hour,
       personalize_with_ai,
       use_web_search: session.isAdmin ? Boolean(use_web_search) : false,
@@ -211,6 +294,7 @@ export async function POST(req: NextRequest) {
 
     let { data: camp, error: cErr } = await supabase.from("campaigns").insert(insertPayload).select().single();
     if (cErr && ((cErr as any).code === "PGRST204" || (cErr as any).code === "42703")) {
+      delete insertPayload.channel;
       delete insertPayload.ai_model;
       delete insertPayload.max_daily_previews;
       delete insertPayload.approach_strategy;
@@ -233,6 +317,8 @@ export async function POST(req: NextRequest) {
           },
           { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
           { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
+          { key: `campaign_channel:${camp.id}`, value: channelMode },
+          ...(igInstanceName ? [{ key: `campaign_instagram_instance:${camp.id}`, value: igInstanceName }] : []),
         ], { onConflict: "key" });
     } catch {}
 
@@ -249,15 +335,19 @@ export async function POST(req: NextRequest) {
       } catch {}
     }
 
-    // Resolve leads → targets (priorizados por Score ICP quando habilitado, excluindo franquias por padrão)
+    // Resolve leads → targets (priorizados por Score ICP quando habilitado, aceitando leads só-IG em modos instagram/cascade)
     const allowFranchises = Boolean(include_franchises);
     const targetsRows: Array<Record<string, unknown>> = selectedLeads
-      .filter((lead) => !!lead.remoteJid)
-      .filter((lead) => allowFranchises || !isFranchiseLead(lead).isFranchise)
       .map((lead) => ({
+        lead,
+        targetJid: resolveCampaignTargetJid(lead, channelMode),
+      }))
+      .filter((entry): entry is { lead: SelectedCampaignLead; targetJid: string } => Boolean(entry.targetJid))
+      .filter(({ lead }) => allowFranchises || !isFranchiseLead(lead).isFranchise)
+      .map(({ lead, targetJid }) => ({
         campaign_id: camp.id,
         client_id: session.clientId,
-        remote_jid: lead.remoteJid,
+        remote_jid: targetJid,
         nome_negocio: lead.nome_negocio,
         ramo_negocio: lead.ramo_negocio,
         status: "pending",

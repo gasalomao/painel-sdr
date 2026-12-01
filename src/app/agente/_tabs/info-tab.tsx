@@ -1,13 +1,20 @@
 "use client";
 
-import { Children, cloneElement, isValidElement, useId, useState, type ReactElement } from "react";
+import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
 import styles from "../agente.module.css";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NumberInput } from "@/components/ui/number-input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { Book, Check, Info, Pencil, Plus, Settings, Trash2, Wrench, X, Image as ImageIcon, Upload, Loader2, Sparkles, Bot, MessageSquare, SlidersHorizontal, CalendarDays, FileText, ChevronDown, ArrowDown, RotateCcw, Globe, Clock, Target, PauseCircle, RefreshCw } from "lucide-react";
+import { Book, Check, Info, Pencil, Plus, Settings, Trash2, Wrench, X, Image as ImageIcon, Upload, Loader2, Sparkles, Bot, MessageSquare, SlidersHorizontal, CalendarDays, FileText, ChevronDown, ArrowDown, RotateCcw, Globe, Clock, Target, PauseCircle, RefreshCw, ExternalLink } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
+import {
+  DEFAULT_AGENT_CHANNEL_SETTINGS,
+  normalizeAgentChannelSettings,
+  type AgentChannelSettings,
+  type InstagramConnectionSummary,
+} from "@/components/instagram/types";
 import { DEFAULT_SITE_PREVIEW_EVAL_PROMPT, DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "@/lib/sites/agreement-detector-constants";
 import { SaveButton } from "../_components/save-button";
 import { SectionCard } from "../_components/section-card";
@@ -35,28 +42,28 @@ const SPLIT_INTENSITY_LABELS: Record<SplitIntensity, string> = {
 // Apenas perguntas diretas que a IA precisa fazer ao cliente.
 // Telefone vem do JID, empresa/necessidade são inferidas pela IA sem perguntar.
 const CALENDAR_FIELDS = [
-  { key: "nome",  label: "Nome completo", hint: "IA pergunta ao cliente antes de agendar" },
-  { key: "email", label: "E-mail",        hint: "IA pergunta. Cliente vira convidado oficial do evento (recebe convite)" },
+  { key: "nome", label: "Nome completo", hint: "IA pergunta ao cliente antes de agendar" },
+  { key: "email", label: "E-mail", hint: "IA pergunta. Cliente vira convidado oficial do evento (recebe convite)" },
 ] as const;
 
 // Os 3 campos de captura automática. O "necessidade" tem LABEL DINÂMICO
 // que se adapta ao nicho (Salão → "Serviço", Médico → "Especialidade", etc).
 // O label é editável pelo usuário e renderiza no Google Calendar + /calendario.
 const CALENDAR_AUTO_CAPTURE_FIELDS = [
-  { key: "telefone" as const,    label: "Telefone",                          desc: "Número do WhatsApp da conversa vai pra descrição do evento" },
-  { key: "empresa" as const,     label: "Empresa",                           desc: "IA infere da conversa se for mencionada" },
-  { key: "necessidade" as const, label: "Dor / Necessidade / Serviço",        desc: "IA resume o motivo do contato (vira o nome do serviço no calendário)" },
+  { key: "telefone" as const, label: "Telefone", desc: "Número do WhatsApp da conversa vai pra descrição do evento" },
+  { key: "empresa" as const, label: "Empresa", desc: "IA infere da conversa se for mencionada" },
+  { key: "necessidade" as const, label: "Dor / Necessidade / Serviço", desc: "IA resume o motivo do contato (vira o nome do serviço no calendário)" },
 ];
 
 // Presets de nicho: clica e popula automaticamente o label de "necessidade"
 // + sugere descrição que se encaixa. Comerciais B2B continuam usando "Dor".
 const NICHE_PRESETS = [
-  { id: "comercial", label: "Comercial (B2B)",   nec_label: "Dor / Necessidade",  hint: "Resumo da dor que motivou o contato" },
-  { id: "salao",     label: "Salão de beleza",   nec_label: "Serviço desejado",   hint: "Tipo de procedimento (corte, manicure, escova...)" },
-  { id: "medico",    label: "Clínica / Médico",  nec_label: "Especialidade",      hint: "Especialidade ou sintoma principal" },
-  { id: "advocacia", label: "Advocacia",         nec_label: "Causa",              hint: "Tipo de questão jurídica" },
-  { id: "imobi",     label: "Imobiliária",       nec_label: "Imóvel de interesse", hint: "Tipo/região/perfil que o cliente busca" },
-  { id: "educ",      label: "Educação / Curso",  nec_label: "Curso de interesse", hint: "Curso ou área que o cliente quer" },
+  { id: "comercial", label: "Comercial (B2B)", nec_label: "Dor / Necessidade", hint: "Resumo da dor que motivou o contato" },
+  { id: "salao", label: "Salão de beleza", nec_label: "Serviço desejado", hint: "Tipo de procedimento (corte, manicure, escova...)" },
+  { id: "medico", label: "Clínica / Médico", nec_label: "Especialidade", hint: "Especialidade ou sintoma principal" },
+  { id: "advocacia", label: "Advocacia", nec_label: "Causa", hint: "Tipo de questão jurídica" },
+  { id: "imobi", label: "Imobiliária", nec_label: "Imóvel de interesse", hint: "Tipo/região/perfil que o cliente busca" },
+  { id: "educ", label: "Educação / Curso", nec_label: "Curso de interesse", hint: "Curso ou área que o cliente quer" },
 ];
 
 // Presets de identidade: um clique preenche Função + Personalidade + Tom.
@@ -109,6 +116,16 @@ type KnowledgeDoc = { id: string; title: string; content?: string };
 export type CustomToolItem = { name: string; description: string; webhook_url: string };
 
 export type InfoTabProps = {
+  // Identificação do agente ativo
+  agentId?: number;
+
+  // Canais unificados (WhatsApp + Instagram)
+  channelSettings?: AgentChannelSettings;
+  onChangeChannelSettings?: (next: AgentChannelSettings, immediate?: boolean) => void;
+  savingChannels?: boolean;
+  onSavePublicUrl?: (url: string) => Promise<boolean>;
+  savingPublicUrl?: boolean;
+
   // Identidade
   nomeAgente: string; setNomeAgente: (v: string) => void;
   funcaoAgente: string; setFuncaoAgente: (v: string) => void;
@@ -485,6 +502,190 @@ export function InfoTab(p: InfoTabProps) {
   // Preset de identidade aplicado por último (só pra destaque visual dos cards)
   const [activePreset, setActivePreset] = useState<string | null>(null);
 
+  // Canais de Atendimento (Instagram multi-agente via /api/agent/settings)
+  const activeAgentId = p.agentId && p.agentId > 0 ? p.agentId : 1;
+
+  const [localChannelSettings, setLocalChannelSettings] = useState<AgentChannelSettings>(
+    p.channelSettings ?? DEFAULT_AGENT_CHANNEL_SETTINGS,
+  );
+  const [igConnections, setIgConnections] = useState<InstagramConnectionSummary[]>([]);
+  const [boundIgInstance, setBoundIgInstance] = useState("");
+  const [localSavingChannels, setLocalSavingChannels] = useState(false);
+  const [savingIgBind, setSavingIgBind] = useState(false);
+  const channelSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingLocalChannelRef = useRef<{ agentId: number; settings: AgentChannelSettings } | null>(null);
+
+  const channelSettings = p.channelSettings ?? localChannelSettings;
+  const savingChannels = p.savingChannels ?? localSavingChannels;
+
+  useEffect(() => {
+    if (p.channelSettings) {
+      setLocalChannelSettings(p.channelSettings);
+    }
+  }, [p.channelSettings]);
+
+  const flushLocalChannelSave = useCallback(async () => {
+    if (channelSaveTimerRef.current) {
+      clearTimeout(channelSaveTimerRef.current);
+      channelSaveTimerRef.current = null;
+    }
+    const pending = pendingLocalChannelRef.current;
+    if (!pending) return;
+    pendingLocalChannelRef.current = null;
+    setLocalSavingChannels(true);
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_id: pending.agentId,
+          section: "channel_settings",
+          channel_settings: pending.settings,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        toast.error(data?.error || "Não foi possível salvar os canais deste agente.");
+      }
+    } catch {
+      toast.error("Erro de rede ao salvar configurações de canal.");
+    } finally {
+      setLocalSavingChannels(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const [agentRes, igRes] = await Promise.all([
+          p.channelSettings
+            ? Promise.resolve(null)
+            : fetch(`/api/agent/settings?agent_id=${activeAgentId}`, { cache: "no-store" }),
+          fetch("/api/instagram/connections", { cache: "no-store" }).catch(() => null),
+        ]);
+        if (agentRes) {
+          const agentData = await agentRes.json().catch(() => null);
+          if (alive && agentRes.ok && agentData?.agent) {
+            const opts = agentData.agent.options || {};
+            setLocalChannelSettings(normalizeAgentChannelSettings(opts.channel_settings));
+          }
+        }
+        if (igRes && igRes.ok) {
+          const igData = await igRes.json().catch(() => null);
+          if (alive && igData?.ok && Array.isArray(igData.connections)) {
+            const list = igData.connections as InstagramConnectionSummary[];
+            setIgConnections(list);
+            const mine = list.find((c) => Number(c.agent_id) === activeAgentId);
+            setBoundIgInstance(mine?.instance_name || "");
+          }
+        }
+      } catch {
+        // Silencioso: mantém defaults seguros
+      }
+    })();
+    return () => {
+      alive = false;
+      if (pendingLocalChannelRef.current) {
+        void flushLocalChannelSave();
+      }
+    };
+  }, [activeAgentId, p.channelSettings, flushLocalChannelSave]);
+
+  const persistChannelSettings = useCallback(
+    (next: AgentChannelSettings, immediate = false) => {
+      if (p.onChangeChannelSettings) {
+        p.onChangeChannelSettings(next, immediate);
+        return;
+      }
+      setLocalChannelSettings(next);
+      pendingLocalChannelRef.current = { agentId: activeAgentId, settings: next };
+      if (channelSaveTimerRef.current) clearTimeout(channelSaveTimerRef.current);
+      if (immediate) {
+        void flushLocalChannelSave();
+      } else {
+        channelSaveTimerRef.current = setTimeout(() => {
+          void flushLocalChannelSave();
+        }, 450);
+      }
+    },
+    [activeAgentId, p, flushLocalChannelSave],
+  );
+
+  const handleBindInstagramInstance = useCallback(
+    async (instanceName: string) => {
+      const previous = boundIgInstance;
+      setBoundIgInstance(instanceName);
+      setSavingIgBind(true);
+      try {
+        const sendBind = async (force: boolean) => {
+          const res = await fetch("/api/agent/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "bind_instance",
+              agent_id: activeAgentId,
+              instance_name: instanceName,
+              channel_family: "instagram",
+              ...(force ? { force: true } : {}),
+            }),
+          });
+          const data = await res.json().catch(() => null);
+          return { res, data };
+        };
+
+        let { res, data } = await sendBind(false);
+
+        if (res.status === 409 && data?.conflict && instanceName) {
+          const ownerName = data.owner_agent_name || "outro agente";
+          const confirmed = window.confirm(
+            `A conta Instagram "${instanceName}" já está vinculada ao agente "${ownerName}". Deseja transferir para este agente?`,
+          );
+          if (!confirmed) {
+            setBoundIgInstance(previous);
+            return;
+          }
+          ({ res, data } = await sendBind(true));
+        }
+
+        if (!res.ok || data?.success === false) {
+          setBoundIgInstance(previous);
+          toast.error(data?.error || "Não foi possível atualizar o vínculo da conta Instagram.");
+          return;
+        }
+
+        setIgConnections((prev) =>
+          prev.map((conn) => {
+            if (instanceName && conn.instance_name === instanceName) {
+              return { ...conn, agent_id: activeAgentId };
+            }
+            if (Number(conn.agent_id) === activeAgentId && conn.instance_name !== instanceName) {
+              return { ...conn, agent_id: null };
+            }
+            return conn;
+          }),
+        );
+
+        toast.success(
+          instanceName
+            ? "Conta Instagram vinculada a este agente (WhatsApp preservado)!"
+            : "Conta Instagram desvinculada deste agente.",
+        );
+      } catch {
+        setBoundIgInstance(previous);
+        toast.error("Erro ao atualizar vínculo da conta Instagram.");
+      } finally {
+        setSavingIgBind(false);
+      }
+    },
+    [activeAgentId, boundIgInstance],
+  );
+
+  const whatsappOnlyInstances = useMemo(
+    () => p.allInstances.filter((inst) => !String(inst || "").toLowerCase().startsWith("ig_")),
+    [p.allInstances],
+  );
+
   const applyIdentityPreset = (preset: (typeof IDENTITY_PRESETS)[number]) => {
     p.setFuncaoAgente(preset.funcao);
     p.setPersonalidadeAgente(preset.personalidade);
@@ -508,7 +709,7 @@ export function InfoTab(p: InfoTabProps) {
         </p>
         <nav aria-label="Seções da configuração" className="flex flex-wrap gap-x-4 gap-y-1">
           {[
-            ["identidade", "Identidade"], ["whatsapp", "WhatsApp"], ["conversa", "Conversa"],
+            ["identidade", "Identidade"], ["whatsapp", "Canais"], ["conversa", "Conversa"],
             ["agenda", "Agenda"], ["conhecimento", "Conhecimento"], ["instrucoes", "Instruções"],
           ].map(([id, label]) => (
             <a key={id} href={`#agente-${id}`} className="inline-flex min-h-10 items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-primary">
@@ -645,61 +846,330 @@ export function InfoTab(p: InfoTabProps) {
         </div>
       </SectionCard>
 
-      {/* ========= PASSO 2: CONECTAR NO WHATSAPP ========= */}
+      {/* ========= PASSO 2: CANAIS DE ATENDIMENTO (WHATSAPP + INSTAGRAM) ========= */}
       <SectionCard
         id="agente-whatsapp"
         step={2}
         icon={MessageSquare}
-        title="Conectar no WhatsApp"
-        description="Vincule sua IA a um número de WhatsApp para começar a atender."
-        hint="Selecione a instância do WhatsApp que você criou na aba WhatsApp. A IA só funciona depois de conectada aqui."
+        title="Canais de Atendimento"
+        description="Conecte sua IA ao WhatsApp e/ou Instagram DM. Os dois canais trabalham juntos no mesmo agente."
+        hint="Selecione a instância de WhatsApp e, se quiser atender no Direct, ative o bloco Instagram abaixo."
         accent="blue"
       >
 
-        <div className="space-y-3">
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="agent-whatsapp" className="text-[11px] font-semibold uppercase tracking-wider text-primary">Instância WhatsApp Vinculada</label>
-              {p.savingVinculo ? (
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-yellow-400 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-yellow-400 animate-pulse" /> Salvando…
-                </span>
-              ) : p.vinculoInstance ? (
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-green-400 flex items-center gap-1">
-                  <Check className="w-2.5 h-2.5" /> Vinculada
-                </span>
-              ) : null}
+        <div className="space-y-4">
+          {/* Sub-bloco WhatsApp (intacto) */}
+          <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-foreground">WhatsApp</p>
+                <p className="text-xs text-muted-foreground">
+                  Atendimento e disparo na instância WhatsApp vinculada.
+                </p>
+              </div>
+              <Toggle
+                checked={channelSettings.whatsapp_enabled}
+                onCheckedChange={(checked) =>
+                  persistChannelSettings({ ...channelSettings, whatsapp_enabled: checked }, true)
+                }
+                color="green"
+                size="md"
+                aria-label="Ativar atendimento no WhatsApp"
+              />
             </div>
-            <select
-              id="agent-whatsapp"
-              value={p.allInstances.includes(p.vinculoInstance) ? p.vinculoInstance : ""}
-              onChange={(e) => {
-                const v = e.target.value;
-                p.setVinculoInstance(v);
-                if (v) p.onSaveVinculo(v);
-              }}
-              className="w-full bg-white/5 border-primary/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-primary/50"
-            >
-              <option value="" className="bg-neutral-900 text-muted-foreground">
-                {p.allInstances.length === 0 ? "Carregando instâncias…" : "Selecione uma instância…"}
-              </option>
-              {p.allInstances.map((inst) => (
-                <option key={inst} value={inst} className="bg-neutral-900">{inst}</option>
-              ))}
-            </select>
-            {p.vinculoInstance && !p.allInstances.includes(p.vinculoInstance) && (
-              <p className="text-[10px] text-orange-400 mt-1 px-1">
-                ⚠ Instância salva (<code>{p.vinculoInstance}</code>) ainda não apareceu na lista — aguarde ou crie em /whatsapp.
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="agent-whatsapp" className="text-[11px] font-semibold uppercase tracking-wider text-primary">Instância WhatsApp Vinculada</label>
+                {p.savingVinculo ? (
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-yellow-400 flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-yellow-400 animate-pulse" /> Salvando…
+                  </span>
+                ) : p.vinculoInstance ? (
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-green-400 flex items-center gap-1">
+                    <Check className="w-2.5 h-2.5" /> Vinculada
+                  </span>
+                ) : null}
+              </div>
+              <select
+                id="agent-whatsapp"
+                value={whatsappOnlyInstances.includes(p.vinculoInstance) ? p.vinculoInstance : ""}
+                disabled={p.savingVinculo}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  p.setVinculoInstance(v);
+                  p.onSaveVinculo(v);
+                }}
+                className="w-full bg-white/5 border border-primary/20 text-foreground h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-primary/50"
+              >
+                <option value="" className="bg-neutral-900 text-muted-foreground">
+                  {whatsappOnlyInstances.length === 0
+                    ? "Nenhuma instância WhatsApp disponível (sem vínculo)"
+                    : "Sem instância WhatsApp (desvincular)"}
+                </option>
+                {whatsappOnlyInstances.map((inst) => (
+                  <option key={inst} value={inst} className="bg-neutral-900">{inst}</option>
+                ))}
+              </select>
+              {p.vinculoInstance && !whatsappOnlyInstances.includes(p.vinculoInstance) && (
+                <p className="text-xs text-amber-300 mt-1 px-1">
+                  Instância salva (<code>{p.vinculoInstance}</code>) ainda não apareceu na lista — aguarde ou crie em /whatsapp.
+                </p>
+              )}
+              <p className="text-[10px] text-muted-foreground mt-1 px-1">
+                Cada agente usa <strong>uma</strong> instância WhatsApp e pode ter <strong>uma</strong> conta Instagram simultaneamente.
               </p>
-            )}
-            <p className="text-[10px] text-muted-foreground mt-1 px-1">
-              Cada agente usa <strong>uma</strong> instância. Trocar aqui transfere o vínculo.
-            </p>
+            </div>
           </div>
 
-          <AdvancedSection label="Avançado · URL do app, webhook e Evolution API">
-            <Field label="Endereço do App (App URL)" copy={p.appUrl} copyLabel="URL">
-              <Input value={p.appUrl} onChange={(e) => p.setAppUrl(e.target.value)} placeholder="https://..." className="bg-white/5 border-white/10 h-10 rounded-xl text-xs" />
+          {/* Sub-bloco Instagram DM (Progressive Disclosure quando ON) */}
+          <div className="rounded-xl border border-[#5c3048]/70 bg-[#291722]/25 p-4 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#5c3048] bg-[#291722] text-[#f4a8cc]">
+                  <Instagram className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-foreground">Instagram DM</p>
+                    <span className="inline-flex items-center rounded-md border border-[#5c3048] bg-[#291722] px-2 py-0.5 text-[10px] font-semibold text-[#f4a8cc]">
+                      API Oficial · R$ 0
+                    </span>
+                    {savingChannels && (
+                      <span className="text-[10px] text-muted-foreground">Salvando…</span>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                    {channelSettings.instagram_enabled
+                      ? "Ativo: a IA responde DMs e transcreve notas de voz do Instagram neste agente."
+                      : "Desligado: ative para responder clientes no Direct do Instagram com este agente."}
+                  </p>
+                </div>
+              </div>
+
+              <Toggle
+                checked={channelSettings.instagram_enabled}
+                onCheckedChange={(checked) =>
+                  persistChannelSettings({ ...channelSettings, instagram_enabled: checked }, true)
+                }
+                color="primary"
+                size="md"
+                aria-label="Ativar canal Instagram DM neste agente"
+              />
+            </div>
+
+            {channelSettings.instagram_enabled && (
+              <div className="space-y-3.5 pt-3 border-t border-white/10">
+                {/* Select da conta IG vinculada */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="agent-instagram-account"
+                      className="text-[11px] font-semibold uppercase tracking-wider text-[#f4a8cc]"
+                    >
+                      Conta Instagram Vinculada
+                    </label>
+                    {savingIgBind ? (
+                      <span className="text-[10px] text-amber-300">Vinculando…</span>
+                    ) : boundIgInstance ? (
+                      <span className="text-[10px] font-semibold text-emerald-400 flex items-center gap-1">
+                        <Check className="w-2.5 h-2.5" /> Vinculada
+                      </span>
+                    ) : null}
+                  </div>
+                  <select
+                    id="agent-instagram-account"
+                    value={boundIgInstance}
+                    disabled={savingIgBind}
+                    onChange={(e) => void handleBindInstagramInstance(e.target.value)}
+                    className="w-full bg-white/5 border border-[#5c3048]/80 text-foreground h-11 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-primary/50"
+                  >
+                    <option value="" className="bg-neutral-900 text-muted-foreground">
+                      {igConnections.length === 0
+                        ? "Nenhuma conta Instagram conectada ainda…"
+                        : "Sem conta Instagram (desvincular)"}
+                    </option>
+                    {igConnections.map((conn) => (
+                      <option key={conn.id} value={conn.instance_name} className="bg-neutral-900">
+                        {conn.ig_username ? `@${conn.ig_username}` : conn.instance_name}
+                        {conn.status === "open" ? " (Conectada)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {igConnections.length === 0 && (
+                    <a
+                      href="/whatsapp?tab=instagram"
+                      className="inline-flex items-center gap-1 text-[11px] text-[#f4a8cc] hover:underline"
+                    >
+                      Conectar conta em Conexões → Instagram
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+
+                {/* Toggle 1: Transcrever áudios do Instagram */}
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-black/25 p-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      Transcrever áudios do Instagram
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+                      Usa o Whisper (R$ 0) para entender notas de voz na DM e responder sempre em texto natural.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={channelSettings.instagram_audio_transcription}
+                    onCheckedChange={(checked) =>
+                      persistChannelSettings(
+                        { ...channelSettings, instagram_audio_transcription: checked },
+                        true,
+                      )
+                    }
+                    color="green"
+                    size="sm"
+                    aria-label="Transcrever áudios do Instagram"
+                  />
+                </div>
+
+                {/* Toggle 2: Ponte IG -> WhatsApp na hora da Prévia */}
+                <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-foreground">
+                        Ponte IG → WhatsApp na hora da Prévia
+                      </p>
+                      <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+                        Quando o cliente aceitar ver a prévia, a IA convida para o WhatsApp (gera INBOUND orgânico e sai do limite de 24h).
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={channelSettings.instagram_to_whatsapp_bridge}
+                      onCheckedChange={(checked) =>
+                        persistChannelSettings(
+                          { ...channelSettings, instagram_to_whatsapp_bridge: checked },
+                          true,
+                        )
+                      }
+                      color="green"
+                      size="sm"
+                      aria-label="Ponte IG para WhatsApp na hora da Prévia"
+                    />
+                  </div>
+                  {channelSettings.instagram_to_whatsapp_bridge && (
+                    <div className="space-y-1 pt-1">
+                      <label htmlFor="agent-ig-bridge-phone" className="text-[11px] text-muted-foreground">
+                        WhatsApp de destino (opcional — vazio usa o chip vinculado acima)
+                      </label>
+                      <Input
+                        id="agent-ig-bridge-phone"
+                        value={channelSettings.instagram_bridge_whatsapp_phone}
+                        onChange={(e) =>
+                          persistChannelSettings(
+                            { ...channelSettings, instagram_bridge_whatsapp_phone: e.target.value },
+                            false,
+                          )
+                        }
+                        placeholder="Ex.: 5511999998888"
+                        className="bg-black/40 border-white/10 h-10 text-xs font-mono rounded-lg"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Toggle 3: Responder comentários -> DM */}
+                <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-foreground">
+                        Responder comentários → DM
+                      </p>
+                      <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+                        Envia 1 Private Reply oficial na DM quando alguém comentar uma palavra-chave nos seus posts/Reels.
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={channelSettings.instagram_comment_to_dm}
+                      onCheckedChange={(checked) =>
+                        persistChannelSettings(
+                          { ...channelSettings, instagram_comment_to_dm: checked },
+                          true,
+                        )
+                      }
+                      color="green"
+                      size="sm"
+                      aria-label="Responder comentários no Direct automaticamente"
+                    />
+                  </div>
+                  {channelSettings.instagram_comment_to_dm && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                      <div className="space-y-1">
+                        <label htmlFor="agent-ig-comment-keywords" className="text-[11px] text-muted-foreground">
+                          Palavras-chave gatilho (separadas por vírgula)
+                        </label>
+                        <Input
+                          id="agent-ig-comment-keywords"
+                          value={channelSettings.instagram_comment_keywords}
+                          onChange={(e) =>
+                            persistChannelSettings(
+                              { ...channelSettings, instagram_comment_keywords: e.target.value },
+                              false,
+                            )
+                          }
+                          placeholder="site, quero, orçamento, prévia"
+                          className="bg-black/40 border-white/10 h-10 text-xs rounded-lg"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="agent-ig-comment-reply" className="text-[11px] text-muted-foreground">
+                          Mensagem curta na DM
+                        </label>
+                        <Input
+                          id="agent-ig-comment-reply"
+                          value={channelSettings.instagram_comment_reply_text}
+                          onChange={(e) =>
+                            persistChannelSettings(
+                              { ...channelSettings, instagram_comment_reply_text: e.target.value },
+                              false,
+                            )
+                          }
+                          placeholder="Oi! Vi seu comentário — te chamei aqui na DM..."
+                          className="bg-black/40 border-white/10 h-10 text-xs rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <AdvancedSection label="Avançado · URL pública do app, webhook e Evolution API">
+            <Field label="URL Pública do App (Webhooks e Links)" copy={p.appUrl} copyLabel="URL">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <Input
+                  value={p.appUrl}
+                  readOnly={!p.isAdmin && Boolean(p.onSavePublicUrl)}
+                  onChange={(e) => p.setAppUrl(e.target.value)}
+                  placeholder="https://seu-dominio.com"
+                  className="bg-white/5 border-white/10 h-10 rounded-xl text-xs flex-1"
+                />
+                {p.isAdmin && p.onSavePublicUrl && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={p.savingPublicUrl}
+                    onClick={() => void p.onSavePublicUrl?.(p.appUrl)}
+                    className="h-10 px-4 rounded-xl text-xs font-medium shrink-0"
+                  >
+                    {p.savingPublicUrl ? "Salvando..." : "Salvar URL pública"}
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground mt-1.5 leading-relaxed">
+                {p.isAdmin
+                  ? "Sincronizada diretamente com a configuração global do servidor (app_settings.public_url) usada nos webhooks e pré-visualizações."
+                  : "Definida globalmente pelo administrador do sistema para webhooks e links públicos."}
+              </p>
             </Field>
 
             <div className="flex items-start gap-2 p-2.5 rounded-lg bg-primary/5 border border-primary/20">
@@ -710,25 +1180,25 @@ export function InfoTab(p: InfoTabProps) {
               </p>
             </div>
 
-          {/* Webhook */}
-          <div className="space-y-3">
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-[#00ffcc]">Webhook do Agente (cole na Evolution API v2)</label>
-              <p className="text-[11px] text-muted-foreground">Endereço que a Evolution API chama para enviar e receber mensagens deste agente.</p>
-            </div>
-            <div className="flex gap-2">
-              <Button
-                onClick={p.onSyncWebhook}
-                className="h-9 px-3 bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20 text-[10px] font-semibold uppercase tracking-wider"
-              >
-                Sincronizar Agora
-              </Button>
-              <CopyButton text={p.webhookUrl} label="Copiar" />
-            </div>
-            <Input readOnly value={p.webhookUrl} className="bg-black/40 border-white/10 text-xs font-mono h-12 pr-12 w-full" />
+            {/* Webhook */}
+            <div className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-[#00ffcc]">Webhook do Agente (cole na Evolution API v2)</label>
+                <p className="text-[11px] text-muted-foreground">Endereço que a Evolution API chama para enviar e receber mensagens deste agente.</p>
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  onClick={p.onSyncWebhook}
+                  className="h-9 px-3 bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20 text-[10px] font-semibold uppercase tracking-wider"
+                >
+                  Sincronizar Agora
+                </Button>
+                <CopyButton text={p.webhookUrl} label="Copiar" />
+              </div>
+              <Input readOnly value={p.webhookUrl} className="bg-black/40 border-white/10 text-xs font-mono h-12 pr-12 w-full" />
 
-            <WebhookGuide webhookUrl={p.webhookUrl} />
-          </div>
+              <WebhookGuide webhookUrl={p.webhookUrl} />
+            </div>
           </AdvancedSection>
         </div>
       </SectionCard>
@@ -940,559 +1410,609 @@ export function InfoTab(p: InfoTabProps) {
         </div>
 
         <AdvancedSection label="Abrir ajustes de conversa (buffer, humanizar, raciocínio…)">
-        <div className="space-y-3">
-          {/* Buffer de mensagens */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-primary">Agrupamento de Mensagens</label>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20">{p.messageBufferSeconds}s</span>
-            </div>
-            <NumberInput
-              min={0}
-              max={30}
-              fallback={0}
-              value={p.messageBufferSeconds}
-              onChange={(n) => p.setMessageBufferSeconds(n)}
-              className="w-full bg-white/5 border-primary/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-primary/50"
-              placeholder="Ex: 5"
-            />
-            <p className="text-[10px] text-muted-foreground mt-1 px-1">
-              Tempo em segundos que o agente aguarda novas mensagens do mesmo contato antes de responder tudo de uma vez. Use 0 para desativar.
-            </p>
-          </div>
-
-          {/* Humanizar */}
-          <ToggleRow
-            label="Humanizar Respostas (Picotar)"
-            labelColor="text-[#00ffcc]"
-            color="emerald"
-            checked={p.humanizeMessages}
-            onChange={p.setHumanizeMessages}
-            hint="Divide respostas longas em várias mensagens menores e simula tempo de digitação entre elas."
-          />
-
-          {/* Intensidade do picote — só faz sentido com Humanizar ligado */}
-          {p.humanizeMessages && (
-            <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3">
+          <div className="space-y-3">
+            {/* Buffer de mensagens */}
+            <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <label htmlFor="split-intensity" className="text-[11px] font-semibold uppercase tracking-wider text-[#00ffcc]">
-                  Intensidade do picote
+                <label htmlFor="agent-message-buffer-range" className="text-xs font-semibold text-primary">
+                  Agrupamento de Mensagens (Buffer)
                 </label>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                  {SPLIT_INTENSITY_LABELS[p.splitIntensity]}
+                <span className="text-xs px-2 py-0.5 rounded bg-primary/10 text-primary border border-primary/20 tabular-nums">
+                  {Math.min(20, Math.max(0, p.messageBufferSeconds))}s
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  aria-label="Picotar menos"
-                  disabled={p.splitIntensity <= 1}
-                  onClick={() => p.setSplitIntensity(Math.max(1, p.splitIntensity - 1) as SplitIntensity)}
-                  className="h-8 w-8 shrink-0 rounded-lg border border-white/10 bg-white/5 text-white text-base font-bold hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
-                >
-                  −
-                </button>
+              <div className="flex items-center gap-3">
                 <input
-                  id="split-intensity"
+                  id="agent-message-buffer-range"
                   type="range"
-                  min={1}
-                  max={5}
+                  min={0}
+                  max={20}
                   step={1}
-                  value={p.splitIntensity}
-                  onChange={(e) => p.setSplitIntensity(Number(e.target.value) as SplitIntensity)}
-                  className="flex-1 accent-emerald-400 cursor-pointer"
+                  value={Math.min(20, Math.max(0, p.messageBufferSeconds))}
+                  onChange={(e) => p.setMessageBufferSeconds(Math.min(20, Math.max(0, Number(e.target.value) || 0)))}
+                  aria-label="Tempo de agrupamento de mensagens em segundos"
+                  className="flex-1 accent-primary cursor-pointer"
                 />
-                <button
-                  type="button"
-                  aria-label="Picotar mais"
-                  disabled={p.splitIntensity >= 5}
-                  onClick={() => p.setSplitIntensity(Math.min(5, p.splitIntensity + 1) as SplitIntensity)}
-                  className="h-8 w-8 shrink-0 rounded-lg border border-white/10 bg-white/5 text-white text-base font-bold hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
-                >
-                  +
-                </button>
+                <NumberInput
+                  min={0}
+                  max={20}
+                  fallback={0}
+                  value={Math.min(20, Math.max(0, p.messageBufferSeconds))}
+                  onChange={(n) => p.setMessageBufferSeconds(Math.min(20, Math.max(0, n)))}
+                  className="w-24 bg-white/5 border-primary/20 text-foreground h-11 rounded-xl text-sm px-3 tabular-nums focus:outline-none focus:ring-1 focus:ring-primary/50"
+                  placeholder="0 a 20"
+                />
               </div>
-              <div className="flex justify-between text-[10px] text-muted-foreground px-10">
-                <span>Menos mensagens</span>
-                <span>Mais mensagens</span>
-              </div>
-              <p className="text-[10px] text-muted-foreground px-1">
-                Menos: junta parágrafos e manda blocos maiores. Mais: quebra por linha e por frase, em várias mensagens curtas. O nível Normal é o comportamento de antes.
+              <p className="text-xs text-muted-foreground mt-1 px-1">
+                Tempo em segundos (0 a 20s) que o agente aguarda novas mensagens do mesmo contato antes de responder tudo de uma vez. Use 0 para desativar.
               </p>
             </div>
-          )}
 
-          {/* Simulação de Digitação & Delay Evolution API */}
-          <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-4">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <div className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-400">
-                  <Clock className="w-4 h-4" />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold uppercase tracking-wider text-[#00ffcc] block">
-                    Delay & Digitando (Evolution API)
+            {/* Humanizar */}
+            <ToggleRow
+              label="Humanizar Respostas (Picotar)"
+              labelColor="text-[#00ffcc]"
+              color="emerald"
+              checked={p.humanizeMessages}
+              onChange={p.setHumanizeMessages}
+              hint="Divide respostas longas em várias mensagens menores e simula tempo de digitação entre elas."
+            />
+
+            {/* Intensidade do picote — só faz sentido com Humanizar ligado */}
+            {p.humanizeMessages && (
+              <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="split-intensity" className="text-[11px] font-semibold uppercase tracking-wider text-[#00ffcc]">
+                    Intensidade do picote
                   </label>
-                  <p className="text-[11px] text-muted-foreground">
-                    Controla o tempo em que o status &quot;digitando...&quot; aparece no WhatsApp antes do envio.
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                    {SPLIT_INTENSITY_LABELS[p.splitIntensity]}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="Picotar menos"
+                    disabled={p.splitIntensity <= 1}
+                    onClick={() => p.setSplitIntensity(Math.max(1, p.splitIntensity - 1) as SplitIntensity)}
+                    className="h-8 w-8 shrink-0 rounded-lg border border-white/10 bg-white/5 text-white text-base font-bold hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    −
+                  </button>
+                  <input
+                    id="split-intensity"
+                    type="range"
+                    min={1}
+                    max={5}
+                    step={1}
+                    value={p.splitIntensity}
+                    onChange={(e) => p.setSplitIntensity(Number(e.target.value) as SplitIntensity)}
+                    className="flex-1 accent-emerald-400 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Picotar mais"
+                    disabled={p.splitIntensity >= 5}
+                    onClick={() => p.setSplitIntensity(Math.min(5, p.splitIntensity + 1) as SplitIntensity)}
+                    className="h-8 w-8 shrink-0 rounded-lg border border-white/10 bg-white/5 text-white text-base font-bold hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="flex justify-between text-[10px] text-muted-foreground px-10">
+                  <span>Menos mensagens</span>
+                  <span>Mais mensagens</span>
+                </div>
+                <p className="text-[10px] text-muted-foreground px-1">
+                  Menos: junta parágrafos e manda blocos maiores. Mais: quebra por linha e por frase, em várias mensagens curtas. O nível Normal é o comportamento de antes.
+                </p>
+              </div>
+            )}
+
+            {/* Simulação de Digitação & Delay Evolution API */}
+            <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-4">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-400">
+                    <Clock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <label className="text-xs font-semibold uppercase tracking-wider text-[#00ffcc] block">
+                      Delay & Digitando (Evolution API)
+                    </label>
+                    <p className="text-[11px] text-muted-foreground">
+                      Controla o tempo em que o status &quot;digitando...&quot; aparece no WhatsApp antes do envio.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Seletor de Modo: Fixo vs Aleatório */}
+                <div className="inline-flex rounded-lg border border-white/10 bg-black/40 p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => p.setTypingDelayMode("fixed")}
+                    className={cn(
+                      "px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer",
+                      p.typingDelayMode === "fixed"
+                        ? "bg-emerald-500 text-black font-semibold shadow-xs"
+                        : "text-muted-foreground hover:text-white"
+                    )}
+                  >
+                    Fixo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => p.setTypingDelayMode("random")}
+                    className={cn(
+                      "px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer",
+                      p.typingDelayMode === "random"
+                        ? "bg-emerald-500 text-black font-semibold shadow-xs"
+                        : "text-muted-foreground hover:text-white"
+                    )}
+                  >
+                    Aleatório (Faixa Min–Máx)
+                  </button>
+                </div>
+              </div>
+
+              {p.typingDelayMode === "fixed" ? (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="typing-delay-fixed" className="text-xs text-foreground/90 font-medium">
+                      Tempo Fixo de Digitação (Segundos)
+                    </label>
+                    <span className="text-xs font-mono font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+                      {p.typingDelaySeconds}s
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      id="typing-delay-fixed"
+                      type="range"
+                      min={1}
+                      max={60}
+                      step={1}
+                      value={p.typingDelaySeconds}
+                      onChange={(e) => p.setTypingDelaySeconds(Number(e.target.value))}
+                      className="flex-1 accent-emerald-400 cursor-pointer"
+                    />
+                    <NumberInput
+                      min={1}
+                      max={120}
+                      fallback={10}
+                      value={p.typingDelaySeconds}
+                      onChange={(n) => p.setTypingDelaySeconds(n)}
+                      className="w-20 bg-white/5 border-emerald-500/30 text-white h-9 rounded-lg text-xs px-2.5 text-center"
+                    />
+                  </div>
+                  <p className="text-[11px] text-muted-foreground/90 bg-black/20 rounded-md p-2 border border-white/5">
+                    ⏱️ O agente simulará digitação por exatamente <strong>{p.typingDelaySeconds} segundos</strong> no WhatsApp antes de disparar cada resposta.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label htmlFor="typing-delay-min" className="text-xs text-foreground/90 font-medium">
+                          Tempo Mínimo (segundos)
+                        </label>
+                        <span className="text-xs font-mono text-emerald-400 font-semibold">{p.typingDelayMinSeconds}s</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="typing-delay-min"
+                          type="range"
+                          min={1}
+                          max={Math.min(60, p.typingDelayMaxSeconds)}
+                          step={1}
+                          value={p.typingDelayMinSeconds}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            p.setTypingDelayMinSeconds(val);
+                            if (val > p.typingDelayMaxSeconds) p.setTypingDelayMaxSeconds(val);
+                          }}
+                          className="flex-1 accent-emerald-400 cursor-pointer"
+                        />
+                        <NumberInput
+                          min={1}
+                          max={p.typingDelayMaxSeconds}
+                          fallback={5}
+                          value={p.typingDelayMinSeconds}
+                          onChange={(n) => {
+                            p.setTypingDelayMinSeconds(n);
+                            if (n > p.typingDelayMaxSeconds) p.setTypingDelayMaxSeconds(n);
+                          }}
+                          className="w-16 bg-white/5 border-emerald-500/30 text-white h-8 rounded-lg text-xs px-2 text-center"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label htmlFor="typing-delay-max" className="text-xs text-foreground/90 font-medium">
+                          Tempo Máximo (segundos)
+                        </label>
+                        <span className="text-xs font-mono text-emerald-400 font-semibold">{p.typingDelayMaxSeconds}s</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          id="typing-delay-max"
+                          type="range"
+                          min={p.typingDelayMinSeconds}
+                          max={90}
+                          step={1}
+                          value={p.typingDelayMaxSeconds}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            p.setTypingDelayMaxSeconds(val);
+                            if (val < p.typingDelayMinSeconds) p.setTypingDelayMinSeconds(val);
+                          }}
+                          className="flex-1 accent-emerald-400 cursor-pointer"
+                        />
+                        <NumberInput
+                          min={p.typingDelayMinSeconds}
+                          max={120}
+                          fallback={25}
+                          value={p.typingDelayMaxSeconds}
+                          onChange={(n) => {
+                            p.setTypingDelayMaxSeconds(n);
+                            if (n < p.typingDelayMinSeconds) p.setTypingDelayMinSeconds(n);
+                          }}
+                          className="w-16 bg-white/5 border-emerald-500/30 text-white h-8 rounded-lg text-xs px-2 text-center"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-muted-foreground/90 bg-black/20 rounded-md p-2 border border-white/5">
+                    🎲 A cada mensagem, o agente sorteará um tempo aleatório entre <strong>{p.typingDelayMinSeconds}s</strong> e <strong>{p.typingDelayMaxSeconds}s</strong> (ex: {Math.round((p.typingDelayMinSeconds + p.typingDelayMaxSeconds) / 2)}s). Isso humaniza o comportamento no WhatsApp e ajuda a prevenir bloqueios por envios automatizados.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Web Search MCP + Modo de Raciocínio (custo extra — somente admin) */}
+            {p.isAdmin && (
+              <>
+                <ToggleRow
+                  label="Pesquisar na internet (MCP)"
+                  labelColor="text-cyan-400"
+                  color="cyan"
+                  checked={p.webSearchEnabled}
+                  onChange={p.setWebSearchEnabled}
+                  hint={<>Habilita a tool <code className="text-cyan-300">web_search</code> (DuckDuckGo, sem chave). Funciona em qualquer modelo. Use quando precisar de fato/dado atualizado.</>}
+                />
+
+                {/* Modo de Raciocínio UNIVERSAL — funciona em todos os modelos */}
+                <div className="space-y-2">
+                  <label className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Modo de Raciocínio (custo) — vale para todos os modelos</label>
+                  <select
+                    value={p.reasoningMode}
+                    onChange={(e) => p.setReasoningMode(Number(e.target.value) as 0 | 1 | 2 | 3)}
+                    className="w-full bg-white/5 border border-amber-400/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-amber-400/50"
+                  >
+                    <option value={0} className="bg-neutral-900 text-white">Econômico — sem raciocínio extra (recomendado p/ SDR)</option>
+                    <option value={1} className="bg-neutral-900 text-white">Equilibrado — pouco raciocínio (tools/agendamento)</option>
+                    <option value={2} className="bg-neutral-900 text-white">Intenso — raciocínio total (casos complexos, mais caro)</option>
+                    <option value={3} className="bg-neutral-900 text-white">Think Máximo — força máxima inteligência + max tokens (mais caro, qualquer modelo)</option>
+                  </select>
+                  <p className="text-[11px] text-white/40 leading-relaxed">
+                    Controla quanto a IA &quot;pensa&quot; antes de responder — <strong>em qualquer modelo</strong> (GPT, Claude, Gemini, DeepSeek). No modo <strong>Econômico</strong> responde direto (gasta menos token, ideal pra SDR). Suba pra <strong>Equilibrado</strong> se usar agendamento/tools, ou <strong>Intenso</strong> em casos complexos. <strong>Think Máximo</strong> força máxima inteligência (boost tokens + temperatura otimizada) em qualquer provedor. Modelos sem suporte ignoram silencioso.
+                  </p>
+                </div>
+              </>
+            )}
+
+            {/* Limite de Tokens de Saída & Temperatura (avançado) */}
+            {(p.isAdmin ? p.setMaxOutputTokens && p.setTemperature : p.setTemperature) && (
+              <div className={cn("grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-black/25 p-3", p.isAdmin && "sm:grid-cols-2")}>
+                {p.isAdmin && p.setMaxOutputTokens && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="agent-max-output-tokens" className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                      Limite de Tokens na Resposta
+                    </label>
+                    <Input
+                      id="agent-max-output-tokens"
+                      type="number"
+                      min={80}
+                      max={8192}
+                      value={p.maxOutputTokens ?? ""}
+                      onChange={(e) => p.setMaxOutputTokens?.(e.target.value)}
+                      placeholder="Padrão (sem limite)"
+                      className="bg-white/5 border-white/10 text-white h-10 rounded-xl text-sm"
+                    />
+                    <p className="text-[10px] text-white/45 leading-relaxed">
+                      Opcional. Recomenda-se <strong>350–700</strong> para WhatsApp enxuto. Vazio = padrão do modelo.
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <label htmlFor="agent-temperature" className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                    Temperatura (Criatividade)
+                  </label>
+                  <Input
+                    id="agent-temperature"
+                    type="number"
+                    min={0}
+                    max={2}
+                    step={0.1}
+                    value={p.temperature ?? ""}
+                    onChange={(e) => p.setTemperature?.(e.target.value)}
+                    placeholder="Padrão do modelo"
+                    className="bg-white/5 border-white/10 text-white h-10 rounded-xl text-sm"
+                  />
+                  <p className="text-[10px] text-white/45 leading-relaxed">
+                    Entre <strong>0.0</strong> (determinístico/preciso) e <strong>1.0</strong> (criativo). Vazio = padrão automático.
                   </p>
                 </div>
               </div>
-
-              {/* Seletor de Modo: Fixo vs Aleatório */}
-              <div className="inline-flex rounded-lg border border-white/10 bg-black/40 p-1 gap-1">
-                <button
-                  type="button"
-                  onClick={() => p.setTypingDelayMode("fixed")}
-                  className={cn(
-                    "px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer",
-                    p.typingDelayMode === "fixed"
-                      ? "bg-emerald-500 text-black font-semibold shadow-xs"
-                      : "text-muted-foreground hover:text-white"
-                  )}
-                >
-                  Fixo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => p.setTypingDelayMode("random")}
-                  className={cn(
-                    "px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer",
-                    p.typingDelayMode === "random"
-                      ? "bg-emerald-500 text-black font-semibold shadow-xs"
-                      : "text-muted-foreground hover:text-white"
-                  )}
-                >
-                  Aleatório (Faixa Min–Máx)
-                </button>
-              </div>
-            </div>
-
-            {p.typingDelayMode === "fixed" ? (
-              <div className="space-y-2 pt-1">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="typing-delay-fixed" className="text-xs text-foreground/90 font-medium">
-                    Tempo Fixo de Digitação (Segundos)
-                  </label>
-                  <span className="text-xs font-mono font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                    {p.typingDelaySeconds}s
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <input
-                    id="typing-delay-fixed"
-                    type="range"
-                    min={1}
-                    max={60}
-                    step={1}
-                    value={p.typingDelaySeconds}
-                    onChange={(e) => p.setTypingDelaySeconds(Number(e.target.value))}
-                    className="flex-1 accent-emerald-400 cursor-pointer"
-                  />
-                  <NumberInput
-                    min={1}
-                    max={120}
-                    fallback={10}
-                    value={p.typingDelaySeconds}
-                    onChange={(n) => p.setTypingDelaySeconds(n)}
-                    className="w-20 bg-white/5 border-emerald-500/30 text-white h-9 rounded-lg text-xs px-2.5 text-center"
-                  />
-                </div>
-                <p className="text-[11px] text-muted-foreground/90 bg-black/20 rounded-md p-2 border border-white/5">
-                  ⏱️ O agente simulará digitação por exatamente <strong>{p.typingDelaySeconds} segundos</strong> no WhatsApp antes de disparar cada resposta.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3 pt-1">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label htmlFor="typing-delay-min" className="text-xs text-foreground/90 font-medium">
-                        Tempo Mínimo (segundos)
-                      </label>
-                      <span className="text-xs font-mono text-emerald-400 font-semibold">{p.typingDelayMinSeconds}s</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="typing-delay-min"
-                        type="range"
-                        min={1}
-                        max={Math.min(60, p.typingDelayMaxSeconds)}
-                        step={1}
-                        value={p.typingDelayMinSeconds}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          p.setTypingDelayMinSeconds(val);
-                          if (val > p.typingDelayMaxSeconds) p.setTypingDelayMaxSeconds(val);
-                        }}
-                        className="flex-1 accent-emerald-400 cursor-pointer"
-                      />
-                      <NumberInput
-                        min={1}
-                        max={p.typingDelayMaxSeconds}
-                        fallback={5}
-                        value={p.typingDelayMinSeconds}
-                        onChange={(n) => {
-                          p.setTypingDelayMinSeconds(n);
-                          if (n > p.typingDelayMaxSeconds) p.setTypingDelayMaxSeconds(n);
-                        }}
-                        className="w-16 bg-white/5 border-emerald-500/30 text-white h-8 rounded-lg text-xs px-2 text-center"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label htmlFor="typing-delay-max" className="text-xs text-foreground/90 font-medium">
-                        Tempo Máximo (segundos)
-                      </label>
-                      <span className="text-xs font-mono text-emerald-400 font-semibold">{p.typingDelayMaxSeconds}s</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="typing-delay-max"
-                        type="range"
-                        min={p.typingDelayMinSeconds}
-                        max={90}
-                        step={1}
-                        value={p.typingDelayMaxSeconds}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          p.setTypingDelayMaxSeconds(val);
-                          if (val < p.typingDelayMinSeconds) p.setTypingDelayMinSeconds(val);
-                        }}
-                        className="flex-1 accent-emerald-400 cursor-pointer"
-                      />
-                      <NumberInput
-                        min={p.typingDelayMinSeconds}
-                        max={120}
-                        fallback={25}
-                        value={p.typingDelayMaxSeconds}
-                        onChange={(n) => {
-                          p.setTypingDelayMaxSeconds(n);
-                          if (n < p.typingDelayMinSeconds) p.setTypingDelayMinSeconds(n);
-                        }}
-                        className="w-16 bg-white/5 border-emerald-500/30 text-white h-8 rounded-lg text-xs px-2 text-center"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <p className="text-[11px] text-muted-foreground/90 bg-black/20 rounded-md p-2 border border-white/5">
-                  🎲 A cada mensagem, o agente sorteará um tempo aleatório entre <strong>{p.typingDelayMinSeconds}s</strong> e <strong>{p.typingDelayMaxSeconds}s</strong> (ex: {Math.round((p.typingDelayMinSeconds + p.typingDelayMaxSeconds) / 2)}s). Isso humaniza o comportamento no WhatsApp e ajuda a prevenir bloqueios por envios automatizados.
-                </p>
-              </div>
-            )}
-          </div>
-
-          {/* Web Search MCP + Modo de Raciocínio (custo extra — somente admin) */}
-          {p.isAdmin && (
-            <>
-              <ToggleRow
-                label="Pesquisar na internet (MCP)"
-                labelColor="text-cyan-400"
-                color="cyan"
-                checked={p.webSearchEnabled}
-                onChange={p.setWebSearchEnabled}
-                hint={<>Habilita a tool <code className="text-cyan-300">web_search</code> (DuckDuckGo, sem chave). Funciona em qualquer modelo. Use quando precisar de fato/dado atualizado.</>}
-              />
-
-              {/* Modo de Raciocínio UNIVERSAL — funciona em todos os modelos */}
-              <div className="space-y-2">
-                <label className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Modo de Raciocínio (custo) — vale para todos os modelos</label>
-                <select
-                  value={p.reasoningMode}
-                  onChange={(e) => p.setReasoningMode(Number(e.target.value) as 0 | 1 | 2 | 3)}
-                  className="w-full bg-white/5 border border-amber-400/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-amber-400/50"
-                >
-                  <option value={0} className="bg-neutral-900 text-white">Econômico — sem raciocínio extra (recomendado p/ SDR)</option>
-                  <option value={1} className="bg-neutral-900 text-white">Equilibrado — pouco raciocínio (tools/agendamento)</option>
-                  <option value={2} className="bg-neutral-900 text-white">Intenso — raciocínio total (casos complexos, mais caro)</option>
-                  <option value={3} className="bg-neutral-900 text-white">Think Máximo — força máxima inteligência + max tokens (mais caro, qualquer modelo)</option>
-                </select>
-                <p className="text-[11px] text-white/40 leading-relaxed">
-                  Controla quanto a IA &quot;pensa&quot; antes de responder — <strong>em qualquer modelo</strong> (GPT, Claude, Gemini, DeepSeek). No modo <strong>Econômico</strong> responde direto (gasta menos token, ideal pra SDR). Suba pra <strong>Equilibrado</strong> se usar agendamento/tools, ou <strong>Intenso</strong> em casos complexos. <strong>Think Máximo</strong> força máxima inteligência (boost tokens + temperatura otimizada) em qualquer provedor. Modelos sem suporte ignoram silencioso.
-                </p>
-              </div>
-            </>
-          )}
-
-          {/* Limite de Tokens de Saída & Temperatura (avançado) */}
-          {(p.isAdmin ? p.setMaxOutputTokens && p.setTemperature : p.setTemperature) && (
-            <div className={cn("grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-black/25 p-3", p.isAdmin && "sm:grid-cols-2")}>
-              {p.isAdmin && p.setMaxOutputTokens && (
-              <div className="space-y-1.5">
-                <label htmlFor="agent-max-output-tokens" className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
-                  Limite de Tokens na Resposta
-                </label>
-                <Input
-                  id="agent-max-output-tokens"
-                  type="number"
-                  min={80}
-                  max={8192}
-                  value={p.maxOutputTokens ?? ""}
-                  onChange={(e) => p.setMaxOutputTokens?.(e.target.value)}
-                  placeholder="Padrão (sem limite)"
-                  className="bg-white/5 border-white/10 text-white h-10 rounded-xl text-sm"
-                />
-                <p className="text-[10px] text-white/45 leading-relaxed">
-                  Opcional. Recomenda-se <strong>350–700</strong> para WhatsApp enxuto. Vazio = padrão do modelo.
-                </p>
-              </div>
-              )}
-
-              <div className="space-y-1.5">
-                <label htmlFor="agent-temperature" className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
-                  Temperatura (Criatividade)
-                </label>
-                <Input
-                  id="agent-temperature"
-                  type="number"
-                  min={0}
-                  max={2}
-                  step={0.1}
-                  value={p.temperature ?? ""}
-                  onChange={(e) => p.setTemperature?.(e.target.value)}
-                  placeholder="Padrão do modelo"
-                  className="bg-white/5 border-white/10 text-white h-10 rounded-xl text-sm"
-                />
-                <p className="text-[10px] text-white/45 leading-relaxed">
-                  Entre <strong>0.0</strong> (determinístico/preciso) e <strong>1.0</strong> (criativo). Vazio = padrão automático.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Custom Tools (Webhooks N8N / Make por agente — somente admin) */}
-          {p.isAdmin && p.setCustomTools && (
-            <div className="space-y-2.5 rounded-xl border border-white/10 bg-black/25 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Wrench className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-white">
-                    Ferramentas Customizadas (Webhooks)
-                  </span>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-[11px] border-white/15 bg-white/5 hover:bg-white/10"
-                  onClick={() =>
-                    p.setCustomTools?.((prev) => [
-                      ...prev,
-                      { name: `consultar_sistema_${prev.length + 1}`, description: "", webhook_url: "" },
-                    ])
-                  }
-                >
-                  <Plus className="w-3 h-3 mr-1" /> Adicionar Tool
-                </Button>
-              </div>
-
-              {(!p.customTools || p.customTools.length === 0) ? (
-                <p className="text-[11px] text-white/40">
-                  Nenhuma tool externa configurada. Adicione um webhook HTTP (n8n, Make, API própria) se quiser que a IA consulte sistemas externos durante a conversa.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {p.customTools.map((tool, idx) => (
-                    <div key={idx} className="rounded-lg border border-white/10 bg-black/40 p-2.5 space-y-2">
-                      <div className="flex items-center gap-2">
-                        <Input
-                          value={tool.name}
-                          onChange={(e) => {
-                            const nextName = e.target.value.replace(/[^a-zA-Z0-9_]/g, "_");
-                            p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, name: nextName } : it)));
-                          }}
-                          placeholder="nome_da_tool (sem espaços)"
-                          className="h-8 text-xs font-mono bg-white/5 border-white/10 text-white"
-                        />
-                        <Button
-                          type="button"
-                          size="icon"
-                          variant="ghost"
-                          aria-label={`Remover tool ${tool.name || idx + 1}`}
-                          className="h-8 w-8 text-rose-400 hover:bg-rose-500/10 shrink-0"
-                          onClick={() => p.setCustomTools?.((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </Button>
-                      </div>
-                      <Input
-                        value={tool.webhook_url}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, webhook_url: val } : it)));
-                        }}
-                        placeholder="https://meu-n8n.com/webhook/consultar"
-                        className="h-8 text-xs bg-white/5 border-white/10 text-white"
-                      />
-                      <Input
-                        value={tool.description}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, description: val } : it)));
-                        }}
-                        placeholder="Quando a IA deve chamar essa tool (ex: consultar status do pedido pelo CPF)"
-                        className="h-8 text-xs bg-white/5 border-white/10 text-white"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Lead Intelligence — por agente */}
-          <ToggleRow
-            label="Inteligência de Cliente"
-            labelColor="text-purple-400"
-            color="purple"
-            checked={p.leadIntelligenceEnabled}
-            onChange={p.setLeadIntelligenceEnabled}
-            hint={<>Antes de cada interação, a IA gera um <strong>briefing do cliente</strong> (dores, abordagem, decisor, alertas) e usa no contexto. Custa tokens extra — ative só nos agentes que precisam de análise profunda.</>}
-          />
-
-          {/* Prévias de Sites IA — Pipeline Autônomo (somente admin) */}
-          {p.isAdmin && (
-          <div className="pt-3 border-t border-white/5 space-y-4">
-            <div className="flex items-center gap-2">
-              <Globe className="w-4 h-4 text-emerald-400" />
-              <span className="text-xs font-semibold text-white uppercase tracking-wider">Prévias de Sites IA (Pipeline Autônomo)</span>
-            </div>
-
-            <ToggleRow
-              label="Dossiê Tático do Extrator V2.5 (Sócio, Diagnóstico de Site e Fura-Secretária)"
-              labelColor="text-cyan-400"
-              color="cyan"
-              checked={p.sdrEnrichmentDossierEnabled}
-              onChange={p.setSdrEnrichmentDossierEnabled}
-              hint={<>Injeta no contexto do lead o diagnóstico técnico real do site (fora do ar vs improvisado vs sem site), sócio-decisor, sinais de anúncios/sistemas e instrução anti-secretária sem quebrar o cache do prompt principal. Você também pode sobrescrever individualmente na ficha de qualquer lead.</>}
-            />
-
-            {p.sdrEnrichmentDossierEnabled && p.setSdrEnrichmentDossierMode && (
-              <div className="rounded-lg bg-[#111612] border border-[#303a32] p-3 space-y-2">
-                <span className="text-xs font-medium text-[#edf2ee] block">
-                  Modo de uso do dossiê pela IA
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    aria-pressed={(p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"}
-                    onClick={() => p.setSdrEnrichmentDossierMode?.("strategic")}
-                    className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${
-                      (p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"
-                        ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
-                        : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
-                    }`}
-                  >
-                    <span className="text-xs font-semibold block">Bastidores discretos (Recomendado)</span>
-                    <span className="text-[11px] opacity-85 block mt-0.5">
-                      Calibra postura, fura-secretária e diagnóstico do site sem expor dados societários.
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={p.sdrEnrichmentDossierMode === "full"}
-                    onClick={() => p.setSdrEnrichmentDossierMode?.("full")}
-                    className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${
-                      p.sdrEnrichmentDossierMode === "full"
-                        ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
-                        : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
-                    }`}
-                  >
-                    <span className="text-xs font-semibold block">Personalização completa</span>
-                    <span className="text-[11px] opacity-85 block mt-0.5">
-                      Inclui atividade principal, tempo no Google e tópicos elogiados nas avaliações.
-                    </span>
-                  </button>
-                </div>
-              </div>
             )}
 
-            <ToggleRow
-              label="Geração Automática de Prévia ao Detectar Aceite"
-              labelColor="text-emerald-400"
-              color="emerald"
-              checked={p.sitePreviewAutoDetect}
-              onChange={p.setSitePreviewAutoDetect}
-              hint={<>Quando o cliente concordar em ver a prévia gratuita, uma <strong>IA avaliadora leve</strong> detecta a concordância nas últimas mensagens e aciona o pipeline do OpenCode na VPS automaticamente, sem precisar de clique manual.</>}
-            />
-
-            <ToggleRow
-              label="Confirmar Disponibilidade Antes do Link (Duplo Vínculo)"
-              labelColor="text-blue-400"
-              color="blue"
-              checked={p.sitePreviewConfirmBeforeLink}
-              onChange={p.setSitePreviewConfirmBeforeLink}
-              hint={<>Quando ativo, após o deploy do site a IA não manda o link imediatamente: ela primeiro pergunta se o cliente está com o celular na mão para ver. Somente após a confirmação do cliente ela envia o link. Se desativado, envia o link pronto diretamente.</>}
-            />
-
-            {p.sitePreviewConfirmBeforeLink && (
-              <div className="space-y-1.5 pl-2 border-l-2 border-blue-500/30">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-foreground">
-                    Mensagem de Confirmação (Ping de Atenção)
-                  </label>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 text-[11px] text-muted-foreground hover:text-white flex items-center gap-1 px-2"
-                    onClick={() => p.setSitePreviewPingMessage(DEFAULT_SITE_PREVIEW_PING_MESSAGE)}
-                  >
-                    <RotateCcw className="w-3 h-3" /> Restaurar Padrão
-                  </Button>
-                </div>
-                <Textarea
-                  value={p.sitePreviewPingMessage}
-                  onChange={(e) => p.setSitePreviewPingMessage(e.target.value)}
-                  rows={3}
-                  placeholder="Mensagem para perguntar se o cliente pode olhar agora..."
-                  className="text-xs bg-black/40 border-white/10 resize-y"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  Use a tag <code className="bg-white/10 px-1 py-0.5 rounded text-primary">{"{{nome_negocio}}"}</code> para inserir o nome da empresa do lead.
-                </p>
-              </div>
-            )}
-
-            {p.sitePreviewAutoDetect && (
-              <div className="space-y-1.5 pl-2 border-l-2 border-emerald-500/30">
-                <div className="flex items-center justify-between">
+            {/* Custom Tools (Webhooks N8N / Make por agente — somente admin) */}
+            {p.isAdmin && p.setCustomTools && (
+              <div className="space-y-2.5 rounded-xl border border-white/10 bg-black/25 p-3">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <label className="text-xs font-medium text-foreground">
-                      Prompt da IA Avaliadora de Aceite
-                    </label>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
-                      ~50 tokens / avaliação
+                    <Wrench className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-white">
+                      Ferramentas Customizadas (Webhooks)
                     </span>
                   </div>
                   <Button
                     type="button"
-                    variant="ghost"
                     size="sm"
-                    className="h-6 text-[11px] text-muted-foreground hover:text-white flex items-center gap-1 px-2"
-                    onClick={() => p.setSitePreviewEvalPrompt(DEFAULT_SITE_PREVIEW_EVAL_PROMPT)}
+                    variant="outline"
+                    className="h-7 text-[11px] border-white/15 bg-white/5 hover:bg-white/10"
+                    onClick={() =>
+                      p.setCustomTools?.((prev) => [
+                        ...prev,
+                        { name: `consultar_sistema_${prev.length + 1}`, description: "", webhook_url: "" },
+                      ])
+                    }
                   >
-                    <RotateCcw className="w-3 h-3" /> Restaurar Padrão
+                    <Plus className="w-3 h-3 mr-1" /> Adicionar Tool
                   </Button>
                 </div>
-                <Textarea
-                  value={p.sitePreviewEvalPrompt}
-                  onChange={(e) => p.setSitePreviewEvalPrompt(e.target.value)}
-                  rows={5}
-                  placeholder="Instruções para o classificador leve de aceite..."
-                  className="text-[11px] font-mono bg-black/40 border-white/10 resize-y"
+
+                {(!p.customTools || p.customTools.length === 0) ? (
+                  <p className="text-[11px] text-white/40">
+                    Nenhuma tool externa configurada. Adicione um webhook HTTP (n8n, Make, API própria) se quiser que a IA consulte sistemas externos durante a conversa.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {p.customTools.map((tool, idx) => (
+                      <div key={idx} className="rounded-lg border border-white/10 bg-black/40 p-2.5 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <Input
+                            value={tool.name}
+                            onChange={(e) => {
+                              const nextName = e.target.value.replace(/[^a-zA-Z0-9_]/g, "_");
+                              p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, name: nextName } : it)));
+                            }}
+                            placeholder="nome_da_tool (sem espaços)"
+                            className="h-8 text-xs font-mono bg-white/5 border-white/10 text-white"
+                          />
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            aria-label={`Remover tool ${tool.name || idx + 1}`}
+                            className="h-8 w-8 text-rose-400 hover:bg-rose-500/10 shrink-0"
+                            onClick={() => p.setCustomTools?.((prev) => prev.filter((_, i) => i !== idx))}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </Button>
+                        </div>
+                        <Input
+                          value={tool.webhook_url}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, webhook_url: val } : it)));
+                          }}
+                          placeholder="https://meu-n8n.com/webhook/consultar"
+                          className="h-8 text-xs bg-white/5 border-white/10 text-white"
+                        />
+                        <Input
+                          value={tool.description}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            p.setCustomTools?.((prev) => prev.map((it, i) => (i === idx ? { ...it, description: val } : it)));
+                          }}
+                          placeholder="Quando a IA deve chamar essa tool (ex: consultar status do pedido pelo CPF)"
+                          className="h-8 text-xs bg-white/5 border-white/10 text-white"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Lead Intelligence — por agente */}
+            <ToggleRow
+              label="Inteligência de Cliente"
+              labelColor="text-purple-400"
+              color="purple"
+              checked={p.leadIntelligenceEnabled}
+              onChange={p.setLeadIntelligenceEnabled}
+              hint={<>Antes de cada interação, a IA gera um <strong>briefing do cliente</strong> (dores, abordagem, decisor, alertas) e usa no contexto. Custa tokens extra — ative só nos agentes que precisam de análise profunda.</>}
+            />
+
+            {/* Prévias de Sites IA — Pipeline Autônomo (somente admin) */}
+            {p.isAdmin && (
+              <div className="pt-3 border-t border-white/5 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-emerald-400" />
+                  <span className="text-xs font-semibold text-white uppercase tracking-wider">Prévias de Sites IA (Pipeline Autônomo)</span>
+                </div>
+
+                <ToggleRow
+                  label="Dossiê Tático do Extrator V2.5 (Sócio, Diagnóstico de Site e Fura-Secretária)"
+                  labelColor="text-cyan-400"
+                  color="cyan"
+                  checked={p.sdrEnrichmentDossierEnabled}
+                  onChange={p.setSdrEnrichmentDossierEnabled}
+                  hint={<>Injeta no contexto do lead o diagnóstico técnico real do site (fora do ar vs improvisado vs sem site), sócio-decisor, sinais de anúncios/sistemas e instrução anti-secretária sem quebrar o cache do prompt principal. Você também pode sobrescrever individualmente na ficha de qualquer lead.</>}
                 />
-                <p className="text-[11px] text-muted-foreground">
-                  A IA avaliadora processa apenas as últimas mensagens trocadas para verificar com precisão cirúrgica se houve concordância formal, sem gastar tokens com a conversa inteira.
-                </p>
+
+                {p.sdrEnrichmentDossierEnabled && p.setSdrEnrichmentDossierMode && (
+                  <div className="rounded-lg bg-[#111612] border border-[#303a32] p-3 space-y-2">
+                    <span className="text-xs font-medium text-[#edf2ee] block">
+                      Modo de uso do dossiê pela IA
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        aria-pressed={(p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"}
+                        onClick={() => p.setSdrEnrichmentDossierMode?.("strategic")}
+                        className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${(p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"
+                            ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
+                            : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
+                          }`}
+                      >
+                        <span className="text-xs font-semibold block">Bastidores discretos (Recomendado)</span>
+                        <span className="text-[11px] opacity-85 block mt-0.5">
+                          Calibra postura, fura-secretária e diagnóstico do site sem expor dados societários.
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={p.sdrEnrichmentDossierMode === "full"}
+                        onClick={() => p.setSdrEnrichmentDossierMode?.("full")}
+                        className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${p.sdrEnrichmentDossierMode === "full"
+                            ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
+                            : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
+                          }`}
+                      >
+                        <span className="text-xs font-semibold block">Personalização completa</span>
+                        <span className="text-[11px] opacity-85 block mt-0.5">
+                          Inclui atividade principal, tempo no Google e tópicos elogiados nas avaliações.
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <ToggleRow
+                  label="Geração Automática de Prévia ao Detectar Aceite"
+                  labelColor="text-emerald-400"
+                  color="emerald"
+                  checked={p.sitePreviewAutoDetect}
+                  onChange={p.setSitePreviewAutoDetect}
+                  hint={<>Quando o cliente concordar em ver a prévia gratuita, uma <strong>IA avaliadora leve</strong> detecta a concordância nas últimas mensagens e aciona o pipeline do OpenCode na VPS automaticamente, sem precisar de clique manual.</>}
+                />
+
+                <ToggleRow
+                  label="Confirmar Disponibilidade Antes do Link (Duplo Vínculo)"
+                  labelColor="text-blue-400"
+                  color="blue"
+                  checked={p.sitePreviewConfirmBeforeLink}
+                  onChange={p.setSitePreviewConfirmBeforeLink}
+                  hint={<>Quando ativo, após o deploy do site a IA não manda o link imediatamente: ela primeiro pergunta se o cliente está com o celular na mão para ver. Somente após a confirmação do cliente ela envia o link. Se desativado, envia o link pronto diretamente.</>}
+                />
+
+                {p.sitePreviewConfirmBeforeLink && (
+                  <div className="space-y-2 rounded-xl border border-blue-500/20 bg-blue-500/[0.04] p-3.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-medium text-foreground">
+                        Mensagem de Confirmação (Ping de Atenção)
+                      </label>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 px-2"
+                        onClick={() => p.setSitePreviewPingMessage(DEFAULT_SITE_PREVIEW_PING_MESSAGE)}
+                      >
+                        <RotateCcw className="w-3 h-3" /> Restaurar Padrão
+                      </Button>
+                    </div>
+                    <Textarea
+                      value={p.sitePreviewPingMessage}
+                      onChange={(e) => p.setSitePreviewPingMessage(e.target.value)}
+                      rows={3}
+                      placeholder="Mensagem para perguntar se o cliente pode olhar agora..."
+                      className="text-xs bg-black/40 border-white/10 resize-y"
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      Use a tag <code className="bg-white/10 px-1 py-0.5 rounded text-primary">{"{{nome_negocio}}"}</code> para inserir o nome da empresa do lead.
+                    </p>
+                  </div>
+                )}
+
+                {p.sitePreviewAutoDetect && (
+                  <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3.5">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs font-medium text-foreground">
+                          Prompt da IA Avaliadora de Aceite
+                        </label>
+                        <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono">
+                          ~50 tokens / avaliação
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 px-2"
+                        onClick={() => p.setSitePreviewEvalPrompt(DEFAULT_SITE_PREVIEW_EVAL_PROMPT)}
+                      >
+                        <RotateCcw className="w-3 h-3" /> Restaurar Padrão
+                      </Button>
+                    </div>
+                    <Textarea
+                      value={p.sitePreviewEvalPrompt}
+                      onChange={(e) => p.setSitePreviewEvalPrompt(e.target.value)}
+                      rows={5}
+                      placeholder="Instruções para o classificador leve de aceite..."
+                      className="text-xs font-mono bg-black/40 border-white/10 resize-y"
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      A IA avaliadora processa apenas as últimas mensagens trocadas para verificar se houve concordância formal, sem gastar tokens com a conversa inteira.
+                    </p>
+
+                    {p.isAdmin ? (
+                      <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                        <label
+                          htmlFor="site-preview-eval-model"
+                          className="text-xs font-medium text-foreground block"
+                        >
+                          Modelo da IA Avaliadora de Prévia (Admin)
+                        </label>
+                        <select
+                          id="site-preview-eval-model"
+                          value={p.sitePreviewEvalModel}
+                          onChange={(e) => p.setSitePreviewEvalModel(e.target.value)}
+                          className="w-full bg-black/40 border border-white/10 text-foreground h-10 rounded-lg text-xs px-2.5 focus:outline-none focus:ring-1 focus:ring-primary/50"
+                        >
+                          <option value="" className="bg-neutral-900">
+                            Padrão da conta (rápido / econômico)
+                          </option>
+                          {p.sitePreviewEvalModel &&
+                            !p.modelOptions.some((m) => m.id === p.sitePreviewEvalModel) && (
+                              <option value={p.sitePreviewEvalModel} className="bg-neutral-900">
+                                {p.sitePreviewEvalModel} (salvo)
+                              </option>
+                            )}
+                          <ModelOptions models={p.modelOptions} />
+                        </select>
+                        <p className="text-xs text-muted-foreground">
+                          Escolha um modelo leve para avaliar o aceite de prévia sem elevar o custo de tokens.
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-muted-foreground pt-1">
+                        Modelo da IA avaliadora: padrão gerenciado pelo administrador.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
-          )}
-        </div>
         </AdvancedSection>
       </SectionCard>
 
@@ -1624,167 +2144,169 @@ export function InfoTab(p: InfoTabProps) {
             </div>
 
             <AdvancedSection label="Avançado · Google Meet, perguntas e captura automática">
-            {/* Gerar Meet */}
-            <div className="flex items-center justify-between gap-3 p-2 bg-black/30 rounded-lg border border-white/5">
-              <div>
-                <p className="text-[11px] font-semibold text-white">Gerar link do Google Meet</p>
-                <p className="text-[10px] text-muted-foreground">Cria sala virtual automaticamente em todo evento</p>
-              </div>
-              <Toggle
-                checked={p.calendarGenerateMeet}
-                onCheckedChange={p.setCalendarGenerateMeet}
-                color="blue"
-                size="md"
-                aria-label="Gerar link do Google Meet"
-              />
-            </div>
-
-            {/* Enviar link do Meet ao cliente — só faz sentido se gera Meet */}
-            {p.calendarGenerateMeet && (
+              {/* Gerar Meet */}
               <div className="flex items-center justify-between gap-3 p-2 bg-black/30 rounded-lg border border-white/5">
                 <div>
-                  <p className="text-[11px] font-semibold text-white">Enviar o link do Meet ao cliente</p>
-                  <p className="text-[10px] text-muted-foreground">Ao agendar, a IA manda o link da reunião direto no WhatsApp do cliente</p>
+                  <p className="text-[11px] font-semibold text-white">Gerar link do Google Meet</p>
+                  <p className="text-[10px] text-muted-foreground">Cria sala virtual automaticamente em todo evento</p>
                 </div>
                 <Toggle
-                  checked={p.calendarSendMeetLink}
-                  onCheckedChange={p.setCalendarSendMeetLink}
+                  checked={p.calendarGenerateMeet}
+                  onCheckedChange={p.setCalendarGenerateMeet}
                   color="blue"
                   size="md"
-                  aria-label="Enviar link do Meet ao cliente"
+                  aria-label="Gerar link do Google Meet"
                 />
               </div>
-            )}
 
-            {/* Campos opcionais */}
-            <div className="space-y-2 pt-4 border-t border-white/5">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-blue-400">Perguntas diretas ao cliente</label>
-              <p className="text-[10px] text-muted-foreground -mt-1">Marque quais informações a IA deve <strong>perguntar diretamente</strong> ao cliente antes de agendar.</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {CALENDAR_FIELDS.map((f) => {
-                  const checked = !!p.calendarOptionalFields[f.key];
-                  return (
-                    <label
-                      key={f.key}
-                      onClick={() => p.setCalendarOptionalFields((prev) => ({ ...prev, [f.key]: !checked }))}
-                      className={cn(
-                        "flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-all",
-                        checked ? "bg-blue-500/10 border-blue-500/30" : "bg-black/20 border-white/5 hover:border-white/20"
-                      )}
-                    >
-                      <div className={cn("w-4 h-4 rounded border-2 flex items-center justify-center shrink-0 mt-0.5", checked ? "bg-blue-500 border-blue-500" : "border-white/20")}>
-                        {checked && <Check className="w-3 h-3 text-white" />}
-                      </div>
-                      <div className="min-w-0">
-                        <p className={cn("text-[11px] font-semibold", checked ? "text-blue-200" : "text-white/80")}>{f.label}</p>
-                        <p className="text-[10px] text-muted-foreground">{f.hint}</p>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
+              {/* Enviar link do Meet ao cliente — só faz sentido se gera Meet */}
+              {p.calendarGenerateMeet && (
+                <div className="flex items-center justify-between gap-3 p-3 bg-black/30 rounded-lg border border-white/5">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-foreground">Enviar o link do Meet ao cliente</p>
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      Quando ligado, a IA envia o link do Google Meet na confirmação da reunião. Quando desligado, o link fica salvo na agenda, mas não é enviado no chat do cliente.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={p.calendarSendMeetLink}
+                    onCheckedChange={p.setCalendarSendMeetLink}
+                    color="blue"
+                    size="md"
+                    aria-label="Enviar link do Meet ao cliente"
+                  />
+                </div>
+              )}
 
-              {/* Captura automática */}
-              <div className="mt-3 p-3 rounded-lg bg-emerald-500/5 border border-emerald-500/15 space-y-2">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Captura automática (sem perguntar)</p>
-                {CALENDAR_AUTO_CAPTURE_FIELDS.map((item) => {
-                  const on = p.calendarAutoCapture[item.key];
-                  // Label dinâmico pro "necessidade" — usa o customizado se existir
-                  const displayLabel = item.key === "necessidade" && p.calendarAutoCapture.necessidade_label
-                    ? p.calendarAutoCapture.necessidade_label
-                    : item.label;
-                  return (
-                    <div key={item.key} className="flex items-center justify-between gap-3 py-1">
-                      <div className="min-w-0">
-                        <p className={cn("text-[11px] font-semibold", on ? "text-emerald-200" : "text-muted-foreground")}>{displayLabel}</p>
-                        <p className="text-[10px] text-emerald-100/50">{item.desc}</p>
+              {/* Campos opcionais */}
+              <div className="space-y-2 pt-4 border-t border-white/5">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-blue-400">Perguntas diretas ao cliente</label>
+                <p className="text-[10px] text-muted-foreground -mt-1">Marque quais informações a IA deve <strong>perguntar diretamente</strong> ao cliente antes de agendar.</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {CALENDAR_FIELDS.map((f) => {
+                    const checked = !!p.calendarOptionalFields[f.key];
+                    return (
+                      <label
+                        key={f.key}
+                        onClick={() => p.setCalendarOptionalFields((prev) => ({ ...prev, [f.key]: !checked }))}
+                        className={cn(
+                          "flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-all",
+                          checked ? "bg-blue-500/10 border-blue-500/30" : "bg-black/20 border-white/5 hover:border-white/20"
+                        )}
+                      >
+                        <div className={cn("w-4 h-4 rounded border-2 flex items-center justify-center shrink-0 mt-0.5", checked ? "bg-blue-500 border-blue-500" : "border-white/20")}>
+                          {checked && <Check className="w-3 h-3 text-white" />}
+                        </div>
+                        <div className="min-w-0">
+                          <p className={cn("text-[11px] font-semibold", checked ? "text-blue-200" : "text-white/80")}>{f.label}</p>
+                          <p className="text-[10px] text-muted-foreground">{f.hint}</p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                {/* Captura automática */}
+                <div className="mt-3 p-3 rounded-lg bg-emerald-500/5 border border-emerald-500/15 space-y-2">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Captura automática (sem perguntar)</p>
+                  {CALENDAR_AUTO_CAPTURE_FIELDS.map((item) => {
+                    const on = p.calendarAutoCapture[item.key];
+                    // Label dinâmico pro "necessidade" — usa o customizado se existir
+                    const displayLabel = item.key === "necessidade" && p.calendarAutoCapture.necessidade_label
+                      ? p.calendarAutoCapture.necessidade_label
+                      : item.label;
+                    return (
+                      <div key={item.key} className="flex items-center justify-between gap-3 py-1">
+                        <div className="min-w-0">
+                          <p className={cn("text-[11px] font-semibold", on ? "text-emerald-200" : "text-muted-foreground")}>{displayLabel}</p>
+                          <p className="text-[10px] text-emerald-100/50">{item.desc}</p>
+                        </div>
+                        <Toggle
+                          checked={on}
+                          onCheckedChange={(next) => p.setCalendarAutoCapture((prev) => ({ ...prev, [item.key]: next }))}
+                          color="emerald"
+                          size="md"
+                          aria-label={`Captura automática: ${displayLabel}`}
+                        />
                       </div>
-                      <Toggle
-                        checked={on}
-                        onCheckedChange={(next) => p.setCalendarAutoCapture((prev) => ({ ...prev, [item.key]: next }))}
-                        color="emerald"
-                        size="md"
-                        aria-label={`Captura automática: ${displayLabel}`}
+                    );
+                  })}
+
+                  {/* Customizar nome do campo "necessidade" — adapta ao nicho */}
+                  {p.calendarAutoCapture.necessidade && (
+                    <div className="pt-2 mt-2 border-t border-emerald-500/15 space-y-2">
+                      <div>
+                        <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/80">Como você chama isso no seu negócio?</p>
+                        <p className="text-[10px] text-emerald-100/50 mt-0.5">
+                          Esse texto vira o &quot;tipo de serviço&quot; no Google Calendar e no card do /calendario.
+                          A IA usa para entender o que perguntar e inferir.
+                        </p>
+                      </div>
+
+                      {/* Presets de nicho — clique pra popular */}
+                      <div className="flex flex-wrap gap-1">
+                        {NICHE_PRESETS.map((preset) => {
+                          const active = (p.calendarAutoCapture.necessidade_label || "Dor / Necessidade") === preset.nec_label;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => p.setCalendarAutoCapture((prev) => ({
+                                ...prev,
+                                necessidade_label: preset.nec_label,
+                              }))}
+                              className={cn(
+                                "text-[10px] font-semibold px-2 py-1 rounded-md border transition",
+                                active
+                                  ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-100"
+                                  : "bg-white/[0.03] border-white/10 text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                              )}
+                              title={preset.hint}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Input livre — sobrescreve qualquer preset */}
+                      <input
+                        type="text"
+                        value={p.calendarAutoCapture.necessidade_label || ""}
+                        onChange={(e) => p.setCalendarAutoCapture((prev) => ({
+                          ...prev,
+                          necessidade_label: e.target.value,
+                        }))}
+                        placeholder="Dor / Necessidade (padrão)"
+                        className="w-full h-8 px-2 text-xs bg-black/30 border border-white/10 rounded text-emerald-100 placeholder:text-muted-foreground/50 focus:outline-none focus:border-emerald-500/30"
                       />
                     </div>
-                  );
-                })}
-
-                {/* Customizar nome do campo "necessidade" — adapta ao nicho */}
-                {p.calendarAutoCapture.necessidade && (
-                  <div className="pt-2 mt-2 border-t border-emerald-500/15 space-y-2">
-                    <div>
-                      <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/80">Como você chama isso no seu negócio?</p>
-                      <p className="text-[10px] text-emerald-100/50 mt-0.5">
-                        Esse texto vira o &quot;tipo de serviço&quot; no Google Calendar e no card do /calendario.
-                        A IA usa para entender o que perguntar e inferir.
-                      </p>
-                    </div>
-
-                    {/* Presets de nicho — clique pra popular */}
-                    <div className="flex flex-wrap gap-1">
-                      {NICHE_PRESETS.map((preset) => {
-                        const active = (p.calendarAutoCapture.necessidade_label || "Dor / Necessidade") === preset.nec_label;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => p.setCalendarAutoCapture((prev) => ({
-                              ...prev,
-                              necessidade_label: preset.nec_label,
-                            }))}
-                            className={cn(
-                              "text-[10px] font-semibold px-2 py-1 rounded-md border transition",
-                              active
-                                ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-100"
-                                : "bg-white/[0.03] border-white/10 text-muted-foreground hover:bg-white/5 hover:text-foreground"
-                            )}
-                            title={preset.hint}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Input livre — sobrescreve qualquer preset */}
-                    <input
-                      type="text"
-                      value={p.calendarAutoCapture.necessidade_label || ""}
-                      onChange={(e) => p.setCalendarAutoCapture((prev) => ({
-                        ...prev,
-                        necessidade_label: e.target.value,
-                      }))}
-                      placeholder="Dor / Necessidade (padrão)"
-                      className="w-full h-8 px-2 text-xs bg-black/30 border border-white/10 rounded text-emerald-100 placeholder:text-muted-foreground/50 focus:outline-none focus:border-emerald-500/30"
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Preview do que vai pro prompt */}
-            <div className="space-y-2 pt-4 border-t border-white/5">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-purple-400">Regras auto-injetadas no prompt</label>
-              <div className="bg-black/40 rounded-lg p-3 border border-purple-500/20 space-y-1.5">
-                <p className="text-[10px] text-purple-200/80 font-mono leading-relaxed">
-                  • Quando o cliente quiser marcar/agendar, SEMPRE chame <code className="text-purple-300">check_google_calendar_availability</code> antes de sugerir horários.
-                  {Object.values(p.calendarOptionalFields).some(Boolean) && (
-                    <> Antes de agendar, OBTENHA: {Object.entries(p.calendarOptionalFields).filter(([, v]) => v).map(([k]) => k).join(", ")}.</>
                   )}
-                </p>
-                <p className="text-[10px] text-purple-200/80 font-mono leading-relaxed">
-                  • Para CRIAR o evento, chame <code className="text-purple-300">schedule_google_calendar</code> com duração padrão de <strong>{p.calendarDefaultDuration} min</strong>.
-                  {p.calendarGenerateMeet && " Link do Meet será gerado automaticamente."}
-                </p>
+                </div>
               </div>
-              <p className="text-[10px] text-muted-foreground italic">Você não precisa escrever isso no prompt — o sistema injeta automaticamente.</p>
-            </div>
+
+              {/* Preview do que vai pro prompt */}
+              <div className="space-y-2 pt-4 border-t border-white/5">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-purple-400">Regras auto-injetadas no prompt</label>
+                <div className="bg-black/40 rounded-lg p-3 border border-purple-500/20 space-y-1.5">
+                  <p className="text-[10px] text-purple-200/80 font-mono leading-relaxed">
+                    • Quando o cliente quiser marcar/agendar, SEMPRE chame <code className="text-purple-300">check_google_calendar_availability</code> antes de sugerir horários.
+                    {Object.values(p.calendarOptionalFields).some(Boolean) && (
+                      <> Antes de agendar, OBTENHA: {Object.entries(p.calendarOptionalFields).filter(([, v]) => v).map(([k]) => k).join(", ")}.</>
+                    )}
+                  </p>
+                  <p className="text-[10px] text-purple-200/80 font-mono leading-relaxed">
+                    • Para CRIAR o evento, chame <code className="text-purple-300">schedule_google_calendar</code> com duração padrão de <strong>{p.calendarDefaultDuration} min</strong>.
+                    {p.calendarGenerateMeet && " Link do Meet será gerado automaticamente."}
+                  </p>
+                </div>
+                <p className="text-[10px] text-muted-foreground italic">Você não precisa escrever isso no prompt — o sistema injeta automaticamente.</p>
+              </div>
             </AdvancedSection>
 
             {/* ========= SCHEDULER: lembretes automáticos + auto-promote kanban ========= */}
             <div className="pt-4 border-t border-white/5 space-y-4">
-              <div className="flex justify-between items-center bg-gradient-to-r from-emerald-500/5 to-blue-500/5 p-3 border border-emerald-500/20 rounded-xl">
+              <div className="flex justify-between items-center bg-emerald-500/[0.06] p-3 border border-emerald-500/20 rounded-xl">
                 <div className="flex items-center gap-3">
                   <div className="p-2 bg-emerald-500/10 text-emerald-400 rounded-lg"><CalendarDays className="w-4 h-4" /></div>
                   <div>
@@ -1839,7 +2361,7 @@ export function InfoTab(p: InfoTabProps) {
                         </div>
                       ))}
                       <button
-                          onClick={() => p.setReminders((prev) => [...prev, { offset_minutes: 30, message: "Oi {nome}! Lembrete do seu agendamento às {hora_agendamento}." }])}
+                        onClick={() => p.setReminders((prev) => [...prev, { offset_minutes: 30, message: "Oi {nome}! Lembrete do seu agendamento às {hora_agendamento}." }])}
                         className="w-full py-2 rounded-lg border border-dashed border-emerald-500/30 text-[10px] uppercase font-semibold text-emerald-400 hover:bg-emerald-500/5"
                       >
                         + Adicionar lembrete
@@ -1863,180 +2385,189 @@ export function InfoTab(p: InfoTabProps) {
                   </div>
 
                   <AdvancedSection label="Avançado · Kanban, avisos e resumo pro dono">
-                  {/* Auto-promote kanban — De [coluna] → Para [coluna] */}
-                  <div className="pt-3 border-t border-white/5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <label className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">Auto-mover cliente no kanban</label>
-                        <p className="text-[10px] text-muted-foreground mt-0.5">Depois que o agendamento termina, move o cliente de uma coluna pra outra do seu kanban vinculado.</p>
+                    {/* Auto-promote kanban — De [coluna] → Para [coluna] */}
+                    <div className="pt-3 border-t border-white/5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <label className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">Auto-mover cliente no kanban</label>
+                          <p className="text-[10px] text-muted-foreground mt-0.5">Depois que o agendamento termina, move o cliente de uma coluna pra outra do seu kanban vinculado.</p>
+                        </div>
+                        <label className="flex items-center gap-1.5 cursor-pointer select-none shrink-0" title="Desativa totalmente o auto-mover">
+                          <input
+                            type="checkbox"
+                            checked={p.autoPromoteDisabled}
+                            onChange={(e) => p.setAutoPromoteDisabled(e.target.checked)}
+                            className="accent-emerald-500 h-3.5 w-3.5"
+                          />
+                          <span className="text-[10px] text-muted-foreground">Desativar</span>
+                        </label>
                       </div>
-                      <label className="flex items-center gap-1.5 cursor-pointer select-none shrink-0" title="Desativa totalmente o auto-mover">
-                        <input
-                          type="checkbox"
-                          checked={p.autoPromoteDisabled}
-                          onChange={(e) => p.setAutoPromoteDisabled(e.target.checked)}
-                          className="accent-emerald-500 h-3.5 w-3.5"
-                        />
-                        <span className="text-[10px] text-muted-foreground">Desativar</span>
-                      </label>
-                    </div>
-                    <div className="flex gap-2 items-center mt-2" style={{ opacity: p.autoPromoteDisabled ? 0.4 : 1, pointerEvents: p.autoPromoteDisabled ? "none" : "auto" }}>
-                      <NumberInput
-                        min={0}
-                        max={1440}
-                        fallback={30}
-                        value={p.autoPromoteAfter}
-                        onChange={(n) => p.setAutoPromoteAfter(n)}
-                        className="bg-black/40 border-white/10 text-sm h-9 w-24 font-mono"
-                      />
-                      <span className="text-[10px] text-muted-foreground uppercase font-semibold">min após o agendamento</span>
-                    </div>
-
-                    {/* Pausa pós-agendamento: silencia a IA pra ESTE contato por
-                        X minutos depois de marcar. Evita bombardear o cliente
-                        e dá uma janela ao atendente humano. 0 = não pausa. */}
-                    <div className="mt-3 p-3 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04]">
-                      <label className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">Silenciar IA após agendar</label>
-                      <p className="text-[10px] text-muted-foreground mt-0.5 leading-relaxed">
-                        Depois que o agente marca com sucesso, a IA <strong>para de responder este número</strong> pelo tempo abaixo (depois volta sozinha). Dá respiro pro cliente e espaço pro humano assumir. <strong>0 = não pausa.</strong>
-                      </p>
-                      <div className="flex gap-2 items-center mt-2">
+                      <div className="flex gap-2 items-center mt-2" style={{ opacity: p.autoPromoteDisabled ? 0.4 : 1, pointerEvents: p.autoPromoteDisabled ? "none" : "auto" }}>
                         <NumberInput
                           min={0}
-                          max={10080}
-                          fallback={120}
-                          value={p.pauseAfterSchedule}
-                          onChange={(n) => p.setPauseAfterSchedule(n)}
+                          max={1440}
+                          fallback={30}
+                          value={p.autoPromoteAfter}
+                          onChange={(n) => p.setAutoPromoteAfter(n)}
                           className="bg-black/40 border-white/10 text-sm h-9 w-24 font-mono"
                         />
-                        <span className="text-[10px] text-muted-foreground uppercase font-semibold">minutos (padrão 120 = 2h)</span>
+                        <span className="text-[10px] text-muted-foreground uppercase font-semibold">min após o agendamento</span>
                       </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 mt-3" style={{ opacity: p.autoPromoteDisabled ? 0.4 : 1, pointerEvents: p.autoPromoteDisabled ? "none" : "auto" }}>
-                      <div>
-                        <label className="text-[10px] uppercase font-semibold text-muted-foreground">De (coluna de origem)</label>
-                        <select
-                          value={p.autoPromoteFrom}
-                          onChange={(e) => p.setAutoPromoteFrom(e.target.value)}
-                          className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
-                        >
-                          <option value="" className="bg-neutral-900">Qualquer coluna</option>
-                          {p.kanbanColumns.map((c) => (
-                            <option key={c.status_key} value={c.status_key} className="bg-neutral-900">{c.label}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[10px] uppercase font-semibold text-muted-foreground">Para (coluna de destino)</label>
-                        <select
-                          value={p.autoPromoteTo}
-                          onChange={(e) => p.setAutoPromoteTo(e.target.value)}
-                          className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
-                        >
-                          <option value="" className="bg-neutral-900">Automático (estágio &quot;atendido/fechado&quot;)</option>
-                          {p.kanbanColumns.map((c) => (
-                            <option key={c.status_key} value={c.status_key} className="bg-neutral-900">{c.label}</option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                    <p className="text-[10px] text-muted-foreground mt-1.5">
-                      Cada nicho tem colunas próprias (comercial ≠ clínica) — escolha as do seu kanban.
-                      {p.kanbanColumns.length === 0 && " ⚠ Nenhuma coluna carregada — configure o kanban primeiro."}
-                    </p>
-                  </div>
 
-                  {/* Notificar dono */}
-                  <div className="pt-3 border-t border-white/5 space-y-2">
-                    <div className="flex items-center justify-between gap-3 p-2 bg-black/40 rounded-lg border border-white/5">
-                      <div>
-                        <p className="text-[11px] font-semibold text-white">Avisar o dono no WhatsApp</p>
-                        <p className="text-[10px] text-muted-foreground">Manda mensagem pro seu número quando a IA agendar algo novo</p>
-                      </div>
-                      <Toggle
-                        checked={p.notifyOwner}
-                        onCheckedChange={p.setNotifyOwner}
-                        color="green"
-                        size="md"
-                        aria-label="Notificar dono"
-                      />
-                    </div>
-                    {p.notifyOwner && (
-                      <input
-                        type="text"
-                        value={p.ownerPhone}
-                        onChange={(e) => p.setOwnerPhone(e.target.value)}
-                        placeholder="5511999998888 (com DDD, sem +)"
-                        className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-white placeholder:text-muted-foreground/40"
-                      />
-                    )}
-                  </div>
-
-                  {/* Resumo do atendimento por IA pro dono */}
-                  <div className="pt-3 border-t border-white/5 space-y-2">
-                    <div className="flex items-center justify-between gap-3 p-2 bg-black/40 rounded-lg border border-white/5">
-                      <div>
-                        <p className="text-[11px] font-semibold text-white">Resumo do atendimento por IA pro dono</p>
-                        <p className="text-[10px] text-muted-foreground">
-                          Quando a IA agenda, cancela ou remarca, ela lê a conversa com o cliente e manda um resumo no seu WhatsApp
+                      {/* Pausa pós-agendamento: silencia a IA pra ESTE contato por
+                        X minutos depois de marcar. Evita bombardear o cliente
+                        e dá uma janela ao atendente humano. 0 = não pausa. */}
+                      <div className="mt-3 p-3 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04]">
+                        <label className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">Silenciar IA após agendar</label>
+                        <p className="text-[10px] text-muted-foreground mt-0.5 leading-relaxed">
+                          Depois que o agente marca com sucesso, a IA <strong>para de responder este número</strong> pelo tempo abaixo (depois volta sozinha). Dá respiro pro cliente e espaço pro humano assumir. <strong>0 = não pausa.</strong>
                         </p>
-                      </div>
-                      <Toggle
-                        checked={p.ownerSummaryEnabled}
-                        onCheckedChange={p.setOwnerSummaryEnabled}
-                        color="green"
-                        size="md"
-                        aria-label="Resumo IA pro dono"
-                      />
-                    </div>
-                    {p.ownerSummaryEnabled && (
-                      <div className="space-y-2">
-                        <p className="text-[10px] text-amber-300/90">
-                          ⚠ O resumo é enviado pro número do &quot;Avisar o dono&quot; acima — preencha-o.
-                        </p>
-                        <div>
-                          <label className="text-[10px] uppercase font-semibold text-muted-foreground">
-                            Prompt do resumo — descreva o que VOCÊ quer saber
-                          </label>
-                          <Textarea
-                            value={p.ownerSummaryPrompt}
-                            onChange={(e) => p.setOwnerSummaryPrompt(e.target.value)}
-                            placeholder={"Ex (comercial): Resuma o lead, a dor dele, objeções levantadas, orçamento citado e o que ficou combinado.\nEx (salão): Diga o serviço escolhido, profissional, horário e observações da cliente."}
-                            className="text-xs bg-black/60 border-white/5 min-h-[90px] resize-none mt-1"
+                        <div className="flex gap-2 items-center mt-2">
+                          <NumberInput
+                            min={0}
+                            max={10080}
+                            fallback={120}
+                            value={p.pauseAfterSchedule}
+                            onChange={(n) => p.setPauseAfterSchedule(n)}
+                            className="bg-black/40 border-white/10 text-sm h-9 w-24 font-mono"
                           />
-                          <p className="text-[10px] text-muted-foreground mt-1">
-                            Cada nicho precisa de um resumo diferente — escreva o seu. Em branco = resumo padrão.
+                          <span className="text-[10px] text-muted-foreground uppercase font-semibold">minutos (padrão 120 = 2h)</span>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 mt-3" style={{ opacity: p.autoPromoteDisabled ? 0.4 : 1, pointerEvents: p.autoPromoteDisabled ? "none" : "auto" }}>
+                        <div>
+                          <label className="text-[10px] uppercase font-semibold text-muted-foreground">De (coluna de origem)</label>
+                          <select
+                            value={p.autoPromoteFrom}
+                            onChange={(e) => p.setAutoPromoteFrom(e.target.value)}
+                            className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
+                          >
+                            <option value="" className="bg-neutral-900">Qualquer coluna</option>
+                            {p.kanbanColumns.map((c) => (
+                              <option key={c.status_key} value={c.status_key} className="bg-neutral-900">{c.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] uppercase font-semibold text-muted-foreground">Para (coluna de destino)</label>
+                          <select
+                            value={p.autoPromoteTo}
+                            onChange={(e) => p.setAutoPromoteTo(e.target.value)}
+                            className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
+                          >
+                            <option value="" className="bg-neutral-900">Automático (estágio &quot;atendido/fechado&quot;)</option>
+                            {p.kanbanColumns.map((c) => (
+                              <option key={c.status_key} value={c.status_key} className="bg-neutral-900">{c.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-muted-foreground mt-1.5">
+                        Cada nicho tem colunas próprias (comercial ≠ clínica) — escolha as do seu kanban.
+                        {p.kanbanColumns.length === 0 && " ⚠ Nenhuma coluna carregada — configure o kanban primeiro."}
+                      </p>
+                    </div>
+
+                    {/* Notificar dono */}
+                    <div className="pt-3 border-t border-white/5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3 p-2.5 bg-black/40 rounded-lg border border-white/5">
+                        <div>
+                          <p className="text-xs font-semibold text-foreground">Avisar o dono no WhatsApp</p>
+                          <p className="text-xs text-muted-foreground">Manda mensagem para o seu número quando a IA agendar algo novo</p>
+                        </div>
+                        <Toggle
+                          checked={p.notifyOwner}
+                          onCheckedChange={p.setNotifyOwner}
+                          color="green"
+                          size="md"
+                          aria-label="Notificar dono"
+                        />
+                      </div>
+
+                      {(p.notifyOwner || p.ownerSummaryEnabled) && (
+                        <div className="space-y-1.5">
+                          <label htmlFor="agent-owner-phone" className="text-xs font-medium text-foreground">
+                            WhatsApp do dono (para avisos e resumos)
+                          </label>
+                          <input
+                            id="agent-owner-phone"
+                            type="text"
+                            value={p.ownerPhone}
+                            onChange={(e) => p.setOwnerPhone(e.target.value)}
+                            placeholder="5511999998888 (com DDI + DDD, sem +)"
+                            className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground/50"
+                          />
+                          {!p.ownerPhone.trim() && (
+                            <p className="text-xs text-amber-300">
+                              Preencha o número do dono para receber notificações e resumos no WhatsApp.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Resumo do atendimento por IA pro dono */}
+                    <div className="pt-3 border-t border-white/5 space-y-2">
+                      <div className="flex items-center justify-between gap-3 p-2.5 bg-black/40 rounded-lg border border-white/5">
+                        <div>
+                          <p className="text-xs font-semibold text-foreground">Resumo do atendimento por IA pro dono</p>
+                          <p className="text-xs text-muted-foreground">
+                            Quando a IA agenda, cancela ou remarca, ela lê a conversa com o cliente e manda um resumo no seu WhatsApp
                           </p>
                         </div>
-                        {p.isAdmin ? (
-                          <div>
-                            <label className="text-[10px] uppercase font-semibold text-muted-foreground">Modelo de IA do resumo</label>
-                            <select
-                              value={p.ownerSummaryModel}
-                              onChange={(e) => p.setOwnerSummaryModel(e.target.value)}
-                              className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
-                            >
-                              <option value="" className="bg-neutral-900">Padrão da conta</option>
-                              {p.ownerSummaryModel && !p.modelOptions.some((m) => m.id === p.ownerSummaryModel) && (
-                                <option value={p.ownerSummaryModel} className="bg-neutral-900">{p.ownerSummaryModel} (salvo)</option>
-                              )}
-                              <ModelOptions models={p.modelOptions} />
-                            </select>
-                            <p className="text-[10px] text-muted-foreground mt-1">Só o admin escolhe o modelo. Cliente comum usa o padrão da conta.</p>
-                          </div>
-                        ) : (
-                          <p className="text-[10px] text-muted-foreground">Modelo de IA do resumo: padrão da conta (definido pelo admin).</p>
-                        )}
+                        <Toggle
+                          checked={p.ownerSummaryEnabled}
+                          onCheckedChange={p.setOwnerSummaryEnabled}
+                          color="green"
+                          size="md"
+                          aria-label="Resumo IA pro dono"
+                        />
                       </div>
-                    )}
-                  </div>
+                      {p.ownerSummaryEnabled && (
+                        <div className="space-y-2">
+                          <div>
+                            <label className="text-xs font-medium text-muted-foreground">
+                              Prompt do resumo — descreva o que VOCÊ quer saber
+                            </label>
+                            <Textarea
+                              value={p.ownerSummaryPrompt}
+                              onChange={(e) => p.setOwnerSummaryPrompt(e.target.value)}
+                              placeholder={"Ex (comercial): Resuma o lead, a dor dele, objeções levantadas, orçamento citado e o que ficou combinado.\nEx (salão): Diga o serviço escolhido, profissional, horário e observações da cliente."}
+                              className="text-xs bg-black/60 border-white/5 min-h-[90px] resize-none mt-1"
+                            />
+                            <p className="text-[10px] text-muted-foreground mt-1">
+                              Cada nicho precisa de um resumo diferente — escreva o seu. Em branco = resumo padrão.
+                            </p>
+                          </div>
+                          {p.isAdmin ? (
+                            <div>
+                              <label className="text-[10px] uppercase font-semibold text-muted-foreground">Modelo de IA do resumo</label>
+                              <select
+                                value={p.ownerSummaryModel}
+                                onChange={(e) => p.setOwnerSummaryModel(e.target.value)}
+                                className="w-full bg-black/40 border border-white/10 text-white h-9 rounded-lg text-xs px-2 mt-1 focus:outline-none"
+                              >
+                                <option value="" className="bg-neutral-900">Padrão da conta</option>
+                                {p.ownerSummaryModel && !p.modelOptions.some((m) => m.id === p.ownerSummaryModel) && (
+                                  <option value={p.ownerSummaryModel} className="bg-neutral-900">{p.ownerSummaryModel} (salvo)</option>
+                                )}
+                                <ModelOptions models={p.modelOptions} />
+                              </select>
+                              <p className="text-[10px] text-muted-foreground mt-1">Só o admin escolhe o modelo. Cliente comum usa o padrão da conta.</p>
+                            </div>
+                          ) : (
+                            <p className="text-[10px] text-muted-foreground">Modelo de IA do resumo: padrão da conta (definido pelo admin).</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
 
                   </AdvancedSection>
-        </div>
-      )}
-      </div>
-      </div>
-      )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </SectionCard>
 
       {/* ========= PASSO 5: BASE DE CONHECIMENTO ========= */}
@@ -2263,107 +2794,105 @@ export function InfoTab(p: InfoTabProps) {
       >
 
         <AdvancedSection label="Abrir editor de instruções e prompt">
-        <p className="text-[11px] text-muted-foreground -mt-2">
-          Clique ou arraste qualquer chip para dentro do editor. As variáveis são substituídas automaticamente na conversa.
-        </p>
+          <p className="text-[11px] text-muted-foreground -mt-2">
+            Clique ou arraste qualquer chip para dentro do editor. As variáveis são substituídas automaticamente na conversa.
+          </p>
 
-        {/* Chips: variáveis dinâmicas */}
-        <details open className="group rounded-xl bg-cyan-500/5 border border-cyan-500/15 overflow-hidden">
-          <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-cyan-500/[0.08] transition list-none">
-            <div className="flex items-center gap-2">
-              <span className="text-cyan-400 transition-transform group-open:rotate-90 inline-block w-3 text-center">▶</span>
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-cyan-400">Variáveis dinâmicas</p>
-              <span className="text-[9px] font-mono text-cyan-300/70 bg-cyan-500/10 px-1.5 py-0.5 rounded">{PROMPT_VARIABLES.length}</span>
-            </div>
-            <p className="text-[9px] text-muted-foreground italic hidden md:block">Trocadas em runtime — saudação muda com a hora</p>
-          </summary>
-          <div className="flex flex-wrap gap-2 p-3 pt-0">
-            {PROMPT_VARIABLES.map((v) => (
-              <button
-                key={v.key}
-                type="button"
-                onClick={() => p.insertVariable(v.key)}
-                draggable
-                onDragStart={(e) => e.dataTransfer.setData("text/plain", `{{${v.key}}}`)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 hover:bg-cyan-500/20 hover:scale-[1.03] active:scale-95 transition-all cursor-grab active:cursor-grabbing"
-                title={v.hint}
-              >
-                <span className="text-[11px] font-semibold text-cyan-100">{v.label}</span>
-                <code className="text-[9px] font-mono text-cyan-300/70">{`{{${v.key}}}`}</code>
-              </button>
-            ))}
-          </div>
-        </details>
-
-        {/* Chips: KB */}
-        {p.knowledge.length > 0 && (
-          <details open className="group rounded-xl bg-purple-500/5 border border-purple-500/15 overflow-hidden">
-            <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-purple-500/[0.08] transition list-none">
+          {/* Chips: variáveis dinâmicas */}
+          <details open className="group rounded-xl bg-cyan-500/5 border border-cyan-500/15 overflow-hidden">
+            <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-cyan-500/[0.08] transition list-none">
               <div className="flex items-center gap-2">
-                <span className="text-purple-400 transition-transform group-open:rotate-90 inline-block w-3 text-center">▶</span>
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-purple-400">Variáveis de conhecimento</p>
-                <span className="text-[9px] font-mono text-purple-300/70 bg-purple-500/10 px-1.5 py-0.5 rounded">{p.knowledge.length}</span>
+                <span className="text-cyan-400 transition-transform group-open:rotate-90 inline-block w-3 text-center">▶</span>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-cyan-400">Variáveis dinâmicas</p>
+                <span className="text-[9px] font-mono text-cyan-300/70 bg-cyan-500/10 px-1.5 py-0.5 rounded">{PROMPT_VARIABLES.length}</span>
               </div>
-              <p className="text-[9px] text-muted-foreground italic hidden md:block">Clique pra inserir no cursor (ou arraste)</p>
+              <p className="text-[9px] text-muted-foreground italic hidden md:block">Trocadas em runtime — saudação muda com a hora</p>
             </summary>
-            <div className="px-3 pb-3 space-y-2">
-              <div className="flex flex-wrap gap-2">
-                {p.knowledge.map((k) => (
-                  <button
-                    key={k.id}
-                    type="button"
-                    onClick={() => p.insertKbVariable(k.title)}
-                    draggable
-                    onDragStart={(e) => e.dataTransfer.setData("text/plain", `{{kb:${k.title}}}`)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/10 border border-purple-500/30 hover:bg-purple-500/20 hover:scale-[1.03] active:scale-95 transition-all cursor-grab active:cursor-grabbing"
-                    title={`Insere {{kb:${k.title}}} no prompt`}
-                  >
-                    <Book className="w-3 h-3 text-purple-300" />
-                    <span className="text-[11px] font-semibold text-purple-100">{k.title}</span>
-                    <code className="text-[9px] font-mono text-purple-300/70">{`{{kb}}`}</code>
-                  </button>
-                ))}
-              </div>
-              <p className="text-[9px] text-purple-200/60 leading-relaxed">
-                Onde aparecer <code className="bg-black/30 px-1 rounded text-purple-300">{`{{kb:Título}}`}</code>, o sistema substitui por uma regra que faz a IA chamar
-                <span className="font-mono text-purple-300"> search_knowledge_base</span>. KBs que você não inserir manualmente continuam ativas (auto-injetadas no topo).
-              </p>
+            <div className="flex flex-wrap gap-2 p-3 pt-0">
+              {PROMPT_VARIABLES.map((v) => (
+                <button
+                  key={v.key}
+                  type="button"
+                  onClick={() => p.insertVariable(v.key)}
+                  draggable
+                  onDragStart={(e) => e.dataTransfer.setData("text/plain", `{{${v.key}}}`)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 hover:bg-cyan-500/20 hover:scale-[1.03] active:scale-95 transition-all cursor-grab active:cursor-grabbing"
+                  title={v.hint}
+                >
+                  <span className="text-[11px] font-semibold text-cyan-100">{v.label}</span>
+                  <code className="text-[9px] font-mono text-cyan-300/70">{`{{${v.key}}}`}</code>
+                </button>
+              ))}
             </div>
           </details>
-        )}
 
-        {/* Editor */}
-        {/* eslint-disable react-hooks/refs -- falso positivo: a regra envenena todo acesso `p.*` após ler p.promptRef; passar um RefObject pro atributo `ref` é uso legítimo */}
-        <div className="rounded-xl bg-[#0a0a0a] border border-white/10 overflow-hidden">
-          <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-white/5 bg-white/[0.02]">
-            <p className="text-[10px] font-semibold uppercase tracking-wider text-white/60">Editor — prompt cru</p>
-            <p className="text-[9px] text-muted-foreground font-mono">arraste chips ou digite • redimensione pelo canto</p>
+          {/* Chips: KB */}
+          {p.knowledge.length > 0 && (
+            <details open className="group rounded-xl bg-purple-500/5 border border-purple-500/15 overflow-hidden">
+              <summary className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-purple-500/[0.08] transition list-none">
+                <div className="flex items-center gap-2">
+                  <span className="text-purple-400 transition-transform group-open:rotate-90 inline-block w-3 text-center">▶</span>
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-purple-400">Variáveis de conhecimento</p>
+                  <span className="text-[9px] font-mono text-purple-300/70 bg-purple-500/10 px-1.5 py-0.5 rounded">{p.knowledge.length}</span>
+                </div>
+                <p className="text-[9px] text-muted-foreground italic hidden md:block">Clique pra inserir no cursor (ou arraste)</p>
+              </summary>
+              <div className="px-3 pb-3 space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  {p.knowledge.map((k) => (
+                    <button
+                      key={k.id}
+                      type="button"
+                      onClick={() => p.insertKbVariable(k.title)}
+                      draggable
+                      onDragStart={(e) => e.dataTransfer.setData("text/plain", `{{kb:${k.title}}}`)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/10 border border-purple-500/30 hover:bg-purple-500/20 hover:scale-[1.03] active:scale-95 transition-all cursor-grab active:cursor-grabbing"
+                      title={`Insere {{kb:${k.title}}} no prompt`}
+                    >
+                      <Book className="w-3 h-3 text-purple-300" />
+                      <span className="text-[11px] font-semibold text-purple-100">{k.title}</span>
+                      <code className="text-[9px] font-mono text-purple-300/70">{`{{kb}}`}</code>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[9px] text-purple-200/60 leading-relaxed">
+                  Onde aparecer <code className="bg-black/30 px-1 rounded text-purple-300">{`{{kb:Título}}`}</code>, o sistema substitui por uma regra que faz a IA chamar
+                  <span className="font-mono text-purple-300"> search_knowledge_base</span>. KBs que você não inserir manualmente continuam ativas (auto-injetadas no topo).
+                </p>
+              </div>
+            </details>
+          )}
+
+          {/* Editor */}
+          <div className="rounded-xl bg-[#0a0a0a] border border-white/10 overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-white/5 bg-white/[0.02]">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-white/60">Editor — prompt cru</p>
+              <p className="text-[9px] text-muted-foreground font-mono">arraste chips ou digite • redimensione pelo canto</p>
+            </div>
+            <Textarea
+              ref={p.promptRef}
+              value={p.prompt}
+              onChange={(e) => p.setPrompt(e.target.value)}
+              className="min-h-[200px] sm:min-h-[320px] max-h-[60vh] font-mono text-sm bg-transparent border-0 rounded-none p-5 leading-relaxed resize-y focus:ring-0 focus:border-0 focus-visible:ring-0"
+            />
           </div>
-          <Textarea
-            ref={p.promptRef}
-            value={p.prompt}
-            onChange={(e) => p.setPrompt(e.target.value)}
-            className="min-h-[200px] sm:min-h-[320px] max-h-[60vh] font-mono text-sm bg-transparent border-0 rounded-none p-5 leading-relaxed resize-y focus:ring-0 focus:border-0 focus-visible:ring-0"
-          />
-        </div>
 
-        {/* Pré-visualização final */}
-        <PromptPreview
-          rawPrompt={p.prompt}
-          sample={p.previewSample}
-          setSample={p.setPreviewSample}
-          knowledge={p.knowledge}
-          open={p.previewOpen}
-          setOpen={p.setPreviewOpen}
-          leads={p.previewLeads}
-          leadsLoading={p.previewLeadsLoading}
-          onOpenLeadPicker={() => { if (p.previewLeads.length === 0) p.loadPreviewLeads(); }}
-          selectedLeadId={p.previewSelectedLeadId}
-          onSelectLead={p.applyLeadToSample}
-          leadQuery={p.previewLeadQuery}
-          setLeadQuery={p.setPreviewLeadQuery}
-        />
-        {/* eslint-enable react-hooks/refs */}
+          {/* Pré-visualização final */}
+          <PromptPreview
+            rawPrompt={p.prompt}
+            sample={p.previewSample}
+            setSample={p.setPreviewSample}
+            knowledge={p.knowledge}
+            open={p.previewOpen}
+            setOpen={p.setPreviewOpen}
+            leads={p.previewLeads}
+            leadsLoading={p.previewLeadsLoading}
+            onOpenLeadPicker={() => { if (p.previewLeads.length === 0) p.loadPreviewLeads(); }}
+            selectedLeadId={p.previewSelectedLeadId}
+            onSelectLead={p.applyLeadToSample}
+            leadQuery={p.previewLeadQuery}
+            setLeadQuery={p.setPreviewLeadQuery}
+          />
         </AdvancedSection>
 
       </SectionCard>

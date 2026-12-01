@@ -1415,7 +1415,7 @@ export async function analyzeLead(opts: {
 }): Promise<AnalyzeResult | { error: string }> {
   const { data: lead, error } = await supabaseAdmin
     .from("leads_extraidos")
-    .select("id, client_id, \"remoteJid\", nome_negocio, ramo_negocio, categoria, endereco, website, avaliacao, reviews, business_details, intelligence, intelligence_at, icp_score, lead_type")
+    .select("id, client_id, \"remoteJid\", nome_negocio, ramo_negocio, categoria, endereco, website, instagram, avaliacao, reviews, business_details, intelligence, intelligence_at, icp_score, lead_type")
     .eq("id", opts.leadId)
     .maybeSingle();
   if (error || !lead) return { error: error?.message || "Lead não encontrado" };
@@ -1698,17 +1698,42 @@ export async function analyzeLead(opts: {
     reflection: reflexao ? reflexao.slice(0, 2000) : undefined,
   };
 
-  // Salva no DB pra reuso.
-  await supabaseAdmin
+  // Salva no DB pra reuso + backfill condicional de leads_extraidos.instagram (quando descoberto na web).
+  const nowIso = new Date().toISOString();
+  const shouldBackfillInstagram = Boolean(
+    instagramUrl && !String((lead as { instagram?: string | null }).instagram || "").trim(),
+  );
+  const baseUpdate: Record<string, unknown> = {
+    icp_score: parsed.icp_score,
+    lead_type: parsed.lead_type,
+    intelligence: parsed,
+    intelligence_at: nowIso,
+    updated_at: nowIso,
+    ...(shouldBackfillInstagram ? { instagram: instagramUrl } : {}),
+  };
+
+  let updatePayload: Record<string, unknown> = shouldBackfillInstagram
+    ? { ...baseUpdate, instagram_source: "web" }
+    : baseUpdate;
+
+  const updateRes = await supabaseAdmin
     .from("leads_extraidos")
-    .update({
-      icp_score: parsed.icp_score,
-      lead_type: parsed.lead_type,
-      intelligence: parsed,
-      intelligence_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    })
+    .update(updatePayload)
     .eq("id", lead.id);
+
+  if (
+    updateRes.error &&
+    shouldBackfillInstagram &&
+    (String((updateRes.error as { code?: string }).code || "") === "PGRST204" ||
+      String((updateRes.error as { code?: string }).code || "") === "42703" ||
+      /instagram_source/i.test(String((updateRes.error as { message?: string }).message || "")))
+  ) {
+    updatePayload = baseUpdate;
+    await supabaseAdmin
+      .from("leads_extraidos")
+      .update(updatePayload)
+      .eq("id", lead.id);
+  }
 
   return {
     leadId: lead.id,

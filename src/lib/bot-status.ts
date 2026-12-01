@@ -53,12 +53,36 @@ const keyFor = (instance: string) => `global_ai_paused_until:${instance}`;
    Supabase direto) ficam stale até 30s — aceitável pra config.
    ============================================================ */
 const SETTINGS_TTL_MS = 30_000;
+const SETTINGS_MAX_ENTRIES = 500;
 const settingsCache = new Map<string, { v: unknown; at: number }>();
 
+function pruneSettingsCache(now: number): void {
+  for (const [k, entry] of settingsCache) {
+    if (now - entry.at >= SETTINGS_TTL_MS) {
+      settingsCache.delete(k);
+    }
+  }
+  while (settingsCache.size >= SETTINGS_MAX_ENTRIES) {
+    const oldestKey = settingsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    settingsCache.delete(oldestKey);
+  }
+}
+
 async function cachedSetting<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const now = Date.now();
   const hit = settingsCache.get(key);
-  if (hit && Date.now() - hit.at < SETTINGS_TTL_MS) return hit.v as T;
+  if (hit) {
+    if (now - hit.at < SETTINGS_TTL_MS) {
+      // Refresh LRU insertion order
+      settingsCache.delete(key);
+      settingsCache.set(key, hit);
+      return hit.v as T;
+    }
+    settingsCache.delete(key);
+  }
   const v = await fn();
+  pruneSettingsCache(Date.now());
   settingsCache.set(key, { v, at: Date.now() });
   return v;
 }
@@ -67,6 +91,14 @@ function bustSettings(prefix: string) {
   for (const k of [...settingsCache.keys()]) {
     if (k.startsWith(prefix)) settingsCache.delete(k);
   }
+}
+
+export function invalidateGlobalPauseCache(instance?: string): void {
+  if (instance) {
+    settingsCache.delete(`gp:${instance}`);
+    return;
+  }
+  bustSettings("gp:");
 }
 
 /* ============================================================
@@ -181,7 +213,7 @@ export async function resolveTranscriptionConfig(
         const m = data.transcription_method;
         const method: TranscriptionMethod =
           m === "whisper" || m === "gemini" || m === "openrouter" || m === "disabled" ? m : "auto";
-        const raw = (data.options as any)?.transcription_models;
+        const raw = (data.options as Record<string, unknown> | null | undefined)?.transcription_models;
         const models = Array.isArray(raw)
           ? raw.map((s: unknown) => String(s || "").trim()).filter(Boolean).slice(0, 10)
           : [];
@@ -206,7 +238,7 @@ export async function getTranscriptionModels(agentId: number | string | null | u
         .select("options")
         .eq("id", agentId)
         .maybeSingle();
-      const raw = (data?.options as any)?.transcription_models;
+      const raw = (data?.options as Record<string, unknown> | null | undefined)?.transcription_models;
       if (!Array.isArray(raw)) return [];
       return raw
         .map((s: unknown) => String(s || "").trim())

@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { BarChart3, Clock, Send, Trash2, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BarChart3, Clock, Send, Trash2, RefreshCw, MessageSquare } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { toast } from "sonner";
+import { cn } from "@/lib/utils";
+import type { ChannelFilterValue } from "@/components/instagram/types";
 
 type MentorRateBucket = {
   key: string;
@@ -40,6 +43,7 @@ export function MentorPreviewQueuePanel({
   } | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [channelFilter, setChannelFilter] = useState<ChannelFilterValue>("all");
 
   const [remoteJid, setRemoteJid] = useState("");
   const [instanceName, setInstanceName] = useState(instances[0] || "");
@@ -55,9 +59,13 @@ export function MentorPreviewQueuePanel({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
+      const metricsUrl =
+        channelFilter === "all"
+          ? "/api/prospeccao-sites/mentor-metrics"
+          : `/api/prospeccao-sites/mentor-metrics?channel=${encodeURIComponent(channelFilter)}`;
       const [mRes, qRes] = await Promise.all([
-        fetch("/api/prospeccao-sites/mentor-metrics"),
-        fetch("/api/prospeccao-sites/preview-queue"),
+        fetch(metricsUrl, { cache: "no-store" }),
+        fetch("/api/prospeccao-sites/preview-queue", { cache: "no-store" }),
       ]);
       const mJson = await mRes.json().catch(() => null);
       const qJson = await qRes.json().catch(() => null);
@@ -66,7 +74,7 @@ export function MentorPreviewQueuePanel({
     } catch { /* ignore */ } finally {
       setLoading(false);
     }
-  }, []);
+  }, [channelFilter]);
 
   useEffect(() => {
     void loadData();
@@ -128,63 +136,128 @@ export function MentorPreviewQueuePanel({
     }
   };
 
-  const overall = metrics?.overall;
+  const overall = useMemo<MentorRateBucket | undefined>(() => {
+    if (!metrics) return undefined;
+    if (channelFilter === "all") return metrics.overall;
+    const isIgKey = (k: string) => {
+      const low = String(k || "").toLowerCase();
+      return low.startsWith("ig_") || low.startsWith("ig:") || low.includes("instagram");
+    };
+    const matching = (metrics.by_instance || []).filter((b) =>
+      channelFilter === "instagram" ? isIgKey(b.key) : !isIgKey(b.key),
+    );
+    if (matching.length === 0) return metrics.overall;
+    const sent = matching.reduce((acc, b) => acc + (b.sent || 0), 0);
+    const responded = matching.reduce((acc, b) => acc + (b.responded || 0), 0);
+    const preview_accepted = matching.reduce((acc, b) => acc + (b.preview_accepted || 0), 0);
+    const preview_delivered = matching.reduce((acc, b) => acc + (b.preview_delivered || 0), 0);
+    const closed_won = matching.reduce((acc, b) => acc + (b.closed_won || 0), 0);
+    return {
+      key: channelFilter,
+      sent,
+      responded,
+      preview_accepted,
+      preview_delivered,
+      closed_won,
+      taxa_resposta_1a_msg: sent > 0 ? Math.round((responded / sent) * 100) : 0,
+      taxa_aceite_previa: responded > 0 ? Math.round((preview_accepted / responded) * 100) : 0,
+      taxa_entrega_previa: preview_accepted > 0 ? Math.round((preview_delivered / preview_accepted) * 100) : 0,
+      taxa_fechamento: preview_delivered > 0 ? Math.round((closed_won / preview_delivered) * 100) : 0,
+    };
+  }, [metrics, channelFilter]);
 
   return (
     <div className="space-y-5 mt-8">
       {/* 4 Taxas do Método Mentor */}
       <div className="rounded-xl border border-[#2a382e] bg-[#121814] p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <BarChart3 className="w-4 h-4 text-[#6ee7b7]" />
+            <BarChart3 className="w-4 h-4 text-[#6ee7b7]" aria-hidden="true" />
             <h3 className="text-sm font-semibold text-[#edf2ee]">
               Métricas do Funil — Método Mentor (4 Taxas)
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadData()}
-            className="h-8 px-2.5 rounded border border-[#2e3b31] bg-[#18201b] text-xs text-[#c4d4c9] hover:text-white flex items-center gap-1"
-          >
-            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-            Atualizar
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Filtrar métricas do funil por canal"
+              className="inline-flex items-center rounded-lg border border-[#2e3b31] bg-[#0e1310] p-0.5 gap-0.5"
+            >
+              {(
+                [
+                  { id: "all", label: "Todos" },
+                  { id: "whatsapp", label: "WhatsApp" },
+                  { id: "instagram", label: "Instagram" },
+                ] as Array<{ id: ChannelFilterValue; label: string }>
+              ).map((opt) => {
+                const active = channelFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setChannelFilter(opt.id)}
+                    className={cn(
+                      "min-h-[34px] inline-flex items-center gap-1.5 rounded-md px-2.5 text-xs font-medium cursor-pointer transition-[background-color,color,border-color] duration-150",
+                      active && opt.id === "instagram"
+                        ? "border border-[#5c3048] bg-[#291722] text-[#f4a8cc]"
+                        : active
+                          ? "border border-[#35634a] bg-[#1e3829] text-[#9ce9bc]"
+                          : "border border-transparent text-[#8fa396] hover:text-[#edf2ee]",
+                    )}
+                  >
+                    {opt.id === "instagram" && <Instagram className="w-3 h-3" aria-hidden="true" />}
+                    {opt.id === "whatsapp" && <MessageSquare className="w-3 h-3" aria-hidden="true" />}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadData()}
+              className="min-h-[36px] px-2.5 rounded-lg border border-[#2e3b31] bg-[#18201b] text-xs text-[#c4d4c9] hover:text-white flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+              Atualizar
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="rounded-lg border border-[#263229] bg-[#0e1310] p-3">
             <p className="text-[11px] text-[#8fa396]">1. Resposta à 1ª Msg</p>
-            <p className="text-xl font-bold text-[#edf2ee] mt-0.5">
+            <p className="text-xl font-bold text-[#edf2ee] mt-0.5 tabular-nums">
               {overall ? `${overall.taxa_resposta_1a_msg}%` : "—"}
             </p>
-            <p className="text-[11px] text-[#738579]">
+            <p className="text-[11px] text-[#738579] tabular-nums">
               {overall ? `${overall.responded}/${overall.sent} leads` : ""}
             </p>
           </div>
           <div className="rounded-lg border border-[#263229] bg-[#0e1310] p-3">
             <p className="text-[11px] text-[#8fa396]">2. Aceite de Prévia</p>
-            <p className="text-xl font-bold text-[#fbbf24] mt-0.5">
+            <p className="text-xl font-bold text-[#fbbf24] mt-0.5 tabular-nums">
               {overall ? `${overall.taxa_aceite_previa}%` : "—"}
             </p>
-            <p className="text-[11px] text-[#738579]">
+            <p className="text-[11px] text-[#738579] tabular-nums">
               {overall ? `${overall.preview_accepted}/${overall.responded} respostas` : ""}
             </p>
           </div>
           <div className="rounded-lg border border-[#263229] bg-[#0e1310] p-3">
             <p className="text-[11px] text-[#8fa396]">3. Entrega da Prévia</p>
-            <p className="text-xl font-bold text-[#38bdf8] mt-0.5">
+            <p className="text-xl font-bold text-[#38bdf8] mt-0.5 tabular-nums">
               {overall ? `${overall.taxa_entrega_previa}%` : "—"}
             </p>
-            <p className="text-[11px] text-[#738579]">
+            <p className="text-[11px] text-[#738579] tabular-nums">
               {overall ? `${overall.preview_delivered}/${overall.preview_accepted} aceites` : ""}
             </p>
           </div>
           <div className="rounded-lg border border-[#263229] bg-[#0e1310] p-3">
             <p className="text-[11px] text-[#8fa396]">4. Fechamento X1</p>
-            <p className="text-xl font-bold text-[#6ee7b7] mt-0.5">
+            <p className="text-xl font-bold text-[#6ee7b7] mt-0.5 tabular-nums">
               {overall ? `${overall.taxa_fechamento}%` : "—"}
             </p>
-            <p className="text-[11px] text-[#738579]">
+            <p className="text-[11px] text-[#738579] tabular-nums">
               {overall ? `${overall.closed_won}/${overall.preview_delivered} entregues` : ""}
             </p>
           </div>

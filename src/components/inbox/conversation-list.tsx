@@ -11,6 +11,17 @@ import {
 import { cn } from "@/lib/utils";
 import type { Conversation, ConversationStatus, Tag } from "@/types";
 import { Search, ChevronDown, X, RefreshCw, Trash2, MoreVertical, Bot, UserRound, MessageSquare, Clock } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
+import {
+  cleanInstagramHandleClient,
+  extractInstagramPendingHandle,
+  getInstagramWindowStatus,
+  isInstagramConversationClient,
+  isInstagramJid,
+  isInstagramProviderClient,
+  type ChannelFilterValue,
+  type OmnichannelConversation,
+} from "@/components/instagram/types";
 import styles from "./inbox.module.css";
 import { formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
@@ -36,14 +47,15 @@ import {
 
 interface ConversationListProps {
   activeConversationId: string | null;
-  onSelect: (conversation: Conversation) => void;
-  conversations: Conversation[];
-  onConversationsLoaded: (conversations: Conversation[]) => void;
+  onSelect: (conversation: OmnichannelConversation) => void;
+  conversations: OmnichannelConversation[];
+  onConversationsLoaded: (conversations: OmnichannelConversation[]) => void;
   onDeleteConversation?: (conversationId: string) => void;
   resyncToken?: number;
   clientId: string | null;
   activeInstance?: string;
   activeAgentId?: string;
+  activeChannel?: ChannelFilterValue;
   instances?: any[];
   initialFilter?: InboxFilter;
 }
@@ -77,6 +89,8 @@ export interface KanbanLeadItem {
   telefone: string | null;
   nome_negocio: string | null;
   status: string | null;
+  instagram?: string | null;
+  ig_scoped_id?: string | null;
   photos?: any;
   created_at: string | null;
 }
@@ -99,12 +113,12 @@ function extractLeadPhoto(photos: unknown): string | undefined {
 }
 
 function cleanDigits(val?: string | null): string {
-  if (!val) return "";
+  if (!val || isInstagramJid(val)) return "";
   return val.replace(/\D/g, "");
 }
 
 function getCanonicalPhoneKey(raw?: string | null): string {
-  if (!raw) return "";
+  if (!raw || isInstagramJid(raw)) return "";
   let digits = raw.replace(/@.*$/, "").replace(/\D/g, "");
   if (!digits) return "";
   if (!digits.startsWith("55") && (digits.length === 10 || digits.length === 11)) {
@@ -114,6 +128,63 @@ function getCanonicalPhoneKey(raw?: string | null): string {
     digits = digits.slice(0, 4) + digits.slice(5);
   }
   return digits;
+}
+
+interface RawSessionMetaRow {
+  id?: string | null;
+  remote_jid?: string | null;
+  channel?: string | null;
+  instance_name?: string | null;
+  ig_window_expires_at?: string | null;
+  last_customer_message_at?: string | null;
+  instagram_username?: string | null;
+  contact?: { remote_jid?: string | null } | null;
+  variables?: Record<string, unknown> | null;
+}
+
+function extractSessionMetaMap(sessionsData: RawSessionMetaRow[]): Map<
+  string,
+  {
+    channel?: "whatsapp" | "instagram";
+    ig_window_expires_at?: string | null;
+    last_customer_message_at?: string | null;
+    instagram_username?: string | null;
+  }
+> {
+  const map = new Map<
+    string,
+    {
+      channel?: "whatsapp" | "instagram";
+      ig_window_expires_at?: string | null;
+      last_customer_message_at?: string | null;
+      instagram_username?: string | null;
+    }
+  >();
+  for (const row of sessionsData || []) {
+    const jid = row?.contact?.remote_jid || row?.remote_jid || row?.id;
+    if (!jid) continue;
+    const vars = row?.variables && typeof row.variables === "object" ? row.variables : {};
+    const isIg =
+      row?.channel === "instagram" ||
+      isInstagramJid(jid) ||
+      String(row?.instance_name || "").toLowerCase().startsWith("ig_");
+    const meta = {
+      channel: (isIg ? "instagram" : "whatsapp") as "whatsapp" | "instagram",
+      ig_window_expires_at:
+        row?.ig_window_expires_at ??
+        (typeof vars.ig_window_expires_at === "string" ? vars.ig_window_expires_at : null),
+      last_customer_message_at:
+        row?.last_customer_message_at ??
+        (typeof vars.last_customer_message_at === "string" ? vars.last_customer_message_at : null),
+      instagram_username:
+        row?.instagram_username ??
+        (typeof vars.instagram_username === "string" ? vars.instagram_username : null) ??
+        extractInstagramPendingHandle(jid),
+    };
+    map.set(String(jid), meta);
+    map.set(String(jid).toLowerCase(), meta);
+  }
+  return map;
 }
 
 type InboxFilter = ConversationStatus | "all" | "unread" | "x1_queue";
@@ -149,6 +220,7 @@ export function ConversationList({
   clientId,
   activeInstance = "__all__",
   activeAgentId = "__all__",
+  activeChannel = "all",
   instances = [],
   initialFilter = "all",
 }: ConversationListProps) {
@@ -184,7 +256,8 @@ export function ConversationList({
   const handleConfirmDelete = useCallback(async () => {
     if (!deletingConversation || !onDeleteConversation) return;
     const targetId = deletingConversation.id;
-    const targetPhone = deletingConversation.contact?.phone?.replace(/\D/g, "");
+    const targetIsIg = isInstagramJid(targetId);
+    const targetPhone = targetIsIg ? "" : deletingConversation.contact?.phone?.replace(/\D/g, "");
     
     // Otimista: remove da lista imediatamente
     onConversationsLoadedRef.current(
@@ -194,7 +267,7 @@ export function ConversationList({
           c.id !== targetId &&
           c.session_id !== targetId &&
           c.contact_id !== targetId &&
-          (!targetPhone || !c.contact?.phone || !c.contact.phone.replace(/\D/g, "").includes(targetPhone))
+          (targetIsIg || !targetPhone || isInstagramJid(c.id) || !c.contact?.phone || !c.contact.phone.replace(/\D/g, "").includes(targetPhone))
       )
     );
 
@@ -251,15 +324,16 @@ export function ConversationList({
 
   const hydratedForLoadKeyRef = useRef<string | null>(null);
 
-  // Hidrata fotos de perfil via /api/contacts/avatars.
+  // Hidrata fotos de perfil via /api/contacts/avatars (Trap #12: somente JIDs WhatsApp!).
   // Usa ref (ou fallbackList recém-carregada) para evitar closure obsoleto [] após carga inicial.
-  const hydrateAvatars = useCallback(async (jids: string[], instance?: string, fallbackList?: Conversation[]) => {
-    if (jids.length === 0) return;
+  const hydrateAvatars = useCallback(async (jids: string[], instance?: string, fallbackList?: OmnichannelConversation[]) => {
+    const waJids = jids.filter((j) => Boolean(j) && !isInstagramJid(j));
+    if (waJids.length === 0) return;
     try {
       const res = await fetch("/api/contacts/avatars", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jids: jids.slice(0, 100), instance }),
+        body: JSON.stringify({ jids: waJids.slice(0, 100), instance }),
       });
       if (!res.ok) return;
       const data = await res.json();
@@ -275,6 +349,7 @@ export function ConversationList({
 
       const avatarMap = new Map<string, string>();
       for (const [key, url] of updates) {
+        if (isInstagramJid(key)) continue;
         avatarMap.set(key, url);
         const digits = key.replace(/\D/g, "");
         if (digits) avatarMap.set(digits, url);
@@ -282,6 +357,7 @@ export function ConversationList({
 
       onConversationsLoadedRef.current(
         baseConversations.map((c) => {
+          if (isInstagramConversationClient(c)) return c;
           const url = avatarMap.get(c.id) || avatarMap.get(c.id.replace(/\D/g, "")) || (c.contact?.remote_jid ? avatarMap.get(c.contact.remote_jid) : null);
           if (!url) return c;
           return {
@@ -339,29 +415,40 @@ export function ConversationList({
         const latestMap = new Map<string, { content: string; created_at: string }>();
         for (const msg of msgsData) {
           if (!msg.remote_jid) continue;
-          const cleanPhone = msg.remote_jid.replace(/\D/g, "");
+          const isIgMsg = isInstagramJid(msg.remote_jid);
+          const cleanPhone = isIgMsg ? "" : msg.remote_jid.replace(/\D/g, "");
           const previewText = formatLastMessagePreview(
             msg.content,
             msg.media_type || (msg.media_url ? "image" : undefined)
           );
           const val = { content: previewText, created_at: msg.created_at };
           if (!latestMap.has(msg.remote_jid)) latestMap.set(msg.remote_jid, val);
-          if (cleanPhone && !latestMap.has(cleanPhone)) latestMap.set(cleanPhone, val);
+          if (isIgMsg) {
+            const lower = String(msg.remote_jid).toLowerCase();
+            if (!latestMap.has(lower)) latestMap.set(lower, val);
+          } else if (cleanPhone && !latestMap.has(cleanPhone)) {
+            latestMap.set(cleanPhone, val);
+          }
         }
 
-        const normalized = normalizeConversations(sessionsData).map((c) => {
-          const jidDigits = c.id.replace(/\D/g, "");
-          const contactPhoneDigits = c.contact?.phone?.replace(/\D/g, "");
-          const contactJidDigits = c.contact?.remote_jid?.replace(/\D/g, "");
-          const lastMsgObj =
-            (jidDigits ? latestMap.get(jidDigits) : undefined) ||
-            latestMap.get(c.id) ||
-            (contactPhoneDigits ? latestMap.get(contactPhoneDigits) : undefined) ||
-            (contactJidDigits ? latestMap.get(contactJidDigits) : undefined);
+        const sessionMetaMap = extractSessionMetaMap(sessionsData);
+        const normalized: OmnichannelConversation[] = normalizeConversations(sessionsData).map((c) => {
+          const meta = sessionMetaMap.get(c.id) || sessionMetaMap.get(c.id.toLowerCase());
+          const isIg = isInstagramJid(c.id) || meta?.channel === "instagram";
+          const jidDigits = isIg ? "" : c.id.replace(/\D/g, "");
+          const contactPhoneDigits = isIg ? "" : c.contact?.phone?.replace(/\D/g, "");
+          const contactJidDigits = isIg ? "" : c.contact?.remote_jid?.replace(/\D/g, "");
+          const lastMsgObj = isIg
+            ? (latestMap.get(c.id) || latestMap.get(c.id.toLowerCase()))
+            : ((jidDigits ? latestMap.get(jidDigits) : undefined) ||
+              latestMap.get(c.id) ||
+              (contactPhoneDigits ? latestMap.get(contactPhoneDigits) : undefined) ||
+              (contactJidDigits ? latestMap.get(contactJidDigits) : undefined));
 
           const text = lastMsgObj?.content || formatLastMessagePreview(c.last_message_text) || "";
           return {
             ...c,
+            ...(meta || {}),
             last_message_text: text,
             last_message_at: lastMsgObj?.created_at || c.last_message_at,
           };
@@ -370,14 +457,14 @@ export function ConversationList({
         onConversationsLoadedRef.current(normalized);
         setLoading(false);
 
-        const availableInstances = instancesRef.current;
+        const availableWaInstances = instancesRef.current.filter((i) => !isInstagramProviderClient(i?.provider));
         const jidsSemFoto = normalized
-          .filter((c) => !c.contact?.avatar_url)
+          .filter((c) => !c.contact?.avatar_url && !isInstagramConversationClient(c))
           .map((c) => c.id)
           .filter(Boolean) as string[];
-        if (jidsSemFoto.length > 0 && availableInstances.length > 0) {
+        if (jidsSemFoto.length > 0 && availableWaInstances.length > 0) {
           hydratedForLoadKeyRef.current = loadKey;
-          const instanceName = availableInstances[0]?.instance_name;
+          const instanceName = availableWaInstances[0]?.instance_name;
           hydrateAvatars(jidsSemFoto, instanceName, normalized).catch(() => {});
         }
       } catch (err) {
@@ -393,18 +480,19 @@ export function ConversationList({
     };
   }, [resyncToken, clientId, hydrateAvatars]);
 
-  // Caso instances carregue após o mount inicial das conversas, hidrata os avatares uma vez.
+  // Caso instances carregue após o mount inicial das conversas, hidrata os avatares WA uma vez.
   useEffect(() => {
-    if (loading || !clientId || instances.length === 0 || conversations.length === 0) return;
+    const waInstances = instances.filter((i) => !isInstagramProviderClient(i?.provider));
+    if (loading || !clientId || waInstances.length === 0 || conversations.length === 0) return;
     const loadKey = `${clientId}:${resyncToken}`;
     if (hydratedForLoadKeyRef.current === loadKey) return;
     const jidsSemFoto = conversations
-      .filter((c) => !c.contact?.avatar_url)
+      .filter((c) => !c.contact?.avatar_url && !isInstagramConversationClient(c))
       .map((c) => c.id)
       .filter(Boolean) as string[];
     hydratedForLoadKeyRef.current = loadKey;
     if (jidsSemFoto.length > 0) {
-      hydrateAvatars(jidsSemFoto, instances[0]?.instance_name).catch(() => {});
+      hydrateAvatars(jidsSemFoto, waInstances[0]?.instance_name).catch(() => {});
     }
   }, [loading, clientId, resyncToken, instances, conversations, hydrateAvatars]);
 
@@ -431,30 +519,41 @@ export function ConversationList({
       if (Array.isArray(payload.messages)) {
         for (const msg of payload.messages) {
           if (!msg.remote_jid) continue;
-          const cleanPhone = msg.remote_jid.replace(/\D/g, "");
+          const isIgMsg = isInstagramJid(msg.remote_jid);
+          const cleanPhone = isIgMsg ? "" : msg.remote_jid.replace(/\D/g, "");
           const previewText = formatLastMessagePreview(
             msg.content,
             msg.media_type || (msg.media_url ? "image" : undefined)
           );
           const val = { content: previewText, created_at: msg.created_at };
           if (!latestMap.has(msg.remote_jid)) latestMap.set(msg.remote_jid, val);
-          if (cleanPhone && !latestMap.has(cleanPhone)) latestMap.set(cleanPhone, val);
+          if (isIgMsg) {
+            const lower = String(msg.remote_jid).toLowerCase();
+            if (!latestMap.has(lower)) latestMap.set(lower, val);
+          } else if (cleanPhone && !latestMap.has(cleanPhone)) {
+            latestMap.set(cleanPhone, val);
+          }
         }
       }
 
-      const normalized = normalizeConversations(payload.sessions).map((c) => {
-        const jidDigits = c.id.replace(/\D/g, "");
-        const contactPhoneDigits = c.contact?.phone?.replace(/\D/g, "");
-        const contactJidDigits = c.contact?.remote_jid?.replace(/\D/g, "");
-        const lastMsgObj =
-          (jidDigits ? latestMap.get(jidDigits) : undefined) ||
-          latestMap.get(c.id) ||
-          (contactPhoneDigits ? latestMap.get(contactPhoneDigits) : undefined) ||
-          (contactJidDigits ? latestMap.get(contactJidDigits) : undefined);
+      const sessionMetaMap = extractSessionMetaMap(payload.sessions);
+      const normalized: OmnichannelConversation[] = normalizeConversations(payload.sessions).map((c) => {
+        const meta = sessionMetaMap.get(c.id) || sessionMetaMap.get(c.id.toLowerCase());
+        const isIg = isInstagramJid(c.id) || meta?.channel === "instagram";
+        const jidDigits = isIg ? "" : c.id.replace(/\D/g, "");
+        const contactPhoneDigits = isIg ? "" : c.contact?.phone?.replace(/\D/g, "");
+        const contactJidDigits = isIg ? "" : c.contact?.remote_jid?.replace(/\D/g, "");
+        const lastMsgObj = isIg
+          ? (latestMap.get(c.id) || latestMap.get(c.id.toLowerCase()))
+          : ((jidDigits ? latestMap.get(jidDigits) : undefined) ||
+            latestMap.get(c.id) ||
+            (contactPhoneDigits ? latestMap.get(contactPhoneDigits) : undefined) ||
+            (contactJidDigits ? latestMap.get(contactJidDigits) : undefined));
 
         const text = lastMsgObj?.content || formatLastMessagePreview(c.last_message_text) || "";
         return {
           ...c,
+          ...(meta || {}),
           last_message_text: text,
           last_message_at: lastMsgObj?.created_at || c.last_message_at,
         };
@@ -486,10 +585,11 @@ export function ConversationList({
     return m;
   }, [tags]);
 
-  // Constrói mapas rápidos de busca para correlacionar leads e conversas
-  const { leadByPhoneKey, leadByJid, leadByLast8, leadByName, kanbanCounts, leadsByColumn } = useMemo(() => {
+  // Constrói mapas rápidos de busca para correlacionar leads e conversas (Trap #11: nunca cruzar ig:* via leadByLast8!)
+  const { leadByPhoneKey, leadByJid, leadByIgHandle, leadByLast8, leadByName, kanbanCounts, leadsByColumn } = useMemo(() => {
     const byPhone = new Map<string, KanbanLeadItem>();
     const byJid = new Map<string, KanbanLeadItem>();
+    const byIgHandle = new Map<string, KanbanLeadItem>();
     const byLast8 = new Map<string, KanbanLeadItem>();
     const byName = new Map<string, KanbanLeadItem>();
     const counts: Record<string, number> = {};
@@ -505,15 +605,30 @@ export function ConversationList({
 
       if (lead.remoteJid) {
         byJid.set(lead.remoteJid, lead);
-        const k = getCanonicalPhoneKey(lead.remoteJid);
-        if (k) byPhone.set(k, lead);
-        const d = cleanDigits(lead.remoteJid);
-        if (d) {
-          byPhone.set(d, lead);
-          if (d.length >= 8) byLast8.set(d.slice(-8), lead);
+        byJid.set(lead.remoteJid.toLowerCase(), lead);
+        if (!isInstagramJid(lead.remoteJid)) {
+          const k = getCanonicalPhoneKey(lead.remoteJid);
+          if (k) byPhone.set(k, lead);
+          const d = cleanDigits(lead.remoteJid);
+          if (d) {
+            byPhone.set(d, lead);
+            if (d.length >= 8) byLast8.set(d.slice(-8), lead);
+          }
         }
       }
-      if (lead.telefone) {
+      if (lead.ig_scoped_id) {
+        const igJid = `ig:${String(lead.ig_scoped_id).replace(/^ig:/i, "").trim()}`;
+        byJid.set(igJid, lead);
+        byJid.set(igJid.toLowerCase(), lead);
+      }
+      if (lead.instagram) {
+        const handle = cleanInstagramHandleClient(lead.instagram);
+        if (handle) {
+          byIgHandle.set(handle, lead);
+          byJid.set(`ig-pending:${handle}`, lead);
+        }
+      }
+      if (lead.telefone && !isInstagramJid(lead.telefone)) {
         const k = getCanonicalPhoneKey(lead.telefone);
         if (k) byPhone.set(k, lead);
         const d = cleanDigits(lead.telefone);
@@ -530,6 +645,7 @@ export function ConversationList({
     return {
       leadByPhoneKey: byPhone,
       leadByJid: byJid,
+      leadByIgHandle: byIgHandle,
       leadByLast8: byLast8,
       leadByName: byName,
       kanbanCounts: counts,
@@ -537,9 +653,28 @@ export function ConversationList({
     };
   }, [kanbanLeads]);
 
-  const getLeadForConv = useCallback((c: Conversation): KanbanLeadItem | undefined => {
-    if (c.id && leadByJid.has(c.id)) return leadByJid.get(c.id);
-    if (c.contact?.remote_jid && leadByJid.has(c.contact.remote_jid)) return leadByJid.get(c.contact.remote_jid);
+  const getLeadForConv = useCallback((c: OmnichannelConversation): KanbanLeadItem | undefined => {
+    if (c.id && (leadByJid.has(c.id) || leadByJid.has(c.id.toLowerCase()))) {
+      return leadByJid.get(c.id) || leadByJid.get(c.id.toLowerCase());
+    }
+    if (c.contact?.remote_jid && (leadByJid.has(c.contact.remote_jid) || leadByJid.has(c.contact.remote_jid.toLowerCase()))) {
+      return leadByJid.get(c.contact.remote_jid) || leadByJid.get(c.contact.remote_jid.toLowerCase());
+    }
+
+    // Trap #11: para conversas Instagram (`ig:*` / `ig-pending:*`), JAMAIS cruzar por dígitos/last8!
+    if (isInstagramConversationClient(c) || isInstagramJid(c.id)) {
+      const handle = cleanInstagramHandleClient(
+        c.instagram_username || extractInstagramPendingHandle(c.id),
+      );
+      if (handle && leadByIgHandle.has(handle)) {
+        return leadByIgHandle.get(handle);
+      }
+      const igName = c.contact?.name || c.contact?.company;
+      if (igName && leadByName.has(igName.toLowerCase().trim())) {
+        return leadByName.get(igName.toLowerCase().trim());
+      }
+      return undefined;
+    }
 
     const phoneKey = getCanonicalPhoneKey(c.contact?.phone || c.id);
     if (phoneKey && leadByPhoneKey.has(phoneKey)) return leadByPhoneKey.get(phoneKey);
@@ -557,7 +692,7 @@ export function ConversationList({
     }
 
     return undefined;
-  }, [leadByJid, leadByPhoneKey, leadByLast8, leadByName]);
+  }, [leadByJid, leadByIgHandle, leadByPhoneKey, leadByLast8, leadByName]);
 
   const filtered = useMemo(() => {
     // 1. Identifica quais conversas existentes pertencem a qual coluna do Kanban
@@ -596,15 +731,21 @@ export function ConversationList({
       targetLeads = targetLeads.filter((l) => (l.status || "novo") === selectedKanbanColumn);
     }
 
-    const syntheticConversations: Conversation[] = targetLeads.map((lead) => {
-      const rawPhone = lead.telefone || lead.remoteJid || "";
+    const syntheticConversations: OmnichannelConversation[] = targetLeads.map((lead) => {
+      const igHandle = cleanInstagramHandleClient(lead.instagram);
+      const isIgLead = Boolean(lead.remoteJid && isInstagramJid(lead.remoteJid));
+      const rawPhone = isIgLead ? "" : (lead.telefone || lead.remoteJid || "");
       const phoneClean = cleanDigits(rawPhone);
-      const jid = lead.remoteJid && lead.remoteJid.includes("@")
+      const jid = isIgLead && lead.remoteJid
         ? lead.remoteJid
-        : phoneClean
-        ? `${phoneClean}@s.whatsapp.net`
-        : `lead-${lead.id}`;
-      const displayPhone = lead.telefone || phoneClean;
+        : lead.remoteJid && lead.remoteJid.includes("@")
+          ? lead.remoteJid
+          : phoneClean
+            ? `${phoneClean}@s.whatsapp.net`
+            : igHandle
+              ? `ig-pending:${igHandle}`
+              : `lead-${lead.id}`;
+      const displayPhone = isIgLead ? "" : (lead.telefone || phoneClean);
       const avatar = extractLeadPhoto(lead.photos);
       const createdAt = lead.created_at || new Date().toISOString();
 
@@ -621,12 +762,14 @@ export function ConversationList({
         bot_status: "bot_active",
         is_synthetic: true,
         kanban_status: lead.status || undefined,
+        channel: isInstagramJid(jid) ? "instagram" : "whatsapp",
+        instagram_username: igHandle || undefined,
         contact: {
           id: `lead-${lead.id}`,
           user_id: clientId || "",
           account_id: clientId || "",
           phone: displayPhone,
-          name: lead.nome_negocio || displayPhone || "Lead sem nome",
+          name: lead.nome_negocio || (igHandle ? `@${igHandle}` : displayPhone) || "Lead sem nome",
           company: lead.nome_negocio || "",
           remote_jid: jid,
           avatar_url: avatar,
@@ -639,7 +782,7 @@ export function ConversationList({
 
     // 4. Ordenação:
     // 1º: Conversas ativas com mensagens (ordenadas pela data da última mensagem DESC)
-    const sortedConversations = sortConversationsByLastMessage(convList);
+    const sortedConversations = sortConversationsByLastMessage(convList) as OmnichannelConversation[];
 
     // 2º: Leads da coluna que ainda não têm conversa (ordenados pelos mais recentes)
     const sortedSynthetics = syntheticConversations.sort((a, b) => {
@@ -648,7 +791,14 @@ export function ConversationList({
       return timeB - timeA;
     });
 
-    let result = [...sortedConversations, ...sortedSynthetics];
+    let result: OmnichannelConversation[] = [...sortedConversations, ...sortedSynthetics];
+
+    // Filtro por canal (Todos | WhatsApp | Instagram)
+    if (activeChannel === "whatsapp") {
+      result = result.filter((c) => !isInstagramConversationClient(c));
+    } else if (activeChannel === "instagram") {
+      result = result.filter((c) => isInstagramConversationClient(c));
+    }
 
     // Filtro por Instância do WhatsApp ativa
     if (activeInstance && activeInstance !== "__all__") {
@@ -716,7 +866,14 @@ export function ConversationList({
     }
 
     return result;
-  }, [conversations, selectedKanbanColumn, kanbanLeads, getLeadForConv, leadsByColumn, filter, search, selectedTagIds, selectedCompany, activeInstance, activeAgentId, instances, clientId]);
+  }, [conversations, selectedKanbanColumn, kanbanLeads, getLeadForConv, leadsByColumn, filter, search, selectedTagIds, selectedCompany, activeInstance, activeAgentId, activeChannel, instances, clientId]);
+
+  const showChannelBadges = useMemo(
+    () =>
+      instances.some((i) => isInstagramProviderClient(i?.provider)) ||
+      conversations.some((c) => isInstagramConversationClient(c)),
+    [instances, conversations],
+  );
 
   const toggleTag = useCallback((id: string) => {
     setSelectedTagIds((prev) =>
@@ -747,26 +904,28 @@ export function ConversationList({
     [onSelect]
   );
 
-  // Sync bulk de fotos de perfil via /api/contacts/sync-avatars e /api/contacts/avatars
+  // Sync bulk de fotos de perfil via /api/contacts/sync-avatars e /api/contacts/avatars (Trap #12: apenas WhatsApp!)
   const [syncingAvatars, setSyncingAvatars] = useState(false);
   const handleSyncAvatars = useCallback(async () => {
     if (syncingAvatars) return;
     setSyncingAvatars(true);
     toast.info("Sincronizando fotos de perfil com o WhatsApp...");
     try {
-      // Coleta todas as instâncias disponíveis
+      // Coleta apenas instâncias WhatsApp (nunca Instagram)
+      const waInstances = instances.filter((i) => !isInstagramProviderClient(i?.provider));
       const instanceNames = Array.from(
         new Set(
           conversations
+            .filter((c) => !isInstagramConversationClient(c))
             .map((c) => c.instance_name)
-            .concat(instances.map((i) => i.instance_name))
+            .concat(waInstances.map((i) => i.instance_name))
             .filter(Boolean) as string[]
         )
       );
 
       const targetInstance = instanceNames[0] || undefined;
 
-      // 1. Dispara bulk sync do provedor
+      // 1. Dispara bulk sync do provedor WhatsApp
       const resBulk = await fetch("/api/contacts/sync-avatars", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -775,13 +934,16 @@ export function ConversationList({
       const dataBulk = await resBulk.json().catch(() => ({}));
       if (!resBulk.ok || !dataBulk.success || dataBulk.partial || dataBulk.failed > 0 || dataBulk.cancelled) throw new Error(dataBulk.error || "Falha ao sincronizar fotos da conexão.");
 
-      // 2. Força re-hidratação de todas as conversas visíveis (com force: true)
-      const allJids = conversations.map((c) => c.id).filter(Boolean) as string[];
-      if (allJids.length > 0) {
+      // 2. Força re-hidratação apenas das conversas WhatsApp visíveis (com force: true)
+      const allWaJids = conversations
+        .filter((c) => !isInstagramConversationClient(c) && !isInstagramJid(c.id))
+        .map((c) => c.id)
+        .filter(Boolean) as string[];
+      if (allWaJids.length > 0) {
         const resAvatars = await fetch("/api/contacts/avatars", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jids: allJids.slice(0, 150), instance: targetInstance, force: true }),
+          body: JSON.stringify({ jids: allWaJids.slice(0, 150), instance: targetInstance, force: true }),
         });
         const dataAvatars = await resAvatars.json().catch(() => null);
         if (!resAvatars.ok || !dataAvatars?.success || dataAvatars.partial || dataAvatars.failed > 0 || dataAvatars.cancelled) {
@@ -791,12 +953,14 @@ export function ConversationList({
           const updates = Object.entries(dataAvatars.avatars).filter(([, url]) => !!url);
           const avatarMap = new Map<string, string>();
           for (const [key, url] of updates) {
+            if (isInstagramJid(key)) continue;
             avatarMap.set(key, url as string);
             const digits = key.replace(/\D/g, "");
             if (digits) avatarMap.set(digits, url as string);
           }
           onConversationsLoadedRef.current(
             conversations.map((c) => {
+              if (isInstagramConversationClient(c)) return c;
               const url = avatarMap.get(c.id) || avatarMap.get(c.id.replace(/\D/g, "")) || (c.contact?.remote_jid ? avatarMap.get(c.contact.remote_jid) : null);
               if (!url) return c;
               return {
@@ -1152,6 +1316,7 @@ export function ConversationList({
                 onDeleteRequest={(conversation) => setDeletingConversation(conversation)}
                 showSlaBadge={filter === "x1_queue" || isX1PausedManual(conv)}
                 slaNowMs={slaNowMs}
+                showChannelBadge={showChannelBadges}
               />
             ))}
           </div>
@@ -1215,12 +1380,13 @@ export function ConversationList({
 }
 
 interface ConversationItemProps {
-  conversation: Conversation;
+  conversation: OmnichannelConversation;
   isActive: boolean;
-  onSelect: (conversation: Conversation) => void;
-  onDeleteRequest?: (conversation: Conversation) => void;
+  onSelect: (conversation: OmnichannelConversation) => void;
+  onDeleteRequest?: (conversation: OmnichannelConversation) => void;
   showSlaBadge?: boolean;
   slaNowMs?: number;
+  showChannelBadge?: boolean;
 }
 
 function ConversationItem({
@@ -1230,13 +1396,25 @@ function ConversationItem({
   onDeleteRequest,
   showSlaBadge = false,
   slaNowMs = 0,
+  showChannelBadge = false,
 }: ConversationItemProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgError, setImgError] = useState(false);
 
   const contact = conversation.contact;
-  const displayName = contact?.name || contact?.phone || "Desconhecido";
-  const initials = displayName.charAt(0).toUpperCase();
+  const isIg = isInstagramConversationClient(conversation);
+  const igHandle = cleanInstagramHandleClient(
+    conversation.instagram_username || extractInstagramPendingHandle(conversation.id),
+  );
+  const igWindow = isIg
+    ? getInstagramWindowStatus(conversation.ig_window_expires_at, slaNowMs || undefined)
+    : null;
+  const displayName =
+    contact?.name ||
+    (igHandle ? `@${igHandle}` : "") ||
+    contact?.phone ||
+    "Desconhecido";
+  const initials = displayName.replace(/^@/, "").charAt(0).toUpperCase() || "?";
   const isHumanTakeover = conversation.status === "open"; // bot_paused
   const waitingMinutes = showSlaBadge && slaNowMs > 0 && isX1PausedManual(conversation)
     ? getWaitingMinutes(conversation, slaNowMs)
@@ -1294,6 +1472,24 @@ function ConversationItem({
           />
         ) : (
           <span>{initials}</span>
+        )}
+        {/* Micro-badge discreto de canal no canto superior esquerdo (preserva Bot/User no inferior direito) */}
+        {(showChannelBadge || isIg) && (
+          <span
+            className={cn(
+              "absolute -top-0.5 -left-0.5 h-4 w-4 rounded-full border flex items-center justify-center shadow-xs",
+              isIg
+                ? "border-[#5c3048] bg-[#291722] text-[#f4a8cc]"
+                : "border-[#35634a] bg-[#18281f] text-[#6ee7b7]",
+            )}
+            title={isIg ? "Instagram DM" : "WhatsApp"}
+          >
+            {isIg ? (
+              <Instagram className="h-2.5 w-2.5" aria-hidden="true" />
+            ) : (
+              <MessageSquare className="h-2.5 w-2.5" aria-hidden="true" />
+            )}
+          </span>
         )}
         {/* Indicador de status IA vs Humano no avatar (apenas para conversas reais) */}
         {!conversation.is_synthetic && (
@@ -1395,6 +1591,27 @@ function ConversationItem({
             </span>
           )}
         </div>
+
+        {isIg && (igHandle || (igWindow && (igWindow.state === "expiring" || igWindow.state === "expired"))) && (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {igHandle && (
+              <span className="truncate max-w-[140px] text-[11px] font-medium text-[#f4a8cc]/90">
+                @{igHandle}
+              </span>
+            )}
+            {igWindow && igWindow.state === "expiring" && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 tabular-nums">
+                <Clock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                {igWindow.label}
+              </span>
+            )}
+            {igWindow && igWindow.state === "expired" && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-[#465148] bg-[#252d27] px-1.5 py-0.5 text-[10px] font-medium text-[#a5b1a8]">
+                {igWindow.label}
+              </span>
+            )}
+          </div>
+        )}
 
         {waitingMinutes !== null && (
           <div className="mt-1.5 flex items-center">

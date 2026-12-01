@@ -33,7 +33,7 @@ import {
   type WeekendB2BGuardMode,
 } from "@/lib/campaign-pool";
 import { POST_PREVIEW_FOLLOWUP_PRESET } from "@/lib/mentor-presets";
-import { supabase } from "@/lib/supabase";
+import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { mergeRealtimeLog } from "@/lib/realtime-logs";
 import { useClientSession } from "@/lib/use-session";
 import { cn } from "@/lib/utils";
@@ -255,29 +255,78 @@ export default function FollowUpPage(): ReactElement {
   useEffect(() => {
     if (!activeLogCampaignId) { setLogs([]); return; }
     let cancelled = false;
+    let isRealtimeConnected = false;
+    let logPoll: ReturnType<typeof setInterval> | null = null;
+
     async function fetchInitial() {
       const res = await fetch(`/api/followup/logs?campaign_id=${encodeURIComponent(activeLogCampaignId!)}`, { cache: "no-store" });
       const json = await res.json().catch(() => null);
       if (!cancelled && res.ok && json?.success) setLogs(Array.isArray(json.logs) ? json.logs : []);
     }
+
+    const setupPoll = (ms: number) => {
+      if (logPoll !== null) {
+        clearInterval(logPoll);
+        logPoll = null;
+      }
+      if (!document.hidden) {
+        logPoll = setInterval(() => {
+          if (!cancelled && !document.hidden) fetchInitial();
+        }, ms);
+      }
+    };
+
     fetchInitial();
-    const logPoll = setInterval(() => {
-      if (!cancelled && !document.hidden) fetchInitial();
-    }, 4000);
-    const channel = typeof supabase?.channel === "function"
-      ? supabase
-          .channel(`followup-logs-${activeLogCampaignId}`)
-          .on("postgres_changes", {
-            event: "INSERT", schema: "public", table: "followup_logs",
-            filter: `followup_campaign_id=eq.${activeLogCampaignId}`,
-          }, (payload) => {
-            const incoming = payload.new as any;
-            if (clientId && incoming?.client_id && incoming.client_id !== clientId) return;
-            setLogs((prev) => mergeRealtimeLog(prev, incoming, 100));
-          })
-          .subscribe()
-      : null;
-    return () => { cancelled = true; clearInterval(logPoll); if (channel) supabase.removeChannel(channel); };
+    setupPoll(4000);
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (logPoll !== null) {
+          clearInterval(logPoll);
+          logPoll = null;
+        }
+      } else {
+        fetchInitial();
+        setupPoll(isRealtimeConnected ? 30000 : 4000);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = subscribeTenantStream({
+        topics: ["followup_logs"],
+        enabled: Boolean(activeLogCampaignId),
+        onStatusChange: (connected) => {
+          isRealtimeConnected = connected;
+          setupPoll(connected ? 30000 : 4000);
+        },
+        onEvent: (ev) => {
+          const rec = ev.record;
+          if (!rec) return;
+          const recCampaignId =
+            typeof rec.followup_campaign_id === "string" ? rec.followup_campaign_id : "";
+          if (recCampaignId !== activeLogCampaignId) return;
+          const incoming: FollowupLog = {
+            id: Number(rec.id || Date.now()),
+            followup_campaign_id: recCampaignId,
+            message: String(rec.message || ""),
+            level: String(rec.level || "info"),
+            created_at: String(rec.created_at || ev.ts),
+          };
+          setLogs((prev) => mergeRealtimeLog(prev, incoming, 100));
+        },
+      });
+    } catch {
+      unsubscribe = () => {};
+    }
+
+    return () => {
+      cancelled = true;
+      if (logPoll !== null) clearInterval(logPoll);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribe();
+    };
   }, [activeLogCampaignId, clientId]);
 
   // Último log por campanha ativa (card "Agora…")
@@ -293,21 +342,33 @@ export default function FollowUpPage(): ReactElement {
     }
     fetchLatest();
     const t = setInterval(fetchLatest, 5000);
-    const channel = clientId && typeof supabase?.channel === "function"
-      ? supabase
-          .channel(`followup-latest-${clientId}-${activeIds.join("-")}`)
-          .on(
-            "postgres_changes",
-            { event: "INSERT", schema: "public", table: "followup_logs", filter: `client_id=eq.${clientId}` },
-            (payload) => {
-              const row = payload.new as any;
-              if (row?.client_id !== clientId || !activeIds.includes(row.followup_campaign_id)) return;
-              setLatestLogByCampaign(prev => ({ ...prev, [row.followup_campaign_id]: row }));
-            }
-          )
-          .subscribe()
-      : null;
-    return () => { cancelled = true; clearInterval(t); if (channel) supabase.removeChannel(channel); };
+    let unsubscribe = () => {};
+    if (clientId) {
+      try {
+        unsubscribe = subscribeTenantStream({
+          topics: ["followup_logs"],
+          enabled: Boolean(clientId) && activeIds.length > 0,
+          onEvent: (ev) => {
+            const rec = ev.record;
+            if (!rec) return;
+            const recCampaignId =
+              typeof rec.followup_campaign_id === "string" ? rec.followup_campaign_id : "";
+            if (!recCampaignId || !activeIds.includes(recCampaignId)) return;
+            const row: FollowupLog = {
+              id: Number(rec.id || Date.now()),
+              followup_campaign_id: recCampaignId,
+              message: String(rec.message || ""),
+              level: String(rec.level || "info"),
+              created_at: String(rec.created_at || ev.ts),
+            };
+            setLatestLogByCampaign((prev) => ({ ...prev, [recCampaignId]: row }));
+          },
+        });
+      } catch {
+        unsubscribe = () => {};
+      }
+    }
+    return () => { cancelled = true; clearInterval(t); unsubscribe(); };
   }, [campaigns, clientId]);
 
   // Histórico de envios (targets) do card ativo

@@ -59,17 +59,34 @@ import {
  */
 export const AI_CALL_TIMEOUT_MS = Number(process.env.AI_CALL_TIMEOUT_MS) || 45_000;
 
-/** Corre com timeout: rejeita se `p` não resolver em AI_CALL_TIMEOUT_MS. */
-export function withAiTimeout<T>(p: Promise<T>, label = "IA"): Promise<T> {
+/** Corre com timeout e respeita AbortSignal opcional: rejeita se `p` não resolver em AI_CALL_TIMEOUT_MS. */
+export function withAiTimeout<T>(p: Promise<T>, label = "IA", signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error(`${label}: abortado`),
+    );
+  }
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
       () => reject(new Error(`${label}: timeout após ${AI_CALL_TIMEOUT_MS}ms`)),
       AI_CALL_TIMEOUT_MS,
     );
     timer.unref?.();
+    if (signal) {
+      onAbort = () => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error(`${label}: abortado`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([p, timeout]).finally(() => {
+    clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  });
 }
 
 export type AiProvider = "gemini" | "openrouter" | "gateway" | "combo" | "nvidia";
@@ -666,39 +683,54 @@ export async function nvidiaChatWithFailover(
     rawList.unshift({ id: "custom", label: "NVIDIA NIM", apiKey: opts.nvidiaApiKey.trim() });
   }
 
-  if (!rawList.length) {
+  let dbFallbackLoaded = Array.isArray(opts.nvidiaAccounts) && opts.nvidiaAccounts.length > 0;
+  const loadDbNvidiaAccounts = async (): Promise<NvCandidate[]> => {
+    dbFallbackLoaded = true;
+    const added: NvCandidate[] = [];
     try {
       const { getAiKeys } = await import("@/lib/ai-keys");
       const keys = await getAiKeys();
       if (keys?.nvidiaAccounts?.length) {
         for (const a of keys.nvidiaAccounts) {
           if (a?.apiKey && !rawList.some((c) => c.apiKey === a.apiKey)) {
-            rawList.push({ id: a.id, label: a.label, apiKey: a.apiKey });
+            const item = { id: a.id, label: a.label, apiKey: a.apiKey };
+            rawList.push(item);
+            added.push(item);
           }
         }
-      } else if (keys?.nvidia) {
-        rawList.push({ id: "primary", label: "Principal", apiKey: keys.nvidia.trim() });
+      } else if (keys?.nvidia && !rawList.some((c) => c.apiKey === keys.nvidia!.trim())) {
+        const item = { id: "primary", label: "Principal", apiKey: keys.nvidia.trim() };
+        rawList.push(item);
+        added.push(item);
       }
     } catch {
       /* segue com o que tiver */
     }
+    return added;
+  };
+
+  if (rawList.length === 0) {
+    await loadDbNvidiaAccounts();
   }
 
   if (!rawList.length) {
     throw new Error("API Key da NVIDIA NIM não configurada.");
   }
 
-  const candidates = await Promise.all(
-    rawList.map(async (c) => {
-      const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(c.apiKey));
-      const hashId = `nvidia:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
-      return {
-        id: hashId,
-        label: c.label || `nv_…${c.apiKey.slice(-4)}`,
-        apiKey: c.apiKey,
-      };
-    })
-  );
+  const hashNvCandidates = (items: NvCandidate[]) =>
+    Promise.all(
+      items.map(async (c) => {
+        const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(c.apiKey));
+        const hashId = `nvidia:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+        return {
+          id: hashId,
+          label: c.label || `nv_…${c.apiKey.slice(-4)}`,
+          apiKey: c.apiKey,
+        };
+      }),
+    );
+
+  const candidates = await hashNvCandidates(rawList);
 
   let lastErr: unknown = null;
   let accumulatedUsage = emptyUsage();
@@ -709,9 +741,6 @@ export async function nvidiaChatWithFailover(
   let attempts = 0;
   const maxAttempts = opts.maxAttempts === undefined ? Infinity : Math.max(1, Math.min(3, Math.trunc(opts.maxAttempts) || 1));
 
-  // Mesmo motivo do OpenRouter: cooldown é estado em memória e pode estar
-  // desatualizado. Se TODAS as contas estão em cooldown, sonda uma (não morta)
-  // para renovar o estado e devolver o erro real em vez de mensagem genérica.
   const unavailableForModel = (c: { id: string }) => {
     const coolId = model ? `${c.id}::${model}` : c.id;
     return isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
@@ -726,14 +755,22 @@ export async function nvidiaChatWithFailover(
     if (alive) probeKeyId = alive.id;
   }
 
-  for (const c of candidates) {
+  let modelFatalStop = false;
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const c = candidates[idx];
     opts.signal?.throwIfAborted();
     if (attempts >= maxAttempts || (opts.attemptBudget && opts.attemptBudget.remaining <= 0)) break;
     const coolId = model ? `${c.id}::${model}` : c.id;
     const coolLabel = model ? `${c.label}::${model}` : c.label;
     const unavailable = isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
     const isProbe = unavailable && probeKeyId === c.id;
-    if (unavailable && !isProbe) continue;
+    if (unavailable && !isProbe) {
+      if (idx === candidates.length - 1 && !dbFallbackLoaded) {
+        const extra = await hashNvCandidates(await loadDbNvidiaAccounts());
+        candidates.push(...extra);
+      }
+      continue;
+    }
     if (isProbe) {
       probeKeyId = null;
       console.warn(`[ai-provider:nvidia] Todas as contas em cooldown para "${model}". Probe único em ${coolLabel} para validar/renovar o estado.`);
@@ -792,38 +829,49 @@ export async function nvidiaChatWithFailover(
         recordModelFailure("nvidia", model, { isEmpty: true });
         if (!isProbe) markEndpointCooldown(coolId);
         console.warn(`[ai-provider:nvidia] Conta ${coolLabel} retornou resposta vazia. Rotacionando para próxima conta NVIDIA.`);
-        continue;
+      } else {
+        const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
+        accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "nvidia", model));
+        if (err instanceof ProviderHttpError) {
+          if (err.status === 401 || err.status === 403) {
+            markEndpointDead(c.id);
+            console.warn(`[ai-provider:nvidia] Conta ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima conta NVIDIA.`);
+          } else if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
+            recordModelFailure("nvidia", model, { status: err.status, message: err.message });
+            markEndpointCooldown(coolId);
+            console.warn(`[ai-provider:nvidia] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando contas restantes e subindo escada.`);
+            modelFatalStop = true;
+          } else if (
+            err.status === 429 ||
+            err.status === 402 ||
+            isFailoverableStatus(err.status, err.message) ||
+            /credit|quota|insufficient|rate.?limit/i.test(err.message)
+          ) {
+            recordModelFailure("nvidia", model, { status: err.status, message: err.message });
+            if (!isProbe) markEndpointCooldown(coolId);
+            console.warn(`[ai-provider:nvidia] Conta ${coolLabel} em cooldown (${err.message.slice(0, 80)}). Rotacionando para próxima conta NVIDIA.`);
+          } else {
+            throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
+          }
+        } else {
+          recordModelFailure("nvidia", model, { isTimeout: true, message: (err as Error)?.message });
+          console.warn(`[ai-provider:nvidia] Conta ${c.label} falhou (rede/timeout). Rotacionando:`, err instanceof Error ? err.message : String(err));
+        }
       }
-      const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
-      accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "nvidia", model));
-      if (err instanceof ProviderHttpError) {
-        if (err.status === 401 || err.status === 403) {
-          markEndpointDead(c.id);
-          console.warn(`[ai-provider:nvidia] Conta ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima conta NVIDIA.`);
-          continue;
+      if (modelFatalStop) break;
+      if (idx === candidates.length - 1 && !dbFallbackLoaded && attempts < maxAttempts && (!opts.attemptBudget || opts.attemptBudget.remaining > 0)) {
+        const extra = await hashNvCandidates(await loadDbNvidiaAccounts());
+        if (extra.length > 0) {
+          candidates.push(...extra);
+          if (budgetAllowsProbe && extra.every(unavailableForModel)) {
+            const alive = extra.find((ec) => {
+              const cid = model ? `${ec.id}::${model}` : ec.id;
+              return !isEndpointDead(ec.id) && canProbeEndpoint(cid) && canProbeEndpoint(ec.id);
+            });
+            if (alive) probeKeyId = alive.id;
+          }
         }
-        if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
-          recordModelFailure("nvidia", model, { status: err.status, message: err.message });
-          markEndpointCooldown(coolId);
-          console.warn(`[ai-provider:nvidia] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando contas restantes e subindo escada.`);
-          break;
-        }
-        if (
-          err.status === 429 ||
-          err.status === 402 ||
-          isFailoverableStatus(err.status, err.message) ||
-          /credit|quota|insufficient|rate.?limit/i.test(err.message)
-        ) {
-          recordModelFailure("nvidia", model, { status: err.status, message: err.message });
-          if (!isProbe) markEndpointCooldown(coolId);
-          console.warn(`[ai-provider:nvidia] Conta ${coolLabel} em cooldown (${err.message.slice(0, 80)}). Rotacionando para próxima conta NVIDIA.`);
-          continue;
-        }
-        throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
       }
-      recordModelFailure("nvidia", model, { isTimeout: true, message: (err as Error)?.message });
-      console.warn(`[ai-provider:nvidia] Conta ${c.label} falhou (rede/timeout). Rotacionando:`, (err as any)?.message);
-      continue;
     }
   }
 
@@ -862,33 +910,50 @@ export async function openRouterChatWithFailover(
     rawList.unshift(opts.openrouterApiKey.trim());
   }
 
-  // Se não veio nenhuma chave nos opts, busca do banco
-  if (!rawList.length) {
+  let dbFallbackLoaded = Array.isArray(opts.openrouterKeys) && opts.openrouterKeys.length > 0;
+  const loadDbOpenRouterKeys = async (): Promise<string[]> => {
+    dbFallbackLoaded = true;
+    const added: string[] = [];
     try {
       const { getAiKeys } = await import("@/lib/ai-keys");
       const keys = await getAiKeys();
       if (keys?.openrouterKeys?.length) {
         for (const k of keys.openrouterKeys) {
           const s = (k || "").trim();
-          if (s && !rawList.includes(s)) rawList.push(s);
+          if (s && !rawList.includes(s)) {
+            rawList.push(s);
+            added.push(s);
+          }
         }
       } else if (keys?.openrouter) {
-        rawList.push(keys.openrouter.trim());
+        const s = keys.openrouter.trim();
+        if (s && !rawList.includes(s)) {
+          rawList.push(s);
+          added.push(s);
+        }
       }
     } catch {
       /* segue com o que tiver */
     }
+    return added;
+  };
+
+  if (rawList.length === 0) {
+    await loadDbOpenRouterKeys();
   }
 
   if (!rawList.length) {
     throw new Error("OpenRouter API Key não configurada.");
   }
 
-  const candidates = await Promise.all(rawList.map(async (key) => {
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
-    const id = `openrouter:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-    return { key, id, label: `or_…${key.slice(-4)}` };
-  }));
+  const hashOrKeys = (items: string[]) =>
+    Promise.all(items.map(async (key) => {
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+      const id = `openrouter:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+      return { key, id, label: `or_…${key.slice(-4)}` };
+    }));
+
+  const candidates = await hashOrKeys(rawList);
 
   let lastErr: unknown = null;
   let accumulatedUsage = emptyUsage();
@@ -902,11 +967,6 @@ export async function openRouterChatWithFailover(
   const isModelFreeSlug = model.toLowerCase().endsWith(":free");
   let attempts = 0;
   const maxAttempts = opts.maxAttempts === undefined ? Infinity : Math.max(1, Math.min(3, Math.trunc(opts.maxAttempts) || 1));
-  // Todas as chaves em cooldown não significa que todas falharam: o cooldown é
-  // palpite em memória e pode estar desatualizado (429 de rajada, restart de
-  // outra instância, etc.). Sem probe, o caller recebia "todas as chaves
-  // falharam" sem NENHUMA chamada HTTP. Forçamos UMA tentativa real na primeira
-  // chave para renovar o estado e devolver o erro verdadeiro se ainda falhar.
   const unavailableForModel = (c: { id: string }) => {
     const coolId = model ? `${c.id}::${model}` : c.id;
     return isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
@@ -922,14 +982,22 @@ export async function openRouterChatWithFailover(
     });
     if (alive) probeKeyId = alive.id;
   }
-  for (const c of candidates) {
+  let modelFatalStop = false;
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const c = candidates[idx];
     opts.signal?.throwIfAborted();
     if (attempts >= maxAttempts || (opts.attemptBudget && opts.attemptBudget.remaining <= 0)) break;
     const coolId = model ? `${c.id}::${model}` : c.id;
     const coolLabel = model ? `${c.label}::${model}` : c.label;
     const unavailable = isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
     const isProbe = unavailable && probeKeyId === c.id;
-    if (unavailable && !isProbe) continue;
+    if (unavailable && !isProbe) {
+      if (idx === candidates.length - 1 && !dbFallbackLoaded) {
+        const extra = await hashOrKeys(await loadDbOpenRouterKeys());
+        candidates.push(...extra);
+      }
+      continue;
+    }
     if (isProbe) {
       probeKeyId = null;
       console.warn(`[ai-provider:openrouter] Todas as chaves em cooldown para "${model}". Probe único em ${coolLabel} para validar/renovar o estado.`);
@@ -978,41 +1046,52 @@ export async function openRouterChatWithFailover(
         recordModelFailure("openrouter", model, { isEmpty: true });
         if (!isProbe) markEndpointCooldown(coolId);
         console.warn(`[ai-provider:openrouter] ${coolLabel} retornou resposta vazia. Rotacionando para próxima chave.`);
-        continue;
+      } else {
+        const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
+        accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "openrouter", model));
+        if (err instanceof ProviderHttpError) {
+          if (!isModelFreeSlug && isCreditExhaustedOnKeyError(err.status, err.message)) {
+            markKeyFreeOnly(c.key);
+          }
+          // 403 específico do modelo :free ("only available on agentic harnesses") não mata a API key inteira!
+          if ((err.status === 401 || err.status === 403) && !isModelLevelFatalError(err.status, err.message)) {
+            markEndpointDead(c.id);
+            console.warn(`[ai-provider:openrouter] Chave ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima chave OpenRouter.`);
+          } else if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
+            recordModelFailure("openrouter", model, { status: err.status, message: err.message });
+            markEndpointCooldown(coolId);
+            console.warn(`[ai-provider:openrouter] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando chaves restantes e avançando escada.`);
+            modelFatalStop = true;
+          } else if (
+            err.status === 429 ||
+            err.status === 402 ||
+            isFailoverableStatus(err.status, err.message)
+          ) {
+            recordModelFailure("openrouter", model, { status: err.status, message: err.message });
+            if (!isProbe) markEndpointCooldown(coolId);
+            console.warn(`[ai-provider:openrouter] ${coolLabel} falhou (${err.message.slice(0, 80)}). Rotacionando para próxima chave/modelo.`);
+          } else {
+            throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
+          }
+        } else {
+          recordModelFailure("openrouter", model, { isTimeout: true, message: (err as Error)?.message });
+          console.warn(`[ai-provider:openrouter] Chave ${c.label} falhou (rede/timeout). Rotacionando:`, err instanceof Error ? err.message : String(err));
+        }
       }
-      const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
-      accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "openrouter", model));
-      if (err instanceof ProviderHttpError) {
-        if (!isModelFreeSlug && isCreditExhaustedOnKeyError(err.status, err.message)) {
-          markKeyFreeOnly(c.key);
+      if (modelFatalStop) break;
+      if (idx === candidates.length - 1 && !dbFallbackLoaded && attempts < maxAttempts && (!opts.attemptBudget || opts.attemptBudget.remaining > 0)) {
+        const extra = await hashOrKeys(await loadDbOpenRouterKeys());
+        if (extra.length > 0) {
+          candidates.push(...extra);
+          if (budgetAllowsProbe && extra.every(unavailableForModel)) {
+            const alive = extra.find((ec) => {
+              const cid = model ? `${ec.id}::${model}` : ec.id;
+              return !isEndpointDead(ec.id) && canProbeEndpoint(cid) && canProbeEndpoint(ec.id);
+            });
+            if (alive) probeKeyId = alive.id;
+          }
         }
-        // 403 específico do modelo :free ("only available on agentic harnesses") não mata a API key inteira!
-        if ((err.status === 401 || err.status === 403) && !isModelLevelFatalError(err.status, err.message)) {
-          markEndpointDead(c.id);
-          console.warn(`[ai-provider:openrouter] Chave ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima chave OpenRouter.`);
-          continue;
-        }
-        if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
-          recordModelFailure("openrouter", model, { status: err.status, message: err.message });
-          markEndpointCooldown(coolId);
-          console.warn(`[ai-provider:openrouter] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando chaves restantes e avançando escada.`);
-          break;
-        }
-        if (
-          err.status === 429 ||
-          err.status === 402 ||
-          isFailoverableStatus(err.status, err.message)
-        ) {
-          recordModelFailure("openrouter", model, { status: err.status, message: err.message });
-          if (!isProbe) markEndpointCooldown(coolId);
-          console.warn(`[ai-provider:openrouter] ${coolLabel} falhou (${err.message.slice(0, 80)}). Rotacionando para próxima chave/modelo.`);
-          continue;
-        }
-        throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
       }
-      recordModelFailure("openrouter", model, { isTimeout: true, message: (err as Error)?.message });
-      console.warn(`[ai-provider:openrouter] Chave ${c.label} falhou (rede/timeout). Rotacionando:`, (err as any)?.message);
-      continue;
     }
   }
 
@@ -1379,6 +1458,7 @@ function prepareJsonAwarePrompts(opts: {
  */
 function isAccountLevelError(err: unknown): boolean {
   if (err instanceof AiEmptyResponseError) return true;
+  if (isDeadModelError(err) || isGeminiNetworkUnreachableError(err)) return true;
   if (err instanceof ProviderHttpError) {
     if (isFailoverableStatus(err.status, err.message)) return true;
     if (isModelLevelFatalError(err.status, err.message)) return true;
@@ -1401,6 +1481,7 @@ interface LadderKeys {
   gatewayEndpoints?: Array<{ id: string; label: string; baseUrl: string; apiKey?: string | null }> | null;
   agentFallbackModel?: string | null;
   gatewayFallbackModel?: string | null;
+  aiCombos?: import("@/lib/ai-combos").AiCombo[] | null;
 }
 
 interface BuildLadderOptions {
@@ -1432,6 +1513,11 @@ async function buildLadder(
   };
   const seenModels = new Set<string>([modelKey(requestedRef)]);
   const seenProviders = new Set<string>([providerOf(requestedRef)]);
+  if (requestedRef.startsWith(COMBO_PREFIX) && Array.isArray(keys?.aiCombos)) {
+    for (const step of resolveComboSteps(requestedRef, keys.aiCombos)) {
+      if (step) seenModels.add(modelKey(step));
+    }
+  }
 
   const push = (ref: string | null | undefined, allowSameProvider = false) => {
     const r = (ref || "").trim();
@@ -1474,7 +1560,7 @@ async function buildLadder(
         hasOpenRouter,
         hasNvidia,
         hasGateway,
-        allowLiveFetch: ladderOpts?.allowLiveDiscovery ?? explicitAuto ? true : undefined,
+        allowLiveFetch: ladderOpts?.allowLiveDiscovery ?? (explicitAuto ? true : undefined),
       });
       for (const candidate of dynamicFree) {
         push(candidate.modelRef, true);
@@ -1537,6 +1623,7 @@ async function ladderKeys(opts: {
     gatewayEndpoints: keys?.gatewayEndpoints || null,
     agentFallbackModel: opts.fallbackModelRef || null,
     gatewayFallbackModel: keys?.gatewayFallbackModel || null,
+    aiCombos: keys?.aiCombos || null,
   };
 }
 
@@ -1833,7 +1920,7 @@ async function generateTextSingle(rawOpts: GenerateTextOpts): Promise<GenerateTe
 
   const run = async (modelId: string) => {
     const mdl = genAI.getGenerativeModel({ model: modelId, generationConfig });
-    return withAiTimeout(mdl.generateContent(buildPrompt()), `Gemini ${modelId}`);
+    return withAiTimeout(mdl.generateContent(buildPrompt()), `Gemini ${modelId}`, opts.signal);
   };
 
   try {
@@ -2078,6 +2165,7 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
   let migrated: AiChatSession | null = null;
   let successfulTurns = 0;
   let lastUserText = "";
+  let accumulatedToolResults: AiToolResult[] = [];
   const rungTimeoutMs = 16_000;
 
   return {
@@ -2085,6 +2173,7 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
     modelUsed: () => (migrated ? migrated.modelUsed() : inner.modelUsed()),
     async sendUser(text: string) {
       lastUserText = text;
+      accumulatedToolResults = [];
       if (migrated) return migrated.sendUser(text);
       let accumulatedUsage = emptyUsage();
       try {
@@ -2135,7 +2224,9 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
     async sendToolResults(results: AiToolResult[]) {
       const target = migrated || inner;
       try {
-        return await target.sendToolResults(results);
+        const res = await target.sendToolResults(results);
+        accumulatedToolResults.push(...results);
+        return res;
       } catch (err) {
         if (!isAccountLevelError(err) || !lastUserText) throw err;
         let accumulatedUsage = emptyUsage();
@@ -2144,7 +2235,8 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
         let lastErr: unknown = err;
         const keys = resolvedKeys || await ladderKeys(opts);
         const ladder = resolvedLadder || await buildLadder(opts.modelRef, keys, ladderConfig);
-        const toolContextBlock = results
+        const allToolResults = [...accumulatedToolResults, ...results];
+        const toolContextBlock = allToolResults
           .map((tr) => `[Resultado da ferramenta "${tr.name}"]:\n${typeof tr.response === "string" ? tr.response : JSON.stringify(tr.response)}`)
           .join("\n\n");
         const replayMessage = `${lastUserText}\n\n=== RESULTADOS DAS FERRAMENTAS JÁ EXECUTADAS NESTE TURNO (USE ESTES DADOS PARA RESPONDER AO CLIENTE SEM REPETIR A MESMA CHAMADA) ===\n${toolContextBlock}`;
@@ -2168,6 +2260,7 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
             });
             const r = await s.sendUser(replayMessage);
             migrated = s;
+            accumulatedToolResults = allToolResults;
             return { ...r, usage: addAiUsage(accumulatedUsage, r.usage) };
           } catch (rungErr) {
             lastErr = rungErr;
@@ -2228,12 +2321,14 @@ async function startAiChatSingle(opts: StartAiChatOpts): Promise<AiChatSession> 
     activeSession = initialized.session;
     currentIndex = initialized.index;
     let comboLastUserText = "";
+    let comboToolHistory: AiToolResult[] = [];
 
     return {
       get provider() { return activeSession ? activeSession.provider : "combo"; },
       modelUsed: () => activeSession ? activeSession.modelUsed() : steps[currentIndex] || model,
       async sendUser(text: string) {
         comboLastUserText = text;
+        comboToolHistory = [];
         let accumulatedUsage = emptyUsage();
         while (true) {
           if (!activeSession) {
@@ -2268,13 +2363,16 @@ async function startAiChatSingle(opts: StartAiChatOpts): Promise<AiChatSession> 
           throw new Error("Sessão do combo não inicializada.");
         }
         try {
-          return await activeSession.sendToolResults(results);
+          const res = await activeSession.sendToolResults(results);
+          comboToolHistory.push(...results);
+          return res;
         } catch (err) {
           if (currentIndex + 1 >= steps.length || !comboLastUserText) throw err;
           let accumulatedUsage = emptyUsage();
           const usage = aiUsageFromError(err);
           if (usage) accumulatedUsage = addAiUsage(accumulatedUsage, usage);
-          const toolContextBlock = results
+          const allResults = [...comboToolHistory, ...results];
+          const toolContextBlock = allResults
             .map((tr) => `[Resultado da ferramenta "${tr.name}"]:\n${typeof tr.response === "string" ? tr.response : JSON.stringify(tr.response)}`)
             .join("\n\n");
           const replayMessage = `${comboLastUserText}\n\n=== RESULTADOS DAS FERRAMENTAS JÁ EXECUTADAS NESTE TURNO (USE ESTES DADOS PARA RESPONDER AO CLIENTE SEM REPETIR A MESMA CHAMADA) ===\n${toolContextBlock}`;
@@ -2287,6 +2385,7 @@ async function startAiChatSingle(opts: StartAiChatOpts): Promise<AiChatSession> 
               activeSession = nextInit.session;
               currentIndex = nextInit.index;
               const res = await activeSession.sendUser(replayMessage);
+              comboToolHistory = allResults;
               return { ...res, usage: addAiUsage(accumulatedUsage, res.usage) };
             } catch (nextErr) {
               lastErr = nextErr;
@@ -2416,17 +2515,20 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
     provider: "gemini",
     modelUsed: () => usedModel,
     async sendUser(text: string) {
+      opts.signal?.throwIfAborted();
       // 1ª tentativa com retry curto para 429/503 transitório + fallback de modelo morto (404).
       const t0 = Date.now();
       try {
         const res = await withShortTransientRetry(async () => {
+          opts.signal?.throwIfAborted();
           chat = buildChat(usedModel);
-          const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${usedModel}`);
+          const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${usedModel}`, opts.signal);
           return parse(r);
         });
         recordModelSuccess("gemini", usedModel, Date.now() - t0);
         return res;
       } catch (err) {
+        if (opts.signal?.aborted) throw err;
         if (isGeminiNetworkUnreachableError(err)) {
           markProviderUnreachable("gemini");
           throw err;
@@ -2438,20 +2540,34 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
         usedModel = fb;
         chat = buildChat(usedModel);
         const t1 = Date.now();
-        const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${fb}`);
+        const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${fb}`, opts.signal);
         const parsed = parse(r);
         recordModelSuccess("gemini", fb, Date.now() - t1);
         return parsed;
       }
     },
     async sendToolResults(results: AiToolResult[]) {
+      opts.signal?.throwIfAborted();
       const parts = results.map((r) => ({
         functionResponse: { name: r.name, response: r.response },
       }));
-      const r = await withShortTransientRetry(() =>
-        withAiTimeout(chat.sendMessage(parts), `Gemini ${usedModel} tool`),
-      );
-      return parse(r);
+      try {
+        const r = await withShortTransientRetry(() => {
+          opts.signal?.throwIfAborted();
+          return withAiTimeout(chat.sendMessage(parts), `Gemini ${usedModel} tool`, opts.signal);
+        });
+        return parse(r);
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
+        if (isGeminiNetworkUnreachableError(err)) {
+          markProviderUnreachable("gemini");
+          throw new ProviderHttpError(0, err instanceof Error ? err.message : String(err));
+        }
+        if (isDeadModelError(err)) {
+          throw new ProviderHttpError(404, err instanceof Error ? err.message : String(err));
+        }
+        throw err;
+      }
     },
   };
 }
@@ -2495,23 +2611,43 @@ export function normalizeOpenAiToolSchema(schema: Record<string, any> | null | u
   return out;
 }
 
+function isClaudeCacheSupported(provider: AiProvider, model: string): boolean {
+  if (provider !== "gateway" && provider !== "openrouter" && provider !== "nvidia") return false;
+  return /claude|anthropic/i.test(model || "");
+}
+
 function startOpenAICompatibleChat(opts: StartAiChatOpts, model: string, deps: OACChatDeps): AiChatSession {
   const providerLabel = deps.provider === "gateway" ? "Gateway de assinatura" : deps.provider === "nvidia" ? "NVIDIA NIM" : "OpenRouter";
+  const claudeCache = isClaudeCacheSupported(deps.provider, model);
+  const toolsChars = opts.tools.reduce((sum, t) => sum + (t.name?.length || 0) + (t.description?.length || 0), 0);
+  const cacheLastTool = claudeCache && (opts.tools.length >= 2 || toolsChars >= 1024);
+  const historyChars = opts.history.reduce((sum, m) => sum + (m.text?.length || 0), 0);
+  const cacheLastHistory = claudeCache && (opts.history.length >= 4 || historyChars >= 1500);
 
   const tools = opts.tools.length > 0
-    ? opts.tools.map((d) => ({
+    ? opts.tools.map((d, idx) => ({
         type: "function",
         function: {
           name: d.name,
           description: d.description || "",
           parameters: normalizeOpenAiToolSchema(d.parameters),
         },
+        ...(cacheLastTool && idx === opts.tools.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
       }))
     : undefined;
 
   const messages: any[] = [buildSystemMessage(opts.systemInstruction, deps.provider, model)];
-  for (const m of opts.history) {
-    messages.push({ role: m.role === "model" ? "assistant" : "user", content: m.text });
+  for (let i = 0; i < opts.history.length; i++) {
+    const m = opts.history[i];
+    const role = m.role === "model" ? "assistant" : "user";
+    if (cacheLastHistory && i === opts.history.length - 1) {
+      messages.push({
+        role,
+        content: [{ type: "text", text: m.text, cache_control: { type: "ephemeral" } }],
+      });
+    } else {
+      messages.push({ role, content: m.text });
+    }
   }
 
   // Se o modelo escolhido NÃO suportar ferramentas, o provedor devolve erro.

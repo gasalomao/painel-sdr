@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useState, useCallback, useRef } from "react";
-import { supabase } from "@/lib/supabase";
+import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { useClientSession } from "@/lib/use-session";
 import { cn } from "@/lib/utils";
 import { Loader2, MapPin, Zap, Repeat, MessageSquare, AlertTriangle, Activity, Send, ArrowDown, Globe, type LucideIcon } from "lucide-react";
@@ -147,41 +147,58 @@ export function AutomationLogs({
     setShowJumpToBottom(false);
   }
 
-  // Realtime: assina cada fonte. Qualquer evento → re-fetch (debounce simples).
+  // Realtime SSE autenticado: assina cada tópico relevante. Qualquer evento → re-fetch com debounce.
   useEffect(() => {
-    let timer: NodeJS.Timeout | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const debouncedFetch = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => fetchAll({ silent: true }), 600);
     };
-    if (!clientId || typeof supabase?.channel !== "function") {
+    if (!clientId) {
       return () => {
         if (timer) clearTimeout(timer);
       };
     }
-    const clientFilter = `client_id=eq.${clientId}`;
-    const isMyEvent = (p: any) => !p?.new?.client_id || p.new.client_id === clientId;
-    const ch = supabase
-      .channel(`auto-logs-${clientId}-${automationId}`)
-      .on("postgres_changes",
-        { event: "INSERT", schema: "public", table: "automation_logs", filter: `automation_id=eq.${automationId}` },
-        (p: any) => { if (isMyEvent(p)) debouncedFetch(); })
-      .on("postgres_changes",
-        { event: "INSERT", schema: "public", table: "campaign_logs", filter: clientFilter },
-        (p: any) => { if (isMyEvent(p) && p.new?.campaign_id === campaignId) debouncedFetch(); })
-      .on("postgres_changes",
-        { event: "INSERT", schema: "public", table: "followup_logs", filter: clientFilter },
-        (p: any) => { if (isMyEvent(p) && p.new?.followup_campaign_id === followupCampaignId) debouncedFetch(); })
-      .on("postgres_changes",
-        { event: "INSERT", schema: "public", table: "leads_extraidos", filter: clientFilter },
-        (p: any) => { if (isMyEvent(p) && scraping) debouncedFetch(); })
-      .on("postgres_changes",
-        { event: "INSERT", schema: "public", table: "chats_dashboard", filter: clientFilter },
-        (p: any) => { if (isMyEvent(p) && p.new?.sender_type === "customer") debouncedFetch(); })
-      .subscribe();
+
+    let unsubscribe = () => {};
+    try {
+      unsubscribe = subscribeTenantStream({
+        topics: ["automation_logs", "campaign_logs", "followup_logs", "leads_extraidos", "chats_dashboard"],
+        enabled: Boolean(clientId),
+        onEvent: (ev) => {
+          const rec = ev.record;
+          if (!rec) {
+            debouncedFetch();
+            return;
+          }
+          if (ev.topic === "automation_logs") {
+            if (!rec.automation_id || rec.automation_id === automationId) debouncedFetch();
+            return;
+          }
+          if (ev.topic === "campaign_logs") {
+            if (!rec.campaign_id || rec.campaign_id === campaignId) debouncedFetch();
+            return;
+          }
+          if (ev.topic === "followup_logs") {
+            if (!rec.followup_campaign_id || rec.followup_campaign_id === followupCampaignId) debouncedFetch();
+            return;
+          }
+          if (ev.topic === "leads_extraidos") {
+            if (scraping) debouncedFetch();
+            return;
+          }
+          if (ev.topic === "chats_dashboard") {
+            if (!rec.sender_type || rec.sender_type === "customer") debouncedFetch();
+          }
+        },
+      });
+    } catch {
+      unsubscribe = () => {};
+    }
+
     return () => {
       if (timer) clearTimeout(timer);
-      supabase.removeChannel(ch);
+      unsubscribe();
     };
   }, [automationId, campaignId, followupCampaignId, scraping, clientId, fetchAll]);
 

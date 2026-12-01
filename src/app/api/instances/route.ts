@@ -16,6 +16,7 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
 import { assertTenantCanCreateAgent, assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
+import { getChannelFamily, isInstagramProvider } from "@/lib/providers/types";
 import {
   buildSafeProxySummary,
   ensureProxyForInstance,
@@ -35,19 +36,48 @@ type ConnectionRow = {
   provider_config?: Record<string, unknown> | null;
 };
 
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function sanitizeConnection(row: ConnectionRow) {
   const cfg = row.provider_config && typeof row.provider_config === "object" ? row.provider_config : null;
+  const channelFamily = getChannelFamily(row.provider);
+  const isIg = isInstagramProvider(row.provider);
   const phoneNumberId = cfg && typeof cfg.phone_number_id === "string" ? cfg.phone_number_id : null;
+  const igUsername = isIg ? readNonEmptyString(cfg?.ig_username) : null;
+  const igAccountId = isIg ? readNonEmptyString(cfg?.ig_account_id) : null;
+  const tokenExpiresAt = isIg ? readNonEmptyString(cfg?.token_expires_at) : null;
+  const enabled = isIg ? cfg?.enabled !== false : undefined;
+  const outreachMode = isIg
+    ? cfg?.outreach_mode === "browser_worker"
+      ? "browser_worker"
+      : "assisted_1click"
+    : undefined;
+
   return {
     ...(row.id ? { id: row.id } : {}),
     instance_name: row.instance_name,
     client_id: row.client_id ?? null,
     provider: row.provider ?? null,
+    channel: channelFamily,
     status: row.status ?? null,
     agent_id: row.agent_id ?? null,
     created_at: row.created_at ?? null,
-    proxy_summary: buildSafeProxySummary(cfg),
+    proxy_summary: isIg ? null : buildSafeProxySummary(cfg),
     ...(phoneNumberId ? { phone_number_id: phoneNumberId } : {}),
+    ...(isIg
+      ? {
+          ig_username: igUsername,
+          ig_account_id: igAccountId,
+          token_expires_at: tokenExpiresAt,
+          enabled,
+          outreach_mode: outreachMode,
+          hasAccessToken: Boolean(readNonEmptyString(cfg?.access_token)),
+        }
+      : {}),
   };
 }
 
@@ -60,6 +90,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const forceTenant = sp.get("scope") === "tenant";
   const includeAgents = sp.get("include_agents") === "1";
   const performRebind = sp.get("rebind") === "1";
+  const channelParam = (sp.get("channel") || "all").trim().toLowerCase();
+  const channelFilter: "whatsapp" | "instagram" | "all" =
+    channelParam === "whatsapp" || channelParam === "instagram" ? channelParam : "all";
 
   let q = supabaseAdmin
     .from("channel_connections")
@@ -81,27 +114,33 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const [{ data, error }, agentsRes] = await Promise.all([q, agentsPromise]);
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-  const rows = (data || []) as ConnectionRow[];
+  const allRows = (data || []) as ConnectionRow[];
+  const rows =
+    channelFilter === "all"
+      ? allRows
+      : allRows.filter((row) => getChannelFamily(row.provider) === channelFilter);
 
   if (performRebind && rows.length > 0) {
     await Promise.all(
-      rows.map(async (inst) => {
-        const cfg = inst.provider_config && typeof inst.provider_config === "object" ? inst.provider_config : null;
-        const rawPhone =
-          (cfg && typeof cfg.owner_phone === "string" ? cfg.owner_phone : null) || inst.instance_name;
-        const cleanPhone = rawPhone ? String(rawPhone).replace(/\D/g, "") : "";
-        if (cleanPhone.length >= 8) {
-          try {
-            await supabaseAdmin!
-              .from("sessions")
-              .update({ instance_name: inst.instance_name })
-              .eq("client_id", auth.clientId)
-              .eq("instance_name", `phone:${cleanPhone}`);
-          } catch {
-            // Não-fatal — rebind de sessão legada é best-effort
+      rows
+        .filter((inst) => !isInstagramProvider(inst.provider))
+        .map(async (inst) => {
+          const cfg = inst.provider_config && typeof inst.provider_config === "object" ? inst.provider_config : null;
+          const rawPhone =
+            (cfg && typeof cfg.owner_phone === "string" ? cfg.owner_phone : null) || inst.instance_name;
+          const cleanPhone = rawPhone ? String(rawPhone).replace(/\D/g, "") : "";
+          if (cleanPhone.length >= 8) {
+            try {
+              await supabaseAdmin!
+                .from("sessions")
+                .update({ instance_name: inst.instance_name })
+                .eq("client_id", auth.clientId)
+                .eq("instance_name", `phone:${cleanPhone}`);
+            } catch {
+              // Não-fatal — rebind de sessão legada é best-effort
+            }
           }
-        }
-      }),
+        }),
     );
   }
 
@@ -290,6 +329,15 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     } else {
       await retireInstanceProxyAsUsed(instanceName, auth.clientId, prov, { forceCleanup: true }).catch(() => {});
     }
+  }
+
+  try {
+    const channelMod = await import("@/lib/channel");
+    if (typeof channelMod.invalidateChannelCache === "function") {
+      channelMod.invalidateChannelCache(instanceName);
+    }
+  } catch {
+    // Fallback defensivo caso o módulo esteja mockado parcialmente em testes
   }
 
   if (patch.agent_id !== undefined) {

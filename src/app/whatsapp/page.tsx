@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, useRef, useCallback } from "react";
+import { Suspense, useEffect, useState, useRef, useCallback } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Header } from "@/components/layout/header";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -11,10 +12,13 @@ import {
   WifiOff, User, CheckCircle2, XCircle, Copy, Sparkles, Stethoscope,
   Shield, ShieldCheck, ShieldOff, X, ChevronDown, Settings2, ArrowRightLeft,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import styles from "./whatsapp.module.css";
 import { cn } from "@/lib/utils";
 import { useClientSession } from "@/lib/use-session";
+import { InstagramConnectionTab } from "@/components/instagram/instagram-connection-tab";
+import { isInstagramProviderClient } from "@/components/instagram/types";
 
 const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
   open: { label: "Conectado", color: "text-green-400", bg: "bg-green-500/10 border-green-500/20" },
@@ -54,9 +58,14 @@ type CloudForm = {
   agent_id: number;
 };
 
-export default function WhatsAppPage() {
+function WhatsAppPageContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialTab = searchParams.get("tab") === "instagram" ? "instagram" : "whatsapp";
+  const [activeChannelTab, setActiveChannelTab] = useState<"whatsapp" | "instagram">(initialTab);
   const { clientId } = useClientSession();
   const [connections, setConnections] = useState<InstanceData[]>([]);
+  const [instagramConnectionsCount, setInstagramConnectionsCount] = useState(0);
   const [agents, setAgents] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({});
@@ -240,7 +249,7 @@ export default function WhatsAppPage() {
         const cfg: ProxyConfig = d.proxy?.proxy || d.proxy || { enabled: false };
         setProxyMap(prev => ({ ...prev, [instanceName]: cfg }));
       }
-    } catch {}
+    } catch { }
   };
 
   const openProxyDialog = async (instanceName: string) => {
@@ -317,7 +326,7 @@ export default function WhatsAppPage() {
       const res = await fetch(`/api/whatsapp?instance=${instanceName}`);
       const data = await res.json();
       let state = (data.state || data.instance?.state || "unknown").toLowerCase();
-      
+
       // Normalização
       if (state === "connected") state = "open";
       if (state === "disconnected") state = "close";
@@ -336,7 +345,7 @@ export default function WhatsAppPage() {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ instance_name: instanceName, status: state }),
-        }).catch(() => {});
+        }).catch(() => { });
       }
     } catch {
       setStatusMap(prev => ({ ...prev, [instanceName]: { state: "error" } }));
@@ -352,14 +361,14 @@ export default function WhatsAppPage() {
         setPublicUrl(data.url);
         setNgrokInput(data.url);
       }
-    } catch {}
+    } catch { }
   };
 
   // Salvar URL + Registrar webhooks
   const handleSaveNgrok = async (forcedUrl?: string) => {
     const targetUrl = forcedUrl || ngrokInput.trim();
     if (!targetUrl) return alert("Digite uma URL válida");
-    
+
     setNgrokSaving(true);
     setNgrokResult(null);
     try {
@@ -413,16 +422,20 @@ export default function WhatsAppPage() {
     if (!clientId) return;
     try {
       setLoading(true);
-      const res = await fetch("/api/instances?include_agents=1&scope=tenant", { cache: "no-store" });
+      const res = await fetch("/api/instances?include_agents=1&scope=tenant&channel=all", { cache: "no-store" });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
         console.error("[WhatsApp] Falha ao carregar conexões:", data?.error || res.status);
         setConnections([]);
+        setInstagramConnectionsCount(0);
         return;
       }
-      const conns = Array.isArray(data.instances) ? data.instances : [];
-      setConnections(conns);
-      conns.forEach((c: { instance_name: string }) => checkStatus(c.instance_name));
+      const allConns: InstanceData[] = Array.isArray(data.instances) ? data.instances : [];
+      const waConns = allConns.filter((c) => !isInstagramProviderClient(c.provider));
+      const igConns = allConns.filter((c) => isInstagramProviderClient(c.provider));
+      setConnections(waConns);
+      setInstagramConnectionsCount(igConns.length);
+      waConns.forEach((c: { instance_name: string }) => checkStatus(c.instance_name));
       if (Array.isArray(data.agents)) setAgents(data.agents);
     } catch (err) {
       console.error(err);
@@ -431,17 +444,38 @@ export default function WhatsAppPage() {
     }
   }, [clientId]);
 
+  useEffect(() => {
+    const tabParam = searchParams.get("tab");
+    if (tabParam === "instagram") {
+      setActiveChannelTab("instagram");
+    } else if (tabParam === "whatsapp") {
+      setActiveChannelTab("whatsapp");
+    }
+    if (searchParams.get("connected") === "1") {
+      setToast({ kind: "ok", text: "Conta Instagram conectada com sucesso via Login Oficial!" });
+      const timer = setTimeout(() => setToast(null), 6000);
+      return () => clearTimeout(timer);
+    }
+  }, [searchParams]);
+
+  const handleSelectChannelTab = (nextTab: "whatsapp" | "instagram") => {
+    setActiveChannelTab(nextTab);
+    router.replace(nextTab === "instagram" ? "/whatsapp?tab=instagram" : "/whatsapp", { scroll: false });
+  };
+
   // Roda apenas uma vez no mount (e quando clientId muda)
   useEffect(() => {
     loadData();
     loadPublicUrl();
   }, [loadData]);
 
-  // Polling de status: checa a cada 15s usando ref (pausa em abas ocultas)
+  // Polling de status: checa a cada 15s usando ref (pausa em abas ocultas; somente WhatsApp)
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | null = null;
     const poll = () => {
-      connectionsRef.current.forEach(c => checkStatus(c.instance_name));
+      connectionsRef.current
+        .filter((c) => !isInstagramProviderClient(c.provider))
+        .forEach((c) => checkStatus(c.instance_name));
     };
 
     const start = () => {
@@ -677,8 +711,8 @@ export default function WhatsAppPage() {
         (purgeAll
           ? `Mensagens apagadas: ${dd.chats || 0}\nSessões apagadas: ${dd.sessions || 0}\nLogs apagados: ${dd.logs || 0}`
           : `📦 Mensagens PRESERVADAS: ${dd.preserved_chats || 0}\n` +
-            `Sessões preservadas: ${dd.preserved_sessions || 0}\n\n` +
-            `Reconecte o mesmo número quando quiser — o histórico volta automaticamente.`) +
+          `Sessões preservadas: ${dd.preserved_sessions || 0}\n\n` +
+          `Reconecte o mesmo número quando quiser — o histórico volta automaticamente.`) +
         (d.evolution ? "" : "\n\n⚠ Evolution VPS não respondeu, mas o sistema foi atualizado.")
       );
       setQrCodes(prev => {
@@ -831,182 +865,182 @@ export default function WhatsAppPage() {
   const advancedSettings = (
     <div className={styles.integrations}>
 
-        {/* Painel Ngrok / URL Pública — ACCORDION fechado por default.
+      {/* Painel Ngrok / URL Pública — ACCORDION fechado por default.
             Configuração avançada, raramente mexida. Cliente leigo nunca
             precisa abrir. Quando aberto, mostra o editor completo. */}
-        <Card className={styles.tunnelPanel}>
-          <button
-            type="button"
-            onClick={() => setNgrokExpanded(v => !v)}
-            className={styles.tunnelToggle}
-            aria-expanded={ngrokExpanded}
-            aria-controls="tunnel-settings"
-          >
-            <div className="w-9 h-9 rounded-xl bg-purple-500/10 ring-1 ring-purple-500/20 flex items-center justify-center text-purple-300 shrink-0">
-              <Settings2 className="w-4 h-4" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <p className={styles.panelTitle}>URL pública e webhooks</p>
-              {publicUrl ? (
-                <p className="text-[11px] text-muted-foreground truncate flex items-center gap-1.5 mt-0.5">
-                  <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                  Túnel configurado: <code className="font-mono text-white/80">{publicUrl.replace(/^https?:\/\//, "")}</code>
-                </p>
-              ) : (
-                <p className="text-xs text-amber-200 mt-1">Confira a URL pública para receber mensagens.</p>
-              )}
-            </div>
-            <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform shrink-0", ngrokExpanded && "rotate-180")} />
-          </button>
-
-          {ngrokExpanded && (
-            <div id="tunnel-settings" className={styles.tunnelBody}>
-              <p className="text-[11px] text-muted-foreground leading-relaxed">
-                A URL pública é onde a Evolution envia os webhooks (mensagens chegando). Em produção
-                (Easypanel/VPS) já vem configurada. Em dev, use ngrok ou similar.
+      <Card className={styles.tunnelPanel}>
+        <button
+          type="button"
+          onClick={() => setNgrokExpanded(v => !v)}
+          className={styles.tunnelToggle}
+          aria-expanded={ngrokExpanded}
+          aria-controls="tunnel-settings"
+        >
+          <div className="w-9 h-9 rounded-xl bg-purple-500/10 ring-1 ring-purple-500/20 flex items-center justify-center text-purple-300 shrink-0">
+            <Settings2 className="w-4 h-4" />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className={styles.panelTitle}>URL pública e webhooks</p>
+            {publicUrl ? (
+              <p className="text-[11px] text-muted-foreground truncate flex items-center gap-1.5 mt-0.5">
+                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                Túnel configurado: <code className="font-mono text-white/80">{publicUrl.replace(/^https?:\/\//, "")}</code>
               </p>
-
-              <div className="flex flex-col md:flex-row gap-3">
-                <div className="flex-1 space-y-1.5">
-                  <label htmlFor="tunnel-url" className="text-[10px] font-black text-purple-300 uppercase tracking-widest ml-1">URL Base do Túnel</label>
-                  <Input id="tunnel-url"
-                    value={ngrokInput}
-                    onChange={e => setNgrokInput(e.target.value)}
-                    placeholder="https://sua-url-aqui.easypanel.host"
-                    className="bg-black/40 border-white/10 h-11 font-mono text-sm rounded-xl focus:ring-purple-500/40 transition-all"
-                  />
-                </div>
-                <div className="flex items-end gap-2">
-                  <Button
-                    onClick={handleDetectNgrok}
-                    disabled={ngrokDetecting || ngrokSaving}
-                    variant="outline"
-                    className="h-11 border-purple-500/30 hover:bg-purple-500/10 text-purple-300 gap-2 font-bold text-[10px] uppercase tracking-widest px-4 rounded-xl"
-                  >
-                    {ngrokDetecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                    Auto-Detectar
-                  </Button>
-                  <Button
-                    onClick={() => handleSaveNgrok()}
-                    disabled={ngrokSaving || ngrokDetecting}
-                    className="h-11 bg-purple-600 hover:bg-purple-500 text-white gap-2 font-bold text-[10px] uppercase tracking-widest px-5 rounded-xl shadow-lg shadow-purple-600/20"
-                  >
-                    {ngrokSaving ? (
-                      <><Loader2 className="w-3.5 h-3.5 animate-spin" />Sincronizando…</>
-                    ) : (
-                      <><RefreshCw className="w-3.5 h-3.5" />Salvar e Registrar</>
-                    )}
-                  </Button>
-                </div>
-              </div>
-
-              {publicUrl && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="flex items-center justify-between p-3 bg-black/30 rounded-xl border border-white/5">
-                    <div className="min-w-0">
-                      <p className="text-[9px] text-purple-300 uppercase font-black tracking-[0.2em] mb-0.5">URL Pública</p>
-                      <code className="text-xs text-white/90 font-mono truncate block">{publicUrl}</code>
-                    </div>
-                    <Button size="icon" variant="ghost" aria-label="Copiar URL pública" className="h-8 w-8 text-muted-foreground hover:text-white rounded-lg"
-                      onClick={() => { navigator.clipboard.writeText(publicUrl); alert("URL copiada!"); }}>
-                      <Copy className="w-3.5 h-3.5" />
-                    </Button>
-                  </div>
-                  <div className="flex items-center justify-between p-3 bg-blue-500/5 rounded-xl border border-blue-500/10">
-                    <div className="min-w-0">
-                      <p className="text-[9px] text-blue-300 uppercase font-black tracking-[0.2em] mb-0.5">Webhook Padrão</p>
-                      <code className="text-xs text-blue-200/80 font-mono truncate block">{publicUrl}/api/webhooks/whatsapp</code>
-                    </div>
-                    <Button size="icon" variant="ghost" aria-label="Copiar URL do webhook" className="h-8 w-8 text-blue-400 hover:bg-blue-400/10 rounded-lg"
-                      onClick={() => { navigator.clipboard.writeText(`${publicUrl}/api/webhooks/whatsapp`); alert("Webhook copiado!"); }}>
-                      <Copy className="w-3.5 h-3.5" />
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {ngrokResult && (
-                <div className="p-3 bg-black/30 rounded-xl border border-white/5 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-[10px] font-black text-white/60 uppercase tracking-widest">Resultado da Sincronização</h4>
-                    <Badge className={cn("text-[9px] px-2 font-bold", ngrokResult.success ? "bg-green-500/10 text-green-400" : "bg-red-500/10 text-red-400")}>
-                      {ngrokResult.success ? "SUCESSO" : "ERRO"}
-                    </Badge>
-                  </div>
-                  <div className="space-y-1">
-                    {ngrokResult.results?.map((r: any, i: number) => (
-                      <div key={i} className="flex items-center justify-between py-1.5 border-b border-white/5 last:border-0">
-                        <div className="flex items-center gap-2">
-                          {r.success ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-green-400" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 text-red-400" />
-                          )}
-                          <span className="text-xs font-bold text-white/80">{r.instance}</span>
-                        </div>
-                        {r.success
-                          ? <span className="text-[10px] text-green-500/60 font-medium">Vinculado ✓</span>
-                          : <span className="text-[10px] text-red-400 font-medium truncate max-w-[200px]">{r.error || "Erro"}</span>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </Card>
-
-        {/* ========================================================== */}
-        {/* WHATSAPP CLOUD API (oficial Meta)                            */}
-        {/* ========================================================== */}
-        <Card className={styles.cloudPanel}>
-          <CardHeader className="border-b border-white/5 pb-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 flex items-center justify-center text-emerald-300">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div>
-                  <CardTitle className={styles.panelTitle}>WhatsApp Oficial · Meta Cloud API</CardTitle>
-                  <CardDescription className={styles.panelDescription}>
-                    Conecte pela API da Meta, sem escanear QR Code.
-                  </CardDescription>
-                </div>
-              </div>
-              <Button
-                onClick={() => openCloudDialog()}
-                className={styles.secondaryAction}
-              >
-                <Plus className="w-4 h-4" /> Nova conexão Cloud
-              </Button>
-            </div>
-          </CardHeader>
-          <CardContent className="p-6 space-y-3">
-            {connections.filter(c => c.provider === "whatsapp_cloud").length === 0 ? (
-              <div className="text-[12px] text-muted-foreground leading-relaxed">
-                Use o WhatsApp Business Cloud quando precisar de conexão estável (sem QR), templates aprovados, ou disparo em volume.
-                Você precisa de: <strong className="text-emerald-300">Phone Number ID</strong>, <strong className="text-emerald-300">Access Token</strong> (System User permanente) e um <strong className="text-emerald-300">Verify Token</strong> qualquer.
-                <div className="mt-2 text-[11px] text-emerald-200/70">
-                  Webhook URL para colar no Meta → <code className="text-emerald-200">{publicUrl ? `${publicUrl}/api/webhooks/whatsapp-cloud` : "<defina a URL pública nas configurações>/api/webhooks/whatsapp-cloud"}</code>
-                </div>
-              </div>
             ) : (
+              <p className="text-xs text-amber-200 mt-1">Confira a URL pública para receber mensagens.</p>
+            )}
+          </div>
+          <ChevronDown className={cn("w-4 h-4 text-muted-foreground transition-transform shrink-0", ngrokExpanded && "rotate-180")} />
+        </button>
+
+        {ngrokExpanded && (
+          <div id="tunnel-settings" className={styles.tunnelBody}>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              A URL pública é onde a Evolution envia os webhooks (mensagens chegando). Em produção
+              (Easypanel/VPS) já vem configurada. Em dev, use ngrok ou similar.
+            </p>
+
+            <div className="flex flex-col md:flex-row gap-3">
+              <div className="flex-1 space-y-1.5">
+                <label htmlFor="tunnel-url" className="text-[10px] font-black text-purple-300 uppercase tracking-widest ml-1">URL Base do Túnel</label>
+                <Input id="tunnel-url"
+                  value={ngrokInput}
+                  onChange={e => setNgrokInput(e.target.value)}
+                  placeholder="https://sua-url-aqui.easypanel.host"
+                  className="bg-black/40 border-white/10 h-11 font-mono text-sm rounded-xl focus:ring-purple-500/40 transition-all"
+                />
+              </div>
+              <div className="flex items-end gap-2">
+                <Button
+                  onClick={handleDetectNgrok}
+                  disabled={ngrokDetecting || ngrokSaving}
+                  variant="outline"
+                  className="h-11 border-purple-500/30 hover:bg-purple-500/10 text-purple-300 gap-2 font-bold text-[10px] uppercase tracking-widest px-4 rounded-xl"
+                >
+                  {ngrokDetecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                  Auto-Detectar
+                </Button>
+                <Button
+                  onClick={() => handleSaveNgrok()}
+                  disabled={ngrokSaving || ngrokDetecting}
+                  className="h-11 bg-purple-600 hover:bg-purple-500 text-white gap-2 font-bold text-[10px] uppercase tracking-widest px-5 rounded-xl shadow-lg shadow-purple-600/20"
+                >
+                  {ngrokSaving ? (
+                    <><Loader2 className="w-3.5 h-3.5 animate-spin" />Sincronizando…</>
+                  ) : (
+                    <><RefreshCw className="w-3.5 h-3.5" />Salvar e Registrar</>
+                  )}
+                </Button>
+              </div>
+            </div>
+
+            {publicUrl && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {connections.filter(c => c.provider === "whatsapp_cloud").map(c => (
-                  <div key={c.id} className="flex items-center justify-between gap-2 p-3 rounded-xl bg-black/30 border border-emerald-500/10">
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate">{c.instance_name}</div>
-                      <div className="text-[10px] text-emerald-300/80 font-mono truncate">PNID: {c.provider_config?.phone_number_id || "—"}</div>
-                    </div>
-                    <div className="flex gap-1">
-                      <Button size="sm" variant="ghost" onClick={() => openCloudDialog(c.instance_name)} className="h-8 text-[11px]">Editar</Button>
-                    </div>
+                <div className="flex items-center justify-between p-3 bg-black/30 rounded-xl border border-white/5">
+                  <div className="min-w-0">
+                    <p className="text-[9px] text-purple-300 uppercase font-black tracking-[0.2em] mb-0.5">URL Pública</p>
+                    <code className="text-xs text-white/90 font-mono truncate block">{publicUrl}</code>
                   </div>
-                ))}
+                  <Button size="icon" variant="ghost" aria-label="Copiar URL pública" className="h-8 w-8 text-muted-foreground hover:text-white rounded-lg"
+                    onClick={() => { navigator.clipboard.writeText(publicUrl); alert("URL copiada!"); }}>
+                    <Copy className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+                <div className="flex items-center justify-between p-3 bg-blue-500/5 rounded-xl border border-blue-500/10">
+                  <div className="min-w-0">
+                    <p className="text-[9px] text-blue-300 uppercase font-black tracking-[0.2em] mb-0.5">Webhook Padrão</p>
+                    <code className="text-xs text-blue-200/80 font-mono truncate block">{publicUrl}/api/webhooks/whatsapp</code>
+                  </div>
+                  <Button size="icon" variant="ghost" aria-label="Copiar URL do webhook" className="h-8 w-8 text-blue-400 hover:bg-blue-400/10 rounded-lg"
+                    onClick={() => { navigator.clipboard.writeText(`${publicUrl}/api/webhooks/whatsapp`); alert("Webhook copiado!"); }}>
+                    <Copy className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
               </div>
             )}
-          </CardContent>
-        </Card>
+
+            {ngrokResult && (
+              <div className="p-3 bg-black/30 rounded-xl border border-white/5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-[10px] font-black text-white/60 uppercase tracking-widest">Resultado da Sincronização</h4>
+                  <Badge className={cn("text-[9px] px-2 font-bold", ngrokResult.success ? "bg-green-500/10 text-green-400" : "bg-red-500/10 text-red-400")}>
+                    {ngrokResult.success ? "SUCESSO" : "ERRO"}
+                  </Badge>
+                </div>
+                <div className="space-y-1">
+                  {ngrokResult.results?.map((r: any, i: number) => (
+                    <div key={i} className="flex items-center justify-between py-1.5 border-b border-white/5 last:border-0">
+                      <div className="flex items-center gap-2">
+                        {r.success ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-green-400" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-red-400" />
+                        )}
+                        <span className="text-xs font-bold text-white/80">{r.instance}</span>
+                      </div>
+                      {r.success
+                        ? <span className="text-[10px] text-green-500/60 font-medium">Vinculado ✓</span>
+                        : <span className="text-[10px] text-red-400 font-medium truncate max-w-[200px]">{r.error || "Erro"}</span>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Card>
+
+      {/* ========================================================== */}
+      {/* WHATSAPP CLOUD API (oficial Meta)                            */}
+      {/* ========================================================== */}
+      <Card className={styles.cloudPanel}>
+        <CardHeader className="border-b border-white/5 pb-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/20 flex items-center justify-center text-emerald-300">
+                <ShieldCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <CardTitle className={styles.panelTitle}>WhatsApp Oficial · Meta Cloud API</CardTitle>
+                <CardDescription className={styles.panelDescription}>
+                  Conecte pela API da Meta, sem escanear QR Code.
+                </CardDescription>
+              </div>
+            </div>
+            <Button
+              onClick={() => openCloudDialog()}
+              className={styles.secondaryAction}
+            >
+              <Plus className="w-4 h-4" /> Nova conexão Cloud
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="p-6 space-y-3">
+          {connections.filter(c => c.provider === "whatsapp_cloud").length === 0 ? (
+            <div className="text-[12px] text-muted-foreground leading-relaxed">
+              Use o WhatsApp Business Cloud quando precisar de conexão estável (sem QR), templates aprovados, ou disparo em volume.
+              Você precisa de: <strong className="text-emerald-300">Phone Number ID</strong>, <strong className="text-emerald-300">Access Token</strong> (System User permanente) e um <strong className="text-emerald-300">Verify Token</strong> qualquer.
+              <div className="mt-2 text-[11px] text-emerald-200/70">
+                Webhook URL para colar no Meta → <code className="text-emerald-200">{publicUrl ? `${publicUrl}/api/webhooks/whatsapp-cloud` : "<defina a URL pública nas configurações>/api/webhooks/whatsapp-cloud"}</code>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {connections.filter(c => c.provider === "whatsapp_cloud").map(c => (
+                <div key={c.id} className="flex items-center justify-between gap-2 p-3 rounded-xl bg-black/30 border border-emerald-500/10">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white truncate">{c.instance_name}</div>
+                    <div className="text-[10px] text-emerald-300/80 font-mono truncate">PNID: {c.provider_config?.phone_number_id || "—"}</div>
+                  </div>
+                  <div className="flex gap-1">
+                    <Button size="sm" variant="ghost" onClick={() => openCloudDialog(c.instance_name)} className="h-8 text-[11px]">Editar</Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
     </div>
   );
@@ -1017,8 +1051,12 @@ export default function WhatsAppPage() {
       <div className={styles.content}>
         <div className={styles.heading}>
           <div>
-            <h2>Suas conexões de WhatsApp</h2>
-            <p>Conecte seus números e escolha o agente responsável por cada atendimento.</p>
+            <h2>{activeChannelTab === "instagram" ? "Conexão Instagram" : "Suas conexões"}</h2>
+            <p>
+              {activeChannelTab === "instagram"
+                ? "Conecte sua conta profissional via API Oficial gratuita (R$ 0) e escolha como fazer a 1ª DM fria."
+                : "Conecte seus canais de WhatsApp e Instagram e escolha o agente responsável por cada atendimento."}
+            </p>
           </div>
           <Button variant="outline" onClick={() => loadData()} disabled={loading} className={styles.secondaryAction}>
             <RefreshCw className={cn("w-4 h-4", loading && "animate-spin")} aria-hidden="true" />
@@ -1026,188 +1064,228 @@ export default function WhatsAppPage() {
           </Button>
         </div>
 
-        <section className={styles.setup} aria-labelledby="new-connection-title">
-          <div className={styles.setupIntro}>
-            <h3 id="new-connection-title">Conecte um número</h3>
-            <p>Dê um nome à conexão. Depois, escaneie o QR Code com o WhatsApp do celular.</p>
-          </div>
-          <form className={styles.createForm} onSubmit={e => { e.preventDefault(); handleCreate(); }}>
-            <label htmlFor="connection-name">Nome da conexão</label>
-            <div className={styles.createRow}>
-              <Input id="connection-name" value={novaInstancia} onChange={e => setNovaInstancia(e.target.value)}
-                placeholder="Ex.: comercial" aria-describedby="connection-name-help" className={styles.field} />
-              <Button type="submit" className={styles.primaryAction}><Plus className="w-4 h-4" aria-hidden="true" /> Criar conexão</Button>
-            </div>
-            <p id="connection-name-help">Use um nome sem espaços para identificar este número.</p>
-            <div className="mt-3 rounded-lg border border-[#303a32] bg-[#141d17] px-3 py-2.5">
-              <label htmlFor="create-auto-proxy" className="cursor-pointer select-none">
-                <input
-                  id="create-auto-proxy"
-                  type="checkbox"
-                  checked={createAutoProxy}
-                  onChange={e => setCreateAutoProxy(e.target.checked)}
-                  className="h-4 w-4 shrink-0 accent-emerald-400 cursor-pointer"
-                />
-                <span className="text-xs text-[#edf2ee]">
-                  Nascer com proxy dedicado do pool{" "}
-                  <strong className="font-semibold text-emerald-300">(recomendado)</strong>
-                </span>
-              </label>
-              <p className="text-[11px] leading-relaxed text-[#a5b1a8]">
-                {createAutoProxy
-                  ? "O chip já nasce no seu IP dedicado antes da 1ª leitura do QR Code, evitando saltos de IP e alertas da Meta. Prefira proxies BR residenciais/ISP ou 4G antes de escalar acima de 40 envios/dia (se o pool estiver vazio, usa o IP da VPS)."
-                  : "Desativado: o chip conectará direto pelo IP da VPS. Para evitar troca de IP depois, recomenda-se manter o proxy dedicado ligado desde o 1º QR."}
-              </p>
-            </div>
-          </form>
-        </section>
-
-        <div className={styles.listHeading}>
-          <h3>Conexões por QR Code <span>{qrConnections.length}</span></h3>
-          <p role="status">{loading ? "Consultando conexões…" : `${onlineCount} ${onlineCount === 1 ? "conectada" : "conectadas"} de ${qrConnections.length}`} · atualização automática</p>
+        <div className={styles.channelTabs} role="tablist" aria-label="Canais de conexão">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeChannelTab === "whatsapp"}
+            onClick={() => handleSelectChannelTab("whatsapp")}
+            className={cn(
+              styles.channelTab,
+              activeChannelTab === "whatsapp" && styles.channelTabActive
+            )}
+          >
+            <Smartphone className="w-4 h-4" aria-hidden="true" />
+            <span>WhatsApp</span>
+            <span className={styles.channelTabBadge}>{connections.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeChannelTab === "instagram"}
+            onClick={() => handleSelectChannelTab("instagram")}
+            className={cn(
+              styles.channelTab,
+              activeChannelTab === "instagram" && styles.channelTabIgActive
+            )}
+          >
+            <Instagram className="w-4 h-4" aria-hidden="true" />
+            <span>Instagram</span>
+            <span className={styles.channelTabBadge}>{instagramConnectionsCount}</span>
+          </button>
         </div>
 
-        {loading ? (
-          <div className={styles.empty} role="status"><Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" /> Carregando conexões…</div>
-        ) : qrConnections.length === 0 ? (
-          <div className={styles.empty}>
-            <QrCode className="w-8 h-8" aria-hidden="true" />
-            <h3>Seu primeiro número começa aqui</h3>
-            <p>Crie uma conexão acima para gerar o QR Code. No celular, abra o WhatsApp e acesse <strong>Aparelhos conectados</strong>.</p>
-          </div>
+        {activeChannelTab === "instagram" ? (
+          <InstagramConnectionTab
+            agents={agents.map((a) => ({ id: Number(a.id), name: String(a.name || `Agente #${a.id}`) }))}
+            onConnectionsChanged={loadData}
+          />
         ) : (
-           <div className={styles.connectionGrid}>
-             {qrConnections.map(conn => {
-                let connState = (statusMap[conn.instance_name]?.state || "close").toLowerCase();
-                if (connState === "connected") connState = "open";
-                if (connState === "disconnected") connState = "close";
-                if (connState === "connecting" || connState === "pairing") connState = "connecting";
+          <>
+            <section className={styles.setup} aria-labelledby="new-connection-title">
+              <div className={styles.setupIntro}>
+                <h3 id="new-connection-title">Conecte um número</h3>
+                <p>Dê um nome à conexão. Depois, escaneie o QR Code com o WhatsApp do celular.</p>
+              </div>
+              <form className={styles.createForm} onSubmit={e => { e.preventDefault(); handleCreate(); }}>
+                <label htmlFor="connection-name">Nome da conexão</label>
+                <div className={styles.createRow}>
+                  <Input id="connection-name" value={novaInstancia} onChange={e => setNovaInstancia(e.target.value)}
+                    placeholder="Ex.: comercial" aria-describedby="connection-name-help" className={styles.field} />
+                  <Button type="submit" className={styles.primaryAction}><Plus className="w-4 h-4" aria-hidden="true" /> Criar conexão</Button>
+                </div>
+                <p id="connection-name-help">Use um nome sem espaços para identificar este número.</p>
+                <div className="mt-3 rounded-lg border border-[#303a32] bg-[#141d17] px-3 py-2.5">
+                  <label htmlFor="create-auto-proxy" className="cursor-pointer select-none">
+                    <input
+                      id="create-auto-proxy"
+                      type="checkbox"
+                      checked={createAutoProxy}
+                      onChange={e => setCreateAutoProxy(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-emerald-400 cursor-pointer"
+                    />
+                    <span className="text-xs text-[#edf2ee]">
+                      Nascer com proxy dedicado do pool{" "}
+                      <strong className="font-semibold text-emerald-300">(recomendado)</strong>
+                    </span>
+                  </label>
+                  <p className="text-[11px] leading-relaxed text-[#a5b1a8]">
+                    {createAutoProxy
+                      ? "O chip já nasce no seu IP dedicado antes da 1ª leitura do QR Code, evitando saltos de IP e alertas da Meta. Prefira proxies BR residenciais/ISP ou 4G antes de escalar acima de 40 envios/dia (se o pool estiver vazio, usa o IP da VPS)."
+                      : "Desativado: o chip conectará direto pelo IP da VPS. Para evitar troca de IP depois, recomenda-se manter o proxy dedicado ligado desde o 1º QR."}
+                  </p>
+                </div>
+              </form>
+            </section>
 
-                const statusCfg = STATUS_CONFIG[connState] || STATUS_CONFIG["close"];
-                const owner = statusMap[conn.instance_name]?.owner;
-                const profileName = statusMap[conn.instance_name]?.profileName;
-                const hasQR = !!qrCodes[conn.instance_name];
-                const isLoadingQR = actionLoading[conn.instance_name];
-                const isLoadingRestart = actionLoading[`${conn.instance_name}_restart`];
+            <div className={styles.listHeading}>
+              <h3>Conexões por QR Code <span>{qrConnections.length}</span></h3>
+              <p role="status">{loading ? "Consultando conexões…" : `${onlineCount} ${onlineCount === 1 ? "conectada" : "conectadas"} de ${qrConnections.length}`} · atualização automática</p>
+            </div>
 
-                // So mostra QR se nao esta online
-                const isOnline = connState === "open";
+            {loading ? (
+              <div className={styles.empty} role="status"><Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" /> Carregando conexões…</div>
+            ) : qrConnections.length === 0 ? (
+              <div className={styles.empty}>
+                <QrCode className="w-8 h-8" aria-hidden="true" />
+                <h3>Seu primeiro número começa aqui</h3>
+                <p>Crie uma conexão acima para gerar o QR Code. No celular, abra o WhatsApp e acesse <strong>Aparelhos conectados</strong>.</p>
+              </div>
+            ) : (
+              <div className={styles.connectionGrid}>
+                {qrConnections.map(conn => {
+                  let connState = (statusMap[conn.instance_name]?.state || "close").toLowerCase();
+                  if (connState === "connected") connState = "open";
+                  if (connState === "disconnected") connState = "close";
+                  if (connState === "connecting" || connState === "pairing") connState = "connecting";
 
-                return (
-                 <Card key={conn.id} className={styles.connection}>
-                   <CardHeader className={styles.connectionHeader}>
-                     <div className={styles.identity}>
-                       <Smartphone className="w-5 h-5" aria-hidden="true" />
-                       <div>
-                         <CardTitle className={styles.connectionName}>
-                           {conn.instance_name.includes("_") ? conn.instance_name.split("_").slice(1).join("_") : conn.instance_name}
-                         </CardTitle>
-                         <p>{owner?.replace("@s.whatsapp.net", "") || (isOnline ? "Número não informado" : "Nenhum número conectado")}</p>
-                         {profileName && <p>{profileName}</p>}
-                       </div>
-                     </div>
-                     <span className={styles.status} data-state={connState}>{statusCfg.label}</span>
-                   </CardHeader>
-                   <CardContent className={styles.connectionBody}>
-                     <div className={styles.agentField}>
-                       <label htmlFor={`agent-${conn.id}`}><Bot className="w-4 h-4" aria-hidden="true" /> Agente responsável</label>
-                       <select id={`agent-${conn.id}`} value={conn.agent_id || 1}
-                         onChange={e => updateAgentMapping(conn.instance_name, e.target.value)} className={styles.field}>
-                         {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                       </select>
-                     </div>
-                     {isOnline ? (
-                       <div className={styles.connectedState} role="status"><CheckCircle2 className="w-5 h-5" aria-hidden="true" /><div><strong>WhatsApp conectado</strong><p>Conexão estabelecida com este número.</p></div></div>
-                     ) : (
-                       <div className={styles.connectAction}>
-                         <p>{hasQR ? "Escaneie o código abaixo para concluir." : "Conecte o celular para começar a receber mensagens."}</p>
-                         <Button onClick={() => handleConnect(conn.instance_name)} disabled={isLoadingQR} className={styles.primaryAction}>
-                           {isLoadingQR ? <Loader2 className="w-4 h-4 animate-spin" /> : <QrCode className="w-4 h-4" />}
-                           {isLoadingQR ? "Gerando QR Code…" : hasQR ? "Gerar novo QR Code" : "Conectar com QR Code"}
-                         </Button>
-                       </div>
-                     )}
-                     {hasQR && !isOnline && (
-                       <div className={styles.qrPanel}>
-                         <strong>Escaneie com o WhatsApp do celular</strong>
-                         <div className={styles.qrImage}>
-                           <img src={qrCodes[conn.instance_name]?.startsWith("data:image") ? qrCodes[conn.instance_name] : `https://api.qrserver.com/v1/create-qr-code/?size=256x256&data=${encodeURIComponent(qrCodes[conn.instance_name])}`}
-                             width={200} height={200} alt={`QR Code para conectar ${conn.instance_name}`} />
-                         </div>
-                         <p>Abra <strong>Aparelhos conectados</strong> no WhatsApp e toque em <strong>Conectar aparelho</strong>.</p>
-                       </div>
-                     )}
-                     <Button onClick={() => checkStatus(conn.instance_name)} variant="ghost" className={styles.statusAction}>
-                       <RefreshCw className="w-4 h-4" aria-hidden="true" /> Verificar conexão
-                     </Button>
-                   </CardContent>
-                   <details className={styles.maintenance}>
-                     <summary><Settings2 className="w-4 h-4" aria-hidden="true" /> Gerenciar conexão <ChevronDown className="w-4 h-4" aria-hidden="true" /></summary>
-                     <div className={styles.maintenanceActions}>
-                       <Button onClick={() => handleSyncPhotos(conn.instance_name)} variant="outline" disabled={actionLoading[`${conn.instance_name}_sync_photos`]} className={styles.secondaryAction}>
-                         <User className="w-4 h-4" aria-hidden="true" /> {actionLoading[`${conn.instance_name}_sync_photos`] ? "Sincronizando…" : "Sincronizar fotos"}
-                       </Button>
-                       <Button onClick={() => handleRegisterWebhook(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_webhook`]} variant="outline" className={styles.secondaryAction}>
-                         {actionLoading[`${conn.instance_name}_webhook`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />} Sincronizar webhook
-                       </Button>
-                       <Button onClick={() => handleDiagnose(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_diagnose`]} variant="outline" className={styles.secondaryAction}>
-                         {actionLoading[`${conn.instance_name}_diagnose`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Stethoscope className="w-4 h-4" />} Diagnosticar webhook
-                       </Button>
-                       <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-black/25 border border-white/10 text-xs text-muted-foreground cursor-pointer col-span-full">
-                         <span className="flex items-center gap-2">
-                           <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                           <span>
-                             Proxy automático do pool
-                             {conn.proxy_summary?.mode === "pool_assigned" && (
-                               <strong className="ml-1.5 text-emerald-300 font-semibold">· IP dedicado ativo</strong>
-                             )}
-                             {conn.proxy_summary?.mode === "vps_fallback" && (
-                               <strong className="ml-1.5 text-amber-300 font-semibold">· IP padrão VPS (sem proxy livre)</strong>
-                             )}
-                           </span>
-                         </span>
-                         <input
-                           type="checkbox"
-                           checked={Boolean(conn.proxy_summary?.auto_proxy)}
-                           disabled={Boolean(actionLoading[`${conn.instance_name}_auto_proxy`])}
-                           onChange={e => handleToggleAutoProxy(conn.instance_name, e.target.checked)}
-                         />
-                       </label>
-                       <Button onClick={() => openProxyDialog(conn.instance_name)} variant="outline" className={styles.secondaryAction}>
-                         <Shield className="w-4 h-4" aria-hidden="true" /> {(proxyMap[conn.instance_name]?.enabled && proxyMap[conn.instance_name]?.host) || conn.proxy_summary?.protected ? "Proxy ativo · Configurar" : "Configurar proxy"}
-                       </Button>
-                       {!isOnline && (connState === "close" || connState === "disconnected") && (
-                         <Button onClick={() => handleRestart(conn.instance_name)} disabled={isLoadingRestart} variant="outline" className={styles.secondaryAction}>
-                           <RefreshCw className={cn("w-4 h-4", isLoadingRestart && "animate-spin")} aria-hidden="true" /> Reiniciar instância
-                         </Button>
-                       )}
-                       {qrConnections.length >= 2 && (
-                         <Button onClick={() => openHotswapDialog(conn.instance_name)} variant="outline" className={styles.secondaryAction}>
-                           <ArrowRightLeft className="w-4 h-4" aria-hidden="true" /> Substituir chip (Hotswap)
-                         </Button>
-                       )}
-                       <Button onClick={() => handleLogout(conn.instance_name)} variant="outline" disabled={actionLoading[conn.instance_name]} className={styles.dangerAction}>
-                         <WifiOff className="w-4 h-4" aria-hidden="true" /> Desconectar
-                       </Button>
-                       <Button onClick={() => handleDelete(conn.instance_name)} variant="ghost" disabled={actionLoading[conn.instance_name]} className={styles.dangerAction}>
-                         <Trash2 className="w-4 h-4" aria-hidden="true" /> Excluir conexão
-                       </Button>
-                     </div>
-                   </details>
-                 </Card>
-                );
-             })}
-           </div>
+                  const statusCfg = STATUS_CONFIG[connState] || STATUS_CONFIG["close"];
+                  const owner = statusMap[conn.instance_name]?.owner;
+                  const profileName = statusMap[conn.instance_name]?.profileName;
+                  const hasQR = !!qrCodes[conn.instance_name];
+                  const isLoadingQR = actionLoading[conn.instance_name];
+                  const isLoadingRestart = actionLoading[`${conn.instance_name}_restart`];
+
+                  // So mostra QR se nao esta online
+                  const isOnline = connState === "open";
+
+                  return (
+                    <Card key={conn.id} className={styles.connection}>
+                      <CardHeader className={styles.connectionHeader}>
+                        <div className={styles.identity}>
+                          <Smartphone className="w-5 h-5" aria-hidden="true" />
+                          <div>
+                            <CardTitle className={styles.connectionName}>
+                              {conn.instance_name.includes("_") ? conn.instance_name.split("_").slice(1).join("_") : conn.instance_name}
+                            </CardTitle>
+                            <p>{owner?.replace("@s.whatsapp.net", "") || (isOnline ? "Número não informado" : "Nenhum número conectado")}</p>
+                            {profileName && <p>{profileName}</p>}
+                          </div>
+                        </div>
+                        <span className={styles.status} data-state={connState}>{statusCfg.label}</span>
+                      </CardHeader>
+                      <CardContent className={styles.connectionBody}>
+                        <div className={styles.agentField}>
+                          <label htmlFor={`agent-${conn.id}`}><Bot className="w-4 h-4" aria-hidden="true" /> Agente responsável</label>
+                          <select id={`agent-${conn.id}`} value={conn.agent_id || 1}
+                            onChange={e => updateAgentMapping(conn.instance_name, e.target.value)} className={styles.field}>
+                            {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                          </select>
+                        </div>
+                        {isOnline ? (
+                          <div className={styles.connectedState} role="status"><CheckCircle2 className="w-5 h-5" aria-hidden="true" /><div><strong>WhatsApp conectado</strong><p>Conexão estabelecida com este número.</p></div></div>
+                        ) : (
+                          <div className={styles.connectAction}>
+                            <p>{hasQR ? "Escaneie o código abaixo para concluir." : "Conecte o celular para começar a receber mensagens."}</p>
+                            <Button onClick={() => handleConnect(conn.instance_name)} disabled={isLoadingQR} className={styles.primaryAction}>
+                              {isLoadingQR ? <Loader2 className="w-4 h-4 animate-spin" /> : <QrCode className="w-4 h-4" />}
+                              {isLoadingQR ? "Gerando QR Code…" : hasQR ? "Gerar novo QR Code" : "Conectar com QR Code"}
+                            </Button>
+                          </div>
+                        )}
+                        {hasQR && !isOnline && (
+                          <div className={styles.qrPanel}>
+                            <strong>Escaneie com o WhatsApp do celular</strong>
+                            <div className={styles.qrImage}>
+                              <img src={qrCodes[conn.instance_name]?.startsWith("data:image") ? qrCodes[conn.instance_name] : `https://api.qrserver.com/v1/create-qr-code/?size=256x256&data=${encodeURIComponent(qrCodes[conn.instance_name])}`}
+                                width={200} height={200} alt={`QR Code para conectar ${conn.instance_name}`} />
+                            </div>
+                            <p>Abra <strong>Aparelhos conectados</strong> no WhatsApp e toque em <strong>Conectar aparelho</strong>.</p>
+                          </div>
+                        )}
+                        <Button onClick={() => checkStatus(conn.instance_name)} variant="ghost" className={styles.statusAction}>
+                          <RefreshCw className="w-4 h-4" aria-hidden="true" /> Verificar conexão
+                        </Button>
+                      </CardContent>
+                      <details className={styles.maintenance}>
+                        <summary><Settings2 className="w-4 h-4" aria-hidden="true" /> Gerenciar conexão <ChevronDown className="w-4 h-4" aria-hidden="true" /></summary>
+                        <div className={styles.maintenanceActions}>
+                          <Button onClick={() => handleSyncPhotos(conn.instance_name)} variant="outline" disabled={actionLoading[`${conn.instance_name}_sync_photos`]} className={styles.secondaryAction}>
+                            <User className="w-4 h-4" aria-hidden="true" /> {actionLoading[`${conn.instance_name}_sync_photos`] ? "Sincronizando…" : "Sincronizar fotos"}
+                          </Button>
+                          <Button onClick={() => handleRegisterWebhook(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_webhook`]} variant="outline" className={styles.secondaryAction}>
+                            {actionLoading[`${conn.instance_name}_webhook`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />} Sincronizar webhook
+                          </Button>
+                          <Button onClick={() => handleDiagnose(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_diagnose`]} variant="outline" className={styles.secondaryAction}>
+                            {actionLoading[`${conn.instance_name}_diagnose`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Stethoscope className="w-4 h-4" />} Diagnosticar webhook
+                          </Button>
+                          <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-black/25 border border-white/10 text-xs text-muted-foreground cursor-pointer col-span-full">
+                            <span className="flex items-center gap-2">
+                              <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                              <span>
+                                Proxy automático do pool
+                                {conn.proxy_summary?.mode === "pool_assigned" && (
+                                  <strong className="ml-1.5 text-emerald-300 font-semibold">· IP dedicado ativo</strong>
+                                )}
+                                {conn.proxy_summary?.mode === "vps_fallback" && (
+                                  <strong className="ml-1.5 text-amber-300 font-semibold">· IP padrão VPS (sem proxy livre)</strong>
+                                )}
+                              </span>
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(conn.proxy_summary?.auto_proxy)}
+                              disabled={Boolean(actionLoading[`${conn.instance_name}_auto_proxy`])}
+                              onChange={e => handleToggleAutoProxy(conn.instance_name, e.target.checked)}
+                            />
+                          </label>
+                          <Button onClick={() => openProxyDialog(conn.instance_name)} variant="outline" className={styles.secondaryAction}>
+                            <Shield className="w-4 h-4" aria-hidden="true" /> {(proxyMap[conn.instance_name]?.enabled && proxyMap[conn.instance_name]?.host) || conn.proxy_summary?.protected ? "Proxy ativo · Configurar" : "Configurar proxy"}
+                          </Button>
+                          {!isOnline && (connState === "close" || connState === "disconnected") && (
+                            <Button onClick={() => handleRestart(conn.instance_name)} disabled={isLoadingRestart} variant="outline" className={styles.secondaryAction}>
+                              <RefreshCw className={cn("w-4 h-4", isLoadingRestart && "animate-spin")} aria-hidden="true" /> Reiniciar instância
+                            </Button>
+                          )}
+                          {qrConnections.length >= 2 && (
+                            <Button onClick={() => openHotswapDialog(conn.instance_name)} variant="outline" className={styles.secondaryAction}>
+                              <ArrowRightLeft className="w-4 h-4" aria-hidden="true" /> Substituir chip (Hotswap)
+                            </Button>
+                          )}
+                          <Button onClick={() => handleLogout(conn.instance_name)} variant="outline" disabled={actionLoading[conn.instance_name]} className={styles.dangerAction}>
+                            <WifiOff className="w-4 h-4" aria-hidden="true" /> Desconectar
+                          </Button>
+                          <Button onClick={() => handleDelete(conn.instance_name)} variant="ghost" disabled={actionLoading[conn.instance_name]} className={styles.dangerAction}>
+                            <Trash2 className="w-4 h-4" aria-hidden="true" /> Excluir conexão
+                          </Button>
+                        </div>
+                      </details>
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+
+            <p className={styles.syncNote}><CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Ao conectar pelo QR Code, a sincronização das mensagens é configurada automaticamente.</p>
+            <section className={styles.advancedSection} aria-labelledby="integrations-title">
+              <div className={styles.sectionHeading}>
+                <h3 id="integrations-title">Outras formas de conectar e configurações</h3>
+                <p>API oficial da Meta e ajustes técnicos. Sua conexão por QR Code continua acima.</p>
+              </div>
+              {advancedSettings}
+            </section>
+          </>
         )}
-
-        <p className={styles.syncNote}><CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Ao conectar pelo QR Code, a sincronização das mensagens é configurada automaticamente.</p>
-        <section className={styles.advancedSection} aria-labelledby="integrations-title">
-          <div className={styles.sectionHeading}>
-            <h3 id="integrations-title">Outras formas de conectar e configurações</h3>
-            <p>API oficial da Meta e ajustes técnicos. Sua conexão por QR Code continua acima.</p>
-          </div>
-          {advancedSettings}
-        </section>
       </div>
 
       {/* Toast de auto-sync de webhook */}
@@ -1555,5 +1633,22 @@ export default function WhatsAppPage() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+export default function WhatsAppPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className={cn(styles.page, "flex h-[100dvh] items-center justify-center")}>
+          <div className="flex items-center gap-2 text-sm text-[#a5b1a8]">
+            <Loader2 className="w-5 h-5 animate-spin text-[#6ee7b7]" aria-hidden="true" />
+            Carregando conexões…
+          </div>
+        </div>
+      }
+    >
+      <WhatsAppPageContent />
+    </Suspense>
   );
 }

@@ -1,21 +1,161 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { supabase } from "@/lib/supabase"; // Import do supabase do painel-sdr
-import type { RealtimeChannel } from "@supabase/supabase-js";
 
-interface RealtimeEvent<T> {
-  eventType: "INSERT" | "UPDATE" | "DELETE";
+export type RealtimeEventType = "INSERT" | "UPDATE" | "DELETE";
+
+export interface RealtimeEvent<T = Record<string, unknown>> {
+  eventType: RealtimeEventType;
   new: T;
   old: Partial<T>;
 }
 
-interface UseRealtimeOptions {
+export interface TenantStreamEvent {
+  topic: string;
+  eventType: string;
+  record?: Record<string, unknown>;
+  ts: string;
+}
+
+export interface SubscribeTenantStreamOptions {
+  topics: string[];
+  enabled?: boolean;
+  onEvent: (ev: TenantStreamEvent) => void;
+  onStatusChange?: (connected: boolean) => void;
+}
+
+export type MappedRealtimeMessage = Record<string, unknown> & {
+  id: string;
+  remote_jid: unknown;
+  conversation_id: unknown;
+  client_id: unknown;
+  sender_type: "bot" | "customer" | "agent";
+  sender_id?: string;
+  content_type: string;
+  content_text: string;
+  media_url?: string;
+  mimetype?: string;
+  file_name?: string;
+  message_id: unknown;
+  status?: string;
+  created_at: unknown;
+};
+
+export interface UseRealtimeOptions {
   channelName: string;
   clientId?: string | null;
-  onMessageEvent?: (event: RealtimeEvent<any>) => void;
-  onConversationEvent?: (event: RealtimeEvent<any>) => void;
+  onMessageEvent?: (event: RealtimeEvent<MappedRealtimeMessage>) => void;
+  onConversationEvent?: (event: RealtimeEvent<Record<string, unknown>>) => void;
   enabled?: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeEventType(raw: string): RealtimeEventType {
+  const upper = String(raw || "INSERT").toUpperCase();
+  if (upper === "UPDATE") return "UPDATE";
+  if (upper === "DELETE") return "DELETE";
+  return "INSERT";
+}
+
+function mapChatDashboardRow(raw: Record<string, unknown>): MappedRealtimeMessage {
+  const senderRaw = String(raw.sender_type || "");
+  const senderType: "bot" | "customer" | "agent" =
+    senderRaw === "ai" || senderRaw === "bot"
+      ? "bot"
+      : senderRaw === "customer"
+        ? "customer"
+        : "agent";
+
+  const statusEnvio = raw.status_envio;
+  const mappedStatus =
+    statusEnvio === "sent"
+      ? "sent"
+      : statusEnvio === "delivered"
+        ? "delivered"
+        : statusEnvio === "read"
+          ? "read"
+          : statusEnvio === "error"
+            ? "failed"
+            : statusEnvio
+              ? String(statusEnvio)
+              : undefined;
+
+  return {
+    id: String(raw.id),
+    remote_jid: raw.remote_jid,
+    conversation_id: raw.remote_jid,
+    client_id: raw.client_id,
+    sender_type: senderType,
+    sender_id: raw.agent_id ? String(raw.agent_id) : undefined,
+    content_type: typeof raw.media_type === "string" && raw.media_type ? raw.media_type : "text",
+    content_text: typeof raw.content === "string" ? raw.content : "",
+    media_url: typeof raw.media_url === "string" && raw.media_url ? raw.media_url : undefined,
+    mimetype: typeof raw.mimetype === "string" && raw.mimetype ? raw.mimetype : undefined,
+    file_name: typeof raw.file_name === "string" && raw.file_name ? raw.file_name : undefined,
+    message_id: raw.message_id,
+    status: mappedStatus,
+    created_at: raw.created_at,
+  };
+}
+
+/**
+ * Assina eventos realtime multi-tenant via SSE autenticado (`/api/realtime/stream`).
+ * Substitui `supabase.channel(...)` mantendo isolamento estrito por sessão HTTP.
+ */
+export function subscribeTenantStream(options: SubscribeTenantStreamOptions): () => void {
+  const { topics, enabled = true, onEvent, onStatusChange } = options;
+  const cleanTopics = Array.from(
+    new Set((topics || []).map((t) => String(t || "").trim()).filter(Boolean)),
+  );
+
+  if (!enabled || cleanTopics.length === 0 || typeof window === "undefined" || typeof EventSource === "undefined") {
+    onStatusChange?.(false);
+    return () => {};
+  }
+
+  let closed = false;
+  const url = `/api/realtime/stream?topics=${encodeURIComponent(cleanTopics.join(","))}`;
+  const es = new EventSource(url);
+
+  const handleReady = () => {
+    if (!closed) onStatusChange?.(true);
+  };
+
+  es.onopen = handleReady;
+  es.addEventListener("ready", handleReady);
+
+  es.onerror = () => {
+    if (!closed) onStatusChange?.(false);
+  };
+
+  es.onmessage = (msgEvent: MessageEvent<string>) => {
+    if (closed || !msgEvent?.data) return;
+    try {
+      const parsed: unknown = JSON.parse(String(msgEvent.data));
+      if (!isPlainRecord(parsed) || typeof parsed.topic !== "string") return;
+
+      const ev: TenantStreamEvent = {
+        topic: parsed.topic,
+        eventType: typeof parsed.eventType === "string" ? parsed.eventType : "INSERT",
+        record: isPlainRecord(parsed.record) ? parsed.record : undefined,
+        ts: typeof parsed.ts === "string" ? parsed.ts : new Date().toISOString(),
+      };
+      onEvent(ev);
+    } catch {
+      // Frame malformado é ignorado sem derrubar o stream
+    }
+  };
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    es.removeEventListener("ready", handleReady);
+    es.close();
+    onStatusChange?.(false);
+  };
 }
 
 export function useRealtime({
@@ -24,8 +164,7 @@ export function useRealtime({
   onMessageEvent,
   onConversationEvent,
   enabled = true,
-}: UseRealtimeOptions) {
-  const channelRef = useRef<RealtimeChannel | null>(null);
+}: UseRealtimeOptions): { isConnected: boolean } {
   const [isConnected, setIsConnected] = useState(false);
 
   const onMessageRef = useRef(onMessageEvent);
@@ -36,79 +175,59 @@ export function useRealtime({
   });
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      return;
+    }
 
-    const filterClause = clientId ? { filter: `client_id=eq.${clientId}` } : {};
+    const unsubscribe = subscribeTenantStream({
+      topics: ["chats_dashboard", "sessions"],
+      enabled: Boolean(enabled),
+      onStatusChange: (connected) => {
+        setIsConnected(connected);
+      },
+      onEvent: (ev) => {
+        const raw = ev.record;
+        if (!raw || !raw.id) return;
+        if (clientId && typeof raw.client_id === "string" && raw.client_id !== clientId) return;
 
-    // Escuta a tabela chats_dashboard para mensagens e sessions para conversas
-    const channel = supabase
-      .channel(clientId ? `${channelName}-${clientId}` : channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "chats_dashboard", ...filterClause },
-        (payload) => {
-          // Normaliza o payload para o formato esperado pelo frontend
-          const raw = payload.new as any;
-          if (!raw || !raw.id) return;
-          if (clientId && raw.client_id !== clientId) return;
+        const eventType = normalizeEventType(ev.eventType);
 
-          const mappedMsg = {
-            id: String(raw.id),
-            // Salvamos remote_jid no payload para ajudar o inbox a identificar a conversa do contato
-            remote_jid: raw.remote_jid, 
-            conversation_id: raw.remote_jid, // Mapeado para remote_jid para unificação de instâncias
-            // FIX multi-tenant: RLS está desligada — sem client_id o inbox de um
-            // cliente recebia mensagens de OUTRO cliente com o mesmo telefone.
-            client_id: raw.client_id,
-            sender_type: raw.sender_type === "ai" || raw.sender_type === "bot" ? "bot" : (raw.sender_type === "customer" ? "customer" : "agent"),
-            sender_id: raw.agent_id ? String(raw.agent_id) : undefined,
-            content_type: raw.media_type || "text",
-            content_text: raw.content || "",
-            media_url: raw.media_url || undefined,
-            mimetype: raw.mimetype || undefined,
-            file_name: raw.file_name || undefined,
-            message_id: raw.message_id,
-            // Preserva status desconhecido (antes UPDATE de mídia rebaixava
-            // "read" de volta pra "sent" apagando o ✓✓ azul).
-            status: raw.status_envio === "sent" ? "sent" : (raw.status_envio === "delivered" ? "delivered" : (raw.status_envio === "read" ? "read" : (raw.status_envio === "error" ? "failed" : raw.status_envio ? String(raw.status_envio) : undefined))),
-            created_at: raw.created_at,
-          };
+        if (ev.topic === "chats_dashboard") {
+          const hasContent = typeof raw.content === "string" && raw.content.length > 0;
+          const hasMediaUrl = typeof raw.media_url === "string" && raw.media_url.trim().length > 0;
+          const hasStatusEnvio =
+            typeof raw.status_envio === "string" && raw.status_envio.trim().length > 0;
+          if (!hasContent && !hasMediaUrl && !hasStatusEnvio) return;
 
+          const mappedMsg = mapChatDashboardRow(raw);
           onMessageRef.current?.({
-            eventType: payload.eventType as RealtimeEvent<any>["eventType"],
+            eventType,
             new: mappedMsg,
-            old: payload.old,
+            old: {},
           });
+          return;
         }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "sessions", ...filterClause },
-        (payload) => {
-          // Normaliza o payload de sessions para Conversation
-          const raw = payload.new as any;
-          if (!raw || !raw.id) return;
-          if (clientId && raw.client_id !== clientId) return;
+
+        if (ev.topic === "sessions") {
+          const hasBotStatus =
+            typeof raw.bot_status === "string" && raw.bot_status.trim().length > 0;
+          const hasContact = isPlainRecord(raw.contact);
+          if (!hasBotStatus && !hasContact) return;
 
           onConversationRef.current?.({
-            eventType: payload.eventType as RealtimeEvent<any>["eventType"],
-            new: raw, // Deixamos a página do inbox fazer a normalização completa usando normalizeConversation
-            old: payload.old,
+            eventType,
+            new: raw,
+            old: {},
           });
         }
-      )
-      .subscribe((status) => {
-        setIsConnected(status === "SUBSCRIBED");
-      });
-
-    channelRef.current = channel;
+      },
+    });
 
     return () => {
-      supabase.removeChannel(channel);
-      channelRef.current = null;
+      unsubscribe();
       setIsConnected(false);
     };
   }, [channelName, clientId, enabled]);
 
-  return { isConnected };
+  return { isConnected: Boolean(enabled) && isConnected };
 }

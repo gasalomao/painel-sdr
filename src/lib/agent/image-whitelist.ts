@@ -33,7 +33,7 @@ export function sanitizeHallucinatedImages(rawAnswer: string, validImageUrls: Se
   for (const validUrl of validImageUrls) {
     const escaped = validUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     if (answer.includes(validUrl) && !new RegExp(`\\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\\s*${escaped}\\]`, "i").test(answer)) {
-      answer = answer.replace(validUrl, `\n[IMAGEM: ${validUrl}]\n`);
+      answer = answer.replaceAll(validUrl, `\n[IMAGEM: ${validUrl}]\n`);
     }
   }
   return answer.replace(/\n{3,}/g, "\n\n").trim();

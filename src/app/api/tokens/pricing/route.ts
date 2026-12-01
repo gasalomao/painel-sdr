@@ -19,7 +19,9 @@ export const dynamic = "force-dynamic";
 
 const SOURCE_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = await requireClientId(req);
+  if (!auth.ok) return auth.response;
   await ensurePricing();
   const [state, gemini, fx] = await Promise.all([
     getCacheState(),

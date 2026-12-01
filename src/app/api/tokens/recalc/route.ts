@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     }
     const { data, error } = await adminClient
       .from("ai_token_usage")
-      .select("id, model, prompt_tokens, completion_tokens, cost_usd")
+      .select("id, model, prompt_tokens, completion_tokens, cost_usd, metadata")
       .order("id", { ascending: true })
       .range(from, from + PAGE - 1);
 
@@ -51,16 +51,23 @@ export async function POST(req: NextRequest) {
 
     const updates: Array<PromiseLike<any>> = [];
     for (const row of data as any[]) {
+      const meta = (row.metadata && typeof row.metadata === "object" ? row.metadata : {}) as Record<string, unknown>;
+      const atual = row.cost_usd !== null && row.cost_usd !== undefined ? Number(row.cost_usd) : NaN;
+      if (meta.cost_status === "reported" && Number.isFinite(atual) && atual >= 0) {
+        skipped++;
+        continue;
+      }
       const price = lookupPriceSync(row.model);
       if (!price) {
         unknownModels.add(row.model || "(null)");
         skipped++;
         continue;
       }
-      const novoCost = computeCost(price, row.prompt_tokens || 0, row.completion_tokens || 0);
-      const atual = Number(row.cost_usd || 0);
+      const cachedTokens = Number(meta.cached_tokens ?? meta.cachedTokens ?? 0) || 0;
+      const novoCost = computeCost(price, row.prompt_tokens || 0, row.completion_tokens || 0, cachedTokens);
+      const atualNum = Number.isFinite(atual) ? atual : 0;
       // Só atualiza se a diferença for relevante (> 1e-9 USD)
-      if (Math.abs(novoCost - atual) > 1e-9) {
+      if (row.cost_usd === null || row.cost_usd === undefined || Math.abs(novoCost - atualNum) > 1e-9) {
         updates.push(
           adminClient.from("ai_token_usage").update({ cost_usd: novoCost }).eq("id", row.id)
         );

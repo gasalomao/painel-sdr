@@ -4,6 +4,7 @@ import type { AiFunctionDecl } from "@/lib/ai-provider";
 export interface BuildToolDeclarationsParams {
   knowledgeTopics: Array<{ title: string }>;
   hasCatalogOrPhotoKb: boolean;
+  hasStockKb?: boolean;
   sitePreviewAutoDetect: boolean;
   hasPreviaOrLink: boolean;
   webSearchEnabled: boolean;
@@ -20,6 +21,11 @@ export interface BuildToolDeclarationsParams {
   activeStage: {
     captured_variables?: Array<{ name?: string; description?: string }>;
   } | null;
+  /** Estabiliza tools[] do funil entre turnos quando o agente possui etapas configuradas. */
+  hasFunnelStages?: boolean;
+  allStageVariables?: Array<{ name?: string; description?: string }>;
+  /** Inclui `agendar_retorno_followup` apenas quando comercial/follow-up/qualificação ativo. */
+  followupCallbackEnabled?: boolean;
 }
 
 /**
@@ -30,6 +36,7 @@ export function buildAgentFunctionDeclarations(params: BuildToolDeclarationsPara
   const {
     knowledgeTopics,
     hasCatalogOrPhotoKb,
+    hasStockKb,
     sitePreviewAutoDetect,
     hasPreviaOrLink,
     webSearchEnabled,
@@ -40,8 +47,12 @@ export function buildAgentFunctionDeclarations(params: BuildToolDeclarationsPara
     necessidadeLabel,
     customTools,
     activeStage,
+    hasFunnelStages,
+    allStageVariables,
+    followupCallbackEnabled,
   } = params;
 
+  const showStockTool = hasStockKb ?? hasCatalogOrPhotoKb;
   const functionDeclarations: AiFunctionDecl[] = [];
 
   if (knowledgeTopics.length > 0) {
@@ -49,33 +60,23 @@ export function buildAgentFunctionDeclarations(params: BuildToolDeclarationsPara
     functionDeclarations.push({
       name: "search_knowledge_base",
       description:
-        `Base de conhecimento OFICIAL da empresa (serviços, planos, FAQs, scripts de vendas/objeções, procedimentos, contratos, políticas, catálogo de produtos, preços e estoque). ` +
-        `Tópicos disponíveis: ${topicList}. ` +
-        `CHAMADA OBRIGATÓRIA quando o cliente perguntar sobre qualquer um dos tópicos disponíveis ou sobre: ` +
-        `COMO FUNCIONA, SERVIÇO, PLANO, PACOTE, METODOLOGIA, PROCEDIMENTO, DÚVIDA FREQUENTE (FAQ), OBJEÇÃO, CONTRATO, ` +
-        `PREÇO, VALOR, MENSALIDADE, PARCELAMENTO, DESCONTO, PRODUTO, MODELO, COR, TAMANHO, ESTOQUE, DISPONIBILIDADE, ` +
-        `HORÁRIO, ENDEREÇO, ENTREGA, PRAZO, GARANTIA, TROCA, RECLAMAÇÃO, POLÍTICA ou ESPECIFICAÇÃO TÉCNICA. ` +
-        `Também chame quando o cliente disser "tem X?" / "vocês fazem/vendem Y?" / "quanto custa" / "como funciona". ` +
-        `PROIBIDO responder sobre esses tópicos SEM chamar esta tool primeiro. ` +
-        `PROIBIDO INVENTAR informações que não vieram no retorno. ` +
-        `Se a base não retornar resultados, diga ao cliente que vai verificar — nunca chute.`,
+        `Consulta a base de conhecimento oficial (${topicList}). ` +
+        `Chame SEMPRE antes de responder sobre preços, planos, serviços, produtos, estoque, horários, políticas ou FAQs. ` +
+        `Nunca invente dados que não vierem no retorno.`,
       parameters: {
         type: SchemaType.OBJECT,
         properties: {
           query: {
             type: SchemaType.STRING,
             description:
-              `Termos da busca (3-6 palavras-chave). Use o vocabulário do cliente ou o tema da dúvida, ` +
-              `não precisa bater literal com o título. Exemplos: ` +
-              `"como funciona plano anual", "objeção preço caro", "prazo entrega site", ` +
-              `"preço iPhone 15", "horário atendimento sábado", "política cancelamento".`,
+              "3-6 palavras-chave sobre a dúvida do cliente (ex: 'preço plano anual', 'prazo entrega', 'horário sábado').",
           },
         },
         required: ["query"],
       },
     });
 
-    if (hasCatalogOrPhotoKb) {
+    if (showStockTool) {
       functionDeclarations.push({
         name: "update_product_stock",
         description:
@@ -269,25 +270,57 @@ export function buildAgentFunctionDeclarations(params: BuildToolDeclarationsPara
     });
   }
 
-  if (activeStage) {
-    const varsToCapture = activeStage.captured_variables;
-    if (Array.isArray(varsToCapture) && varsToCapture.length > 0) {
+  const funnelVars =
+    hasFunnelStages && Array.isArray(allStageVariables) && allStageVariables.length > 0
+      ? allStageVariables
+      : activeStage?.captured_variables;
+
+  if (activeStage || hasFunnelStages) {
+    if (Array.isArray(funnelVars) && funnelVars.length > 0) {
       const properties: Record<string, { type: SchemaType; description: string }> = {};
-      for (const v of varsToCapture) {
-        if (v.name) {
+      for (const v of funnelVars) {
+        if (v.name && !properties[v.name]) {
           properties[v.name] = { type: SchemaType.STRING, description: v.description || v.name };
         }
       }
-      functionDeclarations.push({
-        name: "save_variables",
-        description: "Salva as variáveis que você extraiu do cliente na etapa atual. Chame assim que o cliente responder com as informações.",
-        parameters: { type: SchemaType.OBJECT, properties },
-      });
+      if (Object.keys(properties).length > 0) {
+        functionDeclarations.push({
+          name: "save_variables",
+          description: "Salva as variáveis que você extraiu do cliente na etapa atual. Chame assim que o cliente responder com as informações.",
+          parameters: { type: SchemaType.OBJECT, properties },
+        });
+      }
     }
 
     functionDeclarations.push({
       name: "complete_current_stage",
       description: "Chame esta ferramenta apenas quando você considerar que concluiu o objetivo da etapa atual E já salvou todas as variáveis necessárias. Isso moverá o cliente para a próxima etapa.",
+    });
+  }
+
+  if (followupCallbackEnabled) {
+    functionDeclarations.push({
+      name: "agendar_retorno_followup",
+      description:
+        "Agenda um retorno contextual automático quando o cliente pedir para falar outro dia ou em uma data específica (ex: 'me chama semana que vem', 'fala comigo dia 15', 'mês que vem'). Silencia follow-ups genéricos até a data exata combinada.",
+      parameters: {
+        type: SchemaType.OBJECT,
+        properties: {
+          days_from_now: {
+            type: SchemaType.NUMBER,
+            description: "Quantidade de dias a partir de hoje até o retorno combinado (ex: 7 para semana que vem, 15 para quinzena). Obrigatório se target_date_iso não for informada.",
+          },
+          reason: {
+            type: SchemaType.STRING,
+            description: "Motivo curto do retorno combinado para retomar com contexto (ex: 'cliente viaja e pediu contato dia 15', 'vai validar com o sócio na segunda').",
+          },
+          target_date_iso: {
+            type: SchemaType.STRING,
+            description: "Opcional. Data exata combinada em formato YYYY-MM-DD ou ISO8601 quando o cliente mencionar uma data específica.",
+          },
+        },
+        required: ["days_from_now", "reason"],
+      },
     });
   }
 

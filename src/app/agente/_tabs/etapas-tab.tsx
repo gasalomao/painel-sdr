@@ -10,6 +10,7 @@ import {
   PointerSensor,
   useSensor,
   useSensors,
+  type DragEndEvent,
 } from "@dnd-kit/core";
 import {
   arrayMove,
@@ -20,7 +21,7 @@ import {
 import { SortableStage, type Stage } from "../_components/sortable-stage";
 import { SaveButton } from "../_components/save-button";
 import { EmptyState } from "../_components/empty-state";
-import { ListTree, Plus } from "lucide-react";
+import { AlertTriangle, ListTree, Plus, Save } from "lucide-react";
 
 export function EtapasTab({
   stages,
@@ -35,6 +36,9 @@ export function EtapasTab({
   onDeleteStage,
   onReorder,
   onSaveStage,
+  dirtyStageIds = [],
+  onMarkStageDirty,
+  onSaveAllDirtyStages,
 }: {
   stages: Stage[];
   setStages: (s: Stage[]) => void;
@@ -48,17 +52,21 @@ export function EtapasTab({
   onDeleteStage: (sid: string) => void;
   onReorder: (newStages: Stage[]) => Promise<void>;
   onSaveStage: (stage: Stage) => Promise<void>;
+  dirtyStageIds?: string[];
+  onMarkStageDirty?: (stageId: string) => void;
+  onSaveAllDirtyStages?: () => Promise<void>;
 }) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
-  const handleDragEnd = async (event: any) => {
+  const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
     if (over && active.id !== over.id) {
       const oldIndex = stages.findIndex((s) => s.id === active.id);
       const newIndex = stages.findIndex((s) => s.id === over.id);
+      if (oldIndex < 0 || newIndex < 0) return;
       const newStages = arrayMove(stages, oldIndex, newIndex);
       setStages(newStages);
       await onReorder(newStages);
@@ -87,6 +95,27 @@ export function EtapasTab({
           <Plus className="w-4 h-4" /> Nova etapa
         </Button>
       </header>
+
+      {dirtyStageIds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>
+              Você tem <strong>{dirtyStageIds.length}</strong>{" "}
+              {dirtyStageIds.length === 1 ? "etapa com rascunho não salvo" : "etapas com rascunhos não salvos"}.
+            </span>
+          </div>
+          {onSaveAllDirtyStages && (
+            <Button
+              size="sm"
+              onClick={() => void onSaveAllDirtyStages()}
+              className="h-8 gap-1.5 rounded-lg bg-amber-400/20 text-amber-100 border border-amber-400/40 hover:bg-amber-400/30 text-xs"
+            >
+              <Save className="w-3.5 h-3.5" /> Salvar pendentes
+            </Button>
+          )}
+        </div>
+      )}
 
       {showNovoStage && (
         <div className="border border-white/[0.08] bg-card/80 rounded-xl shadow-none p-5 space-y-4">
@@ -146,6 +175,8 @@ export function EtapasTab({
                 setStages={setStages}
                 deletarStage={onDeleteStage}
                 onSaveStage={onSaveStage}
+                isDirty={dirtyStageIds.includes(stage.id)}
+                onMarkDirty={onMarkStageDirty}
               />
             ))}
           </div>

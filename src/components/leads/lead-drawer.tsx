@@ -50,7 +50,7 @@ import {
   normalizeServiceInterestTags,
   type CrmServiceTagKey,
   type LeadReferralInfo,
-} from "@/lib/proposals";
+} from "@/lib/proposals-shared";
 import {
   extractFullLeadCrmDossier,
   formatBrPhoneDisplay,

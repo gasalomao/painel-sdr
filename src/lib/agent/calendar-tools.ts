@@ -1,13 +1,17 @@
 import { google } from "googleapis";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
-import { getOAuthClientForAgentOptions } from "@/lib/google-calendar";
+import { getOAuthClientForAgentOptions, isInvalidGrantError } from "@/lib/google-calendar";
 import {
   calculateFreeSlots,
   hasAgentOverlapConflict,
   isDuplicateSlot,
   parseAgendaDateTime,
+  rangesOverlap,
   resolveDayScheduleForDate,
+  resolveTimezoneOffsetForDate,
 } from "@/lib/agenda-logic";
+import { buildLeadJidCandidates } from "@/lib/jid-utils";
+import { normalizeBrPhoneDigits, toModern13DigitBrMobile } from "@/lib/br-crm-utils";
 import { promoteLeadBySystemSignal } from "@/lib/organizer-realtime";
 import { maskJid } from "@/lib/pii";
 import type { CallLogEntry } from "./rag-tool";
@@ -19,8 +23,8 @@ export interface CalendarToolContext {
     name?: string | null;
     schedules?: unknown;
     is_24h?: boolean | null;
-    options?: Record<string, unknown>;
-    scheduler_config?: Record<string, unknown>;
+    options?: Record<string, unknown> | null;
+    scheduler_config?: Record<string, unknown> | null;
   };
   clientId: string;
   remoteJid: string;
@@ -36,7 +40,7 @@ export interface CalendarToolContext {
   necessidadeLabel: string;
   leadRow: Record<string, unknown> | null;
   callLogs: CallLogEntry[];
-  onMeetingScheduled?: () => void;
+  onMeetingScheduled?: (pauseAfterScheduleMinutes?: number) => void;
 }
 
 function parseOAuthTokens(raw: unknown): { refresh_token?: string } | null {
@@ -55,6 +59,67 @@ function normalizeDigits(v: string | null | undefined): string {
   return (v || "").replace(/\D/g, "");
 }
 
+function isValidIsoDate(s: string): boolean {
+  const m = String(s || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+function resolveAgentTimeZone(agentConfig: { options?: Record<string, unknown> | null }): string {
+  const opts = agentConfig.options || {};
+  const bh = (opts.business_hours && typeof opts.business_hours === "object"
+    ? opts.business_hours
+    : null) as { tz?: unknown; timezone?: unknown } | null;
+  const candidate = String(bh?.tz || bh?.timezone || opts.timezone || "").trim() || "America/Sao_Paulo";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return "America/Sao_Paulo";
+  }
+}
+
+function collectPhoneVariantsForJid(jidOrDigits: string | null | undefined): {
+  exactCandidates: Set<string>;
+  digitVariants: Set<string>;
+} {
+  const exactCandidates = new Set<string>();
+  const digitVariants = new Set<string>();
+  const raw = String(jidOrDigits || "").trim();
+  if (!raw) return { exactCandidates, digitVariants };
+  for (const cand of buildLeadJidCandidates(raw)) {
+    exactCandidates.add(cand);
+  }
+  const rawDigits = normalizeDigits(raw);
+  if (rawDigits) digitVariants.add(rawDigits);
+  const norm = normalizeBrPhoneDigits(raw);
+  if (norm) {
+    digitVariants.add(norm);
+    const m13 = toModern13DigitBrMobile(norm);
+    if (m13) digitVariants.add(m13);
+  }
+  return { exactCandidates, digitVariants };
+}
+
+function jidsMatchWithBrVariants(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const va = collectPhoneVariantsForJid(a);
+  const vb = collectPhoneVariantsForJid(b);
+  for (const c of va.exactCandidates) {
+    if (vb.exactCandidates.has(c)) return true;
+  }
+  for (const d of va.digitVariants) {
+    if (vb.digitVariants.has(d)) return true;
+  }
+  return false;
+}
+
 export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): Promise<Record<string, unknown>> {
   const {
     callArgs,
@@ -62,7 +127,6 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
     clientId,
     remoteJid,
     instanceName,
-    sessionId,
     isTestMode,
     calendarDuration,
     calendarAutoCapture,
@@ -81,7 +145,14 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
     };
   }
 
-  console.log("[MCP] Iniciando Agendamento no Google Calendar ->", callArgs);
+  const tz = resolveAgentTimeZone(agentConfig);
+  const jidCandidates = buildLeadJidCandidates(remoteJid);
+  console.log("[MCP] Iniciando Agendamento no Google Calendar ->", {
+    jid: maskJid(remoteJid),
+    start_datetime: callArgs.start_datetime,
+    duration_minutes: callArgs.duration_minutes,
+    reschedule: Boolean(callArgs.reschedule || callArgs.replace_existing),
+  });
   let functionResultRes: Record<string, unknown> = {
     scheduled: false,
     message: "Erro ao agendar no sistema.",
@@ -97,7 +168,10 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
     const calendar = google.calendar({ version: "v3", auth });
 
     const rawStart = String(callArgs.start_datetime || "").trim();
-    const startDt = parseAgendaDateTime(rawStart);
+    if (/^\d{4}-\d{2}-\d{2}/.test(rawStart) && !isValidIsoDate(rawStart.slice(0, 10))) {
+      throw new Error(`Data/hora inválida recebida da IA: "${rawStart}"`);
+    }
+    const startDt = parseAgendaDateTime(rawStart, tz);
     if (isNaN(startDt.getTime())) {
       throw new Error(`Data/hora inválida recebida da IA: "${rawStart}"`);
     }
@@ -108,7 +182,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
       .from("appointments")
       .select("id, title, start_at, created_at")
       .eq("client_id", clientId)
-      .eq("remote_jid", remoteJid)
+      .in("remote_jid", jidCandidates)
       .eq("status", "confirmed")
       .order("created_at", { ascending: false })
       .limit(10);
@@ -122,13 +196,20 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
       const { data: slotRows } = await supabase
         .from("appointments")
         .select("id, remote_jid, start_at, end_at")
+        .eq("client_id", clientId)
         .eq("agent_id", agentConfig.id)
         .in("status", ["confirmed", "tentative"])
         .lt("start_at", endDt.toISOString())
         .gt("end_at", startDt.toISOString())
         .limit(20);
+      const normalizedSlotRows = ((slotRows || []) as Array<{ remote_jid?: string; start_at: string; end_at: string }>).map(
+        (r) => ({
+          ...r,
+          remote_jid: r.remote_jid && jidsMatchWithBrVariants(r.remote_jid, remoteJid) ? remoteJid : r.remote_jid,
+        }),
+      );
       slotConflict = hasAgentOverlapConflict(
-        slotRows as Array<{ remote_jid?: string; start_at: string; end_at: string }>,
+        normalizedSlotRows,
         startDt.getTime(),
         endDt.getTime(),
         remoteJid,
@@ -141,7 +222,8 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
           .from("leads_extraidos")
           .select("id, nome_negocio, ramo_negocio, website, email")
           .eq("client_id", clientId)
-          .eq("remoteJid", remoteJid)
+          .in("remoteJid", jidCandidates)
+          .limit(1)
           .maybeSingle()
       ).data) as Record<string, unknown> | null;
 
@@ -182,6 +264,39 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
       };
       callLogs.push({ role: "system", content: `[Google Calendar] Slot ocupado por outro contato (${startDt.toISOString()})` });
     } else {
+      let googleBusyConflict = false;
+      if (typeof calendar.freebusy?.query === "function") {
+        try {
+          const fbRes = await calendar.freebusy.query({
+            requestBody: {
+              timeMin: startDt.toISOString(),
+              timeMax: endDt.toISOString(),
+              items: [{ id: "primary" }],
+            },
+          });
+          const busyBlocks = fbRes.data.calendars?.["primary"]?.busy || [];
+          googleBusyConflict = busyBlocks.some((b) => {
+            const bStart = new Date(b.start || "").getTime();
+            const bEnd = new Date(b.end || "").getTime();
+            return Number.isFinite(bStart) && Number.isFinite(bEnd) && rangesOverlap(startDt.getTime(), endDt.getTime(), bStart, bEnd);
+          });
+        } catch (fbErr: unknown) {
+          if (isInvalidGrantError(fbErr) || (fbErr as { code?: number })?.code === 401) {
+            throw fbErr;
+          }
+          console.warn("[Agent/Schedule] freebusy pre-check falhou (seguindo para DB lock):", fbErr instanceof Error ? fbErr.message : String(fbErr));
+        }
+      }
+
+      if (googleBusyConflict) {
+        console.log(`[Agent/Schedule] Horário ${startDt.toISOString()} já ocupado no Google Calendar.`);
+        functionResultRes = {
+          scheduled: false,
+          slot_taken: true,
+          message: "Esse horário já está ocupado na agenda do Google Calendar. Chame check_google_calendar_availability e ofereça outro horário livre.",
+        };
+        callLogs.push({ role: "system", content: `[Google Calendar] Slot ocupado no Google (${startDt.toISOString()})` });
+      } else {
       let raceConflict = false;
       const baseSummary = (callArgs.summary as string) || "Reunião";
       const eventSummary =
@@ -189,8 +304,8 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
 
       const eventBody: Record<string, unknown> = {
         summary: eventSummary,
-        start: { dateTime: startDt.toISOString(), timeZone: "America/Sao_Paulo" },
-        end: { dateTime: endDt.toISOString(), timeZone: "America/Sao_Paulo" },
+        start: { dateTime: startDt.toISOString(), timeZone: tz },
+        end: { dateTime: endDt.toISOString(), timeZone: tz },
         description: descLines.join("\n"),
       };
 
@@ -236,7 +351,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             year: "numeric",
             hour: "2-digit",
             minute: "2-digit",
-            timeZone: "America/Sao_Paulo",
+            timeZone: tz,
           });
           const ownerMsg = [
             "📅 *Novo Agendamento Confirmado via IA!*",
@@ -340,13 +455,14 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             } else {
               console.warn("[Agent/Schedule] Falha persistindo em appointments (não-fatal):", apptInsErr.message);
             }
-          } else {
+          } else if (Boolean(callArgs.reschedule || callArgs.replace_existing)) {
             try {
               const { data: oldAppts } = await supabase
                 .from("appointments")
                 .select("id, google_event_id")
                 .eq("client_id", clientId)
-                .eq("remote_jid", remoteJid)
+                .eq("agent_id", agentConfig.id)
+                .in("remote_jid", jidCandidates)
                 .eq("status", "confirmed")
                 .gt("start_at", new Date().toISOString())
                 .neq("google_event_id", evId);
@@ -362,10 +478,11 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
                     cancelled_reason: "Remarcado pelo cliente (novo horário)",
                     google_event_id: null,
                   })
+                  .eq("client_id", clientId)
                   .eq("id", old.id);
               }
               if ((oldAppts || []).length > 0) {
-                console.log(`[Agent/Schedule] Remarcação: ${oldAppts!.length} agendamento(s) antigo(s) cancelado(s) pro contato ${maskJid(remoteJid)}.`);
+                console.log(`[Agent/Schedule] Remarcação explícita: ${oldAppts!.length} agendamento(s) antigo(s) cancelado(s) pro contato ${maskJid(remoteJid)}.`);
               }
             } catch (reErr: unknown) {
               console.warn("[Agent/Schedule] cancelamento de agendamento antigo (remarcação) falhou:", reErr instanceof Error ? reErr.message : String(reErr));
@@ -383,7 +500,14 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
           message: "Esse horário acabou de ser ocupado por outro cliente. Chame check_google_calendar_availability e ofereça um horário livre DIFERENTE — não confirme esse.",
         };
       } else {
-        onMeetingScheduled?.();
+        const schedPause = (agentConfig.scheduler_config || {}) as Record<string, unknown>;
+        const rawPauseMin = Number(schedPause.pause_after_schedule_minutes);
+        const validPauseMin = Number.isFinite(rawPauseMin) && rawPauseMin > 0 ? rawPauseMin : 0;
+
+        // Pausa pós-agendamento só é aplicada em process/route.ts APÓS envio bem-sucedido
+        // do link/confirmação ao cliente (evita auto-supressão `paused_before_send`).
+        onMeetingScheduled?.(validPauseMin);
+
         await promoteLeadBySystemSignal({
           clientId,
           remoteJid,
@@ -398,7 +522,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             .from("appointments")
             .select("id")
             .eq("client_id", clientId)
-            .eq("remote_jid", remoteJid)
+            .in("remote_jid", jidCandidates)
             .eq("status", "cancelled")
             .gte("cancelled_at", new Date(Date.now() - 10 * 60_000).toISOString())
             .limit(1)
@@ -421,44 +545,27 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
           console.warn("[Agent/Schedule] resumo p/ dono falhou (não-fatal):", sumErr instanceof Error ? sumErr.message : String(sumErr));
         }
 
-        try {
-          const schedPause = (agentConfig.scheduler_config || {}) as Record<string, unknown>;
-          const pauseMin = Number(schedPause.pause_after_schedule_minutes);
-          if (!isTestMode && sessionId && Number.isFinite(pauseMin) && pauseMin > 0) {
-            const { snoozeSession } = await import("@/lib/bot-status");
-            await snoozeSession(sessionId, pauseMin, "system").catch((e: unknown) =>
-              console.warn("[Agent/Schedule] pausa pós-agendamento falhou (não-fatal):", e instanceof Error ? e.message : String(e)),
-            );
-            supabase
-              .from("webhook_logs")
-              .insert({
-                instance_name: instanceName,
-                client_id: clientId,
-                event: "AGENT_SCHEDULE_PAUSE",
-                payload: { remote_jid: maskJid(remoteJid), session_id: sessionId, pause_minutes: pauseMin },
-                created_at: new Date().toISOString(),
-              })
-              .then(() => {}, () => {});
-            console.log(`[Agent/Schedule] IA pausada por ${pauseMin}min p/ ${maskJid(remoteJid)} (pós-agendamento).`);
-          }
-        } catch { /* não-fatal */ }
-
         const startBRFormatted = startDt.toLocaleDateString("pt-BR", {
           weekday: "long",
           day: "2-digit",
           month: "long",
-          timeZone: "America/Sao_Paulo",
+          timeZone: tz,
         });
         const timeBRFormatted = startDt.toLocaleTimeString("pt-BR", {
           hour: "2-digit",
           minute: "2-digit",
-          timeZone: "America/Sao_Paulo",
+          timeZone: tz,
+          hourCycle: "h23",
         });
 
+        const sendMeetLinkToClient = agentConfig.options?.calendar_send_meet_link !== false;
         const meetUrl = meetUri || (meetLinkStr ? meetLinkStr.match(/https?:\/\/\S+/)?.[0] || "" : "");
-        const meetDirective = meetUrl
-          ? ` Link do Google Meet gerado: ${meetUrl}. OBRIGATÓRIO: inclua este link na sua mensagem de confirmação para o cliente.`
-          : "";
+        const meetDirective =
+          meetUrl && sendMeetLinkToClient
+            ? ` Link do Google Meet gerado: ${meetUrl}. OBRIGATÓRIO: inclua este link na sua mensagem de confirmação para o cliente.`
+            : meetUrl && !sendMeetLinkToClient
+              ? " NÃO envie o link do Google Meet para o cliente (envio desativado nas configurações)."
+              : "";
         const emailDirective = attendeeEmail
           ? ` Convite oficial do Google Calendar enviado para o e-mail: ${attendeeEmail}.`
           : "";
@@ -466,17 +573,21 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
         functionResultRes = {
           scheduled: true,
           event_id: evId,
-          meet_link: meetUrl || null,
+          meet_link: sendMeetLinkToClient ? (meetUrl || null) : null,
+          pause_after_schedule_minutes: validPauseMin,
           start_datetime: callArgs.start_datetime,
           date_formatted: startBRFormatted,
           time_formatted: timeBRFormatted,
           message: `Agendamento CONFIRMADO com sucesso para ${startBRFormatted} às ${timeBRFormatted}.${meetDirective}${emailDirective} Confirme com o cliente com simpatia e informe os detalhes.`,
         };
       }
+      }
     }
   } catch (mcpErr: unknown) {
-    console.error("[MCP Error]:", mcpErr);
-    const errMsg = mcpErr instanceof Error ? mcpErr.message : String(mcpErr);
+    console.error("[MCP Error]:", isInvalidGrantError(mcpErr) ? "invalid_grant" : mcpErr);
+    const errMsg = isInvalidGrantError(mcpErr)
+      ? "Token do Google Calendar expirado/revogado (invalid_grant). Reconecte a agenda nas configurações."
+      : (mcpErr instanceof Error ? mcpErr.message : String(mcpErr));
     functionResultRes = {
       scheduled: false,
       message: `Falha na integração: ${errMsg}. Peça desculpas ao cliente e avise que o sistema está indisponível.`,
@@ -492,26 +603,40 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
 
 export async function executeCheckGoogleCalendarAvailability(ctx: {
   callArgs: Record<string, unknown>;
-  agentConfig: { id?: number; schedules?: unknown; is_24h?: boolean | null; options?: Record<string, unknown> };
+  agentConfig: { id?: number; schedules?: unknown; is_24h?: boolean | null; options?: Record<string, unknown> | null };
+  clientId?: string;
   calendarDuration: number;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
-  const { callArgs, agentConfig, calendarDuration, callLogs } = ctx;
-  console.log("[MCP] Checando disponibilidade no Google Calendar ->", callArgs);
+  const { callArgs, agentConfig, clientId, calendarDuration, callLogs } = ctx;
+  const tz = resolveAgentTimeZone(agentConfig);
+  console.log("[MCP] Checando disponibilidade no Google Calendar ->", {
+    date: callArgs.date,
+    agentId: agentConfig.id,
+  });
   let functionResultRes: Record<string, unknown> = { available: false, message: "Erro ao consultar agenda." };
 
   try {
+    const rawDate = String(callArgs.date || "").trim();
+    const targetDate = rawDate.slice(0, 10);
+    if (!isValidIsoDate(targetDate)) {
+      return {
+        available: false,
+        free_slots: [],
+        message: `Data inválida "${rawDate}". Informe a data no formato YYYY-MM-DD.`,
+      };
+    }
+
     const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
     if (!oauthTokens?.refresh_token) throw new Error("Agente não autenticado no Google.");
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
     const calendar = google.calendar({ version: "v3", auth });
 
-    const rawDate = String(callArgs.date || "").trim();
-    const targetDate = rawDate.slice(0, 10);
     const daySchedule = resolveDayScheduleForDate(
       targetDate,
       agentConfig.schedules,
       Boolean(agentConfig.is_24h),
+      tz,
     );
 
     if (daySchedule.closed) {
@@ -521,21 +646,26 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
         message: `Na data ${targetDate}${daySchedule.weekdayName ? ` (${daySchedule.weekdayName})` : ""}, não há expediente de atendimento configurado. Pergunte se o cliente prefere outro dia útil.`,
       };
     } else {
-      const timeMin = new Date(`${targetDate}T${daySchedule.startTime}:00-03:00`).toISOString();
-      const timeMax = new Date(`${targetDate}T${daySchedule.endTime}:00-03:00`).toISOString();
+      const tzOffset = resolveTimezoneOffsetForDate(targetDate, tz);
+      const timeMin = new Date(`${targetDate}T${daySchedule.startTime}:00${tzOffset}`).toISOString();
+      const timeMax = new Date(`${targetDate}T${daySchedule.endTime}:00${tzOffset}`).toISOString();
 
       const freeBusyRes = await calendar.freebusy.query({
         requestBody: { timeMin, timeMax, items: [{ id: "primary" }] },
       });
       const googleBusy = freeBusyRes.data.calendars?.["primary"]?.busy || [];
 
-      const { data: dbAppointments } = await supabase
+      let apptQuery = supabase
         .from("appointments")
         .select("start_at, end_at")
         .eq("agent_id", agentConfig.id)
         .in("status", ["confirmed", "tentative"])
-        .gte("start_at", `${targetDate}T00:00:00-03:00`)
-        .lte("start_at", `${targetDate}T23:59:59-03:00`);
+        .gte("start_at", `${targetDate}T00:00:00${tzOffset}`)
+        .lte("start_at", `${targetDate}T23:59:59${tzOffset}`);
+      if (clientId) {
+        apptQuery = apptQuery.eq("client_id", clientId);
+      }
+      const { data: dbAppointments } = await apptQuery;
 
       const allBusy = [
         ...googleBusy.map((b) => ({ start: b.start || "", end: b.end || "" })),
@@ -554,6 +684,7 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
         stepMinutes: 30,
         nowDate: new Date(),
         minBufferMinutes: 30,
+        timeZone: tz,
       });
 
       if (freeSlots.length > 0) {
@@ -572,8 +703,10 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
       }
     }
   } catch (mcpErr: unknown) {
-    console.error("[MCP FreeBusy Error]:", mcpErr);
-    const errMsg = mcpErr instanceof Error ? mcpErr.message : String(mcpErr);
+    console.error("[MCP FreeBusy Error]:", isInvalidGrantError(mcpErr) ? "invalid_grant" : mcpErr);
+    const errMsg = isInvalidGrantError(mcpErr)
+      ? "Token do Google Calendar expirado/revogado (invalid_grant). Reconecte a agenda nas configurações."
+      : (mcpErr instanceof Error ? mcpErr.message : String(mcpErr));
     functionResultRes = { available: false, message: `Falha na consulta de tempo: ${errMsg}` };
   }
 
@@ -586,13 +719,18 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
 
 export async function executeListGoogleCalendarEvents(ctx: {
   callArgs: Record<string, unknown>;
-  agentConfig: { id?: number; options?: Record<string, unknown> };
+  agentConfig: { id?: number; options?: Record<string, unknown> | null };
   clientId: string;
   remoteJid: string;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
   const { callArgs, agentConfig, clientId, remoteJid, callLogs } = ctx;
-  console.log("[MCP] Listando eventos do Google Calendar ->", callArgs);
+  const tz = resolveAgentTimeZone(agentConfig);
+  console.log("[MCP] Listando eventos do Google Calendar ->", {
+    date_from: callArgs.date_from,
+    date_to: callArgs.date_to,
+    jid: maskJid(remoteJid),
+  });
   let functionResultRes: Record<string, unknown> = {
     found: false,
     events: [],
@@ -600,17 +738,26 @@ export async function executeListGoogleCalendarEvents(ctx: {
   };
 
   try {
+    const dFrom = String(callArgs.date_from || "").trim().slice(0, 10);
+    const dTo = String(callArgs.date_to || dFrom).trim().slice(0, 10);
+    if (!isValidIsoDate(dFrom) || !isValidIsoDate(dTo)) {
+      return {
+        found: false,
+        events: [],
+        message: "Datas inválidas. Informe date_from/date_to no formato YYYY-MM-DD.",
+      };
+    }
+
     const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
     if (!oauthTokens?.refresh_token) throw new Error("Agente não autenticado no Google.");
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
     const calendar = google.calendar({ version: "v3", auth });
 
-    const dFrom = callArgs.date_from as string;
-    const dTo = (callArgs.date_to as string) || dFrom;
-    const timeMin = new Date(`${dFrom}T00:00:00-03:00`).toISOString();
-    const timeMax = new Date(`${dTo}T23:59:59-03:00`).toISOString();
+    const fromOffset = resolveTimezoneOffsetForDate(dFrom, tz);
+    const toOffset = resolveTimezoneOffsetForDate(dTo, tz);
+    const timeMin = new Date(`${dFrom}T00:00:00${fromOffset}`).toISOString();
+    const timeMax = new Date(`${dTo}T23:59:59${toOffset}`).toISOString();
 
-    const contactDigits = normalizeDigits(remoteJid);
     const { data: contactAppts } = await supabase
       .from("appointments")
       .select("google_event_id, remote_jid")
@@ -622,7 +769,7 @@ export async function executeListGoogleCalendarEvents(ctx: {
 
     const ownedEventIds = new Set(
       ((contactAppts || []) as Array<{ google_event_id?: string | null; remote_jid?: string | null }>)
-        .filter((a) => a.google_event_id && normalizeDigits(a.remote_jid) === contactDigits)
+        .filter((a) => a.google_event_id && jidsMatchWithBrVariants(a.remote_jid, remoteJid))
         .map((a) => String(a.google_event_id)),
     );
 
@@ -676,14 +823,17 @@ export async function executeListGoogleCalendarEvents(ctx: {
 
 export async function executeCancelGoogleCalendarEvent(ctx: {
   callArgs: Record<string, unknown>;
-  agentConfig: { id?: number; name?: string | null; options?: Record<string, unknown>; scheduler_config?: Record<string, unknown> };
+  agentConfig: { id?: number; name?: string | null; options?: Record<string, unknown> | null; scheduler_config?: Record<string, unknown> | null };
   clientId: string;
   remoteJid: string;
   instanceName: string;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
   const { callArgs, agentConfig, clientId, remoteJid, instanceName, callLogs } = ctx;
-  console.log("[MCP] Cancelando evento do Google Calendar ->", callArgs);
+  console.log("[MCP] Cancelando evento do Google Calendar ->", {
+    event_id: callArgs.event_id,
+    jid: maskJid(remoteJid),
+  });
   let functionResultRes: Record<string, unknown> = {
     cancelled: false,
     message: "Erro ao cancelar evento.",
@@ -707,7 +857,8 @@ export async function executeCancelGoogleCalendarEvent(ctx: {
     if (apptLookupErr) throw new Error("Falha ao validar ownership do evento.");
 
     const wrongTenant = !apptRow;
-    const wrongContact = !wrongTenant && normalizeDigits((apptRow as { remote_jid?: string }).remote_jid) !== normalizeDigits(remoteJid);
+    const wrongContact =
+      !wrongTenant && !jidsMatchWithBrVariants((apptRow as { remote_jid?: string }).remote_jid, remoteJid);
     if (wrongTenant || wrongContact) {
       functionResultRes = {
         cancelled: false,

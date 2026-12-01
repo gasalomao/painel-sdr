@@ -325,6 +325,31 @@ export async function synthesizePttAudioOggOpus(params: {
     };
     await writeDailyTtsUsage(params.clientId, now, nextUsage);
 
+    const usdPerChar = /tts-1-hd/i.test(model) ? 30e-6 : 15e-6;
+    const estimatedUsd = Math.round(cleanText.length * usdPerChar * 1e10) / 1e10;
+    try {
+      const { logTokenUsage } = await import("@/lib/token-usage");
+      await logTokenUsage({
+        source: "agent",
+        sourceLabel: "Espelhamento Áudio PTT (TTS)",
+        model,
+        provider: "OpenAI",
+        promptTokens: cleanText.length,
+        completionTokens: 0,
+        totalTokens: cleanText.length,
+        costUsd: estimatedUsd,
+        clientId: params.clientId || undefined,
+        metadata: {
+          kind: "tts_mirror",
+          voice,
+          chars: cleanText.length,
+          estimated: true,
+        },
+      });
+    } catch {
+      // Telemetry never blocks PTT delivery
+    }
+
     return {
       ok: true,
       base64,

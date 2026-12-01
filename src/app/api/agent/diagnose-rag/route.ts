@@ -38,7 +38,7 @@ export async function GET(req: NextRequest) {
   // 1) Agente existe + é desse cliente?
   const { data: agent } = await supabaseAdmin
     .from("agent_settings")
-    .select("id, name, is_active, client_id")
+    .select("id, name, is_active, client_id, options")
     .eq("id", agentId)
     .maybeSingle();
   if (!agent) {
@@ -111,13 +111,20 @@ export async function GET(req: NextRequest) {
   if (testQuery.trim()) {
     try {
       const keys = await getAiKeys();
+      const agentOpts = ((agent as { options?: Record<string, unknown> | null }).options || {}) as Record<string, unknown>;
+      const geminiApiKey = (agentOpts.gemini_api_key as string | undefined) || keys.gemini || "";
+      const openrouterApiKey = (agentOpts.openrouter_api_key as string | undefined) || keys.openrouter || null;
+      const nvidiaApiKey = (agentOpts.nvidia_api_key as string | undefined) || keys.nvidia || null;
       const hits = await searchKnowledge({
         query: testQuery.trim(),
         agentId,
         clientId: agent.client_id || auth.clientId,
-        apiKey: keys.gemini || "",
+        apiKey: geminiApiKey,
+        geminiApiKey,
+        openrouterApiKey,
+        nvidiaApiKey,
         topK: 5,
-        minSimilarity: 0.20, // bem baixo pra diagnóstico — ver tudo que chega perto
+        minSimilarity: 0.35, // alinhado ao motor de produção para evitar falso-positivo
       });
       testResult = {
         query: testQuery.trim(),
@@ -152,7 +159,7 @@ export async function GET(req: NextRequest) {
     verdict = `Modelo de embeddings foi trocado: chunks indexados com [${distinctModels.join(", ")}] mas config atual é "${configuredModel}". Vetores não são comparáveis.`;
     actionable = "POST /api/agent/reindex-kb pra re-indexar tudo com o modelo novo.";
   } else if (testQuery.trim() && testResult?.hits_count === 0) {
-    verdict = `Busca por "${testQuery.trim()}" retornou 0 matches. Pode ser threshold (0.20) alto demais, ou termos sinônimos ausentes.`;
+    verdict = `Busca por "${testQuery.trim()}" retornou 0 matches. Pode ser threshold (0.35) alto demais, ou termos sinônimos ausentes.`;
     actionable = "Adicione o termo que o cliente usa no título/conteúdo do catálogo. Ex: cliente diz 'celular' → título 'Celulares e Smartphones'.";
   }
 

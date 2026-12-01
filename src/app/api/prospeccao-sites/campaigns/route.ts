@@ -1,15 +1,49 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
-import { requireClientId } from "@/lib/tenant";
+import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
 import { requireFeatureAccess } from "@/lib/saas-limits";
 import { validateCampaignInstanceAccess } from "@/lib/campaign-instance-access";
 import { enforceClientDefaultModel } from "@/lib/enforce-model";
 import { computePriority, passesFilters, type ProspecOrderBy, type ProspecOrderDir } from "@/lib/prospeccao-priority";
-import { parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
+import { isAutoPoolInstance, parseWeekendB2BGuardMode, serializeWeekendB2BGuardMode } from "@/lib/campaign-pool";
 import { saveCampaignAbConfig } from "@/lib/campaign-ab-testing";
 import { isFranchiseLead } from "@/lib/mentor-presets";
+import { makeInstagramJid, makeInstagramPendingJid } from "@/lib/jid-utils";
+import { normalizeInstagramProfile } from "@/lib/scraper-instagram";
 
 export const dynamic = "force-dynamic";
+
+function extractIgHandleSafe(raw: string | null | undefined): string | null {
+  const url = normalizeInstagramProfile(raw || "");
+  if (url) {
+    const m = url.match(/instagram\.com\/([a-z0-9._]{1,30})/i);
+    if (m?.[1]) return m[1].toLowerCase();
+  }
+  const clean = String(raw || "").trim().replace(/^@+/, "").toLowerCase();
+  return /^[a-z0-9._]{1,30}$/.test(clean) && /[a-z]/.test(clean) ? clean : null;
+}
+
+function resolveLeadTargetJid(
+  lead: { remoteJid?: string | null; instagram?: string | null; ig_scoped_id?: string | null },
+  channelMode: "whatsapp" | "instagram" | "cascade",
+): string | null {
+  const existingJid = typeof lead.remoteJid === "string" ? lead.remoteJid.trim() : "";
+  if (channelMode === "whatsapp") {
+    return existingJid || null;
+  }
+  if (channelMode === "cascade" && existingJid) {
+    return existingJid;
+  }
+  const igsid = typeof lead.ig_scoped_id === "string" ? lead.ig_scoped_id.trim() : "";
+  if (igsid && /^\d{5,30}$/.test(igsid)) {
+    return makeInstagramJid(igsid);
+  }
+  const handle = extractIgHandleSafe(lead.instagram);
+  if (handle) {
+    return makeInstagramPendingJid(handle);
+  }
+  return existingJid || null;
+}
 
 /** GET /api/prospeccao-sites/campaigns — campanhas de prospecção sites */
 export async function GET(req: NextRequest) {
@@ -37,6 +71,8 @@ export async function GET(req: NextRequest) {
       `campaign_cold_shield:${id}`,
       `campaign_ab_config:${id}`,
       `campaign_include_franchises:${id}`,
+      `campaign_channel:${id}`,
+      `campaign_instagram_instance:${id}`,
     ]);
     try {
       const { data: cfgRows } = await supabase
@@ -60,6 +96,14 @@ export async function GET(req: NextRequest) {
     c.weekend_guard = rawWg !== undefined ? parseWeekendB2BGuardMode(rawWg) : false;
     c.cold_shield = readFlag(c.id, "campaign_cold_shield", true);
     c.include_franchises = readFlag(c.id, "campaign_include_franchises", false);
+    const rawChannel = flagMap.get(`campaign_channel:${c.id}`);
+    if (!c.channel) {
+      c.channel = rawChannel === "instagram" || rawChannel === "cascade" ? rawChannel : "whatsapp";
+    }
+    const rawIgInst = flagMap.get(`campaign_instagram_instance:${c.id}`);
+    if (rawIgInst) {
+      c.instagram_instance_name = rawIgInst;
+    }
     const rawAb = flagMap.get(`campaign_ab_config:${c.id}`);
     if (rawAb) {
       try {
@@ -102,14 +146,32 @@ export async function POST(req: NextRequest) {
       min_reviews = 0,
       min_rating = 0,
       include_franchises = false,
+      channel: rawChannelBody,
+      outreach_channel: rawOutreachChannelBody,
+      instagram_instance_name = null,
     } = body;
+
+    const rawChannelNorm = String(rawChannelBody ?? rawOutreachChannelBody ?? "whatsapp").trim().toLowerCase();
+    if (rawChannelNorm !== "whatsapp" && rawChannelNorm !== "instagram" && rawChannelNorm !== "cascade") {
+      return NextResponse.json(
+        { success: false, error: 'channel inválido. Use "whatsapp", "instagram" ou "cascade".' },
+        { status: 400 },
+      );
+    }
+    const channelMode: "whatsapp" | "instagram" | "cascade" = rawChannelNorm;
+    const igInstanceName = typeof instagram_instance_name === "string" ? instagram_instance_name.trim() : "";
 
     const orderBy = (["reviews", "rating", "created_at", "qualification"].includes(order_by) ? order_by : "qualification") as ProspecOrderBy;
     const orderDir = (order_dir === "asc" ? "asc" : "desc") as ProspecOrderDir;
     const minReviews = Math.max(Number(min_reviews) || 0, 0);
     const minRating = Math.max(Number(min_rating) || 0, 0);
 
-    if (!name || !instance_name || !message_template) {
+    let effectiveInstanceName = typeof instance_name === "string" ? instance_name.trim() : "";
+    if (channelMode === "instagram" && !effectiveInstanceName) {
+      effectiveInstanceName = igInstanceName || "__auto_pool__";
+    }
+
+    if (!name || !effectiveInstanceName || !message_template) {
       return NextResponse.json({ success: false, error: "Faltam campos: name, instance_name, message_template" }, { status: 400 });
     }
     if (!ctx.isAdmin && Number(min_interval_seconds) < 15) {
@@ -124,9 +186,24 @@ export async function POST(req: NextRequest) {
     if (Number(min_interval_seconds) > Number(max_interval_seconds)) {
       return NextResponse.json({ success: false, error: "min_interval > max_interval" }, { status: 400 });
     }
-    const access = await validateCampaignInstanceAccess(ctx.clientId, String(instance_name));
-    if (!access.ok) {
-      return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+    if (channelMode === "instagram") {
+      if (!isAutoPoolInstance(effectiveInstanceName)) {
+        const ownsIg = await isInstanceOwnedByClient(effectiveInstanceName, ctx.clientId);
+        if (!ownsIg) {
+          return NextResponse.json({ success: false, error: "Conexão Instagram não pertence a este cliente" }, { status: 403 });
+        }
+      }
+    } else {
+      const access = await validateCampaignInstanceAccess(ctx.clientId, effectiveInstanceName);
+      if (!access.ok) {
+        return NextResponse.json({ success: false, error: access.error }, { status: access.status });
+      }
+      if (igInstanceName && !isAutoPoolInstance(igInstanceName)) {
+        const ownsIg = await isInstanceOwnedByClient(igInstanceName, ctx.clientId);
+        if (!ownsIg) {
+          return NextResponse.json({ success: false, error: "Conexão Instagram não pertence a este cliente" }, { status: 403 });
+        }
+      }
     }
     if (!Array.isArray(lead_ids) || lead_ids.length === 0) {
       return NextResponse.json({ success: false, error: "Selecione ao menos 1 lead" }, { status: 400 });
@@ -135,7 +212,8 @@ export async function POST(req: NextRequest) {
     const insertPayload: Record<string, any> = {
       client_id: ctx.clientId,
       name,
-      instance_name,
+      instance_name: effectiveInstanceName,
+      channel: channelMode,
       message_template,
       min_interval_seconds,
       max_interval_seconds,
@@ -153,6 +231,7 @@ export async function POST(req: NextRequest) {
 
     let { data: camp, error: cErr } = await supabase.from("campaigns").insert(insertPayload).select().single();
     if (cErr && ((cErr as any).code === "PGRST204" || (cErr as any).code === "42703")) {
+      delete insertPayload.channel;
       delete insertPayload.ai_model;
       delete insertPayload.humanize_messages;
       delete insertPayload.max_daily_previews;
@@ -163,19 +242,20 @@ export async function POST(req: NextRequest) {
     }
     if (cErr || !camp) return NextResponse.json({ success: false, error: cErr?.message || "Falha ao criar" }, { status: 500 });
 
-    // Persiste opções anti-ban para campanhas manuais
+    // Persiste opções anti-ban e canal omnichannel (retrocompatível pré-037)
     try {
-      await supabase
-        .from("app_settings")
-        .upsert([
-          { key: `campaign_antiban:${camp.id}`, value: String(Boolean(antiban_mixer)) },
-          {
-            key: `campaign_weekend_guard:${camp.id}`,
-            value: serializeWeekendB2BGuardMode(weekend_guard),
-          },
-          { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
-          { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
-        ], { onConflict: "key" });
+      const settingsBatch = [
+        { key: `campaign_antiban:${camp.id}`, value: String(Boolean(antiban_mixer)) },
+        {
+          key: `campaign_weekend_guard:${camp.id}`,
+          value: serializeWeekendB2BGuardMode(weekend_guard),
+        },
+        { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
+        { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
+        { key: `campaign_channel:${camp.id}`, value: channelMode },
+        ...(igInstanceName ? [{ key: `campaign_instagram_instance:${camp.id}`, value: igInstanceName }] : []),
+      ];
+      await supabase.from("app_settings").upsert(settingsBatch, { onConflict: "key" });
     } catch {}
 
     if (body.ab_test && typeof body.ab_test === "object") {
@@ -191,42 +271,76 @@ export async function POST(req: NextRequest) {
       } catch {}
     }
 
-    // Resolve leads → targets (filtra tenant p/ evitar cross-tenant injection)
+    // Resolve leads → targets (filtra tenant p/ evitar cross-tenant injection e aceita leads só-IG em modo instagram/cascade)
     const numericLeadIds = (lead_ids || []).map((id: any) => Number(id)).filter((n: number) => !isNaN(n) && n > 0);
-    let leadsQuery = supabase
-      .from("leads_extraidos")
-      .select("id, remoteJid, nome_negocio, ramo_negocio, telefone, opt_out, avaliacao, reviews, created_at, business_details")
-      .in("id", numericLeadIds.length > 0 ? numericLeadIds : lead_ids);
+    const buildLeadsQuery = (selectFields: string) => {
+      let q = supabase
+        .from("leads_extraidos")
+        .select(selectFields)
+        .in("id", numericLeadIds.length > 0 ? numericLeadIds : lead_ids);
+      if (!ctx.isAdmin) {
+        q = q.eq("client_id", ctx.clientId);
+      }
+      return q;
+    };
 
-    if (!ctx.isAdmin) {
-      leadsQuery = leadsQuery.eq("client_id", ctx.clientId);
+    const leadsRes = await buildLeadsQuery(
+      "id, remoteJid, nome_negocio, ramo_negocio, telefone, opt_out, avaliacao, reviews, created_at, business_details, instagram, ig_scoped_id",
+    );
+    let leads = leadsRes.data;
+    if (leadsRes.error && (leadsRes.error.code === "PGRST204" || leadsRes.error.code === "42703")) {
+      const retry = await buildLeadsQuery(
+        "id, remoteJid, nome_negocio, ramo_negocio, telefone, opt_out, avaliacao, reviews, created_at, business_details, instagram",
+      );
+      leads = retry.data;
     }
 
-    const { data: leads } = await leadsQuery;
+    interface ProspecCampaignLeadRow {
+      id: number;
+      remoteJid?: string | null;
+      nome_negocio?: string | null;
+      ramo_negocio?: string | null;
+      telefone?: string | null;
+      opt_out?: boolean | null;
+      avaliacao?: string | number | null;
+      reviews?: string | number | null;
+      created_at?: string | null;
+      business_details?: Record<string, unknown> | null;
+      instagram?: string | null;
+      ig_scoped_id?: string | null;
+    }
 
     const allowFranchises = Boolean(include_franchises);
     let excludedFranchisesCount = 0;
-    const targetsRows = (leads || [])
-      .filter((l: any) => !l.opt_out && l.remoteJid)
-      .filter((l: any) => passesFilters(l, minReviews, minRating))
-      .filter((l: any) => {
+    const targetsRows = ((leads || []) as unknown as ProspecCampaignLeadRow[])
+      .filter((l) => !l.opt_out)
+      .map((l) => ({
+        lead: l,
+        targetJid: resolveLeadTargetJid(
+          { remoteJid: l.remoteJid, instagram: l.instagram, ig_scoped_id: l.ig_scoped_id },
+          channelMode,
+        ),
+      }))
+      .filter((entry): entry is { lead: ProspecCampaignLeadRow; targetJid: string } => Boolean(entry.targetJid))
+      .filter(({ lead }) => passesFilters(lead, minReviews, minRating))
+      .filter(({ lead }) => {
         if (allowFranchises) return true;
-        if (isFranchiseLead(l).isFranchise) {
+        if (isFranchiseLead(lead).isFranchise) {
           excludedFranchisesCount += 1;
           return false;
         }
         return true;
       })
-      .map((l: any) => ({
+      .map(({ lead, targetJid }) => ({
         campaign_id: camp.id,
-        remote_jid: l.remoteJid,
-        nome_negocio: l.nome_negocio,
-        ramo_negocio: l.ramo_negocio,
+        remote_jid: targetJid,
+        nome_negocio: lead.nome_negocio,
+        ramo_negocio: lead.ramo_negocio,
         status: "pending",
-        priority: computePriority(l, orderBy, orderDir),
+        priority: computePriority(lead, orderBy, orderDir),
         client_id: ctx.clientId,
       }))
-      .sort((a: any, b: any) => (b.priority || 0) - (a.priority || 0));
+      .sort((a, b) => (b.priority || 0) - (a.priority || 0));
 
     if (targetsRows.length === 0) {
       await supabase.from("campaigns").delete().eq("id", camp.id).eq("client_id", ctx.clientId);

@@ -26,7 +26,7 @@ async function openAutomation() {
   fireEvent.change(screen.getByPlaceholderText("Ex: Pizzarias SP - Outubro"), { target: { value: "Teste" } });
   fireEvent.change(screen.getByPlaceholderText(/pizzaria/), { target: { value: "padaria" } });
   fireEvent.change(screen.getByPlaceholderText(/São Paulo SP/), { target: { value: "Vitória" } });
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/instances", expect.anything()));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/^\/api\/instances(?:\?channel=all)?$/), expect.anything()));
   fireEvent.click(screen.getByRole("combobox"));
   fireEvent.click(await screen.findByRole("option", { name: "whatsapp-A" }));
 }
@@ -40,8 +40,8 @@ describe("mínimo de avaliações na Prospecção Sites", () => {
   beforeEach(() => {
     fetchMock.mockReset();
     fetchMock.mockImplementation(async (input) => Response.json(
-      input === "/api/instances"
-        ? { instances: [{ instance_name: "whatsapp-A" }] }
+      String(input).startsWith("/api/instances")
+        ? { instances: [{ instance_name: "whatsapp-A", provider: "evolution" }] }
         : { success: true, ok: true, leads: [], total: 0, campaigns: [], automations: [], models: [] },
     ));
     vi.stubGlobal("fetch", fetchMock);

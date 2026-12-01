@@ -1,6 +1,23 @@
 import { isAutoPoolInstance } from "@/lib/campaign-pool";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
+
+const DEFAULT_WHATSAPP_PROVIDERS = ["evolution", "evolution_go", "whatsapp_cloud"] as const;
+
+function getWhatsappProviderList(): string[] {
+  return Array.isArray(WHATSAPP_PROVIDERS) && WHATSAPP_PROVIDERS.length > 0
+    ? [...WHATSAPP_PROVIDERS]
+    : [...DEFAULT_WHATSAPP_PROVIDERS];
+}
+
+function isWhatsappProviderSafe(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (typeof isInstagramProvider === "function" && isInstagramProvider(raw)) return false;
+  if (raw.startsWith("instagram")) return false;
+  return getWhatsappProviderList().includes(raw);
+}
 
 export type InstanceAccessResult =
   | { ok: true }
@@ -50,12 +67,26 @@ export async function validateCampaignInstanceAccess(
   instanceName: string
 ): Promise<InstanceAccessResult> {
   if (isAutoPoolInstance(instanceName)) {
-    const { count } = await supabase
+    // Trap #25: filtrar estritamente WHATSAPP_PROVIDERS no __auto_pool__ WA
+    // (nunca relatar pool WA disponível quando o tenant só possui conta Instagram).
+    const waProviders = getWhatsappProviderList();
+    const baseQuery = supabase
       .from("channel_connections")
-      .select("instance_name", { count: "exact", head: true })
+      .select("instance_name, provider", { count: "exact" })
       .eq("client_id", clientId);
+    const scopedQuery =
+      typeof (baseQuery as unknown as { or?: unknown }).or === "function"
+        ? baseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : baseQuery;
+    const { data, count } = await scopedQuery;
 
-    if (!count || count <= 0) {
+    const validCount = Array.isArray(data)
+      ? data.filter((row) =>
+          isWhatsappProviderSafe((row as { provider?: string | null }).provider),
+        ).length
+      : Number(count || 0);
+
+    if (validCount <= 0) {
       return {
         ok: false,
         status: 400,

@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
+import { getChannelFamily } from "@/lib/providers/types";
 
 export interface HotswapInstanceParams {
   clientId: string;
@@ -15,6 +16,9 @@ export interface HotswapInstanceResult {
   migratedCampaigns: number;
   migratedFollowups: number;
   migratedAutomations: number;
+  migratedSessions?: number;
+  migratedAgentFollowups?: number;
+  migratedGlobalPause?: boolean;
 }
 
 /**
@@ -62,12 +66,19 @@ export async function hotswapBannedInstance(
     };
   }
 
-  // Valida que o chip destino pertence ao tenant
-  const { data: newConn } = await supabaseAdmin
-    .from("channel_connections")
-    .select("instance_name, client_id, status")
-    .eq("instance_name", newInst)
-    .maybeSingle();
+  // Valida que o chip destino pertence ao tenant e verifica família de canal (Trap #30)
+  const [{ data: newConn }, { data: oldConnRows }] = await Promise.all([
+    supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, client_id, status, provider")
+      .eq("instance_name", newInst)
+      .maybeSingle(),
+    supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, client_id, status, provider, agent_id")
+      .eq("client_id", clientId)
+      .eq("instance_name", oldInst),
+  ]);
 
   if (newConn && newConn.client_id && newConn.client_id !== clientId) {
     return {
@@ -81,54 +92,82 @@ export async function hotswapBannedInstance(
     };
   }
 
-  // Protege contra hotswap para um chip que está em quarentena ou reabilitação pós-ban
-  try {
-    const { data: newWarmup } = await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .select("is_quarantined, career_mode")
-      .eq("client_id", clientId)
-      .eq("instance_name", newInst)
-      .maybeSingle();
+  const oldConn = (oldConnRows || [])[0] as
+    | { instance_name?: string; provider?: string | null; agent_id?: number | null }
+    | undefined;
+  const newConnTyped = newConn as
+    | { instance_name?: string; client_id?: string | null; status?: string | null; provider?: string | null }
+    | null;
 
-    const nw = newWarmup as { is_quarantined?: boolean; career_mode?: string | null } | null;
-    if (nw?.is_quarantined || nw?.career_mode === "rehab") {
-      return {
-        ok: false,
-        status: 409,
-        error: "O chip substituto selecionado está em quarentena ou reabilitação pós-ban.",
-        migratedAgentIds: [],
-        migratedCampaigns: 0,
-        migratedFollowups: 0,
-        migratedAutomations: 0,
-      };
-    }
-  } catch { /* opcional */ }
+  const resolveFamily = (provider: string | null | undefined): "whatsapp" | "instagram" => {
+    if (typeof getChannelFamily === "function") return getChannelFamily(provider);
+    return String(provider || "").trim().toLowerCase().startsWith("instagram")
+      ? "instagram"
+      : "whatsapp";
+  };
+
+  const oldFamily = resolveFamily(oldConn?.provider);
+  const newFamily = resolveFamily(newConnTyped?.provider);
+  if (oldFamily !== newFamily) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Não é permitido fazer hotswap entre famílias de canal diferentes (WhatsApp e Instagram).",
+      migratedAgentIds: [],
+      migratedCampaigns: 0,
+      migratedFollowups: 0,
+      migratedAutomations: 0,
+    };
+  }
+
+  // Protege contra hotswap para um chip WhatsApp que está em quarentena ou reabilitação pós-ban
+  if (newFamily === "whatsapp") {
+    try {
+      const { data: newWarmup } = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("is_quarantined, career_mode")
+        .eq("client_id", clientId)
+        .eq("instance_name", newInst)
+        .maybeSingle();
+
+      const nw = newWarmup as { is_quarantined?: boolean; career_mode?: string | null } | null;
+      if (nw?.is_quarantined || nw?.career_mode === "rehab") {
+        return {
+          ok: false,
+          status: 409,
+          error: "O chip substituto selecionado está em quarentena ou reabilitação pós-ban.",
+          migratedAgentIds: [],
+          migratedCampaigns: 0,
+          migratedFollowups: 0,
+          migratedAutomations: 0,
+        };
+      }
+    } catch { /* opcional */ }
+  }
 
   const migratedAgentIds: number[] = [];
 
   // 1. Transfere vínculo de agente IA
-  const { data: oldConns } = await supabaseAdmin
-    .from("channel_connections")
-    .select("agent_id")
-    .eq("client_id", clientId)
-    .eq("instance_name", oldInst);
+  const oldConns = oldConnRows;
 
   const boundAgentId = (oldConns || [])
     .map((r) => Number((r as { agent_id?: number | null }).agent_id))
     .find((id) => Number.isFinite(id) && id > 0);
 
   if (boundAgentId) {
+    const upsertPayload: Record<string, unknown> = {
+      instance_name: newInst,
+      agent_id: boundAgentId,
+      client_id: clientId,
+      status: newConnTyped?.status || "open",
+    };
+    if (newConnTyped?.provider) {
+      upsertPayload.provider = newConnTyped.provider;
+    }
+
     await supabaseAdmin
       .from("channel_connections")
-      .upsert(
-        {
-          instance_name: newInst,
-          agent_id: boundAgentId,
-          client_id: clientId,
-          status: (newConn as { status?: string } | null)?.status || "open",
-        },
-        { onConflict: "instance_name" }
-      );
+      .upsert(upsertPayload, { onConflict: "instance_name" });
 
     await supabaseAdmin
       .from("channel_connections")
@@ -190,6 +229,96 @@ export async function hotswapBannedInstance(
       .eq("status", "pending");
   } catch { /* tabela opcional sem 031 */ }
 
+  // 6. Migra sessões ativas de atendimento da instância antiga para a nova
+  let migratedSessions = 0;
+  try {
+    const { data: movedSessions, error: sessErr } = await supabaseAdmin
+      .from("sessions")
+      .update({ instance_name: newInst })
+      .eq("client_id", clientId)
+      .eq("instance_name", oldInst)
+      .select("id");
+    if (!sessErr) {
+      migratedSessions = Array.isArray(movedSessions) ? movedSessions.length : 0;
+    } else if (sessErr.code === "23505") {
+      // Colisão de unique (contact_id, instance_name): migra individualmente as não-colidentes
+      const { data: oldSessions } = await supabaseAdmin
+        .from("sessions")
+        .select("id")
+        .eq("client_id", clientId)
+        .eq("instance_name", oldInst);
+      for (const s of (oldSessions || []) as Array<{ id?: string }>) {
+        if (!s?.id) continue;
+        const { error: singleErr } = await supabaseAdmin
+          .from("sessions")
+          .update({ instance_name: newInst })
+          .eq("id", s.id)
+          .eq("client_id", clientId);
+        if (!singleErr) migratedSessions++;
+      }
+    }
+  } catch { /* tabela opcional ou mock mínimo */ }
+
+  // 7. Migra agent_followups pendentes para a nova instância
+  let migratedAgentFollowups = 0;
+  try {
+    const { data: movedAgFollowups } = await supabaseAdmin
+      .from("agent_followups")
+      .update({ instance_name: newInst })
+      .eq("client_id", clientId)
+      .eq("instance_name", oldInst)
+      .eq("status", "pending")
+      .select("id");
+    migratedAgentFollowups = Array.isArray(movedAgFollowups) ? movedAgFollowups.length : 0;
+  } catch { /* tabela opcional */ }
+
+  // 8. Migra pausa global da instância (global_ai_paused_until:<oldInst> → <newInst>)
+  let migratedGlobalPause = false;
+  try {
+    const oldPauseKey = `global_ai_paused_until:${oldInst}`;
+    const newPauseKey = `global_ai_paused_until:${newInst}`;
+    const { data: pauseRow } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", oldPauseKey)
+      .maybeSingle();
+    const rawVal = typeof pauseRow?.value === "string" ? pauseRow.value.trim() : "";
+    const isActivePause =
+      rawVal === "forever" ||
+      (rawVal !== "" && !Number.isNaN(new Date(rawVal).getTime()) && new Date(rawVal) > new Date());
+    if (isActivePause) {
+      const nowIso = new Date().toISOString();
+      await supabaseAdmin
+        .from("app_settings")
+        .upsert({ key: newPauseKey, value: rawVal, updated_at: nowIso }, { onConflict: "key" });
+      await supabaseAdmin
+        .from("app_settings")
+        .upsert({ key: oldPauseKey, value: "", updated_at: nowIso }, { onConflict: "key" });
+      migratedGlobalPause = true;
+    }
+  } catch { /* opcional */ }
+
+  // 9. Invalida caches de canal, agente e pausa global para ambos os chips
+  try {
+    const chMod = await import("@/lib/channel");
+    if (typeof chMod.invalidateChannelCache === "function") {
+      chMod.invalidateChannelCache(oldInst);
+      chMod.invalidateChannelCache(newInst);
+    }
+  } catch { /* opcional */ }
+  try {
+    const botMod = await import("@/lib/bot-status");
+    if (typeof botMod.invalidateGlobalPauseCache === "function") {
+      botMod.invalidateGlobalPauseCache(oldInst);
+      botMod.invalidateGlobalPauseCache(newInst);
+    }
+  } catch { /* opcional */ }
+  if (boundAgentId) {
+    invalidateAgentConfigCache(boundAgentId);
+  } else {
+    invalidateAgentConfigCache();
+  }
+
   return {
     ok: true,
     status: 200,
@@ -197,5 +326,8 @@ export async function hotswapBannedInstance(
     migratedCampaigns,
     migratedFollowups,
     migratedAutomations,
+    migratedSessions,
+    migratedAgentFollowups,
+    migratedGlobalPause,
   };
 }

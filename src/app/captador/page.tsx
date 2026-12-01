@@ -21,8 +21,14 @@ import {
   Building2, Search, Phone, ExternalLink, Copy, Check, Sparkles, AlertCircle,
   SlidersHorizontal, ChevronDown, Globe, MessageCircle, Zap, ShieldCheck, UserCheck, Info,
 } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { cn } from "@/lib/utils";
 import styles from "./captador.module.css";
+import {
+  buildInstagramOpenUrlClient,
+  cleanInstagramHandleClient,
+  formatInstagramSourceBadge,
+} from "@/components/instagram/types";
 import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { parseMinReviews } from "@/lib/scraper-review-count";
@@ -145,6 +151,8 @@ interface Lead {
   reviewCount: string;
   website: string;
   instagram: string;
+  instagramConfidence?: number | null;
+  instagramSource?: string | null;
   facebook: string;
   extractedAt: string;
   // ---- Campos extras do Maps (captura profunda) ----
@@ -229,6 +237,7 @@ export default function CaptadorPage() {
   const [captureAllReviews, setCaptureAllReviews] = useState(false);
   const [filterWithWebsite, setFilterWithWebsite] = useState(false);
   const [filterWithInstagram, setFilterWithInstagram] = useState(false);
+  const [discoverInstagram, setDiscoverInstagram] = useState(false);
   const [turboMode, setTurboMode] = useState(true);
   const [filterClosedBusinesses, setFilterClosedBusinesses] = useState(true);
   const [auditSiteHealth, setAuditSiteHealth] = useState(true);
@@ -409,6 +418,7 @@ export default function CaptadorPage() {
           filterLandlines,
           filterWithWebsite,
           filterWithInstagram,
+          discoverInstagram,
           turboMode,
           filterClosedBusinesses,
           auditSiteHealth,
@@ -712,6 +722,7 @@ export default function CaptadorPage() {
       filterLandlines,
       filterWithWebsite,
       filterWithInstagram,
+      discoverInstagram,
       captureAllReviews,
       reviewsAiEnabled,
       turboMode,
@@ -734,6 +745,7 @@ export default function CaptadorPage() {
     setFilterLandlines(next.filterLandlines);
     setFilterWithWebsite(next.filterWithWebsite);
     setFilterWithInstagram(next.filterWithInstagram);
+    setDiscoverInstagram(Boolean(next.discoverInstagram));
     setCaptureAllReviews(next.captureAllReviews);
     setReviewsAiEnabled(next.reviewsAiEnabled);
     setTurboMode(next.turboMode);
@@ -1241,7 +1253,7 @@ export default function CaptadorPage() {
                             Somente com Instagram
                           </label>
                           <p id="captador-instagram-help" className={styles.optionDesc}>
-                            Exige perfil informado no Google Maps; não busca no site.
+                            Filtra apenas empresas que possuam @Instagram identificado.
                           </p>
                         </div>
                         <input
@@ -1249,8 +1261,28 @@ export default function CaptadorPage() {
                           type="checkbox"
                           disabled={isRunning}
                           checked={filterWithInstagram}
-                          onChange={e => setFilterWithInstagram(e.target.checked)}
+                          onChange={e => applyCaptadorFilterSync({ type: "filterWithInstagram", value: e.target.checked })}
                           aria-describedby="captador-instagram-help"
+                          className={styles.toggleInput}
+                        />
+                      </div>
+
+                      <div className={styles.optionRow}>
+                        <div className={styles.optionCopy}>
+                          <label htmlFor="captador-discover-instagram" className={styles.optionTitle}>
+                            Descobrir @Instagram automaticamente (R$ 0)
+                          </label>
+                          <p id="captador-discover-instagram-help" className={styles.optionDesc}>
+                            Busca o @ real na ficha do Maps, Linktree/bio e web com pontuação anti-falso positivo — funciona até para leads sem site.
+                          </p>
+                        </div>
+                        <input
+                          id="captador-discover-instagram"
+                          type="checkbox"
+                          disabled={isRunning}
+                          checked={discoverInstagram}
+                          onChange={e => applyCaptadorFilterSync({ type: "discoverInstagram", value: e.target.checked })}
+                          aria-describedby="captador-discover-instagram-help"
                           className={styles.toggleInput}
                         />
                       </div>
@@ -2124,6 +2156,32 @@ export default function CaptadorPage() {
                                     <span className="text-[#7f8e83]">—</span>
                                   )
                                 )}
+                                {(() => {
+                                  const rawIg = lead.instagram || (enrich as (LeadEnrichmentData & { extractedInstagram?: string | null }) | undefined)?.extractedInstagram;
+                                  const igHandle = cleanInstagramHandleClient(rawIg);
+                                  if (!igHandle) return null;
+                                  const badge = formatInstagramSourceBadge(
+                                    lead.instagramSource ?? (enrich as (LeadEnrichmentData & { instagramSource?: string | null }) | undefined)?.instagramSource,
+                                    lead.instagramConfidence ?? (enrich as (LeadEnrichmentData & { instagramConfidence?: number | null }) | undefined)?.instagramConfidence,
+                                  );
+                                  return (
+                                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                      <a
+                                        href={buildInstagramOpenUrlClient(igHandle, "desktop")}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 rounded-md border border-[#5c3048] bg-[#291722] px-1.5 py-0.5 text-[11px] font-medium text-[#f4a8cc] hover:bg-[#351e2c] max-w-full truncate"
+                                        title={`@${igHandle} (${badge.label})`}
+                                      >
+                                        <Instagram className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        <span className="truncate">@{igHandle}</span>
+                                      </a>
+                                      <span className="rounded border border-[#303a32] bg-[#141a16] px-1.5 py-0.5 text-[10px] text-[#a5b1a8] tabular-nums">
+                                        {badge.label}
+                                      </span>
+                                    </div>
+                                  );
+                                })()}
                               </TableCell>
                               <TableCell className="text-[#a5b1a8] whitespace-nowrap text-xs">
                                 {lead.extractedAt}

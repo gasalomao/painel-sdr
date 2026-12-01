@@ -20,14 +20,15 @@ export async function GET(req: NextRequest) {
   if (!instance) {
     return NextResponse.json({ error: "Sem instância configurada e nenhuma encontrada na Evolution. Crie uma em Configurações." }, { status: 400 });
   }
+  const { data: conn } = await supabase
+    .from("channel_connections")
+    .select("client_id")
+    .eq("instance_name", instance)
+    .maybeSingle();
+
   // Cliente comum (ou admin impersonando) só vê diagnóstico da SUA instância.
   // Admin não-impersonando vê qualquer uma.
   if (!auth.isAdmin) {
-    const { data: conn } = await supabase
-      .from("channel_connections")
-      .select("client_id")
-      .eq("instance_name", instance)
-      .maybeSingle();
     if (!conn?.client_id) {
       return NextResponse.json({ error: "Instância sem vínculo de cliente" }, { status: 404 });
     }
@@ -35,9 +36,24 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "Instância não pertence a este cliente" }, { status: 403 });
     }
   }
-  const diagnosis: any = {
+  const scopedClientId = conn?.client_id || auth.clientId;
+  interface DiagnosisCheck {
+    step: string;
+    ok: boolean;
+    message: string;
+    events?: string[];
+    expected?: string | null;
+    registered?: string | null;
+    sample?: unknown;
+  }
+  const diagnosis: {
+    instance: string;
+    checks: DiagnosisCheck[];
+    verdict: string;
+    action: string;
+  } = {
     instance,
-    checks: [] as any[],
+    checks: [],
     verdict: "",
     action: "",
   };
@@ -72,7 +88,7 @@ export async function GET(req: NextRequest) {
     const j = JSON.parse(text);
     // Evolution v2 retorna o objeto direto ou dentro de { webhook: ... }
     const w = j?.webhook || j;
-    registeredUrl = w?.url || w?.enabled === false ? null : (w?.url || null);
+    registeredUrl = w?.enabled === false ? null : (w?.url || null);
     registeredEvents = w?.events || [];
 
     if (!registeredUrl) {
@@ -152,6 +168,7 @@ export async function GET(req: NextRequest) {
   const { data: recentLogs } = await supabase
     .from("webhook_logs")
     .select("event, payload, created_at")
+    .eq("client_id", scopedClientId)
     .eq("instance_name", instance)
     .gte("created_at", tenMinAgo)
     .order("created_at", { ascending: false })
@@ -180,6 +197,8 @@ export async function GET(req: NextRequest) {
   const { data: recentFails } = await supabase
     .from("webhook_logs")
     .select("event, payload, created_at")
+    .eq("client_id", scopedClientId)
+    .eq("instance_name", instance)
     .in("event", ["WEBHOOK_DASH_INSERT_FAIL", "WEBHOOK_V2_INSERT_FAIL", "WEBHOOK_SESSION_FAIL"])
     .gte("created_at", tenMinAgo)
     .order("created_at", { ascending: false })

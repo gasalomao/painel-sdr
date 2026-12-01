@@ -100,7 +100,7 @@ describe("Agente IA — regressão do refinamento visual", () => {
     await openPage();
     expect(screen.getByRole("combobox", { name: "Agente selecionado" })).toBeDefined();
     expect(screen.getByRole("complementary", { name: "Guia de configuração" })).toBeDefined();
-    for (const title of ["Quem é sua IA?", "Conectar no WhatsApp", "Como a IA conversa", "Agenda e Reuniões", "Base de Conhecimento", "Instruções da IA"]) {
+    for (const title of ["Quem é sua IA?", "Canais de Atendimento", "Como a IA conversa", "Agenda e Reuniões", "Base de Conhecimento", "Instruções da IA"]) {
       expect(screen.getByRole("region", { name: title })).toBeDefined();
     }
     fireEvent.change(screen.getByLabelText("Nome do Agente"), { target: { value: "Clara atualizada" } });
@@ -141,7 +141,7 @@ describe("Agente IA — regressão do refinamento visual", () => {
     expect(screen.getByRole("switch", { name: /Atender grupos/ })).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: /Salvar/ }));
     await waitFor(() => expect(writes).toHaveLength(1));
-    expect(writes[0].payload).toMatchObject({ agent_id: 7001, section: "schedules", is_24h: true, away_message: "Retornamos às 8h", disable_groups: false });
+    expect(writes[0].payload).toMatchObject({ agent_id: 7001, section: "schedules", is_24h: true, away_message: "Retornamos às 8h", disable_groups: true });
   });
 
   it("mantém testes, etapas e logs acessíveis e não executa exclusão cancelada", async () => {

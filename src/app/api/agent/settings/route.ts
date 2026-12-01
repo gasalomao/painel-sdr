@@ -4,8 +4,76 @@ import { requireClientId } from "@/lib/tenant";
 import { assertTenantCanCreateAgent, assertTenantCanCreateInstance, getTenantSaasLimits } from "@/lib/saas-limits";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { cloneAgentForClient } from "@/lib/agent-clone";
+import { getChannelFamily, isInstagramProvider } from "@/lib/providers/types";
 
 export const dynamic = "force-dynamic";
+
+export interface NormalizedChannelSettings {
+  whatsapp_enabled: boolean;
+  instagram_enabled: boolean;
+  instagram_audio_transcription: boolean;
+  instagram_to_whatsapp_bridge: boolean;
+  instagram_bridge_whatsapp_phone: string;
+  instagram_comment_to_dm: boolean;
+  instagram_comment_keywords: string[];
+  instagram_comment_reply_text: string;
+  instagram_followup_before_24h: boolean;
+  instagram_followup_wa_fallback: boolean;
+}
+
+function normalizeChannelSettings(
+  existingRaw: unknown,
+  incomingRaw: unknown,
+): NormalizedChannelSettings {
+  const existing =
+    existingRaw && typeof existingRaw === "object" && !Array.isArray(existingRaw)
+      ? (existingRaw as Record<string, unknown>)
+      : {};
+  const incoming =
+    incomingRaw && typeof incomingRaw === "object" && !Array.isArray(incomingRaw)
+      ? (incomingRaw as Record<string, unknown>)
+      : {};
+
+  const pickBool = (key: string, fallback: boolean): boolean => {
+    if (typeof incoming[key] === "boolean") return incoming[key] as boolean;
+    if (typeof existing[key] === "boolean") return existing[key] as boolean;
+    return fallback;
+  };
+  const pickStr = (key: string): string => {
+    if (typeof incoming[key] === "string") return (incoming[key] as string).trim();
+    if (typeof existing[key] === "string") return (existing[key] as string).trim();
+    return "";
+  };
+  const rawKeywords =
+    incoming.instagram_comment_keywords !== undefined
+      ? incoming.instagram_comment_keywords
+      : existing.instagram_comment_keywords;
+  const keywords = Array.isArray(rawKeywords)
+    ? rawKeywords
+        .map((k) => (typeof k === "string" ? k.trim() : ""))
+        .filter((k) => k.length > 0)
+        .slice(0, 30)
+    : typeof rawKeywords === "string"
+      ? rawKeywords
+          .split(/[,;\n]+/)
+          .map((k) => k.trim())
+          .filter((k) => k.length > 0)
+          .slice(0, 30)
+      : [];
+
+  return {
+    whatsapp_enabled: pickBool("whatsapp_enabled", true),
+    instagram_enabled: pickBool("instagram_enabled", false),
+    instagram_audio_transcription: pickBool("instagram_audio_transcription", true),
+    instagram_to_whatsapp_bridge: pickBool("instagram_to_whatsapp_bridge", true),
+    instagram_bridge_whatsapp_phone: pickStr("instagram_bridge_whatsapp_phone").slice(0, 40),
+    instagram_comment_to_dm: pickBool("instagram_comment_to_dm", false),
+    instagram_comment_keywords: keywords,
+    instagram_comment_reply_text: pickStr("instagram_comment_reply_text").slice(0, 900),
+    instagram_followup_before_24h: pickBool("instagram_followup_before_24h", true),
+    instagram_followup_wa_fallback: pickBool("instagram_followup_wa_fallback", true),
+  };
+}
 
 export const SECRET_OPTION_KEYS = [
   "google_tokens",
@@ -40,7 +108,143 @@ export function sanitizeAgentRow(
   if (!row) return null;
   return {
     ...row,
+    disable_groups: typeof row.disable_groups === "boolean" ? row.disable_groups : true,
     options: sanitizeAgentOptions(row.options as JsonObject | undefined),
+  };
+}
+
+type WebhookLogQueryParams = {
+  clientId: string;
+  agentId?: number | null;
+  channel?: string | null;
+  event?: string | null;
+  search?: string | null;
+  limit: number;
+  offset: number;
+  connectionsHint?: Array<{ instance_name?: string | null; provider?: string | null; agent_id?: number | null }>;
+};
+
+async function loadFilteredWebhookLogs(params: WebhookLogQueryParams): Promise<{
+  logs: JsonObject[];
+  hasMore: boolean;
+  nextOffset: number;
+  error?: string;
+}> {
+  if (!supabaseAdmin) return { logs: [], hasMore: false, nextOffset: 0 };
+
+  const limit = Math.min(100, Math.max(1, Math.floor(params.limit || 20)));
+  const offset = Math.max(0, Math.floor(params.offset || 0));
+  const cleanChannel =
+    params.channel === "whatsapp" || params.channel === "instagram" ? params.channel : null;
+  const cleanEvent = typeof params.event === "string" ? params.event.trim() : "";
+  const cleanSearch = typeof params.search === "string" ? params.search.trim().toLowerCase() : "";
+  const hasFilters = Boolean(params.agentId || cleanChannel || cleanEvent || cleanSearch);
+
+  let connections = params.connectionsHint;
+  if (!connections && (params.agentId || cleanChannel)) {
+    const { data: connRows } = await supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, provider, agent_id")
+      .eq("client_id", params.clientId);
+    connections = (connRows || []) as Array<{
+      instance_name?: string | null;
+      provider?: string | null;
+      agent_id?: number | null;
+    }>;
+  }
+
+  const agentInstances = new Set<string>();
+  const igInstances = new Set<string>();
+  const waInstances = new Set<string>();
+  for (const conn of connections || []) {
+    const inst = String(conn.instance_name || "").trim();
+    if (!inst) continue;
+    if (params.agentId && Number(conn.agent_id) === params.agentId) {
+      agentInstances.add(inst);
+    }
+    if (isInstagramProvider(conn.provider) || inst.toLowerCase().startsWith("ig_")) {
+      igInstances.add(inst);
+    } else {
+      waInstances.add(inst);
+    }
+  }
+
+  const fetchLimit = hasFilters
+    ? Math.min(500, Math.max(200, (offset + limit) * 5))
+    : offset + limit + 1;
+
+  const { data: rawLogs, error: logsErr } = await supabaseAdmin
+    .from("webhook_logs")
+    .select("*")
+    .eq("client_id", params.clientId)
+    .order("created_at", { ascending: false })
+    .limit(fetchLimit);
+
+  if (logsErr) {
+    return { logs: [], hasMore: false, nextOffset: offset, error: logsErr.message };
+  }
+
+  const rows = ((rawLogs || []) as JsonObject[]).filter((log) => {
+    const inst = String(log.instance_name || "").trim();
+    const evName = String(log.event || "");
+    const payloadObj =
+      log.payload && typeof log.payload === "object" && !Array.isArray(log.payload)
+        ? (log.payload as JsonObject)
+        : null;
+
+    if (params.agentId) {
+      const payloadAgentId = Number(payloadObj?.agent_id ?? payloadObj?.agentId ?? 0);
+      const matchesInstance = Boolean(inst) && agentInstances.has(inst);
+      const matchesPayload = payloadAgentId === params.agentId;
+      if (!matchesInstance && !matchesPayload) return false;
+    }
+
+    if (cleanChannel) {
+      const payloadChannel = String(payloadObj?.channel || "").toLowerCase();
+      const isIg =
+        igInstances.has(inst) ||
+        inst.toLowerCase().startsWith("ig_") ||
+        payloadChannel === "instagram" ||
+        evName.toLowerCase().includes("instagram");
+      if (cleanChannel === "instagram" && !isIg) return false;
+      if (cleanChannel === "whatsapp" && isIg) return false;
+    }
+
+    if (cleanEvent) {
+      const upper = evName.toUpperCase();
+      if (cleanEvent === "errors") {
+        const hasPayloadErr = Boolean(payloadObj?.error || payloadObj?.suppressed || payloadObj?.reason);
+        const isErrEvent =
+          upper.includes("ERROR") ||
+          upper.includes("FAIL") ||
+          upper.includes("PAUSED") ||
+          upper.includes("SKIP") ||
+          upper.includes("VETO") ||
+          upper.includes("TIMEOUT");
+        if (!isErrEvent && !hasPayloadErr) return false;
+      } else if (cleanEvent === "agent") {
+        if (!upper.includes("AGENT")) return false;
+      } else if (cleanEvent === "webhook") {
+        if (upper.startsWith("AGENT_")) return false;
+      } else if (!evName.toLowerCase().includes(cleanEvent.toLowerCase())) {
+        return false;
+      }
+    }
+
+    if (cleanSearch) {
+      const haystack = `${evName} ${inst} ${JSON.stringify(log.payload ?? "")}`.toLowerCase();
+      if (!haystack.includes(cleanSearch)) return false;
+    }
+
+    return true;
+  });
+
+  const sliced = rows.slice(offset, offset + limit);
+  const hasMore = rows.length > offset + limit;
+  return {
+    logs: sliced,
+    hasMore,
+    nextOffset: offset + sliced.length,
   };
 }
 
@@ -78,7 +282,7 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
       .order("created_at"),
     supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, created_at")
+      .select("instance_name, provider, created_at")
       .eq("agent_id", agentId)
       .eq("client_id", clientId)
       .order("created_at", { ascending: true }),
@@ -97,15 +301,19 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
     return null;
   }
 
-  const vinculoInstances = ((connRes.data || []) as Array<{ instance_name?: string }>)
+  const connRows = (connRes.data || []) as Array<{ instance_name?: string; provider?: string | null }>;
+  const vinculoInstances = connRows
     .map((r) => String(r.instance_name || "").trim())
     .filter(Boolean);
+  const waConn = connRows.find((r) => r.instance_name && !isInstagramProvider(r.provider));
+  const igConn = connRows.find((r) => r.instance_name && isInstagramProvider(r.provider));
 
   return {
     agent: sanitizeAgentRow(settingsRes.data as JsonObject),
     knowledge: (kbRes.data || []) as JsonObject[],
     stages: (stagesRes.data || []) as JsonObject[],
-    vinculoInstance: vinculoInstances[0] || "",
+    vinculoInstance: waConn?.instance_name?.trim() || "",
+    vinculoInstagramInstance: igConn?.instance_name?.trim() || "",
     vinculoInstances,
   };
 }
@@ -130,16 +338,32 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
   try {
     if (logsOnly) {
-      const { data: logs, error: logsErr } = await supabaseAdmin
-        .from("webhook_logs")
-        .select("*")
-        .eq("client_id", auth.clientId)
-        .order("created_at", { ascending: false })
-        .limit(20);
-      if (logsErr) {
-        return NextResponse.json({ error: logsErr.message }, { status: 500 });
+      const logLimit = Math.min(100, Math.max(1, Number(sp.get("limit")) || 20));
+      const logOffset = Math.max(0, Math.floor(Number(sp.get("offset")) || 0));
+      const filterAgentId = parsePositiveAgentId(sp.get("agent_id"));
+      const filterChannel = sp.get("channel");
+      const filterEvent = sp.get("event");
+      const filterSearch = sp.get("q");
+
+      const logsResult = await loadFilteredWebhookLogs({
+        clientId: auth.clientId,
+        agentId: filterAgentId,
+        channel: filterChannel,
+        event: filterEvent,
+        search: filterSearch,
+        limit: logLimit,
+        offset: logOffset,
+      });
+      if (logsResult.error) {
+        return NextResponse.json({ error: logsResult.error }, { status: 500 });
       }
-      return NextResponse.json({ success: true, webhookLogs: logs || [] });
+      return NextResponse.json({
+        success: true,
+        webhookLogs: logsResult.logs,
+        hasMore: logsResult.hasMore,
+        nextOffset: logsResult.nextOffset,
+        limit: logLimit,
+      });
     }
     if (previewLeads) {
       const { data: leads, error: leadsErr } = await supabaseAdmin
@@ -167,14 +391,25 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return NextResponse.json({ success: true, agents: agents || [] });
       }
 
-      const bundle = await loadAgentBundleForClient(requestedAgentId, auth.clientId);
+      const [bundle, publicUrlRes] = await Promise.all([
+        loadAgentBundleForClient(requestedAgentId, auth.clientId),
+        supabaseAdmin
+          .from("app_settings")
+          .select("value")
+          .eq("key", "public_url")
+          .maybeSingle(),
+      ]);
       if (!bundle) {
         return NextResponse.json({ error: "Agente não encontrado" }, { status: 404 });
       }
-      return NextResponse.json({ success: true, ...bundle });
+      const publicUrl =
+        (publicUrlRes.data as { value?: string | null } | null)?.value?.trim() ||
+        process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+        "";
+      return NextResponse.json({ success: true, publicUrl, ...bundle });
     }
 
-    const [agentsRes, instancesRes, appUrlRes, logsRes] = await Promise.all([
+    const [agentsRes, instancesRes, publicUrlRes] = await Promise.all([
       supabaseAdmin
         .from("agent_settings")
         .select("id, name")
@@ -182,35 +417,46 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .order("id"),
       supabaseAdmin
         .from("channel_connections")
-        .select("instance_name")
+        .select("instance_name, provider, agent_id")
         .eq("client_id", auth.clientId),
       supabaseAdmin
-        .from("ai_organizer_config")
-        .select("app_url")
-        .eq("id", 1)
+        .from("app_settings")
+        .select("value")
+        .eq("key", "public_url")
         .maybeSingle(),
-      supabaseAdmin
-        .from("webhook_logs")
-        .select("*")
-        .eq("client_id", auth.clientId)
-        .order("created_at", { ascending: false })
-        .limit(20),
     ]);
 
     if (agentsRes.error) {
       return NextResponse.json({ error: agentsRes.error.message }, { status: 500 });
     }
 
+    const rawConns = (instancesRes.data || []) as Array<{
+      instance_name?: string | null;
+      provider?: string | null;
+      agent_id?: number | null;
+    }>;
+    const bootLogLimit = Math.min(100, Math.max(1, Number(sp.get("limit")) || 20));
+    const logsResult = await loadFilteredWebhookLogs({
+      clientId: auth.clientId,
+      limit: bootLogLimit,
+      offset: 0,
+      connectionsHint: rawConns,
+    });
+
     const agents = (agentsRes.data || []) as Array<{ id: number; name?: string | null }>;
     const instances = Array.from(
       new Set(
-        ((instancesRes.data || []) as Array<{ instance_name?: string | null }>)
+        rawConns
+          .filter((i) => !isInstagramProvider(i.provider))
           .map((i) => i.instance_name)
           .filter((name): name is string => Boolean(name)),
       ),
     );
-    const appUrl = (appUrlRes.data as { app_url?: string | null } | null)?.app_url || "";
-    const webhookLogs = (logsRes.data || []) as JsonObject[];
+    const publicUrl =
+      (publicUrlRes.data as { value?: string | null } | null)?.value?.trim() ||
+      process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+      "";
+    const webhookLogs = logsResult.logs;
 
     let selectedId: number | null = null;
     if (requestedAgentId && agents.some((a) => a.id === requestedAgentId)) {
@@ -226,12 +472,15 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       agents,
       selectedAgentId: selectedId,
       instances,
-      appUrl,
+      appUrl: publicUrl,
+      publicUrl,
       webhookLogs,
+      webhookLogsHasMore: logsResult.hasMore,
       agent: bundle?.agent ?? null,
       knowledge: bundle?.knowledge ?? [],
       stages: bundle?.stages ?? [],
       vinculoInstance: bundle?.vinculoInstance ?? "",
+      vinculoInstagramInstance: bundle?.vinculoInstagramInstance ?? "",
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Erro ao carregar agente";
@@ -265,7 +514,7 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     const section = String(body.section || "");
     const { data: existing, error: findErr } = await supabaseAdmin
       .from("agent_settings")
-      .select("id, client_id, target_model, options, scheduler_config")
+      .select("id, client_id, target_model, disable_groups, options, scheduler_config")
       .eq("id", agentId)
       .eq("client_id", auth.clientId)
       .maybeSingle();
@@ -287,7 +536,10 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
       const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         app_url: incomingOpts.app_url ?? existingOpts.app_url ?? "",
-        message_buffer_seconds: Number(incomingOpts.message_buffer_seconds) || 0,
+        message_buffer_seconds: Math.min(
+          20,
+          Math.max(0, Math.round(Number(incomingOpts.message_buffer_seconds) || 0)),
+        ),
         humanize_messages: Boolean(incomingOpts.humanize_messages),
         split_intensity: incomingOpts.split_intensity ?? existingOpts.split_intensity,
         typing_delay_mode: incomingOpts.typing_delay_mode === "fixed" ? "fixed" : "random",
@@ -302,24 +554,6 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         web_search_enabled: auth.isAdmin
           ? Boolean(incomingOpts.web_search_enabled)
           : Boolean(existingOpts.web_search_enabled),
-        reasoning_mode: auth.isAdmin
-          ? (incomingOpts.reasoning_mode === 0 ||
-            incomingOpts.reasoning_mode === 1 ||
-            incomingOpts.reasoning_mode === 2 ||
-            incomingOpts.reasoning_mode === 3
-            ? incomingOpts.reasoning_mode
-            : 0)
-          : (existingOpts.reasoning_mode === 0 || existingOpts.reasoning_mode === 1
-            ? existingOpts.reasoning_mode
-            : 0),
-        thinking_budget: auth.isAdmin
-          ? (incomingOpts.thinking_budget === 0 ||
-            incomingOpts.thinking_budget === 1 ||
-            incomingOpts.thinking_budget === 2 ||
-            incomingOpts.thinking_budget === 3
-            ? incomingOpts.thinking_budget
-            : 0)
-          : (typeof existingOpts.thinking_budget === "number" ? Math.min(1, existingOpts.thinking_budget) : 0),
         custom_tools: auth.isAdmin
           ? (Array.isArray(incomingOpts.custom_tools)
             ? incomingOpts.custom_tools.filter((t): t is { name: string; description: string; webhook_url: string } => {
@@ -374,7 +608,49 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             ? incomingOpts.fallback_model.trim()
             : existingOpts.fallback_model || "")
           : existingOpts.fallback_model || "",
+        ...(incomingOpts.channel_settings && typeof incomingOpts.channel_settings === "object"
+          ? {
+              channel_settings: normalizeChannelSettings(
+                existingOpts.channel_settings,
+                incomingOpts.channel_settings,
+              ),
+            }
+          : {}),
       });
+
+      if (auth.isAdmin) {
+        mergedOpts.reasoning_mode =
+          incomingOpts.reasoning_mode === 0 ||
+          incomingOpts.reasoning_mode === 1 ||
+          incomingOpts.reasoning_mode === 2 ||
+          incomingOpts.reasoning_mode === 3
+            ? incomingOpts.reasoning_mode
+            : 0;
+        mergedOpts.thinking_budget =
+          incomingOpts.thinking_budget === 0 ||
+          incomingOpts.thinking_budget === 1 ||
+          incomingOpts.thinking_budget === 2 ||
+          incomingOpts.thinking_budget === 3
+            ? incomingOpts.thinking_budget
+            : 0;
+      } else {
+        // Preserva reasoning_mode e thinking_budget definidos pelo admin sem rebaixar silenciosamente.
+        if (
+          existingOpts.reasoning_mode === 0 ||
+          existingOpts.reasoning_mode === 1 ||
+          existingOpts.reasoning_mode === 2 ||
+          existingOpts.reasoning_mode === 3
+        ) {
+          mergedOpts.reasoning_mode = existingOpts.reasoning_mode;
+        } else {
+          delete mergedOpts.reasoning_mode;
+        }
+        if (typeof existingOpts.thinking_budget === "number") {
+          mergedOpts.thinking_budget = existingOpts.thinking_budget;
+        } else {
+          delete mergedOpts.thinking_budget;
+        }
+      }
 
       const rawMaxOut = incomingOpts.max_output_tokens;
       if (auth.isAdmin) {
@@ -385,12 +661,15 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         }
       } else {
         const cap = limits.max_output_tokens ?? 1024;
-        if (rawMaxOut !== undefined && rawMaxOut !== null && rawMaxOut !== "" && Number(rawMaxOut) > 0) {
+        if (typeof existingOpts.max_output_tokens === "number" && existingOpts.max_output_tokens > 0) {
+          // Preserva o limite previamente configurado pelo admin sem rebaixar para 1024.
+          mergedOpts.max_output_tokens = existingOpts.max_output_tokens;
+        } else if (rawMaxOut !== undefined && rawMaxOut !== null && rawMaxOut !== "" && Number(rawMaxOut) > 0) {
+          // Antes era auto/null e request não-admin enviou valor explícito → aplica teto do plano.
           mergedOpts.max_output_tokens = Math.min(cap, Math.max(50, Math.floor(Number(rawMaxOut))));
-        } else if (typeof existingOpts.max_output_tokens === "number" && existingOpts.max_output_tokens > 0) {
-          mergedOpts.max_output_tokens = Math.min(cap, existingOpts.max_output_tokens);
         } else {
-          mergedOpts.max_output_tokens = cap;
+          // Antes estava null/auto e nenhum valor foi enviado → mantém auto sem gravar 1024 forçado.
+          delete mergedOpts.max_output_tokens;
         }
       }
 
@@ -434,7 +713,12 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         schedules: Array.isArray(body.schedules) ? body.schedules : [],
         is_24h: Boolean(body.is_24h),
         away_message: String(body.away_message ?? ""),
-        disable_groups: Boolean(body.disable_groups),
+        disable_groups:
+          typeof body.disable_groups === "boolean"
+            ? body.disable_groups
+            : typeof existing.disable_groups === "boolean"
+              ? existing.disable_groups
+              : true,
         transcription_method: String(body.transcription_method || "auto"),
       };
     } else if (section === "calendar") {
@@ -511,9 +795,36 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         body.follow_up && typeof body.follow_up === "object"
           ? (body.follow_up as JsonObject)
           : {};
+      const hasChannelSettings =
+        body.channel_settings && typeof body.channel_settings === "object";
       const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         follow_up: incomingFollowUp,
+        ...(hasChannelSettings
+          ? {
+              channel_settings: normalizeChannelSettings(
+                existingOpts.channel_settings,
+                body.channel_settings,
+              ),
+            }
+          : {}),
+      });
+      updatePayload = {
+        options: mergedOpts,
+      };
+    } else if (section === "channel_settings" || section === "channels") {
+      const incomingChannelSettings =
+        body.channel_settings && typeof body.channel_settings === "object"
+          ? body.channel_settings
+          : body.options && typeof body.options === "object"
+            ? (body.options as JsonObject).channel_settings
+            : {};
+      const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
+        ...existingOpts,
+        channel_settings: normalizeChannelSettings(
+          existingOpts.channel_settings,
+          incomingChannelSettings,
+        ),
       });
       updatePayload = {
         options: mergedOpts,
@@ -607,9 +918,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     if (action === "bind_instance") {
       const agentId = parsePositiveAgentId(body.agent_id);
-      const instanceName = String(body.instance_name || "").trim();
+      const hasInstanceField = body.instance_name !== undefined;
+      const instanceName = typeof body.instance_name === "string" ? body.instance_name.trim() : "";
       const force = Boolean(body.force);
-      if (!agentId || !instanceName) {
+      const channelFamilyParam =
+        body.channel_family === "instagram" || body.channel_family === "whatsapp"
+          ? body.channel_family
+          : null;
+
+      if (!agentId || (!hasInstanceField && body.instance_name !== null)) {
         return NextResponse.json({ error: "agent_id e instance_name são obrigatórios" }, { status: 400 });
       }
 
@@ -623,9 +940,46 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         return NextResponse.json({ error: "Agente não encontrado" }, { status: 404 });
       }
 
+      // Desvincular conexão do próprio tenant (`instance_name: ""` ou `null`)
+      if (!instanceName) {
+        const { data: agentConns, error: listErr } = await supabaseAdmin
+          .from("channel_connections")
+          .select("instance_name, provider")
+          .eq("agent_id", agentId)
+          .eq("client_id", auth.clientId);
+
+        if (listErr) {
+          return NextResponse.json({ error: listErr.message }, { status: 500 });
+        }
+
+        const toUnlink = ((agentConns || []) as Array<{ instance_name?: string | null; provider?: string | null }>)
+          .filter((c) => {
+            if (!c.instance_name) return false;
+            if (!channelFamilyParam) return true;
+            return getChannelFamily(c.provider) === channelFamilyParam;
+          })
+          .map((c) => String(c.instance_name));
+
+        if (toUnlink.length > 0) {
+          const { error: unlinkErr } = await supabaseAdmin
+            .from("channel_connections")
+            .update({ agent_id: null })
+            .eq("agent_id", agentId)
+            .eq("client_id", auth.clientId)
+            .in("instance_name", toUnlink);
+
+          if (unlinkErr) {
+            return NextResponse.json({ error: unlinkErr.message }, { status: 500 });
+          }
+        }
+
+        invalidateAgentConfigCache(agentId);
+        return NextResponse.json({ success: true, instance_name: "", unlinked: true });
+      }
+
       const { data: existingConn } = await supabaseAdmin
         .from("channel_connections")
-        .select("agent_id, instance_name, client_id")
+        .select("agent_id, instance_name, client_id, provider")
         .eq("instance_name", instanceName)
         .maybeSingle();
 
@@ -636,7 +990,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         );
       }
 
-      if (!force && existingConn?.agent_id && existingConn.agent_id !== agentId) {
+      if (existingConn && !existingConn.client_id) {
+        return NextResponse.json(
+          { error: "Esta instância não possui proprietário vinculado nesta conta." },
+          { status: 403 },
+        );
+      }
+
+      if (!existingConn) {
+        const instDenied = await assertTenantCanCreateInstance(auth.clientId, auth.isAdmin);
+        if (instDenied) return instDenied;
+        return NextResponse.json(
+          { error: "Instância não registrada nesta conta. Conecte-a primeiro em Conexões (/whatsapp)." },
+          { status: 403 },
+        );
+      }
+
+      if (!force && existingConn.agent_id && existingConn.agent_id !== agentId) {
         return NextResponse.json(
           {
             success: false,
@@ -647,36 +1017,43 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         );
       }
 
-      if (!existingConn) {
-        const instDenied = await assertTenantCanCreateInstance(auth.clientId, auth.isAdmin);
-        if (instDenied) return instDenied;
+      const targetFamily = getChannelFamily(
+        (existingConn as { provider?: string | null }).provider,
+      );
+
+      const { error: updErr } = await supabaseAdmin
+        .from("channel_connections")
+        .update({ agent_id: agentId })
+        .eq("instance_name", instanceName)
+        .eq("client_id", auth.clientId);
+      if (updErr) {
+        return NextResponse.json({ error: updErr.message }, { status: 500 });
       }
 
-      const { error: upsertErr } = await supabaseAdmin
+      // Trap #19: desvincula apenas outras conexões da MESMA família de canal (whatsapp vs instagram),
+      // permitindo que o mesmo agente (ex.: Sarah) atenda WhatsApp + Instagram simultaneamente!
+      const { data: agentConns } = await supabaseAdmin
         .from("channel_connections")
-        .upsert(
-          {
-            instance_name: instanceName,
-            agent_id: agentId,
-            client_id: auth.clientId,
-            status: "open",
-          },
-          { onConflict: "instance_name" },
-        );
-      if (upsertErr) {
-        return NextResponse.json({ error: upsertErr.message }, { status: 500 });
-      }
-
-      // Desvincula instâncias anteriores deste agente sem jamais deletar a conexão WhatsApp
-      await supabaseAdmin
-        .from("channel_connections")
-        .update({ agent_id: null })
+        .select("instance_name, provider")
         .eq("agent_id", agentId)
         .eq("client_id", auth.clientId)
         .neq("instance_name", instanceName);
 
+      const sameFamilyOthers = ((agentConns || []) as Array<{ instance_name: string; provider?: string | null }>)
+        .filter((c) => getChannelFamily(c.provider) === targetFamily)
+        .map((c) => c.instance_name);
+
+      if (sameFamilyOthers.length > 0) {
+        await supabaseAdmin
+          .from("channel_connections")
+          .update({ agent_id: null })
+          .eq("agent_id", agentId)
+          .eq("client_id", auth.clientId)
+          .in("instance_name", sameFamilyOthers);
+      }
+
       invalidateAgentConfigCache(agentId);
-      if (existingConn?.agent_id && existingConn.agent_id !== agentId) {
+      if (existingConn.agent_id && existingConn.agent_id !== agentId) {
         invalidateAgentConfigCache(Number(existingConn.agent_id));
       }
 
@@ -759,15 +1136,57 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (!stageId) {
         return NextResponse.json({ error: "stage_id obrigatório" }, { status: 400 });
       }
+      const hasTitle = typeof body.title === "string";
+      const cleanTitle = hasTitle ? String(body.title).trim() : "";
+      if (hasTitle && !cleanTitle) {
+        return NextResponse.json({ error: "O título da etapa não pode ficar vazio." }, { status: 400 });
+      }
+
+      const rawCaptured = Array.isArray(body.captured_variables) ? body.captured_variables : [];
+      const sanitizedCaptured: Array<{ name: string; description: string; type: string }> = [];
+      for (const item of rawCaptured) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Record<string, unknown>;
+        const name = String(row.name ?? "").trim();
+        const description = String(row.description ?? "").trim();
+        const type = String(row.type || "fixa");
+        if (!name && !description) continue;
+        if (!/^[a-zA-Z0-9_]+$/.test(name)) {
+          return NextResponse.json(
+            {
+              error: `Nome de variável inválido ("${name || "vazio"}"). Use apenas letras, números e underline (_).`,
+            },
+            { status: 400 },
+          );
+        }
+        sanitizedCaptured.push({ name, description, type });
+      }
+
+      const cleanCondVar =
+        typeof body.condition_variable === "string" ? body.condition_variable.trim() : null;
+      if (cleanCondVar && !/^[a-zA-Z0-9_]+$/.test(cleanCondVar)) {
+        return NextResponse.json(
+          {
+            error: `Nome da variável da condição inválido ("${cleanCondVar}"). Use apenas letras, números e underline (_).`,
+          },
+          { status: 400 },
+        );
+      }
+
+      const stagePatch: JsonObject = {
+        goal_prompt: String(body.goal_prompt ?? ""),
+        condition_variable: cleanCondVar || null,
+        condition_operator: cleanCondVar ? (body.condition_operator ?? "equals") : null,
+        condition_value: cleanCondVar ? (body.condition_value ?? null) : null,
+        captured_variables: sanitizedCaptured,
+      };
+      if (hasTitle && cleanTitle) {
+        stagePatch.title = cleanTitle;
+      }
+
       const { data: updated, error } = await supabaseAdmin
         .from("agent_stages")
-        .update({
-          goal_prompt: String(body.goal_prompt ?? ""),
-          condition_variable: body.condition_variable ?? null,
-          condition_operator: body.condition_operator ?? null,
-          condition_value: body.condition_value ?? null,
-          captured_variables: Array.isArray(body.captured_variables) ? body.captured_variables : [],
-        })
+        .update(stagePatch)
         .eq("id", stageId)
         .eq("client_id", auth.clientId)
         .select("*")

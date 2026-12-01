@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import * as channel from "@/lib/channel";
+import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { generateText } from "@/lib/ai-provider";
 import { getAiKeys } from "@/lib/ai-keys";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
@@ -276,6 +277,17 @@ export function sampleAntiCronJitterMs(maxMs = 28_000): number {
   return Math.floor(Math.random() * Math.max(1000, maxMs));
 }
 
+function getWarmupWhatsappProviders(): string[] {
+  return [...WHATSAPP_PROVIDERS];
+}
+
+function isWarmupWhatsappProvider(provider: string | null | undefined): boolean {
+  const raw = String(provider || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (isInstagramProvider(raw)) return false;
+  return getWarmupWhatsappProviders().includes(raw);
+}
+
 async function resolveWarmupChannelProvider(clientId: string, instanceName: string): Promise<string> {
   const key = `${clientId}:${instanceName}`;
   const cached = _providerCache.get(key);
@@ -341,11 +353,15 @@ export async function resolveHumanProfileName(
   try {
     const { data } = await supabaseAdmin
       .from("channel_connections")
-      .select("provider_config")
+      .select("provider, provider_config")
       .eq("client_id", clientId)
       .eq("instance_name", instanceName)
       .maybeSingle();
-    const pCfg = (data as { provider_config?: Record<string, unknown> | null } | null)?.provider_config;
+    const row = data as { provider?: string | null; provider_config?: Record<string, unknown> | null } | null;
+    if (row && !isWarmupWhatsappProvider(row.provider)) {
+      return "Atendimento";
+    }
+    const pCfg = row?.provider_config;
     const fromCfg =
       sanitizeCandidate(pCfg?.profile_name as string | undefined) ||
       sanitizeCandidate(pCfg?.push_name as string | undefined) ||
@@ -612,16 +628,21 @@ export async function resolveInstancePhone(
     }
   } catch { }
 
-  // 2. Tenta ler de channel_connections (provider_config)
+  // 2. Tenta ler de channel_connections (provider_config) — apenas providers WhatsApp
   try {
     const { data: conn } = await supabaseAdmin
       .from("channel_connections")
-      .select("provider_config")
+      .select("provider, provider_config")
       .eq("instance_name", instanceName)
       .eq("client_id", clientId)
       .maybeSingle();
 
-    const pConfig = conn?.provider_config as Record<string, unknown> | undefined;
+    const typedConn = conn as { provider?: string | null; provider_config?: Record<string, unknown> | null } | null;
+    if (typedConn && !isWarmupWhatsappProvider(typedConn.provider)) {
+      return null;
+    }
+
+    const pConfig = typedConn?.provider_config ?? undefined;
     const candidate = pConfig?.owner_phone || pConfig?.owner_jid || null;
 
     if (candidate) {
@@ -637,6 +658,7 @@ export async function resolveInstancePhone(
   // 3. Fallback: consulta ao vivo status via channel router (suporta evolution v2 e evolution_go)
   try {
     const provider = await resolveWarmupChannelProvider(clientId, instanceName);
+    if (!isWarmupWhatsappProvider(provider)) return null;
     const st =
       provider === "evolution_go"
         ? await channel.getStatus(instanceName)
@@ -1208,12 +1230,19 @@ async function notifySevereDisconnectAlert(params: {
   } catch { }
 
   try {
-    const { data: peers } = await supabaseAdmin
+    const waProviders = getWarmupWhatsappProviders();
+    const peersBaseQuery = supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, status")
+      .select("instance_name, status, provider")
       .eq("client_id", clientId);
+    const peersScopedQuery =
+      typeof (peersBaseQuery as unknown as { or?: unknown }).or === "function"
+        ? peersBaseQuery.or(`provider.is.null,provider.in.(${waProviders.join(",")})`)
+        : peersBaseQuery;
+    const { data: peers } = await peersScopedQuery;
 
     const peerRow = (Array.isArray(peers) ? peers : []).find((row) => {
+      if (!isWarmupWhatsappProvider((row as { provider?: string | null })?.provider)) return false;
       const name = String(row?.instance_name || "").trim();
       const status = String(row?.status || "").trim().toLowerCase();
       return name && name !== instanceName && (status === "open" || status === "connected");
@@ -1458,13 +1487,19 @@ export async function handleWebhookConnectionClosed(params: {
       if (!resolvedPhone) {
         const { data: connRow } = await supabaseAdmin
           .from("channel_connections")
-          .select("provider_config")
+          .select("provider, provider_config")
           .eq("client_id", clientId)
           .eq("instance_name", instanceName)
           .maybeSingle();
-        const pCfg = (connRow as { provider_config?: Record<string, unknown> | null } | null)?.provider_config;
-        const owner = pCfg?.owner_phone || pCfg?.owner_jid;
-        if (owner) resolvedPhone = String(owner);
+        const typedRow = connRow as {
+          provider?: string | null;
+          provider_config?: Record<string, unknown> | null;
+        } | null;
+        if (typedRow && isWarmupWhatsappProvider(typedRow.provider)) {
+          const pCfg = typedRow.provider_config;
+          const owner = pCfg?.owner_phone || pCfg?.owner_jid;
+          if (owner) resolvedPhone = String(owner);
+        }
       }
     } catch { /* ignore */ }
 

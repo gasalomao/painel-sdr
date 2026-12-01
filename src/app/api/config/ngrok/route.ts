@@ -3,6 +3,7 @@ import axios from "axios";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import { requireClientId } from "@/lib/tenant";
+import { INSTAGRAM_GRAPH_VERSION, subscribeInstagramWebhooks } from "@/lib/instagram-official";
 
 export const dynamic = 'force-dynamic';
 
@@ -115,6 +116,7 @@ export async function POST(req: NextRequest) {
 
     const webhookUrlEvolution = `${cleanUrl}/api/webhooks/whatsapp`;
     const webhookUrlCloud     = `${cleanUrl}/api/webhooks/whatsapp-cloud`;
+    const webhookUrlInstagram = `${cleanUrl}/api/webhooks/instagram`;
     const results: { instance: string; provider: string; success: boolean; error?: string; detail?: string }[] = [];
 
     if (instances && instances.length > 0) {
@@ -153,6 +155,33 @@ export async function POST(req: NextRequest) {
               success: true,
               detail: `Use no Meta App: Callback URL=${webhookUrlCloud} + Verify Token salvo. ${wabaId ? "(WABA já assinado)" : "Forneça business_account_id pra eu assinar o WABA automático.)"}`,
             });
+          } else if (prov === "instagram_official") {
+            // Trap #28: nunca enviar instagram_official para Evolution API!
+            const cfg = (inst.provider_config || {}) as Record<string, unknown>;
+            const token = typeof cfg.access_token === "string" ? cfg.access_token.trim() : "";
+            const ver =
+              typeof cfg.graph_version === "string" && /^v\d+\.\d+$/.test(cfg.graph_version.trim())
+                ? cfg.graph_version.trim()
+                : INSTAGRAM_GRAPH_VERSION;
+            let subOk = false;
+            if (token) {
+              const subRes = await subscribeInstagramWebhooks({ accessToken: token, graphVersion: ver });
+              subOk = subRes.ok;
+            }
+            results.push({
+              instance: inst.instance_name,
+              provider: prov,
+              success: true,
+              detail: `Use no Meta App (Instagram Webhooks): Callback URL=${webhookUrlInstagram} + Verify Token salvo. ${subOk ? "(Eventos assinados)" : "(Configure o access_token para assinar automaticamente)"}`,
+            });
+          } else if (prov === "instagram_browser" || prov.startsWith("instagram_")) {
+            // Trap #28: ignorar instagram_browser sem tocar na Evolution
+            results.push({
+              instance: inst.instance_name,
+              provider: prov,
+              success: true,
+              detail: "Conexão instagram_browser ignorada (não usa webhook HTTP).",
+            });
           } else {
             console.log(`[NGROK] Registrando webhook Evolution para ${inst.instance_name}: ${webhookUrlEvolution}`);
             await evolution.setWebhook(webhookUrlEvolution, inst.instance_name);
@@ -177,6 +206,7 @@ export async function POST(req: NextRequest) {
       url: cleanUrl,
       webhookUrl: webhookUrlEvolution,
       webhookUrlCloud,
+      webhookUrlInstagram,
       webhookResults: results,
     });
 

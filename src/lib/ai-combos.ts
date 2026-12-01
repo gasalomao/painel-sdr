@@ -126,13 +126,82 @@ export function sanitizeCombos(raw: unknown): AiCombo[] {
     }
   }
 
-  return out.length > 0 ? out : DEFAULT_AI_COMBOS;
+  const deduped = out.length > 0 ? out : DEFAULT_AI_COMBOS;
+  return removeIndirectComboCycles(deduped);
+}
+
+/** Valida DAG de referências `combo:*` via DFS, removendo arestas cíclicas indiretas (A -> B -> A). */
+function removeIndirectComboCycles(combos: AiCombo[]): AiCombo[] {
+  const byId = new Map<string, AiCombo>();
+  for (const combo of combos) {
+    byId.set(combo.id, combo);
+  }
+
+  const state = new Map<string, 0 | 1 | 2>(); // 0=não visitado, 1=visitando, 2=visitado
+  const prunedModels = new Map<string, AiComboStep[]>();
+
+  const dfs = (comboId: string): void => {
+    const curState = state.get(comboId) ?? 0;
+    if (curState !== 0) return;
+    state.set(comboId, 1);
+
+    const combo = byId.get(comboId);
+    if (combo) {
+      const safeSteps: AiComboStep[] = [];
+      for (const step of combo.models) {
+        const ref = step.modelRef.trim();
+        if (ref.startsWith(COMBO_PREFIX)) {
+          const targetId = ref.slice(COMBO_PREFIX.length).trim().toLowerCase();
+          if (byId.has(targetId)) {
+            const targetState = state.get(targetId) ?? 0;
+            if (targetState === 1) {
+              // Ciclo indireto detectado — descarta esta aresta
+              continue;
+            }
+            if (targetState === 0) {
+              dfs(targetId);
+            }
+          }
+        }
+        safeSteps.push(step);
+      }
+      prunedModels.set(comboId, safeSteps);
+    }
+
+    state.set(comboId, 2);
+  };
+
+  for (const combo of combos) {
+    if ((state.get(combo.id) ?? 0) === 0) {
+      dfs(combo.id);
+    }
+  }
+
+  const dagCombos = combos
+    .map((combo) => ({
+      ...combo,
+      models: prunedModels.get(combo.id) ?? combo.models,
+    }))
+    .filter((combo) => combo.models.length > 0);
+
+  return dagCombos.length > 0 ? dagCombos : DEFAULT_AI_COMBOS;
 }
 
 /** Retorna a lista de modelRefs ativos de um combo para execução */
-export function resolveComboSteps(comboId: string, combos: AiCombo[]): string[] {
+export function resolveComboSteps(comboId: string, combos: AiCombo[], visited = new Set<string>()): string[] {
   const cleanId = comboId.startsWith(COMBO_PREFIX) ? comboId.slice(COMBO_PREFIX.length) : comboId;
+  if (visited.has(cleanId)) return [];
   const combo = combos.find((c) => c.id === cleanId) || DEFAULT_AI_COMBOS.find((c) => c.id === cleanId);
   if (!combo) return [];
-  return combo.models.filter((m) => m.enabled !== false).map((m) => m.modelRef);
+  visited.add(cleanId);
+  const resolved: string[] = [];
+  for (const m of combo.models) {
+    if (m.enabled === false) continue;
+    if (m.modelRef.startsWith(COMBO_PREFIX)) {
+      resolved.push(...resolveComboSteps(m.modelRef, combos, visited));
+    } else {
+      resolved.push(m.modelRef);
+    }
+  }
+  return resolved;
 }

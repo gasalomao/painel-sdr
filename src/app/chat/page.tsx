@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState, useRef, useCallback } from "react";
+import { Suspense, useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { Header } from "@/components/layout/header";
 import { useClientSession } from "@/lib/use-session";
 import { useRealtime } from "@/hooks/use-realtime";
@@ -9,9 +9,19 @@ import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
 import { ProposalGeneratorDrawer } from "@/components/proposals/proposal-generator-drawer";
-import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
+import type { Message, Contact, ConversationStatus } from "@/types";
+import {
+  cleanInstagramHandleClient,
+  extractInstagramPendingHandle,
+  isInstagramConversationClient,
+  isInstagramJid,
+  isInstagramProviderClient,
+  type ChannelFilterValue,
+  type OmnichannelConversation,
+} from "@/components/instagram/types";
 import { cn } from "@/lib/utils";
-import { Wifi, WifiOff, RefreshCw, Layers, Bot } from "lucide-react";
+import { Wifi, WifiOff, RefreshCw, Layers, Bot, MessageSquare } from "lucide-react";
+import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { useSearchParams, useRouter } from "next/navigation";
 import { toast } from "sonner";
 import styles from "@/components/inbox/inbox.module.css";
@@ -26,22 +36,24 @@ function ChatPageContent() {
 
   const { clientId, loading: sessionLoading } = useClientSession();
 
-  // Estados de conexÃ£o/instÃ¢ncias e Agentes de IA
+  // Estados de conexão/instâncias e Agentes de IA
   const [instances, setInstances] = useState<any[]>([]);
   const [activeInstance, setActiveInstance] = useState<string>("__all__");
+  const [activeChannel, setActiveChannel] = useState<ChannelFilterValue>("all");
   const [aiAgents, setAiAgents] = useState<{ id: number | string; name: string }[]>([]);
   const [activeAgentId, setActiveAgentId] = useState<string>("__all__");
   const [whatsappConnected, setWhatsappConnected] = useState<boolean | null>(null);
 
   // Estados do Chat Inbox
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
+  const [conversations, setConversations] = useState<OmnichannelConversation[]>([]);
+  const [activeConversation, setActiveConversation] = useState<OmnichannelConversation | null>(null);
   const [activeContact, setActiveContact] = useState<Contact | null>(null);
   const [activeLead, setActiveLead] = useState<{
     id?: string | number;
     nome_negocio?: string;
     telefone?: string;
     remoteJid?: string;
+    instagram?: string | null;
     maps_url?: string;
     lat?: number;
     lng?: number;
@@ -59,7 +71,7 @@ function ChatPageContent() {
   }, []);
 
   const autoSelectedForDeepLinkRef = useRef<string | null>(null);
-  const activeConvRef = useRef<Conversation | null>(null);
+  const activeConvRef = useRef<OmnichannelConversation | null>(null);
   const visibilityDebounceRef = useRef<NodeJS.Timeout | null>(null);
   useEffect(() => {
     activeConvRef.current = activeConversation;
@@ -74,7 +86,7 @@ function ChatPageContent() {
     if (!clientId) return;
     if (instancesLoadedRef.current) return;
     instancesLoadedRef.current = true;
-    
+
     async function loadChannelConnectionsAndAgents() {
       try {
         const res = await fetch("/api/instances?include_agents=1&scope=tenant&rebind=1", {
@@ -85,11 +97,12 @@ function ChatPageContent() {
 
         const conns = Array.isArray(data.instances) ? data.instances : [];
         setInstances(conns);
-        const hasConnected = conns.some(
+        const waConns = conns.filter((inst: { provider?: string | null }) => !isInstagramProviderClient(inst.provider));
+        const hasConnectedWa = waConns.some(
           (inst: { status?: string | null }) =>
             inst.status === "open" || inst.status === "CONNECTED" || inst.status === "connected"
         );
-        setWhatsappConnected(hasConnected || conns.length > 0);
+        setWhatsappConnected(hasConnectedWa || waConns.length > 0);
 
         if (Array.isArray(data.agents)) {
           setAiAgents(data.agents);
@@ -114,9 +127,9 @@ function ChatPageContent() {
       // Sender final: prioriza o que veio do realtime mapeado; cai pra "customer".
       const senderType: "bot" | "customer" | "agent" =
         msg.sender_type === "bot" ? "bot"
-        : msg.sender_type === "agent" ? "agent"
-        : msg.sender_type === "human" ? "agent"
-        : "customer";
+          : msg.sender_type === "agent" ? "agent"
+            : msg.sender_type === "human" ? "agent"
+              : "customer";
 
       // FIX multi-tenant: RLS desligada → realtime pode entregar INSERT/UPDATEs de outros tenants.
       if ((msg as any).client_id && clientId && (msg as any).client_id !== clientId) return;
@@ -138,11 +151,11 @@ function ChatPageContent() {
               return prev.map((m, idx) =>
                 idx === existingIdx
                   ? ({
-                      ...m,
-                      content_text: shouldUpdateText ? incomingText : (m.content_text || incomingText),
-                      media_url: msg.media_url || m.media_url,
-                      mimetype: (msg as any).mimetype || (m as any).mimetype,
-                    } as any)
+                    ...m,
+                    content_text: shouldUpdateText ? incomingText : (m.content_text || incomingText),
+                    media_url: msg.media_url || m.media_url,
+                    mimetype: (msg as any).mimetype || (m as any).mimetype,
+                  } as any)
                   : m
               );
             }
@@ -210,38 +223,57 @@ function ChatPageContent() {
       const rawSession = event.new;
       if (!rawSession) return;
 
-      const updated = normalizeConversation(rawSession);
+      const vars = rawSession.variables && typeof rawSession.variables === "object" ? rawSession.variables : {};
+      const baseUpdated = normalizeConversation(rawSession);
+      const isIg =
+        rawSession.channel === "instagram" ||
+        isInstagramJid(baseUpdated.id) ||
+        String(rawSession.instance_name || "").toLowerCase().startsWith("ig_");
+      const updated: OmnichannelConversation = {
+        ...baseUpdated,
+        channel: isIg ? "instagram" : "whatsapp",
+        ig_window_expires_at:
+          rawSession.ig_window_expires_at ??
+          (typeof vars.ig_window_expires_at === "string" ? vars.ig_window_expires_at : null),
+        last_customer_message_at:
+          rawSession.last_customer_message_at ??
+          (typeof vars.last_customer_message_at === "string" ? vars.last_customer_message_at : null),
+        instagram_username:
+          rawSession.instagram_username ??
+          (typeof vars.instagram_username === "string" ? vars.instagram_username : null) ??
+          extractInstagramPendingHandle(baseUpdated.id),
+      };
       const currentActive = activeConvRef.current;
 
       // FIX multi-tenant: session de OUTRO cliente nunca sobrescreve a lista
       // (antes o branch "exists" aplicava unread/bot_status alheios).
       if (rawSession.client_id && clientId && rawSession.client_id !== clientId) return;
 
-      setConversations((prev: Conversation[]) => {
+      setConversations((prev: OmnichannelConversation[]) => {
         const exists = prev.some((c) => isSameJid(c.id, updated.id));
         if (exists) {
           return sortConversationsByLastMessage(
             prev.map((c) =>
               isSameJid(c.id, updated.id)
                 ? {
-                    ...c,
-                    ...updated,
-                    last_message_text: updated.last_message_text || c.last_message_text,
-                    unread_count: currentActive && isSameJid(currentActive.id, updated.id) ? 0 : updated.unread_count,
-                  }
+                  ...c,
+                  ...updated,
+                  last_message_text: updated.last_message_text || c.last_message_text,
+                  unread_count: currentActive && isSameJid(currentActive.id, updated.id) ? 0 : updated.unread_count,
+                }
                 : c
             )
-          );
+          ) as OmnichannelConversation[];
         } else {
           if (rawSession.client_id === clientId) {
-            return sortConversationsByLastMessage([updated, ...prev]);
+            return sortConversationsByLastMessage([updated, ...prev]) as OmnichannelConversation[];
           }
           return prev;
         }
       });
 
       if (currentActive && isSameJid(updated.id, currentActive.id)) {
-        setActiveConversation((prev: Conversation | null) => (prev ? { ...prev, ...updated } : prev));
+        setActiveConversation((prev: OmnichannelConversation | null) => (prev ? { ...prev, ...updated } : prev));
       }
     },
     [clientId]
@@ -288,28 +320,44 @@ function ChatPageContent() {
   }, []);
 
   const handleConversationsLoaded = useCallback(
-    (loaded: Conversation[]) => {
+    (loaded: OmnichannelConversation[]) => {
+      // Trap #10: chave tipada por canal (nunca deduplicar ig:* via replace(/\D/g, ""))
+      const convTypedKey = (c: OmnichannelConversation): string => {
+        if (isInstagramConversationClient(c) || isInstagramJid(c.id)) {
+          return `ig:${String(c.id).trim().toLowerCase()}`;
+        }
+        return `wa:${c.id.replace(/\D/g, "") || c.id}`;
+      };
+
       setConversations((prev) => {
         if (prev.length === 0) return loaded;
 
-        const prevByDigits = new Map<string, Conversation>();
-        for (const c of prev) prevByDigits.set(c.id.replace(/\D/g, "") || c.id, c);
+        const prevByKey = new Map<string, OmnichannelConversation>();
+        for (const c of prev) prevByKey.set(convTypedKey(c), c);
 
         const merged = loaded.map((c) => {
-          const existing = prevByDigits.get(c.id.replace(/\D/g, "") || c.id);
+          const existing = prevByKey.get(convTypedKey(c));
           if (!existing) return c;
           const existingTime = new Date(existing.last_message_at || existing.updated_at || existing.created_at || 0).getTime();
           const loadedTime = new Date(c.last_message_at || c.updated_at || c.created_at || 0).getTime();
-          
+
           // Preserva o avatar mais recente entre loaded e existing
           const avatarUrl = c.contact?.avatar_url || existing.contact?.avatar_url;
           const contact = (c.contact || existing.contact)
             ? { ...(c.contact || existing.contact), avatar_url: avatarUrl } as any
             : undefined;
 
+          const igMeta = {
+            channel: c.channel || existing.channel,
+            ig_window_expires_at: c.ig_window_expires_at ?? existing.ig_window_expires_at ?? null,
+            last_customer_message_at: c.last_customer_message_at ?? existing.last_customer_message_at ?? null,
+            instagram_username: c.instagram_username ?? existing.instagram_username ?? null,
+          };
+
           if (existingTime > loadedTime) {
             return {
               ...c,
+              ...igMeta,
               contact,
               last_message_at: existing.last_message_at,
               last_message_text: existing.last_message_text || c.last_message_text,
@@ -317,14 +365,15 @@ function ChatPageContent() {
           }
           return {
             ...c,
+            ...igMeta,
             last_message_text: c.last_message_text || existing.last_message_text,
             contact,
           };
         });
 
-        return sortConversationsByLastMessage(merged);
+        return sortConversationsByLastMessage(merged) as OmnichannelConversation[];
       });
-      
+
       if (deepLinkConvId && autoSelectedForDeepLinkRef.current !== deepLinkConvId) {
         autoSelectedForDeepLinkRef.current = deepLinkConvId;
         if (activeConversation?.id === deepLinkConvId) return;
@@ -335,12 +384,11 @@ function ChatPageContent() {
           setActiveContact(match.contact ?? null);
           setMessages([]);
         } else {
-          // Lead sem conversa prÃ©via: cria uma conversa transitÃ³ria local.
-          // Mensagens carregam por JID; o primeiro envio via /api/send-message
-          // persiste contato + session no banco (find-or-create).
-          const digits = deepLinkConvId.replace(/\D/g, "");
+          const isIgLink = isInstagramJid(deepLinkConvId);
+          const igHandle = isIgLink ? extractInstagramPendingHandle(deepLinkConvId) : null;
+          const digits = isIgLink ? "" : deepLinkConvId.replace(/\D/g, "");
           const now = new Date().toISOString();
-          const transient: Conversation = {
+          const transient: OmnichannelConversation = {
             id: deepLinkConvId,
             user_id: clientId || "",
             contact_id: "",
@@ -348,6 +396,8 @@ function ChatPageContent() {
             unread_count: 0,
             created_at: now,
             updated_at: now,
+            channel: isIgLink ? "instagram" : "whatsapp",
+            instagram_username: igHandle,
             instance_name: deepLinkInstance || undefined,
             last_instance: deepLinkInstance || undefined,
             contact: {
@@ -355,7 +405,7 @@ function ChatPageContent() {
               user_id: clientId || "",
               account_id: clientId || "",
               phone: digits,
-              name: deepLinkName || digits || "Sem Nome",
+              name: deepLinkName || (igHandle ? `@${igHandle}` : digits) || "Sem Nome",
               company: deepLinkName || "",
               remote_jid: deepLinkConvId,
               created_at: now,
@@ -364,7 +414,7 @@ function ChatPageContent() {
             },
           };
           setConversations((prev) =>
-            prev.some((c) => isSameJid(c.id, transient.id)) ? prev : sortConversationsByLastMessage([transient, ...prev])
+            prev.some((c) => isSameJid(c.id, transient.id)) ? prev : (sortConversationsByLastMessage([transient, ...prev]) as OmnichannelConversation[])
           );
           setActiveConversation(transient);
           setActiveContact(transient.contact ?? null);
@@ -376,7 +426,7 @@ function ChatPageContent() {
   );
 
   const handleSelectConversation = useCallback(
-    (conv: Conversation) => {
+    (conv: OmnichannelConversation) => {
       if (activeConversation?.id === conv.id) return;
       setActiveConversation(conv);
       setActiveContact(conv.contact ?? null);
@@ -405,23 +455,31 @@ function ChatPageContent() {
     router.replace("/chat", { scroll: false });
   }, [router]);
 
-  // Busca dados do lead quando o contato ativo mudar
+  // Busca dados do lead quando a conversa/contato ativo mudar (suporta ?remoteJid= para ig:* / ig-pending:*)
+  const activeConversationId = activeConversation?.id || activeContact?.remote_jid || "";
   useEffect(() => {
-    if (!activeContact || !clientId) {
+    if ((!activeContact && !activeConversationId) || !clientId) {
       setActiveLead(null);
       return;
     }
 
     async function fetchLead() {
       try {
-        const phoneClean = activeContact?.phone ? activeContact.phone.replace(/\D/g, "") : "";
-
-        if (!phoneClean || phoneClean.length < 8) {
+        const isIg = isInstagramJid(activeConversationId);
+        const phoneClean = !isIg && activeContact?.phone ? activeContact.phone.replace(/\D/g, "") : "";
+        const params = new URLSearchParams();
+        if (activeConversationId) {
+          params.set("remoteJid", activeConversationId);
+        }
+        if (phoneClean.length >= 8) {
+          params.set("phone", phoneClean);
+        }
+        if (!params.toString()) {
           setActiveLead(null);
           return;
         }
 
-        const res = await fetch(`/api/leads/lookup?phone=${encodeURIComponent(phoneClean)}`, {
+        const res = await fetch(`/api/leads/lookup?${params.toString()}`, {
           cache: "no-store",
         });
         const data = await res.json().catch(() => null);
@@ -430,8 +488,6 @@ function ChatPageContent() {
           return;
         }
         const leadData = data.lead || null;
-
-        console.log('[Maps] Resultado:', leadData?.nome_negocio, leadData?.maps_url ? '✅ HAS MAPS' : '❌ NO MAPS');
         setActiveLead(leadData);
       } catch (err) {
         console.error('[Maps] Erro:', err);
@@ -439,8 +495,8 @@ function ChatPageContent() {
       }
     }
 
-    fetchLead();
-  }, [activeContact, clientId]);
+    void fetchLead();
+  }, [activeContact, activeConversationId, clientId]);
 
   const handleMessagesLoaded = useCallback((loaded: Message[]) => {
     setMessages((prev) => {
@@ -478,11 +534,11 @@ function ChatPageContent() {
         prev.map((c) =>
           c.id === msg.conversation_id || isSameJid(c.id, msg.conversation_id)
             ? {
-                ...c,
-                last_message_text: msg.content_text || c.last_message_text,
-                last_message_at: msg.created_at,
-                is_synthetic: false,
-              }
+              ...c,
+              last_message_text: msg.content_text || c.last_message_text,
+              last_message_at: msg.created_at,
+              is_synthetic: false,
+            }
             : c
         )
       )
@@ -512,10 +568,10 @@ function ChatPageContent() {
         prev.map((c) =>
           c.id === activeConversation?.id
             ? {
-                ...c,
-                last_message_text: "",
-                last_message_at: new Date().toISOString(),
-              }
+              ...c,
+              last_message_text: "",
+              last_message_at: new Date().toISOString(),
+            }
             : c
         )
       );
@@ -587,7 +643,7 @@ function ChatPageContent() {
         )
       );
       if (activeConversation && (activeConversation.id === conversationId || isSameJid(activeConversation.id, conversationId) || activeConversation.session_id === conversationId)) {
-        setActiveConversation((prev: Conversation | null) => (prev ? { ...prev, ...patch } : prev));
+        setActiveConversation((prev: OmnichannelConversation | null) => (prev ? { ...prev, ...patch } : prev));
       }
     },
     [activeConversation]
@@ -668,6 +724,48 @@ function ChatPageContent() {
     []
   );
 
+  const handleOpenWhatsappThread = useCallback(
+    (phone: string, displayName?: string) => {
+      const clean = String(phone || "").replace(/\D/g, "");
+      if (clean.length < 8) return;
+      const full = clean.startsWith("55") || clean.length > 11 ? clean : `55${clean}`;
+      const targetJid = `${full}@s.whatsapp.net`;
+      const existing = conversations.find((c) => isSameJid(c.id, targetJid));
+      if (existing) {
+        setActiveChannel("all");
+        handleSelectConversation(existing);
+        return;
+      }
+      setActiveChannel("all");
+      autoSelectedForDeepLinkRef.current = null;
+      router.replace(
+        `/chat?c=${encodeURIComponent(targetJid)}${displayName ? `&n=${encodeURIComponent(displayName)}` : ""}`,
+        { scroll: false },
+      );
+    },
+    [conversations, handleSelectConversation, router],
+  );
+
+  const waInstances = useMemo(
+    () => instances.filter((inst) => !isInstagramProviderClient(inst?.provider)),
+    [instances],
+  );
+  const igInstances = useMemo(
+    () => instances.filter((inst) => isInstagramProviderClient(inst?.provider)),
+    [instances],
+  );
+  const instagramConnected = useMemo(
+    () =>
+      igInstances.some(
+        (inst) => inst.status === "open" || inst.status === "connected" || inst.enabled !== false,
+      ),
+    [igInstances],
+  );
+  const hasInstagramInInbox = useMemo(
+    () => igInstances.length > 0 || conversations.some((c) => isInstagramConversationClient(c)),
+    [igInstances, conversations],
+  );
+
   const hasActiveConv = !!activeConversation;
 
   if (sessionLoading) {
@@ -685,23 +783,84 @@ function ChatPageContent() {
     <div className={cn(styles.surface, styles.page, "flex flex-col overflow-hidden")}>
       <Header />
 
-      {/* Seletor Global de InstÃ¢ncias e Agentes de IA no Topo do Chat */}
+      {/* Seletor Global de Instâncias, Canal e Agentes de IA no Topo do Chat */}
       <div className={styles.toolbar}>
         <div className={styles.filters}>
+          {hasInstagramInInbox && (
+            <div
+              role="group"
+              aria-label="Filtrar conversas por canal"
+              className="inline-flex items-center rounded-lg border border-border bg-background p-0.5 gap-0.5"
+            >
+              {(
+                [
+                  { id: "all", label: "Todos" },
+                  { id: "whatsapp", label: "WhatsApp" },
+                  { id: "instagram", label: "Instagram" },
+                ] as Array<{ id: ChannelFilterValue; label: string }>
+              ).map((opt) => {
+                const active = activeChannel === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setActiveChannel(opt.id)}
+                    className={cn(
+                      "min-h-[32px] inline-flex items-center gap-1.5 rounded-md px-2.5 text-xs font-medium cursor-pointer transition-[background-color,color] duration-150",
+                      active && opt.id === "instagram"
+                        ? "bg-[#291722] text-[#f4a8cc] border border-[#5c3048]"
+                        : active
+                          ? "bg-[#1e3829] text-[#9ce9bc] border border-[#35634a]"
+                          : "text-muted-foreground hover:text-foreground border border-transparent",
+                    )}
+                  >
+                    {opt.id === "instagram" && <Instagram className="h-3 w-3" aria-hidden="true" />}
+                    {opt.id === "whatsapp" && <MessageSquare className="h-3 w-3" aria-hidden="true" />}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className={styles.filter}>
             <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <label htmlFor="chat-connection">Conexão WhatsApp</label>
+            <label htmlFor="chat-connection">{hasInstagramInInbox ? "Conexão" : "Conexão WhatsApp"}</label>
             <select
               id="chat-connection"
               value={activeInstance}
               onChange={(e) => setActiveInstance(e.target.value)}
             >
               <option value="__all__">Todas as conexões</option>
-              {instances.map((inst) => (
-                <option key={inst.id} value={inst.instance_name}>
-                  {inst.instance_name} — {inst.status === "open" || inst.status === "CONNECTED" || inst.status === "connected" ? "Conectado" : "Desconectado"}
-                </option>
-              ))}
+              {hasInstagramInInbox ? (
+                <>
+                  {waInstances.length > 0 && (
+                    <optgroup label="WhatsApp">
+                      {waInstances.map((inst) => (
+                        <option key={inst.id} value={inst.instance_name}>
+                          {inst.instance_name} — {inst.status === "open" || inst.status === "CONNECTED" || inst.status === "connected" ? "Conectado" : "Desconectado"}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {igInstances.length > 0 && (
+                    <optgroup label="Instagram">
+                      {igInstances.map((inst) => (
+                        <option key={inst.id} value={inst.instance_name}>
+                          {inst.ig_username ? `@${inst.ig_username}` : inst.instance_name} — {inst.status === "open" || inst.status === "connected" ? "Conectado" : "Pausado"}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
+              ) : (
+                instances.map((inst) => (
+                  <option key={inst.id} value={inst.instance_name}>
+                    {inst.instance_name} — {inst.status === "open" || inst.status === "CONNECTED" || inst.status === "connected" ? "Conectado" : "Desconectado"}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -723,9 +882,34 @@ function ChatPageContent() {
           </div>
         </div>
 
-        {/* Status de ConexÃ£o Geral */}
+        {/* Status de Conexão Geral */}
         <div className={styles.health}>
-          {whatsappConnected ? (
+          {hasInstagramInInbox ? (
+            <div className="inline-flex items-center gap-2">
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium",
+                  whatsappConnected
+                    ? "bg-emerald-500/10 text-emerald-300"
+                    : "bg-amber-500/10 text-amber-300",
+                )}
+              >
+                {whatsappConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                WA {whatsappConnected ? "✓" : "off"}
+              </span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                  instagramConnected
+                    ? "border-[#5c3048] bg-[#291722] text-[#f4a8cc]"
+                    : "border-border bg-muted text-muted-foreground",
+                )}
+              >
+                <Instagram className="h-3 w-3" aria-hidden="true" />
+                IG {instagramConnected ? "✓" : "1-clique"}
+              </span>
+            </div>
+          ) : whatsappConnected ? (
             <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
               <Wifi className="h-3 w-3" />
               WhatsApp conectado
@@ -736,7 +920,7 @@ function ChatPageContent() {
               WhatsApp Desconectado
             </div>
           )}
-          
+
           <button
             onClick={() => setResyncToken((n) => n + 1)}
             className={styles.iconButton}
@@ -767,6 +951,7 @@ function ChatPageContent() {
             clientId={clientId}
             activeInstance={activeInstance}
             activeAgentId={activeAgentId}
+            activeChannel={activeChannel}
             instances={instances}
             initialFilter={deepLinkFilter}
           />
@@ -790,6 +975,8 @@ function ChatPageContent() {
             onDeleteConversation={() => activeConversation && handleDeleteConversation(activeConversation.id)}
             onStatusChange={handleStatusChange}
             onBack={handleCloseConversation}
+            onOpenProposal={() => setProposalDrawerOpen(true)}
+            onOpenWhatsappThread={handleOpenWhatsappThread}
             resyncToken={resyncToken}
             clientId={clientId}
             realtimeConnected={isConnected}
@@ -810,6 +997,13 @@ function ChatPageContent() {
               onContactUpdate={handleContactUpdate}
               sessionId={activeConversation.session_id}
               instanceName={activeConversation.instance_name || activeConversation.last_instance || undefined}
+              instagramHandle={
+                cleanInstagramHandleClient(
+                  activeConversation.instagram_username ||
+                  activeLead?.instagram ||
+                  extractInstagramPendingHandle(activeConversation.id),
+                ) || null
+              }
             />
           </div>
         )}
@@ -821,14 +1015,14 @@ function ChatPageContent() {
         lead={
           activeConversation
             ? {
-                leadId: activeLead?.id ?? null,
-                remoteJid: activeConversation.id,
-                contactName: activeContact?.name || "",
-                companyName: activeLead?.nome_negocio || activeContact?.company || activeContact?.name || "",
-                phone: activeContact?.phone || activeLead?.telefone || "",
-                email: activeContact?.email || "",
-                address: activeLead?.endereco || "",
-              }
+              leadId: activeLead?.id ?? null,
+              remoteJid: activeConversation.id,
+              contactName: activeContact?.name || "",
+              companyName: activeLead?.nome_negocio || activeContact?.company || activeContact?.name || "",
+              phone: activeContact?.phone || activeLead?.telefone || "",
+              email: activeContact?.email || "",
+              address: activeLead?.endereco || "",
+            }
             : null
         }
         onSendToWhatsApp={handleSendProposalInChat}
