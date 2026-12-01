@@ -2,6 +2,76 @@ export type WarmupStage = 1 | 2 | 3 | 4;
 export type WarmupPurpose = "contingency" | "inbound" | "outbound";
 export type WarmupCareerMode = "maturing" | "production_light" | "maintenance" | "rehab";
 export type ExternalWarmupMode = "off" | "receive_only" | "hybrid_quarantine";
+export type ChipCohort = "virgin" | "warm_existing" | "veteran";
+export type MetaFsmState =
+  | "S0_PREFLIGHT"
+  | "S1_QR_QUARANTINE"
+  | "S2_SEEDING"
+  | "S3_EXPANSION"
+  | "S4_INBOUND_ACTIVE"
+  | "S5_OUTBOUND_RAMP"
+  | "S6_VETERAN_STEADY"
+  | "D1_THROTTLED"
+  | "D2_REHAB"
+  | "D3_QUARANTINED"
+  | "D4_RETIRED_BANNED";
+
+export interface MetaTrustBreakdown {
+  total: number;
+  infraStability: number;
+  graphDiversity: number;
+  reciprocityHealth: number;
+  behavioralEntropy: number;
+  validAge: number;
+  gateBlockers: string[];
+  nextState: MetaFsmState | null;
+  daysToPhoneCheckin: number | null;
+}
+
+export interface PreflightChecklist {
+  cleanDevice: boolean;
+  twoFactorEnabled: boolean;
+  profileComplete: boolean;
+  anchorsSavedInPhone: boolean;
+  physicalWarmup48h: boolean;
+  proxyApproved: boolean;
+  completedAt: string | null;
+}
+
+export interface AnchorContact {
+  id: string;
+  name: string;
+  phone: string;
+  savedInPhonebook: boolean;
+  active: boolean;
+  lastInteractionAt: string | null;
+  interactions7d: number;
+  notes: string | null;
+}
+
+export interface ShadowbanMetrics {
+  sent2h: number;
+  delivered2h: number;
+  singleTickRatio: number;
+  avgAckMs: number | null;
+  canaryLastRunAt: string | null;
+  canaryLastOk: boolean | null;
+  suspectedShadowban: boolean;
+}
+
+export interface GovernorBudgetSnapshot {
+  coldUsed: number;
+  coldCap: number;
+  followupUsed: number;
+  followupCap: number;
+  maintenanceUsed: number;
+  maintenanceDue: number;
+  unansweredColdStreak: number;
+  hourlyUsed: number;
+  hourlyCap: number;
+  safeDailyColdCapacity: number;
+}
+
 export type MmzapBrowserStatus =
   | "unpaired"
   | "qr_pending"
@@ -43,9 +113,9 @@ export const DEFAULT_MMZAP_GOVERNOR_SETTINGS: MmzapGovernorSettings = {
   max_sends_stage2: 8,
   max_sends_stage3: 6,
   max_sends_stage4: 0,
-  unanswered_brake_threshold: 3,
+  unanswered_brake_threshold: 2,
   daily_inbound_target: 15,
-  auto_disable_stage: 4,
+  auto_disable_stage: 3,
   day0_cooldown_hours: 12,
   allowed_start_hour: 8,
   allowed_end_hour: 20,
@@ -112,6 +182,17 @@ export interface WarmupConfig {
   mmzap_last_error?: string | null;
   internal_groups_enabled?: boolean;
   custom_prompt?: string | null;
+  cohort?: ChipCohort;
+  meta_fsm_state?: MetaFsmState;
+  meta_trust_index?: number;
+  qr_paired_at?: string | null;
+  last_phone_checkin_at?: string | null;
+  outbound_ramp_step?: number;
+  outbound_ramp_step_since?: string | null;
+  status_cooldown_until?: string | null;
+  permanently_banned?: boolean;
+  banned_at?: string | null;
+  banned_reason?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -197,7 +278,7 @@ export interface WarmupLog {
   receiver_phone?: string | null;
   message_text: string;
   action_type: "text" | "reaction" | "audio" | "sticker" | "image" | "poll" | "presence" | "vcard" | "status" | "circuit_breaker" | "system";
-  details?: Record<string, any> | null;
+  details?: Record<string, unknown> | null;
   created_at?: string;
 }
 

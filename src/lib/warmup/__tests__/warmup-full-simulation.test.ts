@@ -255,21 +255,25 @@ describe("Validação Ponta a Ponta: Colmeia N-Chips & Grupos de Aquecimento", (
       expect(r2.existing).toBe(1);
     });
 
-    it("sincroniza a adesão de todos os chips ativos nos grupos", async () => {
+    it("sincroniza adesão aos grupos respeitando teto lento Anti-Ban (MAX_JOINS_PER_RUN = 1)", async () => {
       const { importWarmupGroups, syncGroupMembershipForChips } = await import("../warmup-groups");
 
       // Adiciona 2 chips na colmeia
       mockDb.whatsapp_warmup_configs.push(
-        { client_id: CLIENT_ID, instance_name: "chip-1", enabled: true, is_quarantined: false, group_auto_join: true },
-        { client_id: CLIENT_ID, instance_name: "chip-2", enabled: true, is_quarantined: false, group_auto_join: true }
+        { client_id: CLIENT_ID, instance_name: "chip-1", enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 },
+        { client_id: CLIENT_ID, instance_name: "chip-2", enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 }
       );
 
       // Importa 2 grupos
       await importWarmupGroups(CLIENT_ID, "https://chat.whatsapp.com/GRUPO_A1234567890123\nhttps://chat.whatsapp.com/GRUPO_B1234567890123");
 
       const syncRes = await syncGroupMembershipForChips(CLIENT_ID);
-      expect(syncRes.joinedCount).toBe(4); // 2 chips x 2 grupos = 4 adesões
-      expect(mockEvolutionCalls.joinedGroups).toHaveLength(4);
+      expect(syncRes.joinedCount).toBe(1); // A1 Meta-Aware: máx. 1 adesão por execução
+      expect(mockEvolutionCalls.joinedGroups).toHaveLength(1);
+
+      const syncRes2 = await syncGroupMembershipForChips(CLIENT_ID);
+      expect(syncRes2.joinedCount).toBe(1);
+      expect(mockEvolutionCalls.joinedGroups).toHaveLength(2);
     });
   });
 

@@ -22,6 +22,7 @@ export interface MmzapWorkerSessionStatus {
   lastWatchdogCheckAt?: string | null;
   proxyLatencyMs?: number | null;
   proxyIp?: string | null;
+  slowMode?: boolean;
   rssMb?: number | null;
   lastError?: string | null;
   uptimeSeconds?: number;
@@ -161,13 +162,31 @@ function getWorkerSecret(): string {
   return _dbWorkerSecret || getEnvWorkerSecret();
 }
 
-export function isMmzapWorkerConfigured(): boolean {
+/**
+ * Garante carregamento assíncrono da configuração do worker no banco (`app_settings`)
+ * antes de verificar se o MMZap Browser Worker está configurado (corrige C5 pós-restart).
+ */
+export async function ensureMmzapWorkerConfigured(force = false): Promise<boolean> {
+  await loadMmzapWorkerCfg(force);
   return Boolean(getWorkerBaseUrl());
 }
 
+/**
+ * Snapshot síncrono de configuração em RAM/env.
+ * Se o container acabou de reiniciar (`_cfgLoadedAt === 0`) e não há env, dispara
+ * hidratação em background via `loadMmzapWorkerCfg()` para aquecer o cache.
+ * Para decisões críticas (orquestrador/API), use `await ensureMmzapWorkerConfigured()`.
+ */
+export function isMmzapWorkerConfigured(): boolean {
+  const configured = Boolean(getWorkerBaseUrl());
+  if (!configured && _cfgLoadedAt === 0 && !_cfgInFlight) {
+    void loadMmzapWorkerCfg(false).catch(() => {});
+  }
+  return configured;
+}
+
 export async function isMmzapWorkerConfiguredAsync(force = false): Promise<boolean> {
-  const cfg = await getMmzapWorkerConfig(force);
-  return Boolean(cfg.url);
+  return ensureMmzapWorkerConfigured(force);
 }
 
 async function callMmzapWorker<T>(
@@ -274,6 +293,7 @@ export async function startMmzapWorkerPairing(params: {
   proxy?: MmzapWorkerProxyInput | null;
   shiftDurationMinutes?: number;
   resetProfile?: boolean;
+  slowMode?: boolean;
 }): Promise<MmzapWorkerCallResult<MmzapWorkerSessionStatus>> {
   return callMmzapWorker<MmzapWorkerSessionStatus>(
     `/sessions/${encodeURIComponent(params.instanceName)}/pair`,
@@ -283,6 +303,7 @@ export async function startMmzapWorkerPairing(params: {
       proxy: params.proxy || null,
       shiftDurationMinutes: params.shiftDurationMinutes,
       resetProfile: Boolean(params.resetProfile),
+      slowMode: params.slowMode !== false,
     },
     25_000
   );

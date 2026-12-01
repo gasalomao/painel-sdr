@@ -1,5 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { evolution } from "@/lib/evolution";
 import { ensureProxyForInstance } from "@/lib/proxy-pool";
+import { isPrivateOrLocalHost } from "@/lib/url-guard";
 import { isTenantWarmupAdmin } from "./warmup-admin-guard";
 import {
   getEffectiveDailyTarget,
@@ -13,10 +15,12 @@ import {
 import {
   evaluateMmzapShiftGovernor,
   invalidateExternalShieldCache,
+  loadMmzapShieldRuntimeState,
+  resetMmzapShieldConsecutiveStreak,
 } from "./warmup-external-shield";
 import {
+  ensureMmzapWorkerConfigured,
   getMmzapWorkerHealth,
-  isMmzapWorkerConfigured,
   startMmzapWorkerShift,
   stopMmzapWorkerSession,
   type MmzapWorkerProxyInput,
@@ -31,6 +35,32 @@ import type {
 } from "./warmup-types";
 
 export const MMZAP_ERROR_AUTO_RECOVERY_MS = 3 * 60 * 60 * 1000;
+/** Política Meta-Aware: turno automático MMZap somente nos estágios iniciais (stage <= 2). */
+export const MMZAP_AUTO_ALLOWED_MAX_STAGE = 2;
+/** Política Meta-Aware: auto-desligar MMZap em estágios avançados (stage >= 3 / S4+). */
+export const MMZAP_AUTO_DISABLE_MIN_STAGE = 3;
+/** Proteção anti-contágio GNN: teto duro de <= 20% das interações totais vindas do MMZap. */
+export const MMZAP_MAX_INTERACTION_SHARE = 0.2;
+
+export interface MmzapProxyAlignmentResult {
+  ok: boolean;
+  proxy: MmzapWorkerProxyInput | null;
+  source: "proxy_pool" | "evolution_direct" | "vps_direct" | "divergent";
+  evolutionHost: string | null;
+  poolHost: string | null;
+  reason?: string;
+}
+
+export interface MmzapMetaAwarePolicyResult {
+  allowed: boolean;
+  reason?: "auto_disabled_stage" | "mmzap_share_cap_reached";
+  stage: number;
+  effectiveAutoDisableStage: number;
+  mmzapInteractions: number;
+  totalInteractions: number;
+  share: number;
+  maxAllowedMmzapInteractions: number;
+}
 
 type WorkerSessionWithWatchdog = MmzapWorkerSessionStatus & {
   sessionLoggedOut?: boolean;
@@ -55,9 +85,58 @@ export function isNonRecoverableMmzapError(lastError?: string | null): boolean {
   );
 }
 
+interface ParsedEvolutionProxy {
+  enabled: boolean;
+  host: string | null;
+  port: number | null;
+  protocol: string;
+  username: string | null;
+  password: string | null;
+}
+
+function parseEvolutionFindProxyResponse(raw: unknown): ParsedEvolutionProxy | null {
+  if (!raw || typeof raw !== "object") return null;
+  const root = raw as Record<string, unknown>;
+  const node =
+    root.proxy && typeof root.proxy === "object"
+      ? (root.proxy as Record<string, unknown>)
+      : root.data && typeof root.data === "object"
+        ? (root.data as Record<string, unknown>)
+        : root;
+
+  const hasEnabledKey = "enabled" in node || "host" in node;
+  if (!hasEnabledKey) return null;
+
+  const host = typeof node.host === "string" && node.host.trim() ? node.host.trim().toLowerCase() : null;
+  const portNum = Number(node.port || 0);
+  const port = Number.isInteger(portNum) && portNum > 0 && portNum <= 65535 ? portNum : null;
+  const enabled = Boolean(node.enabled && host && port);
+  const protocol = String(node.protocol || "http").trim().toLowerCase() || "http";
+  const username = typeof node.username === "string" && node.username.trim() ? node.username.trim() : null;
+  const password = typeof node.password === "string" && node.password.trim() ? node.password.trim() : null;
+
+  return { enabled, host, port, protocol, username, password };
+}
+
+async function readEvolutionDirectProxy(instanceName: string): Promise<{
+  reachable: boolean;
+  proxy: ParsedEvolutionProxy | null;
+}> {
+  if (!instanceName || typeof evolution?.findProxy !== "function") {
+    return { reachable: false, proxy: null };
+  }
+  try {
+    const raw: unknown = await evolution.findProxy(instanceName);
+    const parsed = parseEvolutionFindProxyResponse(raw);
+    return { reachable: parsed !== null, proxy: parsed };
+  } catch {
+    return { reachable: false, proxy: null };
+  }
+}
+
 /**
  * Consulta somente leitura do host de proxy atualmente atribuído à instância no `proxy_pool`
- * (sem acionar `ensureProxyForInstance` nem probe TCP de 2.5s a cada tick de 60s).
+ * (ou diretamente configurado na Evolution, sem acionar `ensureProxyForInstance` nem probe TCP).
  */
 export async function readAssignedProxyHostReadOnly(instanceName: string): Promise<string | null> {
   if (!instanceName) return null;
@@ -70,49 +149,259 @@ export async function readAssignedProxyHostReadOnly(instanceName: string): Promi
       .maybeSingle();
 
     if (!error && data?.host) {
-      return String(data.host);
+      return String(data.host).trim().toLowerCase();
     }
   } catch {
     /* ignore */
   }
+
+  const evoCheck = await readEvolutionDirectProxy(instanceName);
+  if (evoCheck.proxy?.enabled && evoCheck.proxy.host) {
+    return evoCheck.proxy.host;
+  }
+
   return null;
+}
+
+/**
+ * Garante consistência estrita de IP/Proxy entre Evolution API e Chromium MMZap (C5):
+ * 1. Consulta `proxy_pool`; se não houver proxy atribuído, consulta também o proxy configurado
+ *    diretamente na instância da Evolution (`evolution.findProxy`);
+ * 2. Se houver divergência entre o proxy do pool e o da Evolution, BLOQUEIA o turno MMZap
+ *    com motivo claro em português para impedir 2 IPs/ASNs diferentes na mesma conta.
+ */
+export async function resolveAlignedMmzapProxyForInstance(
+  clientId: string,
+  instanceName: string
+): Promise<MmzapProxyAlignmentResult> {
+  if (!instanceName) {
+    return {
+      ok: false,
+      proxy: null,
+      source: "divergent",
+      evolutionHost: null,
+      poolHost: null,
+      reason: "Nome de instância inválido para resolução de proxy MMZap.",
+    };
+  }
+
+  let poolProxy: MmzapWorkerProxyInput | null = null;
+  let poolHost: string | null = null;
+  let poolPort: number | null = null;
+
+  const readPoolAssigned = async (): Promise<void> => {
+    try {
+      const { data, error } = await supabaseAdmin
+        .from("proxy_pool")
+        .select("host, port, protocol, username, password")
+        .eq("assigned_instance", instanceName)
+        .eq("status", "assigned")
+        .maybeSingle();
+
+      if (!error && data?.host && data?.port) {
+        const host = String(data.host).trim().toLowerCase();
+        const port = Number(data.port);
+        const protocol = String(data.protocol || "http").trim().toLowerCase();
+        poolHost = host;
+        poolPort = Number.isFinite(port) ? port : null;
+        poolProxy = {
+          server: `${protocol}://${host}:${port}`,
+          username: data.username ? String(data.username) : null,
+          password: data.password ? String(data.password) : null,
+          sourceHost: host,
+        };
+      }
+    } catch {
+      /* tabela opcional */
+    }
+  };
+
+  await readPoolAssigned();
+
+  // Só aciona ensureProxyForInstance se ainda não houver proxy no pool
+  if (!poolProxy) {
+    await ensureProxyForInstance({
+      instanceName,
+      clientId,
+      reason: "warmup",
+      forWarmup: true,
+    }).catch(() => null);
+    await readPoolAssigned();
+  }
+
+  const evoLookup = await readEvolutionDirectProxy(instanceName);
+  const evoProxy = evoLookup.proxy;
+  const evolutionHost = evoProxy?.enabled ? evoProxy.host : null;
+
+  // Caso 1: Ambos possuem proxy configurado -> devem coincidir em host (e porta se ambos definidos)
+  if (poolProxy && evoProxy?.enabled && evoProxy.host && evoProxy.port) {
+    const hostMismatch = poolHost !== evoProxy.host;
+    const portMismatch = poolPort !== null && poolPort !== evoProxy.port;
+    if (hostMismatch || portMismatch) {
+      return {
+        ok: false,
+        proxy: null,
+        source: "divergent",
+        evolutionHost: evoProxy.host,
+        poolHost,
+        reason: `Divergência de proxy entre Evolution (${evoProxy.host}:${evoProxy.port}) e pool (${poolHost}:${poolPort}). Turno MMZap bloqueado para evitar 2 IPs/ASNs diferentes na mesma conta.`,
+      };
+    }
+    return {
+      ok: true,
+      proxy: poolProxy,
+      source: "proxy_pool",
+      evolutionHost: evoProxy.host,
+      poolHost,
+    };
+  }
+
+  // Caso 2: Pool tem proxy, mas Evolution respondeu explicitamente que está SEM proxy (IP da VPS)
+  if (poolProxy && evoLookup.reachable && evoProxy && !evoProxy.enabled) {
+    return {
+      ok: false,
+      proxy: null,
+      source: "divergent",
+      evolutionHost: null,
+      poolHost,
+      reason: `Divergência de proxy: Evolution está operando sem proxy (IP VPS) enquanto o pool atribuiu ${poolHost}. Alinhe o proxy na instância antes de iniciar o MMZap.`,
+    };
+  }
+
+  // Caso 3: Não há registro no proxy_pool, mas a Evolution tem proxy manual configurado -> usa o mesmo proxy!
+  if (!poolProxy && evoProxy?.enabled && evoProxy.host && evoProxy.port) {
+    if (isPrivateOrLocalHost(evoProxy.host)) {
+      return {
+        ok: false,
+        proxy: null,
+        source: "divergent",
+        evolutionHost: evoProxy.host,
+        poolHost: null,
+        reason: `Proxy configurado na Evolution aponta para host privado/inválido (${evoProxy.host}).`,
+      };
+    }
+    return {
+      ok: true,
+      proxy: {
+        server: `${evoProxy.protocol}://${evoProxy.host}:${evoProxy.port}`,
+        username: evoProxy.username,
+        password: evoProxy.password,
+        sourceHost: evoProxy.host,
+      },
+      source: "evolution_direct",
+      evolutionHost: evoProxy.host,
+      poolHost: null,
+    };
+  }
+
+  // Caso 4: Pool tem proxy e Evolution não respondeu /findProxy (ex: ambiente sem URL ou timeout transitório)
+  if (poolProxy) {
+    return {
+      ok: true,
+      proxy: poolProxy,
+      source: "proxy_pool",
+      evolutionHost: null,
+      poolHost,
+    };
+  }
+
+  // Caso 5: Nenhum dos dois usa proxy -> ambos saem pelo mesmo IP direto da VPS
+  return {
+    ok: true,
+    proxy: null,
+    source: "vps_direct",
+    evolutionHost: null,
+    poolHost: null,
+  };
 }
 
 export async function resolveMmzapProxyForInstance(
   clientId: string,
   instanceName: string
 ): Promise<MmzapWorkerProxyInput | null> {
-  if (!instanceName) return null;
+  const aligned = await resolveAlignedMmzapProxyForInstance(clientId, instanceName);
+  return aligned.ok ? aligned.proxy : null;
+}
 
-  await ensureProxyForInstance({
-    instanceName,
-    clientId,
-    reason: "warmup",
-    forWarmup: true,
-  }).catch(() => null);
+/**
+ * Política Meta-Aware do MMZap (proteção anti-contágio GNN):
+ * - Permite turno automático SOMENTE nos estágios iniciais (`stage <= 2`);
+ * - Auto-desliga em estágios avançados (`stage >= 3`);
+ * - Impõe teto duro de <= 20% das interações totais vindas do MMZap.
+ */
+export function evaluateMmzapMetaAwarePolicy(
+  cfg: Pick<
+    WarmupConfig,
+    | "stage"
+    | "daily_target"
+    | "purpose"
+    | "sent_today"
+    | "received_today"
+    | "external_mmzap_sent_today"
+    | "external_warmup_inbound_today"
+    | "mmzap_max_sends_override"
+  >,
+  governor: MmzapGovernorSettings
+): MmzapMetaAwarePolicyResult {
+  const stage = Math.max(1, Math.min(4, Number(cfg.stage || 1)));
+  const effectiveAutoDisableStage = Math.min(
+    MMZAP_AUTO_DISABLE_MIN_STAGE,
+    Math.max(1, Number(governor.auto_disable_stage || MMZAP_AUTO_DISABLE_MIN_STAGE))
+  );
+  const dailyTarget = getEffectiveDailyTarget(cfg as WarmupConfig);
+  const mmzapSent = Math.max(0, Number(cfg.external_mmzap_sent_today || 0));
+  const mmzapInbound = Math.max(0, Number(cfg.external_warmup_inbound_today || 0));
+  const internalSent = Math.max(0, Number(cfg.sent_today || 0));
+  const rawReceived = Math.max(0, Number(cfg.received_today || 0));
+  const internalReceived = Math.max(0, rawReceived - mmzapInbound);
 
-  try {
-    const { data, error } = await supabaseAdmin
-      .from("proxy_pool")
-      .select("host, port, protocol, username, password")
-      .eq("assigned_instance", instanceName)
-      .eq("status", "assigned")
-      .maybeSingle();
+  const mmzapInteractions = mmzapSent + mmzapInbound;
+  const totalObserved = internalSent + internalReceived + mmzapInteractions;
+  const baselineTotal = Math.max(totalObserved, Math.max(5, dailyTarget));
+  const maxAllowedMmzapInteractions = Math.max(
+    1,
+    Math.floor(baselineTotal * MMZAP_MAX_INTERACTION_SHARE)
+  );
+  const share = baselineTotal > 0 ? mmzapInteractions / baselineTotal : 0;
 
-    if (!error && data?.host && data?.port) {
-      const protocol = String(data.protocol || "http").toLowerCase();
-      return {
-        server: `${protocol}://${data.host}:${data.port}`,
-        username: data.username ? String(data.username) : null,
-        password: data.password ? String(data.password) : null,
-        sourceHost: String(data.host),
-      };
-    }
-  } catch {
-    /* fail-open para IP padrão da VPS quando proxy_pool não estiver disponível */
+  if (
+    stage >= effectiveAutoDisableStage &&
+    (cfg.mmzap_max_sends_override === null || cfg.mmzap_max_sends_override === undefined)
+  ) {
+    return {
+      allowed: false,
+      reason: "auto_disabled_stage",
+      stage,
+      effectiveAutoDisableStage,
+      mmzapInteractions,
+      totalInteractions: baselineTotal,
+      share,
+      maxAllowedMmzapInteractions,
+    };
   }
 
-  return null;
+  if (mmzapInteractions >= maxAllowedMmzapInteractions) {
+    return {
+      allowed: false,
+      reason: "mmzap_share_cap_reached",
+      stage,
+      effectiveAutoDisableStage,
+      mmzapInteractions,
+      totalInteractions: baselineTotal,
+      share,
+      maxAllowedMmzapInteractions,
+    };
+  }
+
+  return {
+    allowed: true,
+    stage,
+    effectiveAutoDisableStage,
+    mmzapInteractions,
+    totalInteractions: baselineTotal,
+    share,
+    maxAllowedMmzapInteractions,
+  };
 }
 
 export async function updateMmzapConfigFields(
@@ -262,10 +551,13 @@ export function selectNextMmzapShiftCandidate(params: {
     if (activeWorkerNames.has(cfg.instance_name)) return false;
 
     const stage = cfg.stage || 1;
-    if (
-      stage >= governor.auto_disable_stage &&
-      (cfg.mmzap_max_sends_override === null || cfg.mmzap_max_sends_override === undefined)
-    ) {
+    // Política Meta-Aware: turnos automáticos SOMENTE nos estágios iniciais (stage <= 2)
+    if (stage > MMZAP_AUTO_ALLOWED_MAX_STAGE) {
+      return false;
+    }
+
+    const metaPolicy = evaluateMmzapMetaAwarePolicy(cfg, governor);
+    if (!metaPolicy.allowed) {
       return false;
     }
 
@@ -291,6 +583,7 @@ export function selectNextMmzapShiftCandidate(params: {
       mmzapSentToday: cfg.external_mmzap_sent_today || 0,
       mmzapInboundToday: cfg.external_warmup_inbound_today || 0,
       internalSentToday: cfg.sent_today || 0,
+      receivedToday: cfg.received_today || 0,
       dailyTarget: getEffectiveDailyTarget(cfg),
       mmzapMaxSendsOverride: cfg.mmzap_max_sends_override ?? null,
       mmzapShiftStartedAt: null,
@@ -335,7 +628,7 @@ export async function tickMmzapBrowserOrchestrator(params: {
   const started: string[] = [];
   const stopped: string[] = [];
 
-  if (!isMmzapWorkerConfigured()) {
+  if (!(await ensureMmzapWorkerConfigured())) {
     return { started, stopped };
   }
   if (!(await isTenantWarmupAdmin(clientId))) {
@@ -383,10 +676,14 @@ export async function tickMmzapBrowserOrchestrator(params: {
       continue;
     }
 
-    // Auto-desativação automática ao atingir Fase configurada (ex: Fase 4), salvo override manual
+    // Auto-desativação Meta-Aware ao atingir Fase >= 3 (estágios avançados S4+), salvo override manual
+    const effectiveAutoDisableStage = Math.min(
+      MMZAP_AUTO_DISABLE_MIN_STAGE,
+      Math.max(1, Number(governor.auto_disable_stage || MMZAP_AUTO_DISABLE_MIN_STAGE))
+    );
     if (
       cfg.mmzap_browser_enabled &&
-      stage >= governor.auto_disable_stage &&
+      stage >= effectiveAutoDisableStage &&
       (cfg.mmzap_max_sends_override === null || cfg.mmzap_max_sends_override === undefined)
     ) {
       const shieldGrad = evaluateExternalShieldGraduation({
@@ -569,15 +866,38 @@ export async function tickMmzapBrowserOrchestrator(params: {
       continue;
     }
 
+    // Checa política Meta-Aware (<= 20% das interações totais via MMZap)
+    const metaPolicy = evaluateMmzapMetaAwarePolicy(cfg, governor);
+    if (!metaPolicy.allowed && metaPolicy.reason) {
+      await stopMmzapSessionForChip(clientId, cfg.instance_name, metaPolicy.reason);
+      stopped.push(cfg.instance_name);
+      cfg.mmzap_browser_status = "idle";
+      cfg.mmzap_last_shift_ended_at = new Date(nowMs).toISOString();
+      activeWorkerNames.delete(cfg.instance_name);
+      continue;
+    }
+
+    const shieldRuntime = await loadMmzapShieldRuntimeState(clientId, cfg.instance_name, nowMs);
+    const effectiveMmzapSent = Math.max(
+      cfg.external_mmzap_sent_today || 0,
+      shieldRuntime.mmzapSentToday || 0
+    );
+    const effectiveMmzapInbound = Math.max(
+      cfg.external_warmup_inbound_today || 0,
+      shieldRuntime.mmzapInboundToday || 0
+    );
+
     const decision = evaluateMmzapShiftGovernor({
       stage,
-      mmzapSentToday: cfg.external_mmzap_sent_today || 0,
-      mmzapInboundToday: cfg.external_warmup_inbound_today || 0,
+      mmzapSentToday: effectiveMmzapSent,
+      mmzapInboundToday: effectiveMmzapInbound,
       internalSentToday: cfg.sent_today || 0,
+      receivedToday: cfg.received_today || 0,
       dailyTarget: getEffectiveDailyTarget(cfg),
       mmzapMaxSendsOverride: cfg.mmzap_max_sends_override ?? null,
       mmzapShiftStartedAt: cfg.mmzap_shift_started_at ?? null,
       mmzapBrowserStatus: status,
+      consecutiveUnansweredSends: shieldRuntime.consecutiveUnansweredSends,
       governorSettings: governor,
       nowMs,
     });
@@ -602,14 +922,15 @@ export async function tickMmzapBrowserOrchestrator(params: {
     return { started, stopped };
   }
 
-  const nonCampaignConfigs =
+  const blockedCandidateNames = new Set<string>();
+  const baseEligibleConfigs =
     activeCampaignSet.size > 0
       ? configs.filter((c) => !activeCampaignSet.has(c.instance_name.trim().toLowerCase()))
       : configs;
 
   for (let i = 0; i < freeSlots; i++) {
     const candidate = selectNextMmzapShiftCandidate({
-      configs: nonCampaignConfigs,
+      configs: baseEligibleConfigs.filter((c) => !blockedCandidateNames.has(c.instance_name)),
       governor,
       activeWorkerNames,
       connectedInstances: connectedInstanceNames,
@@ -617,7 +938,27 @@ export async function tickMmzapBrowserOrchestrator(params: {
     });
     if (!candidate) break;
 
-    const proxy = await resolveMmzapProxyForInstance(clientId, candidate.instance_name);
+    const proxyAlignment = await resolveAlignedMmzapProxyForInstance(clientId, candidate.instance_name);
+    if (!proxyAlignment.ok) {
+      const reason = proxyAlignment.reason || "proxy_divergent_blocked";
+      blockedCandidateNames.add(candidate.instance_name);
+      await updateMmzapConfigFields(clientId, candidate.instance_name, {
+        mmzap_last_error: reason.slice(0, 240),
+        updated_at: new Date(nowMs).toISOString(),
+      });
+      candidate.mmzap_last_error = reason.slice(0, 240);
+      await logWarmupAction({
+        client_id: clientId,
+        sender_instance: candidate.instance_name,
+        receiver_instance: "mmzap_governor",
+        message_text: `🚫 Turno MMZap bloqueado para ${candidate.instance_name}: ${reason}`,
+        action_type: "system",
+      }).catch(() => {});
+      i -= 1; // tenta próximo candidato elegível no mesmo slot
+      continue;
+    }
+
+    const proxy = proxyAlignment.proxy;
     const startRes = await startMmzapWorkerShift({
       instanceName: candidate.instance_name,
       clientId,
@@ -631,6 +972,7 @@ export async function tickMmzapBrowserOrchestrator(params: {
     if (startRes.ok && startData?.sessionLoggedOut !== true && startData?.status !== "qr_pending") {
       const nowIso = new Date(nowMs).toISOString();
       const nextShifts = (candidate.mmzap_shifts_today || 0) + 1;
+      await resetMmzapShieldConsecutiveStreak(clientId, candidate.instance_name, nowMs).catch(() => {});
       await updateMmzapConfigFields(clientId, candidate.instance_name, {
         mmzap_browser_status: "running",
         mmzap_shift_started_at: nowIso,

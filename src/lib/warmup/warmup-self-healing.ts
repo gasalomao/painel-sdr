@@ -14,13 +14,24 @@ import {
   isConnectedStatus,
   readTenantWarmupConfigs,
 } from "./warmup-config-service";
-import { logWarmupAction } from "./warmup-engine";
+import { isPermanentBanDisconnectReason, logWarmupAction } from "./warmup-engine";
 import { checkProxyIpIntel, cleanupDeadWarmupGroups, hydrateChipProfile } from "./warmup-groups";
 import { pruneMapToLimit } from "./warmup-phone-memory";
+import {
+  enterDefenseState,
+  loadMetaChipState,
+  markChipBannedPermanently,
+} from "./meta-trust-engine";
+import {
+  evaluateShadowbanRisk,
+  getLastAckTimestampMs,
+  triggerCascadeGraphQuarantine,
+} from "./chip-reputation-governor";
 
 const SELF_HEALING_LOG_PREFIX = "warmup_self_healing_log_";
 const SELF_HEALING_INTERVAL_MS = 10 * 60 * 1000;
 const STUCK_RESTART_COOLDOWN_MS = 30 * 60 * 1000;
+const DEAF_SESSION_THRESHOLD_MS = 30 * 60 * 1000;
 const MAX_SELF_HEALING_ENTRIES = 30;
 
 export interface SelfHealingActionRecord {
@@ -87,15 +98,22 @@ async function appendSelfHealingLog(
   }
 }
 
-function resolveExpectedWebhookUrl(explicitBaseUrl?: string): string {
+/**
+ * Resolve a URL esperada do webhook lendo EXCLUSIVAMENTE das envs `NEXT_PUBLIC_APP_URL` / `APP_URL`
+ * (ou `explicitBaseUrl` informado pelo chamador). NUNCA usa fallback hardcoded de outro deploy (M5).
+ */
+function resolveExpectedWebhookUrl(explicitBaseUrl?: string): string | null {
   const base = String(
     explicitBaseUrl ||
       process.env.NEXT_PUBLIC_APP_URL ||
       process.env.APP_URL ||
-      "https://sistema-sdr.ridnii.easypanel.host"
+      ""
   )
     .trim()
     .replace(/\/$/, "");
+  if (!base || !/^https?:\/\//i.test(base)) {
+    return null;
+  }
   return `${base}/api/webhooks/whatsapp`;
 }
 
@@ -170,8 +188,10 @@ export async function runWarmupSelfHealingForTenant(
     );
   }
 
-  // 2. Consulta status ao vivo na Evolution API para reconciliar status preso e detectar sessões travadas
+  // 2. Consulta status ao vivo e `disconnectionReasonCode` na Evolution API para reconciliar status preso e detectar ban 403
   const liveStatusByInst = new Map<string, string>();
+  const liveDisconnectCodeByInst = new Map<string, number>();
+  const liveDisconnectRawByInst = new Map<string, string>();
   try {
     if (typeof evolution.fetchInstances === "function") {
       const evoRaw = (await evolution.fetchInstances()) as
@@ -188,6 +208,27 @@ export async function runWarmupSelfHealingForTenant(
           item.connectionStatus || instObj.connectionStatus || instObj.state || item.state || ""
         ).toLowerCase();
         if (st) liveStatusByInst.set(name, st);
+
+        const rawReasonCode =
+          item.disconnectionReasonCode ??
+          instObj.disconnectionReasonCode ??
+          null;
+        if (rawReasonCode !== null && rawReasonCode !== undefined && rawReasonCode !== "") {
+          const parsedCode = Number(rawReasonCode);
+          if (Number.isFinite(parsedCode)) {
+            liveDisconnectCodeByInst.set(name, parsedCode);
+          }
+        }
+        const rawDisconnObj =
+          item.disconnectionObject ??
+          instObj.disconnectionObject ??
+          null;
+        if (rawDisconnObj) {
+          liveDisconnectRawByInst.set(
+            name,
+            typeof rawDisconnObj === "string" ? rawDisconnObj : JSON.stringify(rawDisconnObj)
+          );
+        }
       }
     }
   } catch {
@@ -261,13 +302,63 @@ export async function runWarmupSelfHealingForTenant(
     const cfg = configs[inst];
     const connRow = ensured.connections.find((c) => c.instance_name === inst);
     const live = liveStatusByInst.get(inst) || connRow?.status || "";
+    const disconnectCode = liveDisconnectCodeByInst.get(inst);
+    const disconnectRaw = liveDisconnectRawByInst.get(inst) || "";
 
-    // 3a. Sessão travada em `connecting` fora de quarentena/reabilitação
+    const metaState = await loadMetaChipState(clientId, inst, {
+      config: cfg,
+      connectionStatus: live,
+      lastBanReason: disconnectCode === 403 ? `403 Forbidden (${disconnectRaw})` : undefined,
+      nowMs,
+    });
+
+    // 3.0 Detecção imediata de Banimento 403 na Evolution -> D4_RETIRED_BANNED permanente + STOP reinicializações!
+    const detected403Ban =
+      disconnectCode === 403 ||
+      (live === "close" && isPermanentBanDisconnectReason(disconnectRaw));
+
+    if (detected403Ban && (!metaState.permanentlyBanned || metaState.fsmState !== "D4_RETIRED_BANNED")) {
+      const banReason = `Evolution disconnectionReasonCode=403 (${disconnectRaw || "Forbidden"})`;
+      await markChipBannedPermanently(clientId, inst, banReason, nowIso).catch(() => null);
+      await triggerCascadeGraphQuarantine({
+        clientId,
+        bannedInstanceName: inst,
+        reason: banReason,
+        nowMs,
+      }).catch(() => null);
+      actions.push(
+        makeAction(
+          inst,
+          "Banimento 403 Forbidden detectado na Evolution API",
+          "Chip marcado permanentemente como D4_RETIRED_BANNED (reinicializações bloqueadas e isolamento de grafo acionado).",
+          "needs_attention",
+          nowIso
+        )
+      );
+      continue;
+    }
+
+    const isPermanentlyBanned =
+      detected403Ban ||
+      metaState.permanentlyBanned ||
+      metaState.fsmState === "D4_RETIRED_BANNED" ||
+      Boolean(cfg?.permanently_banned);
+
+    if (isPermanentlyBanned) {
+      // Nunca reinicia, nunca libera quarentena nem hidrata chip banido D4!
+      continue;
+    }
+
+    // 3a. Sessão travada em `connecting` fora de quarentena/reabilitação/ban 401-403
     if (
       live === "connecting" &&
+      disconnectCode !== 401 &&
+      disconnectCode !== 403 &&
       cfg &&
       !cfg.is_quarantined &&
-      cfg.career_mode !== "rehab"
+      cfg.career_mode !== "rehab" &&
+      metaState.fsmState !== "D2_REHAB" &&
+      metaState.fsmState !== "D3_QUARANTINED"
     ) {
       const lastRestart = _lastRestartAttemptAt.get(inst) || 0;
       if (nowMs - lastRestart >= STUCK_RESTART_COOLDOWN_MS && typeof evolution.restartInstance === "function") {
@@ -298,55 +389,125 @@ export async function runWarmupSelfHealingForTenant(
       }
     }
 
-    // 3b. Verificação e reparo automático do Webhook (essencial para MMZap, grupos e feedback de entrega)
-    if (typeof evolution.findWebhook === "function" && typeof evolution.setWebhook === "function") {
-      try {
-        const wh = (await evolution.findWebhook(inst)) as {
-          enabled?: boolean;
-          url?: string;
-          events?: string[];
-          headers?: Record<string, string>;
-        } | null;
-        const events = Array.isArray(wh?.events) ? wh.events.map((e) => String(e).toUpperCase()) : [];
-        const hasUpsert = events.includes("MESSAGES_UPSERT");
-        const hasUpdate = events.includes("MESSAGES_UPDATE");
-        const hasConn = events.includes("CONNECTION_UPDATE");
-        const urlOk = Boolean(wh?.url && wh.url.includes("/api/webhooks/whatsapp"));
-        if (!wh?.enabled || !urlOk || !hasUpsert || !hasUpdate || !hasConn) {
-          let effectiveSecret =
-            webhookSecretByInst.get(inst) ||
-            wh?.headers?.["x-webhook-secret"] ||
-            wh?.headers?.["X-Webhook-Secret"] ||
-            null;
+    // 3a-bis. Deaf Session Watchdog (socket `open` porém "surdo": 0 ACKs/eventos em > 30 min de atividade)
+    if (
+      isConnectedStatus(live) &&
+      cfg &&
+      !cfg.is_quarantined &&
+      cfg.mmzap_browser_status !== "running"
+    ) {
+      const shadow = await evaluateShadowbanRisk(clientId, inst, nowMs).catch(() => null);
+      const lastAckMs = await getLastAckTimestampMs(clientId, inst).catch(() => null);
+      const lastActMs = cfg.last_activity_at ? new Date(cfg.last_activity_at).getTime() : NaN;
+      const hasActiveTraffic = (shadow?.sent2h || 0) >= 3;
+      const zeroDelivered = (shadow?.delivered2h || 0) === 0;
+      const ackSilentOver30m =
+        lastAckMs === null
+          ? Number.isFinite(lastActMs) && nowMs - lastActMs >= DEAF_SESSION_THRESHOLD_MS
+          : nowMs - lastAckMs >= DEAF_SESSION_THRESHOLD_MS;
 
-          // Se não houver secret salvo, provisiona um secret seguro e persiste em channel_connections
-          // para evitar 401 no strict auth do webhook!
-          if (!effectiveSecret) {
-            effectiveSecret = crypto.randomBytes(24).toString("hex");
-            webhookSecretByInst.set(inst, effectiveSecret);
-            const curCfg = providerConfigByInst.get(inst) || {};
-            const nextCfg = { ...curCfg, webhook_secret: effectiveSecret };
-            providerConfigByInst.set(inst, nextCfg);
-            await supabaseAdmin
-              .from("channel_connections")
-              .update({ provider_config: nextCfg })
-              .eq("client_id", clientId)
-              .eq("instance_name", inst);
+      if (hasActiveTraffic && zeroDelivered && ackSilentOver30m) {
+        const lastRestart = _lastRestartAttemptAt.get(inst) || 0;
+        if (nowMs - lastRestart >= STUCK_RESTART_COOLDOWN_MS && typeof evolution.restartInstance === "function") {
+          _lastRestartAttemptAt.set(inst, nowMs);
+          pruneMapToLimit(_lastRestartAttemptAt, 500);
+          try {
+            await evolution.restartInstance(inst);
+            actions.push(
+              makeAction(
+                inst,
+                "Deaf Session Watchdog: socket aberto sem ACKs há > 30 min com envios ativos",
+                "Refresh controlado da sessão executado para restabelecer recebimento de ACKs.",
+                "fixed",
+                nowIso
+              )
+            );
+          } catch {
+            actions.push(
+              makeAction(
+                inst,
+                "Deaf Session Watchdog: socket aberto porém sem ACKs há > 30 min",
+                "Verifique o proxy/sessão Baileys e execute uma sonda canário manual.",
+                "needs_attention",
+                nowIso
+              )
+            );
           }
-
-          await evolution.setWebhook(expectedWebhookUrl, inst, effectiveSecret);
+        } else {
           actions.push(
             makeAction(
               inst,
-              "Webhook ausente ou sem eventos críticos na Evolution",
-              "Webhook reconfigurado automaticamente (MESSAGES_UPSERT + MESSAGES_UPDATE + CONNECTION_UPDATE) preservando secret.",
-              "fixed",
+              "Deaf Session Watchdog: 0 ACKs em > 30 min de atividade",
+              "Sessão em observação (cooldown de reinício ativo). Acompanhe taxa de entrega.",
+              "needs_attention",
               nowIso
             )
           );
         }
-      } catch {
-        /* ignora se Evolution não responder */
+      }
+    }
+
+    // 3b. Verificação e reparo automático do Webhook (essencial para MMZap, grupos e feedback de entrega)
+    if (typeof evolution.findWebhook === "function" && typeof evolution.setWebhook === "function") {
+      if (!expectedWebhookUrl) {
+        actions.push(
+          makeAction(
+            inst,
+            "NEXT_PUBLIC_APP_URL / APP_URL não configurada",
+            "Defina NEXT_PUBLIC_APP_URL ou APP_URL no ambiente para o self-healing conseguir reconfigurar webhooks com segurança.",
+            "needs_attention",
+            nowIso
+          )
+        );
+      } else {
+        try {
+          const wh = (await evolution.findWebhook(inst)) as {
+            enabled?: boolean;
+            url?: string;
+            events?: string[];
+            headers?: Record<string, string>;
+          } | null;
+          const events = Array.isArray(wh?.events) ? wh.events.map((e) => String(e).toUpperCase()) : [];
+          const hasUpsert = events.includes("MESSAGES_UPSERT");
+          const hasUpdate = events.includes("MESSAGES_UPDATE");
+          const hasConn = events.includes("CONNECTION_UPDATE");
+          const urlOk = Boolean(wh?.url && wh.url.includes("/api/webhooks/whatsapp"));
+          if (!wh?.enabled || !urlOk || !hasUpsert || !hasUpdate || !hasConn) {
+            let effectiveSecret =
+              webhookSecretByInst.get(inst) ||
+              wh?.headers?.["x-webhook-secret"] ||
+              wh?.headers?.["X-Webhook-Secret"] ||
+              null;
+
+            // Se não houver secret salvo, provisiona um secret seguro e persiste em channel_connections
+            // para evitar 401 no strict auth do webhook!
+            if (!effectiveSecret) {
+              effectiveSecret = crypto.randomBytes(24).toString("hex");
+              webhookSecretByInst.set(inst, effectiveSecret);
+              const curCfg = providerConfigByInst.get(inst) || {};
+              const nextCfg = { ...curCfg, webhook_secret: effectiveSecret };
+              providerConfigByInst.set(inst, nextCfg);
+              await supabaseAdmin
+                .from("channel_connections")
+                .update({ provider_config: nextCfg })
+                .eq("client_id", clientId)
+                .eq("instance_name", inst);
+            }
+
+            await evolution.setWebhook(expectedWebhookUrl, inst, effectiveSecret);
+            actions.push(
+              makeAction(
+                inst,
+                "Webhook ausente ou sem eventos críticos na Evolution",
+                "Webhook reconfigurado automaticamente (MESSAGES_UPSERT + MESSAGES_UPDATE + CONNECTION_UPDATE) preservando secret.",
+                "fixed",
+                nowIso
+              )
+            );
+          }
+        } catch {
+          /* ignora se Evolution não responder */
+        }
       }
     }
 
@@ -383,31 +544,62 @@ export async function runWarmupSelfHealingForTenant(
       }
     }
 
-    // 3d. Libera quarentena expirada e hidrata perfil faltante
-    if (cfg?.is_quarantined && cfg.quarantine_until && new Date(cfg.quarantine_until).getTime() <= nowMs) {
+    // 3d. Libera quarentena expirada (NUNCA para D4_RETIRED_BANNED / ban 403!) e transiciona para D2_REHAB controlado
+    const quarantineWas403 = isPermanentBanDisconnectReason(cfg?.quarantine_reason);
+    if (
+      cfg?.is_quarantined &&
+      !quarantineWas403 &&
+      cfg.quarantine_until &&
+      new Date(cfg.quarantine_until).getTime() <= nowMs
+    ) {
+      const nextHealth = Math.min(45, Math.max(35, cfg.health_score || 40));
       await supabaseAdmin
         .from("whatsapp_warmup_configs")
         .update({
           is_quarantined: false,
           quarantine_reason: null,
-          health_score: Math.max(60, cfg.health_score || 60),
+          health_score: nextHealth,
           error_count_today: 0,
+          career_mode: "rehab",
+          rehab_until: new Date(nowMs + 48 * 3_600_000).toISOString(),
           updated_at: nowIso,
         })
         .eq("client_id", clientId)
         .eq("instance_name", inst);
+      await enterDefenseState(
+        clientId,
+        inst,
+        "D2_REHAB",
+        "Quarentena D3 expirada — reabilitação controlada de 48h (somente inbound/âncoras).",
+        48,
+        nowIso
+      ).catch(() => null);
       actions.push(
         makeAction(
           inst,
-          "Quarentena preventiva de 24h concluída",
-          "Chip liberado automaticamente para retomar aquecimento suave.",
+          "Quarentena preventiva D3 concluída",
+          `Chip movido para reabilitação controlada D2_REHAB (48h, saúde ${nextHealth}%, apenas inbound/âncoras).`,
           "fixed",
           nowIso
         )
       );
     }
 
-    if (cfg && !cfg.profile_hydrated && isConnectedStatus(live)) {
+    const canHydrateInState =
+      metaState.fsmState !== "S0_PREFLIGHT" &&
+      metaState.fsmState !== "S1_QR_QUARANTINE" &&
+      metaState.fsmState !== "D2_REHAB" &&
+      metaState.fsmState !== "D3_QUARANTINED" &&
+      metaState.fsmState !== "D4_RETIRED_BANNED";
+
+    if (
+      cfg &&
+      !cfg.profile_hydrated &&
+      !cfg.is_quarantined &&
+      cfg.mmzap_browser_status !== "running" &&
+      canHydrateInState &&
+      isConnectedStatus(live)
+    ) {
       void hydrateChipProfile(clientId, inst).catch(() => {});
     }
   }
@@ -424,8 +616,26 @@ export async function runWarmupSelfHealingForTenant(
 
   const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
   const PROXY_PROBE_TIMEOUT_MS = 5500;
+  const isChipMmzapRunning = (instName: string): boolean =>
+    configs[instName]?.mmzap_browser_status === "running";
+
+  let allowVpsFallback = false;
+  try {
+    const proxyPoolMod = await import("@/lib/proxy-pool");
+    if (typeof proxyPoolMod.getProxyPoolSettings === "function") {
+      const poolSettings = await proxyPoolMod.getProxyPoolSettings();
+      allowVpsFallback = Boolean(poolSettings?.allowVpsFallback);
+    }
+  } catch {
+    allowVpsFallback = false;
+  }
 
   for (const [inst, px] of proxyDetailsByInst.entries()) {
+    // Imunidade estrita MMZap: NUNCA sondar/rotacionar/remover proxy com Chromium MMZap em execução
+    if (isChipMmzapRunning(inst)) {
+      continue;
+    }
+
     const proxyInput = {
       host: px.host,
       port: px.port,
@@ -457,21 +667,26 @@ export async function runWarmupSelfHealingForTenant(
           forWarmup: true,
           probeFn,
         });
-        if (res.usedVpsFallback) {
+        if (res.ok && res.usedVpsFallback) {
           directVpsChips.push(inst);
         }
+        const rotatedToPool = Boolean(res.ok && res.mode === "pool_assigned");
+        const migratedToVps = Boolean(res.ok && res.usedVpsFallback);
+        const resolution = rotatedToPool
+          ? `Proxy trocado automaticamente para ${res.host || "novo IP limpo do pool"}.`
+          : migratedToVps
+            ? "Pool sem reservas no momento — chip migrado com segurança para o IP padrão da VPS."
+            : `Falha ao rotacionar proxy (${res.reason || "pool sem reservas disponíveis e fallback VPS desabilitado"}). Importe novos proxies BR no pool.`;
         actions.push(
           makeAction(
             inst,
             `Proxy ${px.host}:${px.port} offline (${probe.error || "falha"})`,
-            res.mode === "pool_assigned"
-              ? `Proxy trocado automaticamente para ${res.host || "novo IP limpo do pool"}.`
-              : "Pool sem reservas no momento — chip migrado com segurança para o IP padrão da VPS.",
-            "fixed",
+            resolution,
+            rotatedToPool || migratedToVps ? "fixed" : "needs_attention",
             nowIso
           )
         );
-      } else {
+      } else if (allowVpsFallback) {
         await fallbackInstanceToVps(inst, clientId, `Auto-cura: proxy ${px.host}:${px.port} offline`);
         directVpsChips.push(inst);
         actions.push(
@@ -480,6 +695,16 @@ export async function runWarmupSelfHealingForTenant(
             `Proxy ${px.host}:${px.port} falhou no teste`,
             "Proxy defeituoso removido automaticamente para proteger a conexão (operando no IP da VPS).",
             "fixed",
+            nowIso
+          )
+        );
+      } else {
+        actions.push(
+          makeAction(
+            inst,
+            `Proxy ${px.host}:${px.port} falhou no teste`,
+            "Proxy offline e fallback automático para IP da VPS está desabilitado (anti-dominó). Suba um novo proxy BR residencial no pool.",
+            "needs_attention",
             nowIso
           )
         );
@@ -514,8 +739,27 @@ export async function runWarmupSelfHealingForTenant(
 
   for (const [host, holders] of proxyHoldersByHost.entries()) {
     if (holders.length <= 1) continue;
+    // Prioriza manter intacto qualquer chip com MMZap Browser em execução (`running`)
+    const orderedHolders = [...holders].sort((a, b) => {
+      const aRun = isChipMmzapRunning(a) ? 0 : 1;
+      const bRun = isChipMmzapRunning(b) ? 0 : 1;
+      return aRun - bRun;
+    });
+
     if (poolOverview.hasPool) {
-      for (const secondaryInst of holders.slice(1)) {
+      for (const secondaryInst of orderedHolders.slice(1)) {
+        if (isChipMmzapRunning(secondaryInst)) {
+          actions.push(
+            makeAction(
+              secondaryInst,
+              `Colisão de IP detectada (${orderedHolders.join(" e ")} no host ${host})`,
+              "Rotação adiada porque ambos os chips possuem sessão MMZap em execução.",
+              "needs_attention",
+              nowIso
+            )
+          );
+          continue;
+        }
         const rot = await ensureProxyForInstance({
           instanceName: secondaryInst,
           clientId,
@@ -523,17 +767,21 @@ export async function runWarmupSelfHealingForTenant(
           forWarmup: true,
           probeFn,
         });
-        if (rot.usedVpsFallback) {
+        if (rot.ok && rot.usedVpsFallback) {
           directVpsChips.push(secondaryInst);
         }
+        const rotatedToPool = Boolean(rot.ok && rot.mode === "pool_assigned");
+        const migratedToVps = Boolean(rot.ok && rot.usedVpsFallback);
         actions.push(
           makeAction(
             secondaryInst,
-            `Colisão de IP detectada (${holders.join(" e ")} no host ${host})`,
-            rot.mode === "pool_assigned"
+            `Colisão de IP detectada (${orderedHolders.join(" e ")} no host ${host})`,
+            rotatedToPool
               ? `Isolado automaticamente para proxy exclusivo (${rot.host || "pool BR"}).`
-              : "Pool esgotado ao isolar — movido temporariamente para IP da VPS até importar novos proxies.",
-            rot.mode === "pool_assigned" ? "fixed" : "needs_attention",
+              : migratedToVps
+                ? "Pool esgotado ao isolar — movido temporariamente para IP da VPS até importar novos proxies."
+                : `Colisão de IP não isolada (${rot.reason || "pool esgotado e fallback VPS bloqueado"}). Importe novos proxies BR.`,
+            rotatedToPool ? "fixed" : "needs_attention",
             nowIso
           )
         );
@@ -541,8 +789,8 @@ export async function runWarmupSelfHealingForTenant(
     } else {
       actions.push(
         makeAction(
-          holders.join(", "),
-          `Mesmo IP de proxy (${host}) usado em ${holders.length} chips ADM`,
+          orderedHolders.join(", "),
+          `Mesmo IP de proxy (${host}) usado em ${orderedHolders.length} chips ADM`,
           "Importe um arquivo .txt de proxies BR em Configurações/WhatsApp para o sistema isolar 1 IP por chip automaticamente.",
           "needs_attention",
           nowIso
@@ -552,11 +800,19 @@ export async function runWarmupSelfHealingForTenant(
   }
 
   // Anti-dominó na VPS: se 2+ chips conectados estiverem compartilhando o IP direto da VPS
-  const uniqueVpsChips = Array.from(new Set(directVpsChips));
+  const uniqueVpsChips = Array.from(new Set(directVpsChips)).sort((a, b) => {
+    const aRun = isChipMmzapRunning(a) ? 0 : 1;
+    const bRun = isChipMmzapRunning(b) ? 0 : 1;
+    return aRun - bRun;
+  });
   if (uniqueVpsChips.length >= 2) {
     const remainingOnVps: string[] = [uniqueVpsChips[0]];
     if (poolOverview.hasPool) {
       for (const extraChip of uniqueVpsChips.slice(1)) {
+        if (isChipMmzapRunning(extraChip)) {
+          remainingOnVps.push(extraChip);
+          continue;
+        }
         const isolated = await ensureProxyForInstance({
           instanceName: extraChip,
           clientId,
@@ -564,7 +820,7 @@ export async function runWarmupSelfHealingForTenant(
           forWarmup: true,
           probeFn,
         }).catch(() => ({ ok: false, mode: "vps_fallback" as const, usedVpsFallback: true, host: undefined }));
-        if (isolated.mode === "pool_assigned") {
+        if (isolated.ok && isolated.mode === "pool_assigned") {
           actions.push(
             makeAction(
               extraChip,

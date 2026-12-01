@@ -47,6 +47,76 @@ import {
 } from "@/lib/agenda-logic";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
 import { buildLeadJidCandidates } from "@/lib/jid-utils";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+
+async function isAppointmentInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  try {
+    const { data } = await supabase
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
+
+async function acquireAppointmentDispatchSlot(params: {
+  clientId: string;
+  instanceName: string;
+  kind: "followup" | "inbound_reply";
+  remoteJid?: string;
+}): Promise<{ governed: boolean; allowed: boolean; reason?: string; release: () => void }> {
+  const noop = (): void => {};
+  const governed = await isAppointmentInstanceGovernedByMeta(params.clientId, params.instanceName);
+  if (!governed) {
+    return { governed: false, allowed: true, release: noop };
+  }
+  const govDecision = await canDispatchOnInstance({
+    clientId: params.clientId,
+    instanceName: params.instanceName,
+    kind: params.kind,
+  });
+  if (!govDecision.allowed) {
+    return {
+      governed: true,
+      allowed: false,
+      reason: govDecision.reason || `Chip ${params.instanceName} bloqueado pelo governador Anti-Ban.`,
+      release: noop,
+    };
+  }
+  const slot = await reserveOutboundSlot({
+    clientId: params.clientId,
+    instanceName: params.instanceName,
+    kind: params.kind,
+    remoteJid: params.remoteJid,
+  });
+  if (!slot.granted) {
+    return {
+      governed: true,
+      allowed: false,
+      reason: slot.reason || `Slot ocupado/esgotado em ${params.instanceName}.`,
+      release: noop,
+    };
+  }
+  return { governed: true, allowed: true, release: slot.release };
+}
 
 type ReminderSpec = {
   offset_minutes: number;
@@ -550,26 +620,47 @@ export async function handleInboundAppointmentReply(params: {
     const replyText = `Perfeito! Presença confirmada para ${dataBr} às ${horaBr}. Te esperamos lá!`;
 
     if (targetInstance) {
-      try {
-        registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
-        const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
-        const msgId =
-          sendRes?.messageId ||
-          `appt-confirm-${appt.id}-${Date.now()}`;
-        await safeRegisterAiSend(msgId);
-        const sess = params.sessionId
-          ? { sessionId: params.sessionId }
-          : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
-        await persistOutgoingMessage({
-          sessionId: sess?.sessionId || null,
-          remoteJid: params.remoteJid,
-          instanceName: targetInstance,
-          msgId,
-          text: replyText,
-          clientId: params.clientId,
-        });
-      } catch (err: unknown) {
-        console.warn("[appointment-worker] falha ao responder confirmação:", err instanceof Error ? err.message : String(err));
+      const slot = await acquireAppointmentDispatchSlot({
+        clientId: params.clientId,
+        instanceName: targetInstance,
+        kind: "inbound_reply",
+        remoteJid: params.remoteJid,
+      });
+      if (slot.allowed) {
+        try {
+          registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
+          const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
+          const msgId =
+            sendRes?.messageId ||
+            `appt-confirm-${appt.id}-${Date.now()}`;
+          if (slot.governed && sendRes?.ok !== false) {
+            await recordMessageAck({
+              clientId: params.clientId,
+              instanceName: targetInstance,
+              messageId: msgId,
+              remoteJid: params.remoteJid,
+              ackLevel: "sent",
+            }).catch(() => null);
+          }
+          await safeRegisterAiSend(msgId);
+          const sess = params.sessionId
+            ? { sessionId: params.sessionId }
+            : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
+          await persistOutgoingMessage({
+            sessionId: sess?.sessionId || null,
+            remoteJid: params.remoteJid,
+            instanceName: targetInstance,
+            msgId,
+            text: replyText,
+            clientId: params.clientId,
+          });
+        } catch (err: unknown) {
+          console.warn("[appointment-worker] falha ao responder confirmação:", err instanceof Error ? err.message : String(err));
+        } finally {
+          slot.release();
+        }
+      } else {
+        console.warn("[appointment-worker] resposta de confirmação adiada pelo governador:", slot.reason);
       }
     }
 
@@ -605,26 +696,47 @@ export async function handleInboundAppointmentReply(params: {
         : "Sem problemas, vamos remarcar! Qual dia e horário ficam melhores pra você?";
 
   if (targetInstance) {
-    try {
-      registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
-      const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
-      const msgId =
-        sendRes?.messageId ||
-        `appt-reschedule-${appt.id}-${Date.now()}`;
-      await safeRegisterAiSend(msgId);
-      const sess = params.sessionId
-        ? { sessionId: params.sessionId }
-        : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
-      await persistOutgoingMessage({
-        sessionId: sess?.sessionId || null,
-        remoteJid: params.remoteJid,
-        instanceName: targetInstance,
-        msgId,
-        text: replyText,
-        clientId: params.clientId,
-      });
-    } catch (err: unknown) {
-      console.warn("[appointment-worker] falha ao responder remarcação:", err instanceof Error ? err.message : String(err));
+    const slot = await acquireAppointmentDispatchSlot({
+      clientId: params.clientId,
+      instanceName: targetInstance,
+      kind: "inbound_reply",
+      remoteJid: params.remoteJid,
+    });
+    if (slot.allowed) {
+      try {
+        registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
+        const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
+        const msgId =
+          sendRes?.messageId ||
+          `appt-reschedule-${appt.id}-${Date.now()}`;
+        if (slot.governed && sendRes?.ok !== false) {
+          await recordMessageAck({
+            clientId: params.clientId,
+            instanceName: targetInstance,
+            messageId: msgId,
+            remoteJid: params.remoteJid,
+            ackLevel: "sent",
+          }).catch(() => null);
+        }
+        await safeRegisterAiSend(msgId);
+        const sess = params.sessionId
+          ? { sessionId: params.sessionId }
+          : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
+        await persistOutgoingMessage({
+          sessionId: sess?.sessionId || null,
+          remoteJid: params.remoteJid,
+          instanceName: targetInstance,
+          msgId,
+          text: replyText,
+          clientId: params.clientId,
+        });
+      } catch (err: unknown) {
+        console.warn("[appointment-worker] falha ao responder remarcação:", err instanceof Error ? err.message : String(err));
+      } finally {
+        slot.release();
+      }
+    } else {
+      console.warn("[appointment-worker] resposta de remarcação adiada pelo governador:", slot.reason);
     }
   }
 
@@ -817,42 +929,64 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
       }
 
       try {
-        const vars = await buildReminderVars(appt, tz);
-        const renderedBase = renderTemplate(
-          rem.message || "{nome}, lembrete do seu agendamento às {hora_agendamento}.",
-          { variables: vars, nome_negocio: vars.nome_negocio, telefone: vars.telefone, push_name: vars.nome }
-        );
-        const message = ensureReminderConfirmationPrompt(renderedBase, rem.offset_minutes);
-        registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, message);
-
-        const result = await channel.sendMessage(appt.remote_jid, message, appt.instance_name);
-        if (!result || result.ok === false) {
-          throw new Error(result?.error || "Provider recusou o envio do lembrete");
+        const slot = await acquireAppointmentDispatchSlot({
+          clientId: appt.client_id,
+          instanceName: appt.instance_name,
+          kind: "followup",
+          remoteJid: appt.remote_jid,
+        });
+        if (!slot.allowed) {
+          throw new Error(slot.reason || "Lembrete bloqueado pelo governador Anti-Ban");
         }
-        appt.reminders_sent = newSent;
-        sentAlready.add(key);
-        sent++;
-        console.log(`[REMINDER] enviado ${key} pra ${appt.remote_jid} (appt ${appt.id})`);
-
         try {
-          const msgId =
-            result.messageId ||
-            `reminder-${appt.id}-${key}-${Date.now()}`;
-          await safeRegisterAiSend(msgId);
-          const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
-          await persistOutgoingMessage({
-            sessionId: sess?.sessionId || null,
-            remoteJid: appt.remote_jid,
-            instanceName: appt.instance_name,
-            msgId,
-            text: message,
-            clientId: appt.client_id,
-          });
-        } catch (persistErr: unknown) {
-          console.warn(
-            `[REMINDER] enviado mas falhou ao salvar no histórico (appt ${appt.id}):`,
-            persistErr instanceof Error ? persistErr.message : String(persistErr),
+          const vars = await buildReminderVars(appt, tz);
+          const renderedBase = renderTemplate(
+            rem.message || "{nome}, lembrete do seu agendamento às {hora_agendamento}.",
+            { variables: vars, nome_negocio: vars.nome_negocio, telefone: vars.telefone, push_name: vars.nome }
           );
+          const message = ensureReminderConfirmationPrompt(renderedBase, rem.offset_minutes);
+          registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, message);
+
+          const result = await channel.sendMessage(appt.remote_jid, message, appt.instance_name);
+          if (!result || result.ok === false) {
+            throw new Error(result?.error || "Provider recusou o envio do lembrete");
+          }
+          appt.reminders_sent = newSent;
+          sentAlready.add(key);
+          sent++;
+          console.log(`[REMINDER] enviado ${key} pra ${appt.remote_jid} (appt ${appt.id})`);
+
+          try {
+            const msgId =
+              result.messageId ||
+              `reminder-${appt.id}-${key}-${Date.now()}`;
+            if (slot.governed) {
+              await recordMessageAck({
+                clientId: appt.client_id,
+                instanceName: appt.instance_name,
+                messageId: msgId,
+                remoteJid: appt.remote_jid,
+                ackLevel: "sent",
+              }).catch(() => null);
+            }
+            await safeRegisterAiSend(msgId);
+            const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
+            await persistOutgoingMessage({
+              sessionId: sess?.sessionId || null,
+              remoteJid: appt.remote_jid,
+              instanceName: appt.instance_name,
+              msgId,
+              text: message,
+              clientId: appt.client_id,
+            });
+          } catch (persistErr: unknown) {
+            console.warn(
+              `[REMINDER] enviado mas falhou ao salvar no histórico (appt ${appt.id}):`,
+              persistErr instanceof Error ? persistErr.message : String(persistErr),
+            );
+          }
+        } finally {
+          slot.release();
         }
       } catch (e: unknown) {
         errors++;
@@ -896,25 +1030,47 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
 
         if (claimedOwner) {
           try {
-            const vars = await buildReminderVars(appt, tz);
-            const leadLabel = vars.nome || vars.nome_negocio || vars.telefone;
-            const alertText = [
-              `⚠️ *AGENDAMENTO SEM CONFIRMAÇÃO (menos de 2h)*`,
-              `👤 Lead: *${leadLabel}*`,
-              `📱 WhatsApp: ${vars.telefone}`,
-              `📅 Horário: ${vars.data_agendamento} às ${vars.hora_agendamento}`,
-              `👉 O lead ainda não respondeu confirmando presença. Vale um toque rápido para evitar no-show!`,
-            ].join("\n");
-
-            registerPendingAutomatedSend(appt.instance_name, ownerJid, alertText);
-            const alertRes = await channel.sendMessage(ownerJid, alertText, appt.instance_name);
-            if (!alertRes || alertRes.ok === false) {
-              throw new Error(alertRes?.error || "Falha ao alertar dono");
+            const ownerSlot = await acquireAppointmentDispatchSlot({
+              clientId: appt.client_id,
+              instanceName: appt.instance_name,
+              kind: "followup",
+              remoteJid: ownerJid,
+            });
+            if (!ownerSlot.allowed) {
+              throw new Error(ownerSlot.reason || "Alerta de no-show bloqueado pelo governador Anti-Ban");
             }
-            if (alertRes.messageId) await safeRegisterAiSend(alertRes.messageId);
-            appt.reminders_sent = nextSentOwner;
-            sentAlready.add(OWNER_UNCONFIRMED_2H_KEY);
-            ownerAlerts++;
+            try {
+              const vars = await buildReminderVars(appt, tz);
+              const leadLabel = vars.nome || vars.nome_negocio || vars.telefone;
+              const alertText = [
+                `⚠️ *AGENDAMENTO SEM CONFIRMAÇÃO (menos de 2h)*`,
+                `👤 Lead: *${leadLabel}*`,
+                `📱 WhatsApp: ${vars.telefone}`,
+                `📅 Horário: ${vars.data_agendamento} às ${vars.hora_agendamento}`,
+                `👉 O lead ainda não respondeu confirmando presença. Vale um toque rápido para evitar no-show!`,
+              ].join("\n");
+
+              registerPendingAutomatedSend(appt.instance_name, ownerJid, alertText);
+              const alertRes = await channel.sendMessage(ownerJid, alertText, appt.instance_name);
+              if (!alertRes || alertRes.ok === false) {
+                throw new Error(alertRes?.error || "Falha ao alertar dono");
+              }
+              if (ownerSlot.governed && alertRes.messageId) {
+                await recordMessageAck({
+                  clientId: appt.client_id,
+                  instanceName: appt.instance_name,
+                  messageId: alertRes.messageId,
+                  remoteJid: ownerJid,
+                  ackLevel: "sent",
+                }).catch(() => null);
+              }
+              if (alertRes.messageId) await safeRegisterAiSend(alertRes.messageId);
+              appt.reminders_sent = nextSentOwner;
+              sentAlready.add(OWNER_UNCONFIRMED_2H_KEY);
+              ownerAlerts++;
+            } finally {
+              ownerSlot.release();
+            }
           } catch (ownerErr: unknown) {
             errors++;
             console.warn(
@@ -1035,20 +1191,43 @@ export async function tickAutoPromote(): Promise<{ promoted: number; pendingRevi
                   : `Oi! Vi que não conseguimos confirmar nosso horário de ${horaOriginal}. Sem problemas — quer escolher um novo dia e horário para reagendarmos?`;
 
             try {
-              registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, recoveryMsg);
-              const sendRes = await channel.sendMessage(appt.remote_jid, recoveryMsg, appt.instance_name);
-              if (sendRes && sendRes.ok !== false) {
-                const msgId = sendRes.messageId || `noshow-recovery-${appt.id}-${Date.now()}`;
-                await safeRegisterAiSend(msgId);
-                const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
-                await persistOutgoingMessage({
-                  sessionId: sess?.sessionId || null,
-                  remoteJid: appt.remote_jid,
-                  instanceName: appt.instance_name,
-                  msgId,
-                  text: recoveryMsg,
-                  clientId: appt.client_id,
-                });
+              const recSlot = await acquireAppointmentDispatchSlot({
+                clientId: appt.client_id,
+                instanceName: appt.instance_name,
+                kind: "followup",
+                remoteJid: appt.remote_jid,
+              });
+              if (!recSlot.allowed) {
+                console.warn(`[auto-promote] recuperação no-show adiada pelo governador (appt ${appt.id}): ${recSlot.reason}`);
+              } else {
+                try {
+                  registerPendingAutomatedSend(appt.instance_name, appt.remote_jid, recoveryMsg);
+                  const sendRes = await channel.sendMessage(appt.remote_jid, recoveryMsg, appt.instance_name);
+                  if (sendRes && sendRes.ok !== false) {
+                    const msgId = sendRes.messageId || `noshow-recovery-${appt.id}-${Date.now()}`;
+                    if (recSlot.governed) {
+                      await recordMessageAck({
+                        clientId: appt.client_id,
+                        instanceName: appt.instance_name,
+                        messageId: msgId,
+                        remoteJid: appt.remote_jid,
+                        ackLevel: "sent",
+                      }).catch(() => null);
+                    }
+                    await safeRegisterAiSend(msgId);
+                    const sess = await findOrCreateContactSession(appt.client_id, appt.remote_jid, appt.instance_name);
+                    await persistOutgoingMessage({
+                      sessionId: sess?.sessionId || null,
+                      remoteJid: appt.remote_jid,
+                      instanceName: appt.instance_name,
+                      msgId,
+                      text: recoveryMsg,
+                      clientId: appt.client_id,
+                    });
+                  }
+                } finally {
+                  recSlot.release();
+                }
               }
             } catch (recErr: unknown) {
               console.warn(

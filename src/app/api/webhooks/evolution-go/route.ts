@@ -38,11 +38,62 @@ import { shouldSkipGroupActions, resolveTranscriptionConfig } from "@/lib/bot-st
 import { evolution } from "@/lib/evolution";
 import { handleIncomingOptOutIfDetected } from "@/lib/opt-out";
 import { detectWarmupPeerTraffic } from "@/lib/warmup/warmup-firewall";
+import { checkExternalWarmupInbound } from "@/lib/warmup/warmup-external-shield";
+import {
+  processIncomingGroupMessage,
+  processPassiveOrganicGroupMessage,
+} from "@/lib/warmup/warmup-groups";
+import { reconcileWarmupIdentityByPhone } from "@/lib/warmup/warmup-phone-memory";
+import {
+  isHostileOptOutText,
+  recordColdOutcome,
+  recordMessageAck,
+  triggerCascadeGraphQuarantine,
+  type MessageAckLevel,
+} from "@/lib/warmup/chip-reputation-governor";
+import { markChipBannedPermanently } from "@/lib/warmup/meta-trust-engine";
+import {
+  confirmStatusPostedFromWebhook,
+  isPermanentBanDisconnectReason,
+} from "@/lib/warmup/warmup-engine";
 import { maskJid } from "@/lib/pii";
-import { resolveAlternateWhatsappJid } from "@/lib/jid-utils";
+import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
+
+const GO_STATUS_MAP: Record<number | string, string> = {
+  0: "error", 1: "sent", 2: "sent", 3: "delivered", 4: "read", 5: "played",
+  "ERROR": "error", "FAILED": "error",
+  "PENDING": "sent", "SERVER_ACK": "sent",
+  "DELIVERY_ACK": "delivered", "DELIVERED": "delivered",
+  "READ": "read", "PLAYED": "played",
+};
+
+function mapGoStatusToAckLevel(
+  normalizedRaw: string | number,
+  statusText: string
+): MessageAckLevel {
+  if (statusText === "error") return "error";
+  if (statusText === "read" || statusText === "played") return "read";
+  if (statusText === "delivered") return "delivery_ack";
+  if (normalizedRaw === "SERVER_ACK" || normalizedRaw === 2 || normalizedRaw === "2") {
+    return "server_ack";
+  }
+  return "sent";
+}
+
+function resolveGoWebhookTimestampIso(
+  payloadData: Record<string, unknown> | null | undefined,
+  bodyObj: Record<string, unknown>
+): string {
+  const rawTs = payloadData?.messageTimestamp ?? bodyObj?.messageTimestamp;
+  const num = Number(rawTs);
+  if (Number.isFinite(num) && num > 0) {
+    return new Date(num > 1e12 ? num : num * 1000).toISOString();
+  }
+  return new Date().toISOString();
+}
 
 // Cache anti-duplicação em memória (igual ao webhook legado).
 const seenMessageIds = new Set<string>();
@@ -63,15 +114,24 @@ export async function POST(req: NextRequest) {
 
     let clientId: string | null = null;
 
-    // Ignora eventos que não são de mensagem (CONNECTION, QRCODE, PRESENCE, etc).
-    // FIX: events de STATUS (messages.update/delete) carregam data.key e antes
-    // vazavam pro caminho de mensagem virando mensagens fantasma "[Mídia]".
-    const isStatusEvent = /MESSAGES?\.(UPDATE|DELETE)|READ|RECEIPT|PRESENCE|STATUS/i.test(eventType);
+    // C7: Classifica eventos de conexão, status de entrega (`MESSAGES_UPDATE`) e `send.message`
+    // deixando todos passarem pela autenticação de secret antes de responder/ignorar.
+    const isMessagesUpdateEvent =
+      /MESSAGES?[._](UPDATE|STATUS)|MESSAGE[._]STATUS[._]UPDATE/i.test(eventType) ||
+      eventTypeRaw.toLowerCase() === "messages.update";
+    const isSendMessageEvent =
+      eventTypeRaw.toLowerCase() === "send.message" || eventType === "SEND_MESSAGE";
+    const isOtherIgnoredEvent = /MESSAGES?[._]DELETE|QRCODE|PRESENCE/i.test(eventType);
     const isConnectionEvent = /CONNECTION/.test(eventType) || eventTypeRaw.toLowerCase() === "connection.update";
     if (
-      (!isConnectionEvent && eventType && !["MESSAGE", "ALL", "MESSAGES_UPSERT"].includes(eventType) &&
-        eventTypeRaw !== "messages.upsert" && (!raw.key || !raw.message)) ||
-      (eventType && isStatusEvent)
+      (!isConnectionEvent &&
+        !isMessagesUpdateEvent &&
+        !isSendMessageEvent &&
+        eventType &&
+        !["MESSAGE", "ALL", "MESSAGES_UPSERT"].includes(eventType) &&
+        eventTypeRaw !== "messages.upsert" &&
+        (!raw.key || !raw.message)) ||
+      (eventType && isOtherIgnoredEvent && !isMessagesUpdateEvent && !isSendMessageEvent)
     ) {
       return NextResponse.json({ ok: true, skipped: true, reason: `event ${eventType || "(sem tipo)"}` });
     }
@@ -128,7 +188,7 @@ export async function POST(req: NextRequest) {
       let state = "";
       if (rawState === "open" || rawState === "connected") state = "open";
       else if (rawState === "connecting" || rawState === "pairing") state = "connecting";
-      else if (rawState === "close" || rawState === "disconnected") state = "close";
+      else if (rawState === "close" || rawState === "disconnected" || rawState === "refused") state = "close";
 
       if (state) {
         await supabase
@@ -138,16 +198,31 @@ export async function POST(req: NextRequest) {
           .eq("client_id", clientId);
 
         if (state === "close") {
-          const statusReason = raw?.statusReason ?? raw?.reason ?? raw?.error ?? null;
+          const statusReason =
+            raw?.statusReason ??
+            raw?.reason ??
+            raw?.error ??
+            (rawState === "refused" ? "refused" : null) ??
+            null;
           import("@/lib/warmup/warmup-engine")
             .then((m) =>
-              m.handleWebhookConnectionClosed({
+              m.handleWebhookConnectionClosed?.({
                 clientId,
                 instanceName,
                 statusReason,
               })
             )
             .catch(() => {});
+
+          if (isPermanentBanDisconnectReason(statusReason)) {
+            const banReason = String(statusReason || "Banimento permanente detectado (403 Forbidden)");
+            await markChipBannedPermanently(clientId, instanceName, banReason).catch(() => null);
+            await triggerCascadeGraphQuarantine({
+              clientId,
+              bannedInstanceName: instanceName,
+              reason: banReason,
+            }).catch(() => null);
+          }
         } else if (state === "open") {
           try {
             const { autoLinkAgentOnConnect } = await import("@/lib/auto-link-agent");
@@ -155,9 +230,110 @@ export async function POST(req: NextRequest) {
           } catch (e) {
             console.warn("[evo-go-webhook] auto-link falhou:", (e as Error).message);
           }
+
+          // C7: Reconciliação automática de telefone e identidade do aquecedor (paridade whatsapp/route.ts)
+          try {
+            const evoStatus =
+              typeof (evolution as { getStatus?: (inst: string) => Promise<{ data?: { owner?: string } } | null> })
+                ?.getStatus === "function"
+                ? await (
+                    evolution as { getStatus: (inst: string) => Promise<{ data?: { owner?: string } } | null> }
+                  )
+                    .getStatus(instanceName)
+                    .catch(() => null)
+                : null;
+            const owner = evoStatus?.data?.owner || raw?.owner || raw?.jid || null;
+            const phone = owner ? String(owner).replace(/\D/g, "") : null;
+            if (phone) {
+              const phoneInstanceName = `phone:${phone}`;
+              const { data: connData } = await supabase
+                .from("channel_connections")
+                .select("client_id, provider_config")
+                .eq("instance_name", instanceName)
+                .eq("client_id", clientId)
+                .maybeSingle();
+
+              if (connData?.client_id) {
+                const merged = {
+                  ...((connData.provider_config as Record<string, unknown>) || {}),
+                  owner_phone: phone,
+                  owner_jid: owner,
+                };
+                await supabase
+                  .from("channel_connections")
+                  .update({ provider_config: merged })
+                  .eq("instance_name", instanceName)
+                  .eq("client_id", connData.client_id);
+
+                await Promise.all([
+                  supabase.from("chats_dashboard").update({ instance_name: instanceName }).eq("instance_name", phoneInstanceName).eq("client_id", connData.client_id),
+                  supabase.from("sessions").update({ instance_name: instanceName }).eq("instance_name", phoneInstanceName).eq("client_id", connData.client_id),
+                  supabase.from("messages").update({ instance_name: instanceName }).eq("instance_name", phoneInstanceName).eq("client_id", connData.client_id),
+                ]).catch(() => {});
+
+                await reconcileWarmupIdentityByPhone({
+                  clientId: connData.client_id,
+                  instanceName,
+                  phone,
+                }).catch(() => null);
+              }
+            }
+          } catch (e) {
+            console.warn("[evo-go-webhook] reconciliação de identidade falhou:", (e as Error).message);
+          }
         }
       }
       return NextResponse.json({ ok: true, event: "connection_update", state: state || rawState || "unknown" });
+    }
+
+    // C7: Processa MESSAGES_UPDATE / status ACKs com paridade ao webhook v2
+    if (isMessagesUpdateEvent) {
+      const items = Array.isArray(raw) ? raw : [raw];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const msgId = item.keyId || item.key?.id || item.id || item.messageId;
+        const statusRaw = item.status ?? item.update?.status ?? item.state;
+        if (msgId && statusRaw !== null && statusRaw !== undefined) {
+          const normalizedRaw = typeof statusRaw === "string" ? statusRaw.trim().toUpperCase() : statusRaw;
+          const statusText = GO_STATUS_MAP[normalizedRaw] || GO_STATUS_MAP[statusRaw] || "sent";
+          await Promise.all([
+            supabase.from("messages").update({ delivery_status: statusText }).eq("message_id", msgId).eq("client_id", clientId),
+            supabase.from("chats_dashboard").update({ status_envio: statusText }).eq("message_id", msgId).eq("client_id", clientId),
+          ]).catch(() => {});
+
+          if (statusText === "error" || statusText === "delivered" || statusText === "read" || statusText === "played") {
+            try {
+              const we = await import("@/lib/warmup/warmup-engine");
+              await we.recordWebhookDeliveryFeedback?.({
+                clientId: clientId!,
+                instanceName,
+                statusText,
+              });
+            } catch {}
+          }
+          const ackLevel = mapGoStatusToAckLevel(normalizedRaw, statusText);
+          await recordMessageAck({
+            clientId,
+            instanceName,
+            messageId: String(msgId),
+            remoteJid: item.key?.remoteJid || item.remoteJid || null,
+            ackLevel,
+          }).catch(() => null);
+        }
+      }
+      return NextResponse.json({ ok: true, event: "status_updated" });
+    }
+
+    // C1 + C7: Confirma postagem de Status quando send.message ecoar status@broadcast
+    if (isSendMessageEvent) {
+      const sendRemoteJid = String(
+        raw?.key?.remoteJid || body?.key?.remoteJid || raw?.remoteJid || ""
+      );
+      if (sendRemoteJid === "status@broadcast") {
+        const tsIso = resolveGoWebhookTimestampIso(raw, body);
+        await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
+      }
+      return NextResponse.json({ ok: true, event: "send_mirrored" });
     }
 
     // ===== Extrair dados (formato whatsmeow) =====
@@ -167,12 +343,16 @@ export async function POST(req: NextRequest) {
 
     const remoteJid = String(key.remoteJid || raw.remoteJid || raw.from || "");
     if (!remoteJid) return NextResponse.json({ ok: true, skipped: true, reason: "sem remoteJid" });
-    // Status/stories do WhatsApp não são mensagens de atendimento.
+    const fromMe = key.fromMe ?? raw.fromMe ?? false;
+
+    // Status/stories do WhatsApp: confirma postagem C1 quando fromMe=true e nunca envia ao CRM
     if (remoteJid === "status@broadcast") {
+      if (fromMe) {
+        const tsIso = resolveGoWebhookTimestampIso(raw, body);
+        await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
+      }
       return NextResponse.json({ ok: true, skipped: true, reason: "status@broadcast" });
     }
-
-    const fromMe = key.fromMe ?? raw.fromMe ?? false;
     const messageId = String(key.id || raw.id || raw.messageId || "");
     if (!messageId) return NextResponse.json({ ok: true, skipped: true, reason: "sem messageId" });
     const dedupeKey = `${clientId}:${messageId}`;
@@ -208,6 +388,47 @@ export async function POST(req: NextRequest) {
     const quoted = extractQuoted(unwrapped);
     const pushName = raw.pushName || raw.push_name || "";
 
+    // C7: Intercepta mensagens de grupo (@g.us) antes do CRM/SDR (paridade total whatsapp/route.ts)
+    if (remoteJid.includes("@g.us")) {
+      try {
+        const warmupGroupRes = await processIncomingGroupMessage({
+          clientId,
+          instanceName,
+          groupJid: remoteJid,
+          messageId,
+          messageText: text,
+          participant: key.participant || raw.participant,
+          fromMe,
+        });
+        if (warmupGroupRes.handled) {
+          seenMessageIds.add(dedupeKey);
+          return NextResponse.json({
+            ok: true,
+            skipped: true,
+            reason: "warmup_group_traffic",
+            action: warmupGroupRes.action,
+          });
+        }
+      } catch (err) {
+        console.warn("[evo-go-webhook] erro ao processar grupo warmup:", err);
+      }
+
+      processPassiveOrganicGroupMessage({
+        clientId,
+        instanceName,
+        groupJid: remoteJid,
+        messageId,
+        fromMe,
+      }).catch(() => {});
+
+      seenMessageIds.add(dedupeKey);
+      return NextResponse.json({
+        ok: true,
+        skipped: true,
+        reason: "group_message_non_crm",
+      });
+    }
+
     // Bloqueia tráfego 1x1 entre chips em aquecimento (recebido OU fromMe=true).
     const remoteJidAlt = key.remoteJidAlt || key.senderPn || null;
     const altWhatsappJid = resolveAlternateWhatsappJid(remoteJid, remoteJidAlt, null);
@@ -226,6 +447,31 @@ export async function POST(req: NextRequest) {
         reason: warmupCheck.reason || "warmup_peer_traffic",
         peer_instance: warmupCheck.peerInstance || null,
       });
+    }
+
+    // C7: Escudo Externo (MMZap receive_only / hybrid_quarantine) — impede vazar bots do MMZap ao CRM/IA
+    try {
+      const extShield = await checkExternalWarmupInbound({
+        clientId,
+        instanceName,
+        remoteJid,
+        remoteJidAlt,
+        senderName: pushName,
+        messageId,
+        messageText: text,
+        fromMe,
+      });
+      if (extShield.blocked) {
+        seenMessageIds.add(dedupeKey);
+        return NextResponse.json({
+          ok: true,
+          ignored: true,
+          reason: extShield.reason || "external_warmup_shield",
+          classification: extShield.classification,
+        });
+      }
+    } catch (extErr) {
+      console.warn("[evo-go-webhook] erro no Escudo Externo (fail-open):", extErr);
     }
 
     // ===== Criar/atualizar contato + sessão =====
@@ -485,6 +731,35 @@ export async function POST(req: NextRequest) {
       import("@/lib/campaign-worker")
         .then((m) => m.clearZeroReplyBrakeForInstance?.(instanceName))
         .catch(() => {});
+
+      // C7: Feedback de resposta fria / opt-out hostil para o governador Meta-Aware
+      try {
+        const hostileOptOut = isHostileOptOutText(effectiveCustomerText);
+        const variantSet = new Set<string>([remoteJid]);
+        if (altWhatsappJid) variantSet.add(altWhatsappJid);
+        for (const digits of getBrazilPhoneVariants(altWhatsappJid || remoteJid)) {
+          if (digits.length >= 10) variantSet.add(`${digits}@s.whatsapp.net`);
+        }
+        const variants = Array.from(variantSet);
+        const { data: coldMatched } = await supabase
+          .from("campaign_targets")
+          .update({ status: "replied" })
+          .eq("client_id", clientId)
+          .in("remote_jid", variants)
+          .in("status", ["sent", "delivered"])
+          .select("id");
+        if (hostileOptOut || (Array.isArray(coldMatched) && coldMatched.length > 0)) {
+          await recordColdOutcome({
+            clientId,
+            instanceName,
+            answered: true,
+            hostileOptOut,
+            messageText: effectiveCustomerText,
+            remoteJid: altWhatsappJid || remoteJid,
+          }).catch(() => null);
+        }
+      } catch {}
+
       if (optedOutInTurn && !groupDisabled) {
         import("@/lib/organizer-realtime")
           .then((m) => m.scheduleRealtimeLeadEvaluation(clientId, remoteJid))

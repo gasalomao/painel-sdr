@@ -358,7 +358,7 @@ describe("Aquecedor Blindado 3.0 — Reabilitação Pós-Ban, Grupos v2 & Proxy 
     expect(evolutionMock.leaveGroup).toHaveBeenCalledTimes(1);
   });
 
-  it("proxy watchdog testa proxies assigned e rotaciona automaticamente o proxy caído", async () => {
+  it("proxy watchdog exige 3 strikes consecutivos antes de blacklisted e bloqueia fallback VPS por padrão (anti-dominó)", async () => {
     state.proxy_pool.push({
       id: "px-dead",
       host: "198.51.100.55",
@@ -369,16 +369,31 @@ describe("Aquecedor Blindado 3.0 — Reabilitação Pós-Ban, Grupos v2 & Proxy 
       status: "assigned",
       assigned_instance: "chip_a",
       assigned_client_id: CLIENT_ID,
+      fail_count: 0,
       last_checked_at: "2026-01-01T00:00:00.000Z",
     });
 
-    const summary = await runAssignedProxyHealthWatchdog({
-      maxChecks: 10,
-      probeFn: vi.fn(async () => ({ ok: false, error: "ETIMEDOUT" })),
-    });
+    const failProbe = vi.fn(async () => ({ ok: false, error: "ETIMEDOUT" }));
 
-    expect(summary.checked).toBe(1);
-    expect(summary.fallbackVps).toBe(1);
+    // Strike 1: registra falha sem queimar proxy 4G na 1ª oscilação
+    const s1 = await runAssignedProxyHealthWatchdog({ maxChecks: 10, probeFn: failProbe });
+    expect(s1.checked).toBe(1);
+    expect(s1.fallbackVps).toBe(0);
+    expect(state.proxy_pool[0].status).toBe("assigned");
+    expect(state.proxy_pool[0].fail_count).toBe(1);
+
+    // Strike 2: ainda aguarda confirmação (respeita janela de tolerância residencial)
+    state.proxy_pool[0].last_checked_at = "2026-01-01T00:00:00.000Z";
+    const s2 = await runAssignedProxyHealthWatchdog({ maxChecks: 10, probeFn: failProbe });
+    expect(s2.checked).toBe(1);
+    expect(state.proxy_pool[0].status).toBe("assigned");
+    expect(state.proxy_pool[0].fail_count).toBe(2);
+
+    // Strike 3: após 3 falhas consecutivas, envia à Lista Negra e mantém fallback VPS desligado por padrão
+    state.proxy_pool[0].last_checked_at = "2026-01-01T00:00:00.000Z";
+    const s3 = await runAssignedProxyHealthWatchdog({ maxChecks: 10, probeFn: failProbe });
+    expect(s3.checked).toBe(1);
+    expect(s3.fallbackVps).toBe(0);
     expect(state.proxy_pool[0].status).toBe("blacklisted");
   });
 });

@@ -72,16 +72,39 @@ export interface ProxyPoolSettings {
   allowVpsFallback: boolean;
   verifyBeforeAssign: boolean;
   blockSharedVpsDomino: boolean;
+  blockDatacenterProxies: boolean;
 }
 
 export const DEFAULT_PROXY_POOL_SETTINGS: ProxyPoolSettings = {
   defaultProtocol: "http",
   warmupReserveCount: 0,
   strikeThreshold: 3,
-  allowVpsFallback: true,
+  allowVpsFallback: false,
   verifyBeforeAssign: true,
-  blockSharedVpsDomino: false,
+  blockSharedVpsDomino: true,
+  blockDatacenterProxies: false,
 };
+
+export type ProxyGeoRiskTier =
+  | "br_mobile_trusted"
+  | "br_residential"
+  | "datacenter_high_risk"
+  | "foreign_rejected"
+  | "unverified";
+
+export const PROXY_BAN_QUARANTINE_DAYS = 14;
+export const PROXY_BAN_QUARANTINE_MS = PROXY_BAN_QUARANTINE_DAYS * 24 * 60 * 60 * 1000;
+const TAINTED_GLOBAL_SETTINGS_KEY = "proxy_tainted_ban_global";
+
+export interface TaintedProxyRecord {
+  proxyId: string;
+  host: string | null;
+  port: number | null;
+  clientId: string | null;
+  reason: string;
+  taintedAt: string;
+  taintedUntil: string;
+}
 
 export interface ProxyGeoIntel {
   countryCode: string | null;
@@ -105,6 +128,7 @@ export interface InstanceProxySummary {
   vps_warning?: string | null;
   country_code?: string | null;
   is_datacenter?: boolean | null;
+  risk_tier?: ProxyGeoRiskTier | null;
   geo_warning?: string | null;
 }
 
@@ -121,6 +145,7 @@ export interface EnsureProxyResult {
   vpsWarning?: string | null;
   countryCode?: string | null;
   isDatacenter?: boolean | null;
+  riskTier?: ProxyGeoRiskTier;
   isp?: string | null;
   geoWarning?: string | null;
 }
@@ -139,12 +164,14 @@ const GEO_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let _settingsCache: { value: ProxyPoolSettings; loadedAt: number } | null = null;
 let _poolPresenceCache: { hasPool: boolean; availableCount: number; brHosts: Set<string>; loadedAt: number } | null = null;
 const _geoIntelCache = new Map<string, ProxyGeoIntel>();
+let _taintedCache: { records: TaintedProxyRecord[]; loadedAt: number } | null = null;
 
-/** Invalida caches em memória de configurações, geo e hosts do pool. */
+/** Invalida caches em memória de configurações, geo, tainted e hosts do pool. */
 export function invalidateProxyPoolCache(): void {
   _settingsCache = null;
   _poolPresenceCache = null;
   _geoIntelCache.clear();
+  _taintedCache = null;
 }
 
 function isMissingProxyPoolError(err: unknown): boolean {
@@ -289,9 +316,19 @@ export async function getProxyPoolSettings(): Promise<ProxyPoolSettings> {
           defaultProtocol: normalizeProtocol(parsed.defaultProtocol, "http"),
           warmupReserveCount: Math.max(0, Math.min(500, Math.round(Number(parsed.warmupReserveCount || 0)))),
           strikeThreshold: Math.max(1, Math.min(10, Math.round(Number(parsed.strikeThreshold || 3)))),
-          allowVpsFallback: parsed.allowVpsFallback !== false,
+          allowVpsFallback:
+            parsed.allowVpsFallback === undefined
+              ? DEFAULT_PROXY_POOL_SETTINGS.allowVpsFallback
+              : Boolean(parsed.allowVpsFallback),
           verifyBeforeAssign: parsed.verifyBeforeAssign !== false,
-          blockSharedVpsDomino: Boolean(parsed.blockSharedVpsDomino),
+          blockSharedVpsDomino:
+            parsed.blockSharedVpsDomino === undefined
+              ? DEFAULT_PROXY_POOL_SETTINGS.blockSharedVpsDomino
+              : Boolean(parsed.blockSharedVpsDomino),
+          blockDatacenterProxies:
+            parsed.blockDatacenterProxies === undefined
+              ? DEFAULT_PROXY_POOL_SETTINGS.blockDatacenterProxies
+              : Boolean(parsed.blockDatacenterProxies),
         };
       }
     }
@@ -327,6 +364,10 @@ export async function saveProxyPoolSettings(
       patch.blockSharedVpsDomino !== undefined
         ? Boolean(patch.blockSharedVpsDomino)
         : current.blockSharedVpsDomino,
+    blockDatacenterProxies:
+      patch.blockDatacenterProxies !== undefined
+        ? Boolean(patch.blockDatacenterProxies)
+        : current.blockDatacenterProxies,
   };
 
   if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
@@ -515,7 +556,9 @@ export function formatHonestProviderLabel(intel: ProxyGeoIntel | null, baseProvi
   if (!intel) return `${baseProvider}:unverified`;
   const cc = String(intel.countryCode || "").toUpperCase();
   if (intel.hosting || intel.proxy) {
-    return cc && cc !== "BR" ? `${baseProvider}:foreign_datacenter` : `${baseProvider}:datacenter`;
+    return cc && cc !== "BR"
+      ? `${baseProvider}:foreign_datacenter_high_risk`
+      : `${baseProvider}:datacenter_high_risk`;
   }
   if (cc && cc !== "BR") {
     return `${baseProvider}:foreign`;
@@ -532,25 +575,30 @@ export function formatHonestProviderLabel(intel: ProxyGeoIntel | null, baseProvi
  */
 export function buildProxyGeoWarning(
   host: string,
-  intel: { countryCode?: string | null; country?: string | null; hosting?: boolean | null; proxy?: boolean | null; isp?: string | null } | null,
+  intel: { countryCode?: string | null; country?: string | null; hosting?: boolean | null; proxy?: boolean | null; mobile?: boolean | null; isp?: string | null } | null,
   fallbackRow?: { country_code?: string | null; provider_label?: string | null } | null
-): { warning: string | null; isDatacenter: boolean | null; countryCode: string | null } {
+): { warning: string | null; isDatacenter: boolean | null; countryCode: string | null; riskTier: ProxyGeoRiskTier } {
   const warnings: string[] = [];
   let countryCode: string | null = null;
   let isDatacenter: boolean | null = null;
+  let riskTier: ProxyGeoRiskTier = "unverified";
 
   if (intel) {
     countryCode = intel.countryCode ? String(intel.countryCode).toUpperCase() : null;
     isDatacenter = Boolean(intel.hosting || intel.proxy);
     if (countryCode && countryCode !== "BR") {
+      riskTier = "foreign_rejected";
       warnings.push(
         `Proxy localizado fora do Brasil (${intel.country || countryCode}) — divergência geográfica para chip +55.`
       );
     }
     if (intel.hosting || intel.proxy) {
+      if (riskTier !== "foreign_rejected") riskTier = "datacenter_high_risk";
       warnings.push(
-        `Proxy em Datacenter/ASN (${intel.isp || host}) — risco elevado de flapping 428 e bloqueio 401; prefira IP residencial/4G brasileiro.`
+        `[datacenter_high_risk] Proxy em Datacenter/ASN (${intel.isp || host}) — risco elevado de flapping 428 e bloqueio 401/403; recomendamos proxy 4G/5G Mobile Sticky BR (CGNAT operadora) ou residencial BR dedicado.`
       );
+    } else if (countryCode === "BR") {
+      riskTier = intel.mobile ? "br_mobile_trusted" : "br_residential";
     }
   } else if (fallbackRow) {
     const cc = String(fallbackRow.country_code || "").trim().toUpperCase();
@@ -558,13 +606,19 @@ export function buildProxyGeoWarning(
     countryCode = cc && cc !== "UNVERIFIED" ? cc : null;
     if (label.includes("datacenter") || label.includes("hosting")) {
       isDatacenter = true;
+      riskTier = "datacenter_high_risk";
       warnings.push(
-        `Proxy marcado como Datacenter/ASN (${host}) — prefira IP residencial/4G brasileiro para escalar prospecção fria.`
+        `[datacenter_high_risk] Proxy marcado como Datacenter/ASN (${host}) — recomendamos proxy 4G/5G Mobile Sticky BR ou residencial BR para escalar prospecção fria.`
       );
-    } else if (label.includes("residential") || label.includes("mobile")) {
+    } else if (label.includes("mobile") || label.includes("4g")) {
       isDatacenter = false;
+      riskTier = "br_mobile_trusted";
+    } else if (label.includes("residential")) {
+      isDatacenter = false;
+      riskTier = "br_residential";
     }
     if (countryCode && countryCode !== "BR") {
+      riskTier = "foreign_rejected";
       warnings.push(
         `Proxy registrado fora do Brasil (${countryCode}) — divergência geográfica para chip +55.`
       );
@@ -575,6 +629,7 @@ export function buildProxyGeoWarning(
     warning: warnings.length > 0 ? warnings.join(" | ") : null,
     isDatacenter,
     countryCode,
+    riskTier,
   };
 }
 
@@ -808,6 +863,7 @@ async function patchInstanceConnectionProxyMeta(
     proxy_vps_warning?: string | null;
     proxy_country_code?: string | null;
     proxy_is_datacenter?: boolean | null;
+    proxy_risk_tier?: ProxyGeoRiskTier | null;
     proxy_isp?: string | null;
     proxy_geo_warning?: string | null;
   },
@@ -831,7 +887,467 @@ async function patchInstanceConnectionProxyMeta(
 }
 
 /**
+ * Verifica se a instância está executando turno ativo no MMZap Browser Worker (`running`).
+ * Regra A4: NUNCA rotacionar proxy ou reiniciar instância Evolution durante turno MMZap ativo.
+ */
+export async function isInstanceMmzapRunning(
+  instanceName: string,
+  clientId?: string | null,
+): Promise<boolean> {
+  if (!instanceName || !supabaseAdmin || typeof supabaseAdmin.from !== "function") return false;
+  try {
+    let q = supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .select("mmzap_browser_status")
+      .eq("instance_name", instanceName);
+    if (clientId) q = q.eq("client_id", clientId);
+    const { data, error } = await q.maybeSingle();
+    if (error || !data) return false;
+    return String((data as { mmzap_browser_status?: string | null }).mmzap_browser_status || "").trim().toLowerCase() === "running";
+  } catch {
+    return false;
+  }
+}
+
+async function isBrazilianChipInstance(
+  instanceName: string,
+  clientId?: string | null,
+  chipPhoneHint?: string | null,
+): Promise<boolean> {
+  const inspectDigits = (raw?: string | null): boolean | null => {
+    const digits = String(raw || "").replace(/@.*$/, "").replace(/\D/g, "");
+    if (digits.length < 10) return null;
+    return digits.startsWith("55");
+  };
+
+  const fromHint = inspectDigits(chipPhoneHint);
+  if (fromHint !== null) return fromHint;
+
+  if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
+    try {
+      let wq = supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("phone_number")
+        .eq("instance_name", instanceName);
+      if (clientId) wq = wq.eq("client_id", clientId);
+      const { data: wData } = await wq.maybeSingle();
+      const fromWarmup = inspectDigits((wData as { phone_number?: string | null } | null)?.phone_number);
+      if (fromWarmup !== null) return fromWarmup;
+    } catch {
+      /* ignore */
+    }
+
+    const connInfo = await resolveConnectionProviderInfo(instanceName, clientId);
+    const ownerPhone =
+      typeof connInfo?.providerConfig?.owner_phone === "string" ? connInfo.providerConfig.owner_phone : null;
+    const fromConn = inspectDigits(ownerPhone);
+    if (fromConn !== null) return fromConn;
+  }
+
+  // Padrão da plataforma BR: assume chip +55 quando telefone ainda não foi identificado pré-QR
+  return true;
+}
+
+export interface ProxyGeoPreflightResult {
+  allowed: boolean;
+  riskTier: ProxyGeoRiskTier;
+  geoIntel: ProxyGeoIntel | null;
+  countryCode: string | null;
+  isDatacenter: boolean | null;
+  warning: string | null;
+  rejectReason?: string;
+}
+
+/**
+ * Preflight Geo/ASN executado ANTES de aplicar proxy na Evolution e reiniciar o socket (A4):
+ * - Rejeita automaticamente proxy estrangeiro (`country !== "BR"`) para chip `+55`;
+ * - Classifica Datacenter (`hosting: true`) explicitamente como `datacenter_high_risk`,
+ *   registra alerta estruturado com recomendação 4G/5G Mobile Sticky BR e respeita `blockDatacenterProxies`.
+ */
+export async function evaluateProxyGeoPreflight(params: {
+  instanceName: string;
+  host: string;
+  clientId?: string | null;
+  chipPhone?: string | null;
+  fallbackRow?: { country_code?: string | null; provider_label?: string | null } | null;
+  geoProbeFn?: ProxyGeoProbe;
+  forceGeoInTests?: boolean;
+  settings?: ProxyPoolSettings;
+}): Promise<ProxyGeoPreflightResult> {
+  const settings = params.settings || (await getProxyPoolSettings());
+  const geoIntel = await inspectProxyGeoAsn(params.host, {
+    geoProbeFn: params.geoProbeFn,
+    forceInTests: params.forceGeoInTests,
+  }).catch(() => null);
+
+  const geoEval = buildProxyGeoWarning(params.host, geoIntel, params.fallbackRow);
+  const isBrChip = await isBrazilianChipInstance(params.instanceName, params.clientId, params.chipPhone);
+
+  if (isBrChip && geoEval.countryCode && geoEval.countryCode !== "BR") {
+    const rejectReason = `Proxy estrangeiro (${geoIntel?.country || geoEval.countryCode}) rejeitado automaticamente no preflight para chip +55. Use proxy 4G/5G Mobile Sticky BR ou residencial BR.`;
+    console.warn(
+      "[proxy-pool][foreign_rejected]",
+      JSON.stringify({
+        instanceName: params.instanceName,
+        host: params.host,
+        countryCode: geoEval.countryCode,
+        country: geoIntel?.country ?? null,
+        isp: geoIntel?.isp ?? null,
+        riskTier: "foreign_rejected",
+        action: "rejected_before_apply",
+      }),
+    );
+    return {
+      allowed: false,
+      riskTier: "foreign_rejected",
+      geoIntel,
+      countryCode: geoEval.countryCode,
+      isDatacenter: geoEval.isDatacenter,
+      warning: geoEval.warning || rejectReason,
+      rejectReason,
+    };
+  }
+
+  if (geoEval.isDatacenter === true || geoEval.riskTier === "datacenter_high_risk") {
+    const structuredAlert = {
+      level: "error",
+      severity: "red",
+      riskTier: "datacenter_high_risk" as const,
+      instanceName: params.instanceName,
+      host: params.host,
+      countryCode: geoEval.countryCode,
+      isp: geoIntel?.isp ?? null,
+      blockDatacenterProxies: settings.blockDatacenterProxies,
+      recommendation:
+        "Troque por proxy 4G/5G Mobile Sticky BR (CGNAT operadora Vivo/Claro/TIM) ou residencial BR dedicado.",
+    };
+    console.warn("[proxy-pool][datacenter_high_risk]", JSON.stringify(structuredAlert));
+
+    if (settings.blockDatacenterProxies) {
+      const rejectReason = `Proxy Datacenter (${geoIntel?.isp || params.host}) bloqueado por política (datacenter_high_risk / blockDatacenterProxies=true). Utilize proxy 4G/5G Mobile Sticky BR ou residencial brasileiro.`;
+      return {
+        allowed: false,
+        riskTier: "datacenter_high_risk",
+        geoIntel,
+        countryCode: geoEval.countryCode,
+        isDatacenter: true,
+        warning: geoEval.warning || rejectReason,
+        rejectReason,
+      };
+    }
+
+    return {
+      allowed: true,
+      riskTier: "datacenter_high_risk",
+      geoIntel,
+      countryCode: geoEval.countryCode,
+      isDatacenter: true,
+      warning: geoEval.warning,
+    };
+  }
+
+  return {
+    allowed: true,
+    riskTier: geoEval.riskTier,
+    geoIntel,
+    countryCode: geoEval.countryCode,
+    isDatacenter: geoEval.isDatacenter,
+    warning: geoEval.warning,
+  };
+}
+
+// ================= QUARENTENA DE PROXY PÓS-BAN (TAINTED 14 DIAS) =================
+type RawTaintedRecord = Partial<TaintedProxyRecord> & {
+  key?: string | null;
+  proxyHost?: string | null;
+};
+
+function parseTaintedRecords(
+  raw: unknown,
+  nowMs: number,
+  fallbackClientId?: string | null,
+): TaintedProxyRecord[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const arr = Array.isArray(parsed) ? parsed : [];
+    const active: TaintedProxyRecord[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as RawTaintedRecord;
+      if (!rec.taintedUntil) continue;
+      const untilMs = new Date(rec.taintedUntil).getTime();
+      if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+
+      const proxyId = rec.proxyId ? String(rec.proxyId).trim() : "";
+      const rawHost =
+        rec.host || rec.proxyHost
+          ? String(rec.host || rec.proxyHost).trim().toLowerCase()
+          : !proxyId && rec.key
+            ? String(rec.key).trim().toLowerCase()
+            : null;
+      if (!proxyId && !rawHost) continue;
+
+      active.push({
+        proxyId,
+        host: rawHost,
+        port: typeof rec.port === "number" && Number.isFinite(rec.port) ? rec.port : null,
+        clientId: rec.clientId ? String(rec.clientId) : fallbackClientId ?? null,
+        reason: String(rec.reason || "Banimento detectado"),
+        taintedAt: String(rec.taintedAt || new Date(nowMs).toISOString()),
+        taintedUntil: rec.taintedUntil,
+      });
+    }
+    return active;
+  } catch {
+    return [];
+  }
+}
+
+async function readTaintedSettingsKey(
+  key: string,
+  nowMs: number,
+  fallbackClientId?: string | null,
+): Promise<TaintedProxyRecord[]> {
+  if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") return [];
+  try {
+    const res = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", key)
+      .maybeSingle();
+    return parseTaintedRecords(
+      (res?.data as { value?: string | null } | null)?.value,
+      nowMs,
+      fallbackClientId,
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function writeTaintedSettingsKey(
+  key: string,
+  records: TaintedProxyRecord[],
+  nowIso: string,
+): Promise<void> {
+  if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") return;
+  try {
+    await supabaseAdmin
+      .from("app_settings")
+      .upsert(
+        {
+          key,
+          value: JSON.stringify(records.slice(0, 500)),
+          updated_at: nowIso,
+        },
+        { onConflict: "key" },
+      );
+  } catch {
+    /* persistência best-effort */
+  }
+}
+
+/**
+ * Coloca um proxy em quarentena pós-ban (`tainted`) por 14 dias:
+ * - Marca o registro em `proxy_pool` como `blacklisted` (`banned`);
+ * - Registra quarentena durável de 14d em `app_settings` (global e por `clientId`) para impedir
+ *   reuso do mesmo ID ou IP/host em novos chips mesmo após reimportação de lista `.txt`.
+ */
+export async function quarantineProxyForBan(
+  clientId: string | null,
+  proxyId: string,
+  reason: string = "Banimento detectado (401/403)",
+): Promise<{ quarantined: boolean; proxyId: string; host: string | null; taintedUntil: string }> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const taintedUntil = new Date(nowMs + PROXY_BAN_QUARANTINE_MS).toISOString();
+  const cleanId = String(proxyId || "").trim();
+  const cleanReason = String(reason || "Banimento detectado (401/403)").trim();
+
+  let host: string | null = null;
+  let port: number | null = null;
+
+  if (cleanId && supabaseAdmin && typeof supabaseAdmin.from === "function") {
+    try {
+      const { data: row } = await supabaseAdmin
+        .from("proxy_pool")
+        .select("id, host, port, fail_count")
+        .eq("id", cleanId)
+        .maybeSingle();
+      if (row) {
+        const typed = row as { id: string; host?: string | null; port?: number | null; fail_count?: number };
+        host = typed.host ? String(typed.host).trim().toLowerCase() : null;
+        port = typeof typed.port === "number" ? typed.port : null;
+        await supabaseAdmin
+          .from("proxy_pool")
+          .update({
+            status: "blacklisted",
+            blacklist_reason: "banned",
+            blacklisted_at: nowIso,
+            assigned_instance: null,
+            assigned_client_id: null,
+            fail_count: Number(typed.fail_count || 0) + 1,
+            last_error: `[TAINTED_14D] ${cleanReason}`.slice(0, 300),
+            last_checked_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", cleanId);
+      }
+    } catch {
+      /* mantém persistência em app_settings mesmo se row não existir */
+    }
+  }
+
+  const record: TaintedProxyRecord = {
+    proxyId: cleanId,
+    host,
+    port,
+    clientId: clientId ? String(clientId) : null,
+    reason: cleanReason.slice(0, 240),
+    taintedAt: nowIso,
+    taintedUntil,
+  };
+
+  const mergeAndDedupe = (existing: TaintedProxyRecord[]): TaintedProxyRecord[] => {
+    const filtered = existing.filter(
+      (r) => r.proxyId !== record.proxyId && !(record.host && r.host === record.host && r.port === record.port),
+    );
+    return [record, ...filtered];
+  };
+
+  const globalExisting = await readTaintedSettingsKey(TAINTED_GLOBAL_SETTINGS_KEY, nowMs);
+  const nextGlobal = mergeAndDedupe(globalExisting);
+  await writeTaintedSettingsKey(TAINTED_GLOBAL_SETTINGS_KEY, nextGlobal, nowIso);
+
+  if (clientId) {
+    const tenantKey = `proxy_tainted_ban:${clientId}`;
+    const tenantExisting = await readTaintedSettingsKey(tenantKey, nowMs);
+    await writeTaintedSettingsKey(tenantKey, mergeAndDedupe(tenantExisting), nowIso);
+  }
+
+  invalidateProxyPoolCache();
+  return { quarantined: Boolean(cleanId), proxyId: cleanId, host, taintedUntil };
+}
+
+/** Lista registros de proxies atualmente em quarentena pós-ban (< 14 dias). */
+export async function listTaintedProxies(
+  clientId?: string | null,
+  nowMs: number = Date.now(),
+): Promise<TaintedProxyRecord[]> {
+  if (!clientId && _taintedCache && nowMs - _taintedCache.loadedAt < POOL_CACHE_TTL_MS) {
+    return _taintedCache.records.filter((r) => new Date(r.taintedUntil).getTime() > nowMs);
+  }
+
+  const globalRecs = await readTaintedSettingsKey(TAINTED_GLOBAL_SETTINGS_KEY, nowMs);
+  const tenantRecs = clientId
+    ? await readTaintedSettingsKey(`proxy_tainted_ban:${clientId}`, nowMs, clientId)
+    : [];
+  const governorRecs = clientId
+    ? await readTaintedSettingsKey(`tainted_proxies:${clientId}`, nowMs, clientId)
+    : [];
+
+  const mergedMap = new Map<string, TaintedProxyRecord>();
+  for (const r of [...globalRecs, ...tenantRecs, ...governorRecs]) {
+    const mapKey = `${r.proxyId}|${r.host || ""}:${r.port || ""}`;
+    if (!mergedMap.has(mapKey)) {
+      mergedMap.set(mapKey, r);
+    }
+  }
+  const merged = Array.from(mergedMap.values());
+  if (!clientId) {
+    _taintedCache = { records: merged, loadedAt: nowMs };
+  }
+  return merged;
+}
+
+async function loadActiveTaintedIndex(
+  clientId?: string | null,
+  nowMs: number = Date.now(),
+): Promise<{ ids: Set<string>; hosts: Set<string>; endpoints: Set<string> }> {
+  const ids = new Set<string>();
+  const hosts = new Set<string>();
+  const endpoints = new Set<string>();
+
+  const records = await listTaintedProxies(clientId, nowMs);
+  for (const r of records) {
+    if (r.proxyId) ids.add(r.proxyId);
+    if (r.host) {
+      hosts.add(r.host.toLowerCase());
+      if (r.port) endpoints.add(`${r.host.toLowerCase()}:${r.port}`);
+    }
+  }
+
+  // Também considera linhas `blacklisted` com motivo `banned` nos últimos 14 dias diretamente na tabela `proxy_pool`
+  if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
+    try {
+      const { data: bannedRows } = await supabaseAdmin
+        .from("proxy_pool")
+        .select("id, host, port, blacklisted_at")
+        .eq("status", "blacklisted")
+        .eq("blacklist_reason", "banned")
+        .limit(500);
+      for (const r of (bannedRows || []) as Array<{
+        id?: string;
+        host?: string | null;
+        port?: number | null;
+        blacklisted_at?: string | null;
+      }>) {
+        const blMs = r.blacklisted_at ? new Date(r.blacklisted_at).getTime() : NaN;
+        if (Number.isFinite(blMs) && nowMs - blMs < PROXY_BAN_QUARANTINE_MS) {
+          if (r.id) ids.add(String(r.id));
+          if (r.host) {
+            const h = String(r.host).trim().toLowerCase();
+            hosts.add(h);
+            if (r.port) endpoints.add(`${h}:${r.port}`);
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { ids, hosts, endpoints };
+}
+
+function matchesTaintedIndex(
+  row: { id?: string | null; host?: string | null; port?: number | null },
+  tainted: { ids: Set<string>; hosts: Set<string>; endpoints: Set<string> },
+): boolean {
+  if (row.id && tainted.ids.has(String(row.id))) return true;
+  const h = row.host ? String(row.host).trim().toLowerCase() : "";
+  if (h && tainted.hosts.has(h)) return true;
+  if (h && row.port && tainted.endpoints.has(`${h}:${row.port}`)) return true;
+  return false;
+}
+
+/** Verifica se um proxy está em quarentena pós-ban (< 14 dias). */
+export async function isProxyTainted(
+  proxy: {
+    id?: string | null;
+    host?: string | null;
+    port?: number | null;
+    blacklist_reason?: string | null;
+    blacklisted_at?: string | null;
+  },
+  clientId?: string | null,
+  nowMs: number = Date.now(),
+): Promise<boolean> {
+  if (proxy.blacklist_reason === "banned" && proxy.blacklisted_at) {
+    const blMs = new Date(proxy.blacklisted_at).getTime();
+    if (Number.isFinite(blMs) && nowMs - blMs < PROXY_BAN_QUARANTINE_MS) {
+      return true;
+    }
+  }
+  const idx = await loadActiveTaintedIndex(clientId, nowMs);
+  return matchesTaintedIndex(proxy, idx);
+}
+
+/**
  * Aplica proxy na instância usando o provedor correto (`evolution` v2 ou `evolution_go`).
+ * Executa Geo/ASN Preflight ANTES de aplicar na Evolution e reiniciar o socket (A4)
+ * e NUNCA reinicia a instância enquanto `mmzap_browser_status === "running"`.
  */
 export async function applyProxyToProvider(
   instanceName: string,
@@ -843,15 +1359,57 @@ export async function applyProxyToProvider(
     password?: string;
   },
   providerHint?: string,
-): Promise<{ ok: boolean; skipped?: boolean; restarted?: boolean; error?: string }> {
+  opts?: {
+    clientId?: string | null;
+    chipPhone?: string | null;
+    geoProbeFn?: ProxyGeoProbe;
+    forceGeoInTests?: boolean;
+    skipGeoPreflight?: boolean;
+    fallbackRow?: { country_code?: string | null; provider_label?: string | null } | null;
+  },
+): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  restarted?: boolean;
+  skippedRestartReason?: string;
+  error?: string;
+  riskTier?: ProxyGeoRiskTier;
+  geoWarning?: string | null;
+  countryCode?: string | null;
+  isDatacenter?: boolean | null;
+}> {
   let provider = providerHint || "";
   if (!provider) {
-    const info = await resolveConnectionProviderInfo(instanceName);
+    const info = await resolveConnectionProviderInfo(instanceName, opts?.clientId);
     provider = info?.provider || "evolution";
   }
 
   if (provider === "whatsapp_cloud") {
     return { ok: true, skipped: true };
+  }
+
+  let preflight: ProxyGeoPreflightResult | null = null;
+  if (!opts?.skipGeoPreflight) {
+    preflight = await evaluateProxyGeoPreflight({
+      instanceName,
+      host: proxy.host,
+      clientId: opts?.clientId,
+      chipPhone: opts?.chipPhone,
+      fallbackRow: opts?.fallbackRow,
+      geoProbeFn: opts?.geoProbeFn,
+      forceGeoInTests: opts?.forceGeoInTests,
+    });
+    if (!preflight.allowed) {
+      return {
+        ok: false,
+        restarted: false,
+        error: preflight.rejectReason || "Proxy rejeitado no preflight Geo/ASN.",
+        riskTier: preflight.riskTier,
+        geoWarning: preflight.warning,
+        countryCode: preflight.countryCode,
+        isDatacenter: preflight.isDatacenter,
+      };
+    }
   }
 
   try {
@@ -864,7 +1422,14 @@ export async function applyProxyToProvider(
         username: proxy.username || "",
         password: proxy.password || "",
       });
-      return { ok: true, restarted: false };
+      return {
+        ok: true,
+        restarted: false,
+        riskTier: preflight?.riskTier,
+        geoWarning: preflight?.warning ?? null,
+        countryCode: preflight?.countryCode ?? null,
+        isDatacenter: preflight?.isDatacenter ?? null,
+      };
     }
 
     await evolution.setProxy(instanceName, {
@@ -876,22 +1441,30 @@ export async function applyProxyToProvider(
       password: proxy.password || "",
     });
 
-    // Se a instância já estiver com socket Baileys aberto ("open"), força restart fail-open
-    // para que a conexão reconecte imediatamente saindo pelo novo IP do proxy.
+    // Regra A4: NUNCA reiniciar o socket da instância enquanto MMZap browser estiver "running".
     let restarted = false;
+    let skippedRestartReason: string | undefined;
     if (
       typeof evolution.getStatus === "function" &&
       typeof evolution.restartInstance === "function"
     ) {
       try {
-        const st = await evolution.getStatus(instanceName);
-        const state = String(st?.state || "").trim().toLowerCase();
-        if (state === "open" || state === "connected") {
-          await evolution.restartInstance(instanceName);
-          restarted = true;
-          console.info(
-            `[proxy-pool] Proxy ${proxy.host}:${proxy.port} aplicado em "${instanceName}" (estado=${state}); restartInstance invocado para reconectar Baileys no novo IP.`
+        const mmzapRunning = await isInstanceMmzapRunning(instanceName, opts?.clientId);
+        if (mmzapRunning) {
+          skippedRestartReason = "mmzap_running";
+          console.warn(
+            `[proxy-pool] Instância "${instanceName}" está com turno MMZap ativo (running); restartInstance bloqueado para evitar dessincronização de IP/sessão.`
           );
+        } else {
+          const st = await evolution.getStatus(instanceName);
+          const state = String(st?.state || "").trim().toLowerCase();
+          if (state === "open" || state === "connected") {
+            await evolution.restartInstance(instanceName);
+            restarted = true;
+            console.info(
+              `[proxy-pool] Proxy ${proxy.host}:${proxy.port} aplicado em "${instanceName}" (estado=${state}); restartInstance invocado para reconectar Baileys no novo IP.`
+            );
+          }
         }
       } catch (restartErr: unknown) {
         const rMsg = restartErr instanceof Error ? restartErr.message : String(restartErr);
@@ -901,7 +1474,15 @@ export async function applyProxyToProvider(
       }
     }
 
-    return { ok: true, restarted };
+    return {
+      ok: true,
+      restarted,
+      ...(skippedRestartReason ? { skippedRestartReason } : {}),
+      riskTier: preflight?.riskTier,
+      geoWarning: preflight?.warning ?? null,
+      countryCode: preflight?.countryCode ?? null,
+      isDatacenter: preflight?.isDatacenter ?? null,
+    };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: msg };
@@ -979,9 +1560,10 @@ async function claimNextAvailableProxyRow(params: {
   }
 
   const { instanceName, clientId = null, reserveForWarmup, forWarmup, excludeIds } = params;
+  const taintedIndex = await loadActiveTaintedIndex(clientId);
 
   // 0) Prioridade residencial BR: se já há proxy auditado como br_residential/br_mobile disponível,
-  // faz claim atômico CAS nele antes do RPC FIFO genérico.
+  // faz claim atômico CAS nele antes do RPC FIFO genérico (ignorando proxies tainted <14d pós-ban).
   try {
     const existingCheck = await supabaseAdmin
       .from("proxy_pool")
@@ -989,7 +1571,11 @@ async function claimNextAvailableProxyRow(params: {
       .eq("assigned_instance", instanceName)
       .eq("status", "assigned")
       .maybeSingle();
-    if (existingCheck?.data && !excludeIds?.has((existingCheck.data as ProxyPoolRecord).id)) {
+    if (
+      existingCheck?.data &&
+      !excludeIds?.has((existingCheck.data as ProxyPoolRecord).id) &&
+      !matchesTaintedIndex(existingCheck.data as ProxyPoolRecord, taintedIndex)
+    ) {
       return { row: existingCheck.data as ProxyPoolRecord };
     }
 
@@ -1013,7 +1599,10 @@ async function claimNextAvailableProxyRow(params: {
         .order("created_at", { ascending: true })
         .limit(25);
       const residentialCandidates = ((brRes?.data || []) as ProxyPoolRecord[]).filter(
-        (r) => !excludeIds?.has(r.id) && isVerifiedCleanBrResidentialRow(r),
+        (r) =>
+          !excludeIds?.has(r.id) &&
+          !matchesTaintedIndex(r, taintedIndex) &&
+          isVerifiedCleanBrResidentialRow(r),
       );
       for (const cand of residentialCandidates.slice(0, 5)) {
         const nowIso = new Date().toISOString();
@@ -1040,8 +1629,13 @@ async function claimNextAvailableProxyRow(params: {
     /* segue para RPC/CAS padrão */
   }
 
-  // 1) Tenta RPC atômico no Postgres (somente quando não há IDs excluídos nesta tentativa)
-  if ((!excludeIds || excludeIds.size === 0) && typeof (supabaseAdmin as unknown as { rpc?: unknown }).rpc === "function") {
+  // 1) Tenta RPC atômico no Postgres (somente quando não há IDs excluídos nesta tentativa e não há tainted)
+  if (
+    (!excludeIds || excludeIds.size === 0) &&
+    taintedIndex.ids.size === 0 &&
+    taintedIndex.hosts.size === 0 &&
+    typeof (supabaseAdmin as unknown as { rpc?: unknown }).rpc === "function"
+  ) {
     try {
       const rpcRes = await supabaseAdmin.rpc("claim_next_proxy", {
         p_instance_name: instanceName,
@@ -1055,7 +1649,12 @@ async function claimNextAvailableProxyRow(params: {
           : rpcRes?.data
             ? [rpcRes.data as ProxyPoolRecord]
             : [];
-        return { row: list[0] || null };
+        const picked = list[0] || null;
+        if (picked && matchesTaintedIndex(picked, taintedIndex)) {
+          await blacklistProxyById(picked.id, "banned", "[TAINTED_14D] Proxy em quarentena pós-ban");
+        } else {
+          return { row: picked };
+        }
       }
       if (isMissingProxyPoolError(rpcRes.error)) {
         // Fallback CAS se a função ainda não existir ou for ambiente mockado
@@ -1065,7 +1664,8 @@ async function claimNextAvailableProxyRow(params: {
     }
   }
 
-  // 2) Fallback Compare-And-Set no Postgres / mocks (ordenando residencial BR -> não auditado -> datacenter)
+  // 2) Fallback Compare-And-Set no Postgres / mocks (ordenando residencial BR -> não auditado -> datacenter;
+  //    sempre ignorando proxies tainted pós-ban <14d)
   try {
     const existingRes = await supabaseAdmin
       .from("proxy_pool")
@@ -1077,7 +1677,11 @@ async function claimNextAvailableProxyRow(params: {
     if (existingRes.error && isMissingProxyPoolError(existingRes.error)) {
       return { row: null, missingTable: true };
     }
-    if (existingRes.data && !excludeIds?.has((existingRes.data as ProxyPoolRecord).id)) {
+    if (
+      existingRes.data &&
+      !excludeIds?.has((existingRes.data as ProxyPoolRecord).id) &&
+      !matchesTaintedIndex(existingRes.data as ProxyPoolRecord, taintedIndex)
+    ) {
       return { row: existingRes.data as ProxyPoolRecord };
     }
 
@@ -1098,10 +1702,10 @@ async function claimNextAvailableProxyRow(params: {
         .select("*")
         .eq("status", "available")
         .order("created_at", { ascending: true })
-        .limit(25);
+        .limit(50);
 
       const candidates = ((candRes.data as ProxyPoolRecord[] | null) || [])
-        .filter((r) => !excludeIds?.has(r.id))
+        .filter((r) => !excludeIds?.has(r.id) && !matchesTaintedIndex(r, taintedIndex))
         .slice()
         .sort((a, b) => scoreProxyPoolPriority(a) - scoreProxyPoolPriority(b));
       const candidate = candidates[0];
@@ -1365,6 +1969,16 @@ export async function ensureProxyForInstance(params: {
   const shouldProbe = Boolean(probeFn) || (settings.verifyBeforeAssign && (!isVitest || forceProbeInTests));
   const activeProbe: ProxyConnectivityProbe = probeFn || testProxyEndpointConnectivity;
 
+  // Regra A4: NUNCA rotacionar/reiniciar instância enquanto turno MMZap Browser estiver ativo ("running").
+  if (reason === "rotation" && (await isInstanceMmzapRunning(instanceName, effectiveClientId))) {
+    return {
+      ok: false,
+      mode: "pool_assigned",
+      usedVpsFallback: false,
+      reason: `Rotação bloqueada para "${instanceName}": turno MMZap Browser em execução (running).`,
+    };
+  }
+
   const triedErrors: string[] = [];
   const skippedProxyIds = new Set<string>();
 
@@ -1385,7 +1999,7 @@ export async function ensureProxyForInstance(params: {
     if (!row) {
       const { vpsSharedCount, vpsSharedInstances } = await countInstancesUsingVpsIp(instanceName);
       if ((settings.blockSharedVpsDomino || !settings.allowVpsFallback) && vpsSharedCount >= 1) {
-        const dominoMsg = `Bloqueado pelo modo anti-dominó: IP da VPS já está em uso por ${vpsSharedCount} instância(s) (${vpsSharedInstances.slice(0, 3).join(", ")}). Adicione novos proxies BR ao pool.`;
+        const dominoMsg = `Bloqueado pelo modo anti-dominó: IP da VPS já está em uso por ${vpsSharedCount} instância(s) (${vpsSharedInstances.slice(0, 3).join(", ")}). Adicione novos proxies 4G/5G Mobile Sticky BR ou residenciais ao pool.`;
         await patchInstanceConnectionProxyMeta(instanceName, effectiveClientId, {
           auto_proxy: true,
           proxy_pending_rotation: true,
@@ -1403,8 +2017,29 @@ export async function ensureProxyForInstance(params: {
         };
       }
 
-      // Nenhum proxy livre no pool: respeita fail-open para IP padrão da VPS e reporta vpsSharedCount
-      if (settings.allowVpsFallback && (overview.hasPool || explicitAuto || reason === "connect")) {
+      if (!settings.allowVpsFallback) {
+        const noVpsMsg =
+          triedErrors[triedErrors.length - 1] ||
+          "Sem proxy BR saudável disponível e fallback para IP datacenter da VPS está desativado (anti-dominó). Adicione proxies 4G/5G Mobile Sticky BR ou residenciais.";
+        await patchInstanceConnectionProxyMeta(instanceName, effectiveClientId, {
+          auto_proxy: true,
+          proxy_pending_rotation: true,
+          proxy_last_error: noVpsMsg.slice(0, 280),
+          proxy_vps_shared_count: vpsSharedCount,
+          proxy_vps_warning: noVpsMsg,
+        });
+        return {
+          ok: false,
+          mode: "direct",
+          usedVpsFallback: false,
+          reason: noVpsMsg,
+          vpsSharedCount,
+          vpsWarning: noVpsMsg,
+        };
+      }
+
+      // Fallback explícito (somente quando admin habilitou allowVpsFallback=true e sem dominó)
+      if (overview.hasPool || explicitAuto || reason === "connect") {
         const msg = triedErrors[triedErrors.length - 1] || "Pool sem proxies livres — usando IP padrão da VPS";
         const fb = await fallbackInstanceToVps(instanceName, effectiveClientId, msg, provider);
         return {
@@ -1453,34 +2088,20 @@ export async function ensureProxyForInstance(params: {
       }
     }
 
-    const applied = await applyProxyToProvider(
+    // Regra A4: Geo/ASN Preflight OBRIGATÓRIO ANTES de aplicar na Evolution e reiniciar o socket!
+    const preflight = await evaluateProxyGeoPreflight({
       instanceName,
-      {
-        host: row.host,
-        port: row.port,
-        protocol: row.protocol,
-        username: row.username,
-        password: row.password,
-      },
-      provider,
-    );
-
-    if (!applied.ok) {
-      const errTxt = applied.error || "Falha ao aplicar proxy na Evolution";
-      triedErrors.push(errTxt);
-      await blacklistProxyById(row.id, "failed", errTxt);
-      continue;
-    }
-
-    // Diagnóstico honesto de Geo/ASN (nunca assume cegamente que o IP é residencial BR limpo)
-    const geoIntel = await inspectProxyGeoAsn(row.host, {
+      host: row.host,
+      clientId: effectiveClientId,
+      fallbackRow: row,
       geoProbeFn,
-      forceInTests: forceGeoInTests,
-    }).catch(() => null);
+      forceGeoInTests,
+      settings,
+    });
 
-    if (geoIntel && supabaseAdmin && typeof supabaseAdmin.from === "function") {
-      const honestLabel = formatHonestProviderLabel(geoIntel);
-      const honestCc = geoIntel.countryCode || row.country_code || "UNVERIFIED";
+    if (preflight.geoIntel && supabaseAdmin && typeof supabaseAdmin.from === "function") {
+      const honestLabel = formatHonestProviderLabel(preflight.geoIntel);
+      const honestCc = preflight.geoIntel.countryCode || row.country_code || "UNVERIFIED";
       try {
         await supabaseAdmin
           .from("proxy_pool")
@@ -1496,7 +2117,40 @@ export async function ensureProxyForInstance(params: {
       }
     }
 
-    const geoEval = buildProxyGeoWarning(row.host, geoIntel, row);
+    if (!preflight.allowed) {
+      const rejectTxt = preflight.rejectReason || "Proxy rejeitado no preflight Geo/ASN";
+      triedErrors.push(rejectTxt);
+      skippedProxyIds.add(row.id);
+      if (preflight.riskTier === "foreign_rejected") {
+        await blacklistProxyById(row.id, "failed", rejectTxt);
+      } else {
+        await releaseProxyWithPreflightStrike(row.id, Number(row.fail_count || 0), rejectTxt);
+      }
+      continue;
+    }
+
+    const applied = await applyProxyToProvider(
+      instanceName,
+      {
+        host: row.host,
+        port: row.port,
+        protocol: row.protocol,
+        username: row.username,
+        password: row.password,
+      },
+      provider,
+      {
+        clientId: effectiveClientId,
+        skipGeoPreflight: true,
+      },
+    );
+
+    if (!applied.ok) {
+      const errTxt = applied.error || "Falha ao aplicar proxy na Evolution";
+      triedErrors.push(errTxt);
+      await blacklistProxyById(row.id, "failed", errTxt);
+      continue;
+    }
 
     await patchInstanceConnectionProxyMeta(instanceName, effectiveClientId, {
       auto_proxy: true,
@@ -1506,10 +2160,11 @@ export async function ensureProxyForInstance(params: {
       proxy_pool_id: row.id,
       proxy_vps_shared_count: 0,
       proxy_vps_warning: null,
-      proxy_country_code: geoEval.countryCode,
-      proxy_is_datacenter: geoEval.isDatacenter,
-      proxy_isp: geoIntel?.isp ?? null,
-      proxy_geo_warning: geoEval.warning,
+      proxy_country_code: preflight.countryCode,
+      proxy_is_datacenter: preflight.isDatacenter,
+      proxy_risk_tier: preflight.riskTier,
+      proxy_isp: preflight.geoIntel?.isp ?? null,
+      proxy_geo_warning: preflight.warning,
     });
 
     return {
@@ -1521,15 +2176,16 @@ export async function ensureProxyForInstance(params: {
       port: row.port,
       protocol: row.protocol,
       vpsSharedCount: 0,
-      countryCode: geoEval.countryCode,
-      isDatacenter: geoEval.isDatacenter,
-      isp: geoIntel?.isp ?? null,
-      geoWarning: geoEval.warning,
+      countryCode: preflight.countryCode,
+      isDatacenter: preflight.isDatacenter,
+      riskTier: preflight.riskTier,
+      isp: preflight.geoIntel?.isp ?? null,
+      geoWarning: preflight.warning,
     };
   }
 
-  // Esgotaram as tentativas com falha: respeita modo anti-dominó se IP da VPS já estiver compartilhado
-  const failReason = triedErrors.join(" | ") || "Proxies testados falharam — fallback para IP da VPS";
+  // Esgotaram as tentativas com falha: respeita modo anti-dominó e allowVpsFallback
+  const failReason = triedErrors.join(" | ") || "Proxies testados falharam ou foram rejeitados no preflight Geo/ASN";
   const { vpsSharedCount, vpsSharedInstances } = await countInstancesUsingVpsIp(instanceName);
   if ((settings.blockSharedVpsDomino || !settings.allowVpsFallback) && vpsSharedCount >= 1) {
     const dominoMsg = `Bloqueado pelo modo anti-dominó: IP da VPS já está em uso por ${vpsSharedCount} instância(s) (${vpsSharedInstances.slice(0, 3).join(", ")}). (${failReason})`;
@@ -1547,6 +2203,24 @@ export async function ensureProxyForInstance(params: {
       reason: dominoMsg,
       vpsSharedCount,
       vpsWarning: dominoMsg,
+    };
+  }
+  if (!settings.allowVpsFallback) {
+    const noVpsMsg = `Nenhum proxy BR elegível encontrado e fallback para VPS está desativado (anti-dominó). (${failReason})`;
+    await patchInstanceConnectionProxyMeta(instanceName, effectiveClientId, {
+      auto_proxy: true,
+      proxy_pending_rotation: true,
+      proxy_last_error: noVpsMsg.slice(0, 280),
+      proxy_vps_shared_count: vpsSharedCount,
+      proxy_vps_warning: noVpsMsg,
+    });
+    return {
+      ok: false,
+      mode: "direct",
+      usedVpsFallback: false,
+      reason: noVpsMsg,
+      vpsSharedCount,
+      vpsWarning: noVpsMsg,
     };
   }
   const fb = await fallbackInstanceToVps(instanceName, effectiveClientId, failReason, provider);
@@ -1592,7 +2266,7 @@ export async function recordInstanceProxyStrike(params: {
     const isProxyAuthOrHardErr = /407|proxy|ECONNREFUSED|ENOTFOUND|SOCKS/i.test(errorMessage);
 
     if (isBan401Or403) {
-      await blacklistInstanceProxy(instanceName, "banned", errorMessage);
+      await quarantineProxyForBan(clientId || row.assigned_client_id, row.id, errorMessage);
       await removeProxyFromProvider(instanceName);
       await patchInstanceConnectionProxyMeta(instanceName, clientId, {
         proxy_mode: "direct",
@@ -1606,7 +2280,7 @@ export async function recordInstanceProxyStrike(params: {
     const nextFails = Number(row.fail_count || 0) + 1;
     const threshold = isProxyAuthOrHardErr ? Math.min(2, settings.strikeThreshold) : settings.strikeThreshold;
 
-    if (nextFails < threshold) {
+    if (nextFails < threshold || (await isInstanceMmzapRunning(instanceName, clientId || row.assigned_client_id))) {
       await supabaseAdmin
         .from("proxy_pool")
         .update({
@@ -1629,7 +2303,12 @@ export async function recordInstanceProxyStrike(params: {
     });
 
     return {
-      action: rotated.mode === "pool_assigned" ? "rotated" : "vps_fallback",
+      action:
+        rotated.ok && rotated.mode === "pool_assigned"
+          ? "rotated"
+          : rotated.ok && rotated.usedVpsFallback
+            ? "vps_fallback"
+            : "ignored",
       failCount: nextFails,
     };
   } catch {
@@ -1754,7 +2433,7 @@ export async function syncRotatedProxiesBatch(params?: {
   }
 
   const targetEntries = Array.from(targets.entries());
-  const results = await mapPoolConcurrency(targetEntries, concurrency, delayMs, async ([instanceName, meta]) => {
+  const rawResults = await mapPoolConcurrency(targetEntries, concurrency, delayMs, async ([instanceName, meta]) => {
     const res = await ensureProxyForInstance({
       instanceName,
       clientId: meta.clientId,
@@ -1764,15 +2443,19 @@ export async function syncRotatedProxiesBatch(params?: {
       probeFn: params?.probeFn,
     });
     return {
-      instanceName,
-      mode: res.mode,
-      ...(res.host ? { host: res.host } : {}),
-      ...(res.reason ? { reason: res.reason } : {}),
+      ok: res.ok,
+      item: {
+        instanceName,
+        mode: res.mode,
+        ...(res.host ? { host: res.host } : {}),
+        ...(res.reason ? { reason: res.reason } : {}),
+      },
     };
   });
 
-  const migratedCount = results.filter((r) => r.mode === "pool_assigned").length;
-  const vpsFallbackCount = results.filter((r) => r.mode === "vps_fallback").length;
+  const migratedCount = rawResults.filter((r) => r.ok && r.item.mode === "pool_assigned").length;
+  const vpsFallbackCount = rawResults.filter((r) => r.ok && r.item.mode === "vps_fallback").length;
+  const results = rawResults.map((r) => r.item);
 
   return {
     totalTargeted: results.length,
@@ -1896,7 +2579,11 @@ export async function importProxyPoolBatch(params: {
         .eq("id", row.id);
       keptAssignedCount++;
       if (credsChanged && row.assigned_instance) {
-        await applyProxyToProvider(row.assigned_instance, incoming);
+        await applyProxyToProvider(row.assigned_instance, incoming, undefined, {
+          clientId: row.assigned_client_id,
+          geoProbeFn: params.geoProbeFn,
+          forceGeoInTests: params.forceGeoInTests,
+        });
       }
       continue;
     }
@@ -1975,7 +2662,9 @@ export async function importProxyPoolBatch(params: {
   let unverifiedGeoCount = 0;
   const geoWarnings: string[] = [];
 
+  const taintedIdx = await loadActiveTaintedIndex();
   const toInsert: Array<Record<string, unknown>> = [];
+  let addedAvailableCount = 0;
   for (const entry of newEntries) {
     const intel = geoByHost.get(entry.host) ?? null;
     const countryCode = intel?.countryCode ? intel.countryCode : "UNVERIFIED";
@@ -1986,6 +2675,12 @@ export async function importProxyPoolBatch(params: {
       if (intel.hosting || intel.proxy) datacenterCount++;
       if (intel.countryCode && intel.countryCode !== "BR") nonBrCount++;
     }
+    const isTainted = matchesTaintedIndex({ host: entry.host, port: entry.port }, taintedIdx);
+    if (isTainted) {
+      keptBlacklistedCount++;
+    } else {
+      addedAvailableCount++;
+    }
     toInsert.push({
       host: entry.host,
       port: entry.port,
@@ -1994,7 +2689,14 @@ export async function importProxyPoolBatch(params: {
       password: entry.password,
       provider_label: providerLabel,
       country_code: countryCode,
-      status: "available",
+      status: isTainted ? "blacklisted" : "available",
+      ...(isTainted
+        ? {
+            blacklist_reason: "banned",
+            blacklisted_at: nowIso,
+            last_error: "[TAINTED_14D] Proxy em quarentena pós-ban (<14d)",
+          }
+        : {}),
       last_batch_id: batchId,
       created_at: nowIso,
       updated_at: nowIso,
@@ -2018,7 +2720,7 @@ export async function importProxyPoolBatch(params: {
       const { error: insErr } = await supabaseAdmin.from("proxy_pool").insert(slice);
       if (insErr) throw new Error(insErr.message || "Falha ao inserir proxies no pool");
     }
-    addedCount += toInsert.length;
+    addedCount += addedAvailableCount;
   }
 
   invalidateProxyPoolCache();
@@ -2104,6 +2806,10 @@ export function buildSafeProxySummary(providerConfig: unknown): InstanceProxySum
     vps_warning: typeof cfg.proxy_vps_warning === "string" ? cfg.proxy_vps_warning : null,
     country_code: typeof cfg.proxy_country_code === "string" ? cfg.proxy_country_code : null,
     is_datacenter: typeof cfg.proxy_is_datacenter === "boolean" ? cfg.proxy_is_datacenter : null,
+    risk_tier:
+      typeof cfg.proxy_risk_tier === "string"
+        ? (cfg.proxy_risk_tier as ProxyGeoRiskTier)
+        : null,
     geo_warning: typeof cfg.proxy_geo_warning === "string" ? cfg.proxy_geo_warning : null,
   };
 }
@@ -2367,16 +3073,19 @@ export async function getAdminProxyPoolSnapshot(): Promise<{
 }
 
 /**
- * Testa em lotes paralelos os proxies `available` e envia automaticamente os mortos/407 para a Lista Negra.
+ * Testa em lotes paralelos os proxies `available` exigindo 3 falhas consecutivas (A4)
+ * antes de enviá-los para a Lista Negra (evita descartar proxies 4G/residenciais em oscilação breve).
  */
 export async function testAvailablePoolProxies(params?: {
   limit?: number;
   probeFn?: ProxyConnectivityProbe;
-}): Promise<{ checked: number; healthy: number; blacklisted: number }> {
+}): Promise<{ checked: number; healthy: number; striked: number; blacklisted: number }> {
   if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") {
-    return { checked: 0, healthy: 0, blacklisted: 0 };
+    return { checked: 0, healthy: 0, striked: 0, blacklisted: 0 };
   }
 
+  const settings = await getProxyPoolSettings();
+  const strikeThreshold = Math.max(3, Number(settings.strikeThreshold || 3));
   const limit = Math.max(1, Math.min(500, params?.limit ?? 120));
   const { data, error } = await supabaseAdmin
     .from("proxy_pool")
@@ -2386,13 +3095,14 @@ export async function testAvailablePoolProxies(params?: {
     .limit(limit);
 
   if (error || !Array.isArray(data) || data.length === 0) {
-    return { checked: 0, healthy: 0, blacklisted: 0 };
+    return { checked: 0, healthy: 0, striked: 0, blacklisted: 0 };
   }
 
   const probe = params?.probeFn || testProxyEndpointConnectivity;
   const rows = data as ProxyPoolRecord[];
   const nowIso = new Date().toISOString();
   let healthy = 0;
+  let striked = 0;
   let blacklisted = 0;
 
   await mapPoolConcurrency(rows, 8, 50, async (row) => {
@@ -2408,16 +3118,31 @@ export async function testAvailablePoolProxies(params?: {
       healthy++;
       await supabaseAdmin!
         .from("proxy_pool")
-        .update({ last_checked_at: nowIso, last_error: null, updated_at: nowIso })
+        .update({ fail_count: 0, last_checked_at: nowIso, last_error: null, updated_at: nowIso })
         .eq("id", row.id);
     } else {
-      blacklisted++;
-      await blacklistProxyById(row.id, "failed", res.error || "Falha no healthcheck");
+      const errTxt = res.error || "Falha no healthcheck";
+      const nextFails = Number(row.fail_count || 0) + 1;
+      if (nextFails >= strikeThreshold) {
+        blacklisted++;
+        await blacklistProxyById(row.id, "failed", errTxt);
+      } else {
+        striked++;
+        await supabaseAdmin!
+          .from("proxy_pool")
+          .update({
+            fail_count: nextFails,
+            last_error: errTxt.slice(0, 300),
+            last_checked_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", row.id);
+      }
     }
   });
 
   if (blacklisted > 0) invalidateProxyPoolCache();
-  return { checked: rows.length, healthy, blacklisted };
+  return { checked: rows.length, healthy, striked, blacklisted };
 }
 
 export interface AuditProxyGeoResult {
@@ -2578,6 +3303,43 @@ export async function manageProxyBlacklist(params: {
     return { updated: Array.isArray(updatedRows) ? updatedRows.length : ids.length };
   }
 
+  if (params.action === "clear_failed" || params.action === "clear_all") {
+    const taintedIdx = await loadActiveTaintedIndex();
+    let sel = supabaseAdmin
+      .from("proxy_pool")
+      .select("id, host, port, blacklist_reason, blacklisted_at")
+      .eq("status", "blacklisted");
+    if (params.action === "clear_failed") {
+      sel = sel.in("blacklist_reason", ["failed", "banned"]);
+    }
+    const { data: blRows } = await sel;
+    const nowMs = Date.now();
+    const eligibleIds = ((blRows || []) as Array<{
+      id: string;
+      host?: string | null;
+      port?: number | null;
+      blacklist_reason?: string | null;
+      blacklisted_at?: string | null;
+    }>)
+      .filter((r) => {
+        if (matchesTaintedIndex(r, taintedIdx)) return false;
+        if (r.blacklist_reason === "banned" && r.blacklisted_at) {
+          const blMs = new Date(r.blacklisted_at).getTime();
+          if (Number.isFinite(blMs) && nowMs - blMs < PROXY_BAN_QUARANTINE_MS) return false;
+        }
+        return true;
+      })
+      .map((r) => r.id);
+    if (eligibleIds.length === 0) return { updated: 0 };
+    const { data: updatedRows } = await supabaseAdmin
+      .from("proxy_pool")
+      .update(clearPatch)
+      .in("id", eligibleIds)
+      .select("id");
+    invalidateProxyPoolCache();
+    return { updated: Array.isArray(updatedRows) ? updatedRows.length : eligibleIds.length };
+  }
+
   let q = supabaseAdmin
     .from("proxy_pool")
     .update(clearPatch)
@@ -2588,8 +3350,6 @@ export async function manageProxyBlacklist(params: {
     q = q.eq("id", params.proxyId);
   } else if (params.action === "clear_used") {
     q = q.eq("blacklist_reason", "used");
-  } else if (params.action === "clear_failed") {
-    q = q.in("blacklist_reason", ["failed", "banned"]);
   }
 
   const { data } = await q.select("id");
@@ -2599,13 +3359,22 @@ export async function manageProxyBlacklist(params: {
 
 /**
  * Troca manualmente o proxy de uma instância: coloca o anterior em `blacklisted ('used')`
- * e aloca imediatamente um novo proxy limpo (ou cai pro fallback da VPS se esgotou).
+ * e aloca imediatamente um novo proxy limpo (ou respeita política anti-dominó).
+ * Bloqueado enquanto `mmzap_browser_status === "running"` para evitar dessincronização de IP.
  */
 export async function rotateSingleInstanceProxy(
   instanceName: string,
   clientId?: string | null,
   probeFn?: ProxyConnectivityProbe,
 ): Promise<EnsureProxyResult> {
+  if (await isInstanceMmzapRunning(instanceName, clientId)) {
+    return {
+      ok: false,
+      mode: "pool_assigned",
+      usedVpsFallback: false,
+      reason: `Não é possível rotacionar proxy de "${instanceName}" enquanto o turno MMZap Browser estiver ativo (running). Encerre o turno primeiro.`,
+    };
+  }
   await blacklistInstanceProxy(instanceName, "used", "Rotacionado manualmente pelo Admin");
   return ensureProxyForInstance({
     instanceName,
@@ -2617,10 +3386,9 @@ export async function rotateSingleInstanceProxy(
 }
 
 /**
- * Watchdog preventivo de saúde de proxies ativos:
- * testa periodicamente proxies com status `assigned`; se algum estiver offline/407,
- * coloca na blacklist ('failed') e rotaciona automaticamente para o próximo proxy limpo
- * antes que a instância caia ou tome erro na Evolution.
+ * Watchdog preventivo de saúde de proxies ativos (A4):
+ * - Exige 3 falhas consecutivas antes de dar blacklist e rotacionar/reiniciar na Evolution;
+ * - NUNCA rotaciona/reinicia uma instância enquanto `mmzap_browser_status === "running"`.
  */
 export async function runAssignedProxyHealthWatchdog(opts?: {
   probeFn?: ProxyConnectivityProbe;
@@ -2628,13 +3396,25 @@ export async function runAssignedProxyHealthWatchdog(opts?: {
 }): Promise<{
   checked: number;
   healthy: number;
+  striked: number;
+  skippedMmzapRunning: number;
   rotated: number;
   fallbackVps: number;
   errors: string[];
 }> {
   const probe = opts?.probeFn ?? testProxyEndpointConnectivity;
   const maxChecks = Math.max(1, Math.min(50, opts?.maxChecks ?? 20));
-  const summary = { checked: 0, healthy: 0, rotated: 0, fallbackVps: 0, errors: [] as string[] };
+  const settings = await getProxyPoolSettings();
+  const strikeThreshold = Math.max(3, Number(settings.strikeThreshold || 3));
+  const summary = {
+    checked: 0,
+    healthy: 0,
+    striked: 0,
+    skippedMmzapRunning: 0,
+    rotated: 0,
+    fallbackVps: 0,
+    errors: [] as string[],
+  };
 
   try {
     const { data: rows, error } = await supabaseAdmin
@@ -2653,6 +3433,14 @@ export async function runAssignedProxyHealthWatchdog(opts?: {
     for (const row of rows as Array<Record<string, unknown>>) {
       const instanceName = String(row.assigned_instance || "").trim();
       if (!instanceName) continue;
+      const clientId = row.assigned_client_id ? String(row.assigned_client_id) : null;
+
+      // Regra A4: NUNCA rotacionar/reiniciar instância enquanto turno MMZap Browser estiver "running"
+      if (await isInstanceMmzapRunning(instanceName, clientId)) {
+        summary.skippedMmzapRunning += 1;
+        continue;
+      }
+
       summary.checked += 1;
 
       const parsed: ParsedProxyEntry = {
@@ -2672,15 +3460,38 @@ export async function runAssignedProxyHealthWatchdog(opts?: {
         summary.healthy += 1;
         await supabaseAdmin
           .from("proxy_pool")
-          .update({ last_checked_at: nowIso, updated_at: nowIso })
+          .update({ fail_count: 0, last_error: null, last_checked_at: nowIso, updated_at: nowIso })
           .eq("id", row.id);
         continue;
       }
 
       const reason = check.error || "Proxy offline no watchdog preventivo";
+      const nextFails = Number(row.fail_count || 0) + 1;
+
+      if (nextFails < strikeThreshold) {
+        summary.striked += 1;
+        summary.errors.push(`${instanceName}: strike ${nextFails}/${strikeThreshold} (${reason})`);
+        await supabaseAdmin
+          .from("proxy_pool")
+          .update({
+            fail_count: nextFails,
+            last_error: reason.slice(0, 300),
+            last_checked_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", row.id)
+          .eq("status", "assigned");
+        continue;
+      }
+
+      // 3ª falha consecutiva: confirma novamente que MMZap não entrou em "running" antes de rotacionar
+      if (await isInstanceMmzapRunning(instanceName, clientId)) {
+        summary.skippedMmzapRunning += 1;
+        continue;
+      }
+
       summary.errors.push(`${instanceName}: ${reason}`);
       await blacklistInstanceProxy(instanceName, "failed", reason);
-      const clientId = row.assigned_client_id ? String(row.assigned_client_id) : null;
       const rotated = await ensureProxyForInstance({
         instanceName,
         clientId,
@@ -2689,10 +3500,12 @@ export async function runAssignedProxyHealthWatchdog(opts?: {
         probeFn: probe,
       });
 
-      if (rotated.mode === "pool_assigned") {
+      if (rotated.ok && rotated.mode === "pool_assigned") {
         summary.rotated += 1;
-      } else {
+      } else if (rotated.ok && rotated.usedVpsFallback) {
         summary.fallbackVps += 1;
+      } else if (!rotated.ok && /mmzap/i.test(String(rotated.reason || ""))) {
+        summary.skippedMmzapRunning += 1;
       }
     }
   } catch (err: unknown) {

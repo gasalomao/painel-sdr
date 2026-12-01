@@ -258,13 +258,26 @@ describe("Infra Hardening 2026 (#2, #3, #7, #15)", () => {
     setTickLockRedisExecutorForTests(null);
   });
 
-  it("#2: MMZap browser worker inclui stealth args, userAgent desktop e initScript anti-detecção", async () => {
+  it("#2: MMZap browser worker inclui stealth args, userAgent desktop e fingerprint anti-detecção sem fake plugins", async () => {
     const modPath = resolve("services/mmzap-browser-worker/src/session-manager.mjs");
     const mod = (await import(`file://${modPath.replace(/\\/g, "/")}`)) as {
       MMZAP_DESKTOP_USER_AGENT: string;
       MMZAP_DESKTOP_VIEWPORT: { width: number; height: number };
       buildBrowserLaunchArgs: (ext?: { installed?: boolean; dir?: string }) => string[];
-      applyStealthFingerprintInPage: () => void;
+      buildChipBrowserFingerprint: (profileId: string, opts?: { slowMode?: boolean }) => {
+        profileId: string;
+        userAgent: string;
+        viewport: { width: number; height: number };
+        hardwareConcurrency: number;
+        deviceMemory: number;
+        platform: string;
+        webglVendor: string;
+        webglRenderer: string;
+        languages: string[];
+        slowMode: boolean;
+      };
+      computeSlowModeDelayMs: (baseMs: number, slowMode?: boolean) => number;
+      applyStealthFingerprintInPage: (fp?: Record<string, unknown>) => void;
     };
 
     const args = mod.buildBrowserLaunchArgs({ installed: true, dir: "/opt/mmzap-extension" });
@@ -275,7 +288,24 @@ describe("Infra Hardening 2026 (#2, #3, #7, #15)", () => {
     expect(mod.MMZAP_DESKTOP_VIEWPORT.width).toBeGreaterThanOrEqual(1024);
     expect(mod.MMZAP_DESKTOP_VIEWPORT.height).toBeGreaterThanOrEqual(720);
 
-    // Verifica execução do initScript em ambiente simulado de browser
+    // Fingerprint determinístico por chip (C5) e slowMode 2x
+    const fpA1 = mod.buildChipBrowserFingerprint("chip-alpha");
+    const fpA2 = mod.buildChipBrowserFingerprint("chip-alpha");
+    const fpB = mod.buildChipBrowserFingerprint("chip-beta-2");
+    expect(fpA1).toEqual(fpA2);
+    expect(fpA1.userAgent).toBeTruthy();
+    expect(fpA1.viewport.width).toBeGreaterThanOrEqual(1024);
+    expect(fpA1.slowMode).toBe(true);
+    expect([fpA1.userAgent, fpA1.viewport.width, fpA1.hardwareConcurrency, fpA1.webglRenderer]).not.toEqual([
+      fpB.userAgent,
+      fpB.viewport.width,
+      fpB.hardwareConcurrency,
+      fpB.webglRenderer,
+    ]);
+    expect(mod.computeSlowModeDelayMs(1500, true)).toBe(3000);
+    expect(mod.computeSlowModeDelayMs(1500, false)).toBe(1500);
+
+    // Verifica execução do initScript em ambiente simulado de browser (preservando plugins nativo)
     const fakeNav: Record<string, unknown> = { webdriver: true, languages: ["en-US"], plugins: [] };
     const fakeWin: Record<string, unknown> = {};
     const origNav = globalThis.navigator;
@@ -283,11 +313,14 @@ describe("Infra Hardening 2026 (#2, #3, #7, #15)", () => {
     Object.defineProperty(globalThis, "navigator", { value: fakeNav, configurable: true });
     Object.defineProperty(globalThis, "window", { value: fakeWin, configurable: true });
     try {
-      mod.applyStealthFingerprintInPage();
+      mod.applyStealthFingerprintInPage(fpA1);
       expect(fakeNav.webdriver).toBeUndefined();
       expect((fakeWin.chrome as { runtime?: unknown })?.runtime).toEqual({});
       expect(fakeNav.languages).toEqual(["pt-BR", "pt", "en-US", "en"]);
-      expect(Array.isArray(fakeNav.plugins) && fakeNav.plugins.length).toBeGreaterThan(0);
+      expect(fakeNav.hardwareConcurrency).toBe(fpA1.hardwareConcurrency);
+      expect(fakeNav.deviceMemory).toBe(fpA1.deviceMemory);
+      expect(fakeNav.platform).toBe(fpA1.platform);
+      expect(fakeNav.plugins).toEqual([]);
     } finally {
       Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
       if (origWin === undefined) {

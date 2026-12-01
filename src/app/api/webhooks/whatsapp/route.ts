@@ -19,6 +19,40 @@ import { handleIncomingOptOutIfDetected } from "@/lib/opt-out";
 import { detectWarmupPeerTraffic } from "@/lib/warmup/warmup-firewall";
 import { checkExternalWarmupInbound } from "@/lib/warmup/warmup-external-shield";
 import { detectExternalInstitutionalBot } from "@/lib/intelligent-followup";
+import {
+  isHostileOptOutText,
+  recordColdOutcome,
+  recordMessageAck,
+  triggerCascadeGraphQuarantine,
+  type MessageAckLevel,
+} from "@/lib/warmup/chip-reputation-governor";
+import { markChipBannedPermanently } from "@/lib/warmup/meta-trust-engine";
+import {
+  confirmStatusPostedFromWebhook,
+  isPermanentBanDisconnectReason,
+} from "@/lib/warmup/warmup-engine";
+
+function mapStatusToAckLevel(
+  normalizedRaw: string | number,
+  statusText: string
+): MessageAckLevel {
+  if (statusText === "error") return "error";
+  if (statusText === "read" || statusText === "played") return "read";
+  if (statusText === "delivered") return "delivery_ack";
+  if (normalizedRaw === "SERVER_ACK" || normalizedRaw === 2 || normalizedRaw === "2") {
+    return "server_ack";
+  }
+  return "sent";
+}
+
+function resolveWebhookTimestampIso(payloadData: Record<string, unknown> | null | undefined, bodyObj: Record<string, unknown>): string {
+  const rawTs = payloadData?.messageTimestamp ?? bodyObj?.messageTimestamp;
+  const num = Number(rawTs);
+  if (Number.isFinite(num) && num > 0) {
+    return new Date(num > 1e12 ? num : num * 1000).toISOString();
+  }
+  return new Date().toISOString();
+}
 
 export const dynamic = 'force-dynamic';
 
@@ -605,8 +639,12 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: true, ignored: true, reason: "placeholder_message" });
       }
 
-      // Ignorar mensagens de status broadcast
+      // Ignorar mensagens de status broadcast (e confirmar postagem C1 quando fromMe=true)
       if (remoteJid === "status@broadcast") {
+        if (fromMe && clientId && instanceName) {
+          const tsIso = resolveWebhookTimestampIso(data, body);
+          await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
+        }
         return NextResponse.json({ success: true, ignored: true, reason: "status_broadcast" });
       }
 
@@ -1253,8 +1291,10 @@ export async function POST(req: NextRequest) {
           }
 
           // Cancelamento imediato de follow-ups pendentes (`agent_followups` + `followup_targets`)
-          // quando o lead responde de verdade, pede opt-out ou é bot externo institucional.
+          // quando o lead responde de verdade, pede opt-out ou é bot externo institucional,
+          // além de feedback Meta-Aware (`recordColdOutcome`) e detecção de opt-out hostil.
           if (msgType !== "reaction") {
+            const hostileOptOut = isHostileOptOutText(agentText);
             try {
               if (optedOutInTurn || externalBotBlocked) {
                 const cancelReason = optedOutInTurn
@@ -1274,14 +1314,25 @@ export async function POST(req: NextRequest) {
                     .in("remote_jid", variantList)
                     .in("status", ["pending", "processing"]),
                 ]);
+                if (hostileOptOut) {
+                  await recordColdOutcome({
+                    clientId,
+                    instanceName,
+                    answered: true,
+                    hostileOptOut: true,
+                    messageText: agentText,
+                    remoteJid: altWhatsappJid || remoteJid,
+                  }).catch(() => null);
+                }
               } else {
-                await Promise.all([
+                const [campReplyRes] = await Promise.all([
                   supabase
                     .from("campaign_targets")
                     .update({ status: "replied" })
                     .eq("client_id", clientId)
                     .in("remote_jid", variantList)
-                    .in("status", ["sent", "delivered"]),
+                    .in("status", ["sent", "delivered"])
+                    .select("id"),
                   supabase
                     .from("followup_targets")
                     .update({ status: "responded", updated_at: replyNowIso })
@@ -1295,6 +1346,16 @@ export async function POST(req: NextRequest) {
                     .in("remote_jid", variantList)
                     .in("status", ["pending", "processing"]),
                 ]);
+                if (hostileOptOut || (Array.isArray(campReplyRes?.data) && campReplyRes.data.length > 0)) {
+                  await recordColdOutcome({
+                    clientId,
+                    instanceName,
+                    answered: true,
+                    hostileOptOut,
+                    messageText: agentText,
+                    remoteJid: altWhatsappJid || remoteJid,
+                  }).catch(() => null);
+                }
               }
             } catch {
               /* atribuição best-effort para nunca travar o webhook */
@@ -1520,6 +1581,16 @@ export async function POST(req: NextRequest) {
               )
               .catch(() => { });
           }
+          if (instanceName && clientId) {
+            const ackLevel = mapStatusToAckLevel(normalizedRaw, statusText);
+            await recordMessageAck({
+              clientId,
+              instanceName,
+              messageId: String(msgId),
+              remoteJid: data.key?.remoteJid || data.remoteJid || null,
+              ackLevel,
+            }).catch(() => null);
+          }
         }
       }
       return NextResponse.json({ success: true, event: "status_updated" });
@@ -1562,6 +1633,16 @@ export async function POST(req: NextRequest) {
               })
             )
             .catch(() => { });
+
+          if (isPermanentBanDisconnectReason(statusReason)) {
+            const banReason = String(statusReason || "Banimento permanente detectado (403 Forbidden)");
+            await markChipBannedPermanently(clientId, instanceName, banReason).catch(() => null);
+            await triggerCascadeGraphQuarantine({
+              clientId,
+              bannedInstanceName: instanceName,
+              reason: banReason,
+            }).catch(() => null);
+          }
         }
 
         // QR escaneado → instância CONECTOU. Vincula automaticamente um
@@ -1647,8 +1728,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, event: "message_deleted" });
     }
 
-    // SEND_MESSAGE echo
+    // SEND_MESSAGE echo (+ C1 confirmação de Status enviado)
     if (eventName === "send.message" || eventName === "SEND_MESSAGE") {
+      const data = body.data || body;
+      const sendRemoteJid = String(
+        data?.key?.remoteJid || body?.key?.remoteJid || data?.remoteJid || ""
+      );
+      if (sendRemoteJid === "status@broadcast" && clientId && instanceName) {
+        const tsIso = resolveWebhookTimestampIso(data, body);
+        await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
+      }
       return NextResponse.json({ success: true, event: "send_mirrored" });
     }
 

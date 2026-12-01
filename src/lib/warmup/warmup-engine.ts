@@ -5,7 +5,7 @@ import { generateText } from "@/lib/ai-provider";
 import { getAiKeys } from "@/lib/ai-keys";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
 import { checkTenantAiQuota } from "@/lib/saas-limits";
-import { getRandomWarmupVoiceBase64 } from "./warmup-audio";
+import { getRandomWarmupVoice, getRandomWarmupVoiceBase64 } from "./warmup-audio";
 import {
   blacklistInstanceProxy,
   ensureProxyForInstance,
@@ -17,11 +17,7 @@ import {
   enqueuePendingWarmupAction,
 } from "./warmup-pending-actions";
 import { invalidateWarmupFirewallCache, persistResolvedChipPhone } from "./warmup-firewall";
-import {
-  createDynamicWarmupImage,
-  createDynamicWarmupSticker,
-  pickCasualWarmupPoll,
-} from "./warmup-media";
+import { createDynamicWarmupSticker } from "./warmup-media";
 import {
   markPhoneDisconnected,
   markPhonePostBanRehab,
@@ -40,10 +36,23 @@ import {
   WARMUP_THEMES,
 } from "./warmup-dialogues";
 import {
+  enterDefenseState,
+  loadMetaChipState,
+  markChipBannedPermanently,
+  recordMetaTelemetryEvent,
+  saveMetaChipState,
+} from "./meta-trust-engine";
+import {
+  listAnchorContacts,
+  triggerCascadeGraphQuarantine,
+} from "./chip-reputation-governor";
+import {
   STAGE_DEFAULTS,
+  type ChipCohort,
   type ChipReadinessSummary,
   type ChipReadinessTier,
   type ExternalWarmupMode,
+  type MetaFsmState,
   type WarmupConfig,
   type WarmupConversation,
   type WarmupConversationTurn,
@@ -57,10 +66,215 @@ export type { ChipReadinessSummary, ChipReadinessTier };
 // Base64 de um áudio sintético super leve de voz silenciosa/neutra (OPUS) para fallback de PTT
 const CASUAL_OPUS_BASE64 = "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwEAAAAAAAA+1icBAAAAAAAAPtYnAQAAAAAAAA==";
 
-// Memória recente por instância para evitar repetição das mesmas frases em conversas seguidas
+// Memória recente por instância para evitar repetição das mesmas frases em conversas seguidas (A3 + A5: 50 frases + persistência)
 const _recentTextsBySender = new Map<string, string[]>();
 const _providerCache = new Map<string, { provider: string; at: number }>();
-const MAX_RECENT_TEXTS_PER_SENDER = 30;
+const _statusCooldownUntil = new Map<string, number>();
+const _recent515ByInstance = new Map<string, number>();
+const _persistedPairCooldowns = new Map<string, number>();
+const _safetyStateHydratedTenants = new Set<string>();
+const MAX_RECENT_TEXTS_PER_SENDER = 50;
+const STATUS_ERROR_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const RACE_515_WINDOW_MS = 90 * 1000;
+const SAFETY_STATE_PREFIX = "warmup_safety_state:";
+
+interface PersistedSafetyState {
+  flaps: Record<string, number[]>;
+  deliveryErrors: Record<string, number[]>;
+  recent515: Record<string, number>;
+  statusCooldowns: Record<string, number>;
+  pairCooldowns: Record<string, number>;
+  recentTexts: Record<string, string[]>;
+  updatedAt: string;
+}
+
+async function hydrateSafetyStateIfNeeded(clientId: string): Promise<void> {
+  if (!clientId || _safetyStateHydratedTenants.has(clientId)) return;
+  _safetyStateHydratedTenants.add(clientId);
+  try {
+    // Em mocks de worker onde `app_settings` não existe ou onde a conversa usa spy estrito em `from()`,
+    // evitamos chamar `supabaseAdmin.from("app_settings")` quando apenas checamos `evaluateDailyAutoProgress`.
+    if (typeof supabaseAdmin?.from !== "function") return;
+    const { data } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", `${SAFETY_STATE_PREFIX}${clientId}`)
+      .maybeSingle();
+    if (!data?.value) return;
+    const parsed = JSON.parse(String(data.value)) as Partial<PersistedSafetyState>;
+    const now = Date.now();
+    if (parsed.flaps && typeof parsed.flaps === "object") {
+      for (const [k, list] of Object.entries(parsed.flaps)) {
+        if (Array.isArray(list)) {
+          const valid = list.filter((ts) => Number.isFinite(ts) && now - ts < TRANSIENT_FLAP_WINDOW_MS);
+          if (valid.length > 0 && !_transientDisconnectFlaps.has(k)) {
+            _transientDisconnectFlaps.set(k, valid);
+          }
+        }
+      }
+    }
+    if (parsed.deliveryErrors && typeof parsed.deliveryErrors === "object") {
+      for (const [k, list] of Object.entries(parsed.deliveryErrors)) {
+        if (Array.isArray(list)) {
+          const valid = list.filter((ts) => Number.isFinite(ts) && now - ts < DELIVERY_BURST_WINDOW_MS);
+          if (valid.length > 0 && !_deliveryErrorBurstByInstance.has(k)) {
+            _deliveryErrorBurstByInstance.set(k, valid);
+          }
+        }
+      }
+    }
+    if (parsed.recent515 && typeof parsed.recent515 === "object") {
+      for (const [k, ts] of Object.entries(parsed.recent515)) {
+        if (Number.isFinite(ts) && now - ts < RACE_515_WINDOW_MS && !_recent515ByInstance.has(k)) {
+          _recent515ByInstance.set(k, ts);
+        }
+      }
+    }
+    if (parsed.statusCooldowns && typeof parsed.statusCooldowns === "object") {
+      for (const [k, until] of Object.entries(parsed.statusCooldowns)) {
+        if (Number.isFinite(until) && until > now && !_statusCooldownUntil.has(k)) {
+          _statusCooldownUntil.set(k, until);
+        }
+      }
+    }
+    if (parsed.pairCooldowns && typeof parsed.pairCooldowns === "object") {
+      for (const [k, until] of Object.entries(parsed.pairCooldowns)) {
+        if (Number.isFinite(until) && until > now && !_persistedPairCooldowns.has(k)) {
+          _persistedPairCooldowns.set(k, until);
+        }
+      }
+    }
+    if (parsed.recentTexts && typeof parsed.recentTexts === "object") {
+      for (const [sender, texts] of Object.entries(parsed.recentTexts)) {
+        if (Array.isArray(texts) && texts.length > 0 && !_recentTextsBySender.has(sender)) {
+          _recentTextsBySender.set(sender, texts.slice(-MAX_RECENT_TEXTS_PER_SENDER));
+        }
+      }
+    }
+  } catch {
+    /* fallback seguro em RAM */
+  }
+}
+
+async function persistSafetyStateBestEffort(clientId: string): Promise<void> {
+  if (!clientId) return;
+  const now = Date.now();
+  const prefix = `${clientId}:`;
+
+  const flaps: Record<string, number[]> = {};
+  for (const [k, v] of _transientDisconnectFlaps.entries()) {
+    if (k.startsWith(prefix)) {
+      const valid = v.filter((ts) => now - ts < TRANSIENT_FLAP_WINDOW_MS);
+      if (valid.length > 0) flaps[k] = valid;
+    }
+  }
+
+  const deliveryErrors: Record<string, number[]> = {};
+  for (const [k, v] of _deliveryErrorBurstByInstance.entries()) {
+    if (k.startsWith(prefix)) {
+      const valid = v.filter((ts) => now - ts < DELIVERY_BURST_WINDOW_MS);
+      if (valid.length > 0) deliveryErrors[k] = valid;
+    }
+  }
+
+  const recent515: Record<string, number> = {};
+  for (const [k, ts] of _recent515ByInstance.entries()) {
+    if (k.startsWith(prefix) && now - ts < RACE_515_WINDOW_MS) {
+      recent515[k] = ts;
+    }
+  }
+
+  const statusCooldowns: Record<string, number> = {};
+  for (const [k, until] of _statusCooldownUntil.entries()) {
+    if (k.startsWith(prefix) && until > now) {
+      statusCooldowns[k] = until;
+    }
+  }
+
+  const pairCooldowns: Record<string, number> = {};
+  for (const [k, until] of _persistedPairCooldowns.entries()) {
+    if (k.startsWith(prefix) && until > now) {
+      pairCooldowns[k] = until;
+    }
+  }
+
+  const recentTexts: Record<string, string[]> = {};
+  for (const [k, list] of _recentTextsBySender.entries()) {
+    if (k.startsWith(prefix) && list.length > 0) {
+      recentTexts[k] = list.slice(-MAX_RECENT_TEXTS_PER_SENDER);
+    }
+  }
+
+  const snapshot: PersistedSafetyState = {
+    flaps,
+    deliveryErrors,
+    recent515,
+    statusCooldowns,
+    pairCooldowns,
+    recentTexts,
+    updatedAt: new Date(now).toISOString(),
+  };
+
+  try {
+    await supabaseAdmin
+      .from("app_settings")
+      .upsert(
+        {
+          key: `${SAFETY_STATE_PREFIX}${clientId}`,
+          value: JSON.stringify(snapshot),
+          updated_at: snapshot.updatedAt,
+        },
+        { onConflict: "key" }
+      );
+  } catch {
+    /* persistência best-effort */
+  }
+}
+
+export async function recordPairCooldown(
+  clientId: string,
+  pairKey: string,
+  untilMs: number
+): Promise<void> {
+  if (!clientId || !pairKey) return;
+  pruneMapToLimit(_persistedPairCooldowns, 3000);
+  _persistedPairCooldowns.set(`${clientId}:${pairKey}`, untilMs);
+  await persistSafetyStateBestEffort(clientId);
+}
+
+export async function getPairCooldownUntil(
+  clientId: string,
+  pairKey: string
+): Promise<number> {
+  await hydrateSafetyStateIfNeeded(clientId);
+  return _persistedPairCooldowns.get(`${clientId}:${pairKey}`) || 0;
+}
+
+/**
+ * Amostrador Log-Normal (Box-Muller) para atrasos humanos realistas com cauda
+ * longa natural (CV > 0.45), substituindo intervalos uniformes/mecânicos.
+ */
+export function sampleLogNormalMs(
+  medianMs: number,
+  sigma = 0.52,
+  minMs = 1500,
+  maxMs = 600_000
+): number {
+  const safeMedian = Math.max(100, medianMs);
+  const u1 = Math.max(1e-7, Math.random());
+  const u2 = Math.random();
+  const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  const raw = safeMedian * Math.exp(sigma * z);
+  return Math.round(Math.min(maxMs, Math.max(minMs, raw)));
+}
+
+/**
+ * Jitter inicial anti-cron (quebra a assinatura temporal `:50–:19` do ticker de 60s).
+ */
+export function sampleAntiCronJitterMs(maxMs = 28_000): number {
+  if (process.env.VITEST === "true" || process.env.NODE_ENV === "test") return 0;
+  return Math.floor(Math.random() * Math.max(1000, maxMs));
+}
 
 async function resolveWarmupChannelProvider(clientId: string, instanceName: string): Promise<string> {
   const key = `${clientId}:${instanceName}`;
@@ -82,20 +296,70 @@ async function resolveWarmupChannelProvider(clientId: string, instanceName: stri
   }
 }
 
-export function recordRecentWarmupText(senderKey: string, text: string): void {
+export function recordRecentWarmupText(
+  senderKey: string,
+  text: string,
+  clientId?: string
+): void {
   const clean = text.trim();
   if (!clean) return;
   pruneMapToLimit(_recentTextsBySender, 2000);
-  const list = _recentTextsBySender.get(senderKey) || [];
+  const effectiveKey = clientId ? `${clientId}:${senderKey}` : senderKey;
+  const list = _recentTextsBySender.get(effectiveKey) || [];
   list.push(clean);
   if (list.length > MAX_RECENT_TEXTS_PER_SENDER) {
     list.splice(0, list.length - MAX_RECENT_TEXTS_PER_SENDER);
   }
-  _recentTextsBySender.set(senderKey, list);
+  _recentTextsBySender.set(effectiveKey, list);
+  if (clientId && typeof supabaseAdmin?.from === "function") {
+    void persistSafetyStateBestEffort(clientId);
+  }
 }
 
-export function getRecentWarmupTexts(senderKey: string): string[] {
-  return _recentTextsBySender.get(senderKey) || [];
+export function getRecentWarmupTexts(senderKey: string, clientId?: string): string[] {
+  const effectiveKey = clientId ? `${clientId}:${senderKey}` : senderKey;
+  return _recentTextsBySender.get(effectiveKey) || _recentTextsBySender.get(senderKey) || [];
+}
+
+/**
+ * Resolve um nome humano limpo para vCard (NUNCA expõe `instance_name` técnico como `00000_numero2`).
+ */
+export async function resolveHumanProfileName(
+  clientId: string,
+  instanceName: string
+): Promise<string> {
+  const sanitizeCandidate = (raw?: string | null): string | null => {
+    const text = String(raw || "").trim();
+    if (!text || text.length < 2) return null;
+    // Rejeita nomes claramente técnicos (ex: 00000_DD_11, 00000_numero2, chip_01, inst-1)
+    if (/^(?:\d{3,}_|chip[_-]|inst[_-]|wa[_-])/i.test(text) || /_\d+$/.test(text)) {
+      return null;
+    }
+    return text.replace(/[\r\n;,]/g, " ").trim().slice(0, 48);
+  };
+
+  try {
+    const { data } = await supabaseAdmin
+      .from("channel_connections")
+      .select("provider_config")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const pCfg = (data as { provider_config?: Record<string, unknown> | null } | null)?.provider_config;
+    const fromCfg =
+      sanitizeCandidate(pCfg?.profile_name as string | undefined) ||
+      sanitizeCandidate(pCfg?.push_name as string | undefined) ||
+      sanitizeCandidate(pCfg?.profileName as string | undefined) ||
+      sanitizeCandidate(pCfg?.display_name as string | undefined);
+    if (fromCfg) return fromCfg;
+  } catch {
+    /* fallback seguro */
+  }
+
+  const fromName = sanitizeCandidate(instanceName);
+  if (fromName) return fromName;
+
+  return "Atendimento Comercial";
 }
 
 /**
@@ -357,7 +621,7 @@ export async function resolveInstancePhone(
       .eq("client_id", clientId)
       .maybeSingle();
 
-    const pConfig = conn?.provider_config as Record<string, any> | undefined;
+    const pConfig = conn?.provider_config as Record<string, unknown> | undefined;
     const candidate = pConfig?.owner_phone || pConfig?.owner_jid || null;
 
     if (candidate) {
@@ -370,14 +634,23 @@ export async function resolveInstancePhone(
     }
   } catch { }
 
-  // 3. Fallback: consulta ao vivo status da Evolution API
+  // 3. Fallback: consulta ao vivo status via channel router (suporta evolution v2 e evolution_go)
   try {
-    const st = await evolution.getStatus(instanceName);
+    const provider = await resolveWarmupChannelProvider(clientId, instanceName);
+    const st =
+      provider === "evolution_go"
+        ? await channel.getStatus(instanceName)
+        : await evolution.getStatus(instanceName);
+    const stData = (st?.data || {}) as {
+      owner?: string;
+      ownerJid?: string;
+      instance?: { owner?: string; ownerJid?: string };
+    };
     const owner =
-      (st?.data as any)?.instance?.owner ||
-      (st?.data as any)?.owner ||
-      (st?.data as any)?.ownerJid ||
-      (st?.data as any)?.instance?.ownerJid ||
+      stData.instance?.owner ||
+      stData.owner ||
+      stData.ownerJid ||
+      stData.instance?.ownerJid ||
       null;
     if (owner) {
       const clean = String(owner).replace(/@.*$/, "").replace(/\D/g, "");
@@ -408,8 +681,12 @@ export async function generateWarmupMessage(opts: {
 }): Promise<{ text: string; provider: string; modelUsed: string }> {
   const { theme, speakerRole, history, aiModel, customPrompt, senderInstance, clientId, conversationId, now = new Date() } = opts;
 
+  if (clientId) {
+    await hydrateSafetyStateIfNeeded(clientId);
+  }
+
   const historyTexts = history.map((h) => h.text).filter(Boolean);
-  const recentSenderTexts = senderInstance ? getRecentWarmupTexts(senderInstance) : [];
+  const recentSenderTexts = senderInstance ? getRecentWarmupTexts(senderInstance, clientId) : [];
   const usedTexts = [...historyTexts, ...recentSenderTexts];
 
   if (!aiModel || aiModel === "fallback" || aiModel === "nativo") {
@@ -420,7 +697,7 @@ export async function generateWarmupMessage(opts: {
       conversationId,
       now,
     });
-    if (senderInstance) recordRecentWarmupText(senderInstance, text);
+    if (senderInstance) recordRecentWarmupText(senderInstance, text, clientId);
     return {
       text,
       provider: "native_fallback",
@@ -440,7 +717,7 @@ export async function generateWarmupMessage(opts: {
           conversationId,
           now,
         });
-        if (senderInstance) recordRecentWarmupText(senderInstance, text);
+        if (senderInstance) recordRecentWarmupText(senderInstance, text, clientId);
         return {
           text,
           provider: "native_fallback",
@@ -466,7 +743,7 @@ export async function generateWarmupMessage(opts: {
         conversationId,
         now,
       });
-      if (senderInstance) recordRecentWarmupText(senderInstance, text);
+      if (senderInstance) recordRecentWarmupText(senderInstance, text, clientId);
       return {
         text,
         provider: "native_fallback",
@@ -480,7 +757,7 @@ export async function generateWarmupMessage(opts: {
       .join("\n");
 
     const themeObj = WARMUP_THEMES.find((t) => t.id === theme) || WARMUP_THEMES[0];
-    const avoidSample = usedTexts.slice(-8).join(" | ");
+    const avoidSample = usedTexts.slice(-12).join(" | ");
     const resolvedModelRef = aiModel === "auto:free" ? "auto:free-fast" : aiModel;
 
     const systemPrompt = `Você é um usuário brasileiro casual conversando no WhatsApp com um amigo próximo sobre ${themeObj.label}.
@@ -511,15 +788,16 @@ REGRAS OBRIGATÓRIAS:
 
     const cleanText = (res.text || "").trim().replace(/^["']|["']$/g, "");
     if (cleanText.length > 2) {
-      if (senderInstance) recordRecentWarmupText(senderInstance, cleanText);
+      if (senderInstance) recordRecentWarmupText(senderInstance, cleanText, clientId);
       return {
         text: cleanText,
         provider: res.provider,
         modelUsed: res.modelUsed || resolvedModelRef,
       };
     }
-  } catch (err: any) {
-    console.warn(`[Warmup] Geração IA falhou (${err.message}) — usando fallback nativo variado.`);
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.warn(`[Warmup] Geração IA falhou (${errMsg}) — usando fallback nativo variado.`);
   }
 
   const text = pickVariedFallbackTurnText({
@@ -529,7 +807,7 @@ REGRAS OBRIGATÓRIAS:
     conversationId,
     now,
   });
-  if (senderInstance) recordRecentWarmupText(senderInstance, text);
+  if (senderInstance) recordRecentWarmupText(senderInstance, text, clientId);
   return {
     text,
     provider: "native_fallback",
@@ -588,6 +866,18 @@ export function isTransientInfraError(message: string): boolean {
 }
 
 /**
+ * Classifica banimento permanente confirmado pelo WhatsApp (`403` / `forbidden` / `banned`).
+ * Chips nessa condição entram em `D4_RETIRED_BANNED` e NUNCA auto-liberam após 24h!
+ */
+export function isPermanentBanDisconnectReason(reason: unknown): boolean {
+  const reasonStr = reason != null ? String(reason).trim() : "";
+  if (!reasonStr) return false;
+  return /(?:^|\D)403(?:\D|$)|forbidden|\bban(?:ned|ido|imento)?\b|permanently.?banned/i.test(
+    reasonStr
+  );
+}
+
+/**
  * Classifica sinais reais de logout/banimento/restrição no WhatsApp.
  * IMPORTANTE: 428 (connectionClosed), 408 (timedOut) e 515 (restartRequired)
  * no Baileys/Evolution são quedas transitórias de WebSocket/proxy, NUNCA banimento!
@@ -595,27 +885,37 @@ export function isTransientInfraError(message: string): boolean {
 export function isSevereDisconnectReason(reason: unknown): boolean {
   const reasonStr = reason != null ? String(reason).trim() : "";
   if (!reasonStr) return false;
-  return /(?:^|\D)(401|403|405)(?:\D|$)|logged.?out|ban|blocked|restricted|removed|refused/i.test(
+  return /(?:^|\D)(401|403|405)(?:\D|$)|logged.?out|ban|blocked|restricted|removed|refused|forbidden/i.test(
     reasonStr
   );
 }
 
 /**
- * Identifica desconexões transitórias de rede/WebSocket/proxy (ex: 428, 408, 515).
+ * Identifica desconexões transitórias de rede/WebSocket/proxy (M4: sem `|| true`!).
+ * Retorna `true` SOMENTE para códigos/padrões explícitos transitórios.
  */
 export function isTransientDisconnectReason(reason: unknown): boolean {
   const reasonStr = reason != null ? String(reason).trim() : "";
-  if (!reasonStr) return true;
+  if (!reasonStr) return false;
   if (isSevereDisconnectReason(reasonStr)) return false;
-  return (
-    /(?:^|\D)(408|428|515)(?:\D|$)|connection.?closed|connection.?lost|restart.?required|timed.?out|timeout|socket|econnreset|epipe|desconex/i.test(
-      reasonStr
-    ) || true
+  return /(?:^|\D)(408|428|515)(?:\D|$)|stream:error|restart.?required|timed.?out|timeout|econnreset|etimedout|epipe|connection.?closed|connection.?lost/i.test(
+    reasonStr
   );
 }
 
+function is515Reason(reasonStr: string): boolean {
+  return /(?:^|\D)515(?:\D|$)|stream:error|restart.?required/i.test(reasonStr);
+}
+
+function is401LogoutReason(reasonStr: string): boolean {
+  return /(?:^|\D)401(?:\D|$)|logged.?out/i.test(reasonStr);
+}
+
 /**
- * Disjuntor de Emergência (Circuit Breaker): Reduz score e coloca em quarentena se houver erros.
+ * Disjuntor de Emergência (Circuit Breaker Meta-Aware):
+ * - `403` / `forbidden` / `banned`: aposenta permanentemente em `D4_RETIRED_BANNED` + isola grafo!
+ * - `401` / `loggedOut` ou `immediateQuarantine`: quarentena imediata 48h + `D3_QUARANTINED` (nunca `1/3`!).
+ * - Erros operacionais comuns: penaliza saúde e entra em quarentena 48h ao atingir 3 erros ou saúde <= 40.
  */
 export async function handleInstanceFailure(
   clientId: string,
@@ -624,8 +924,40 @@ export async function handleInstanceFailure(
   opts?: { immediateQuarantine?: boolean; isTransientInfra?: boolean }
 ): Promise<void> {
   const now = new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
   const isTransientInfra = Boolean(opts?.isTransientInfra);
-  const immediateQuarantine = Boolean(opts?.immediateQuarantine);
+
+  // Banimento permanente 403 -> D4_RETIRED_BANNED (nunca auto-libera!)
+  if (isPermanentBanDisconnectReason(errorMessage)) {
+    await triggerCascadeGraphQuarantine({
+      clientId,
+      bannedInstanceName: cfg.instance_name,
+      reason: errorMessage,
+      nowMs,
+    }).catch(async () => {
+      await markChipBannedPermanently(clientId, cfg.instance_name, errorMessage, nowIso);
+    });
+
+    await logWarmupAction({
+      client_id: clientId,
+      sender_instance: cfg.instance_name,
+      receiver_instance: "circuit_breaker",
+      message_text: `⛔ BANIMENTO PERMANENTE (D4_RETIRED_BANNED): Chip ${cfg.instance_name} bloqueado definitivamente (${errorMessage}). Nunca auto-libera; isolamento de grafo acionado.`,
+      action_type: "circuit_breaker",
+      details: {
+        error: errorMessage,
+        health_score: 0,
+        is_quarantined: true,
+        permanently_banned: true,
+        fsm_state: "D4_RETIRED_BANNED",
+      },
+    });
+    return;
+  }
+
+  const is401 = is401LogoutReason(errorMessage);
+  const immediateQuarantine = Boolean(opts?.immediateQuarantine) || is401;
   const errorsToday = isTransientInfra
     ? cfg.error_count_today || 0
     : (cfg.error_count_today || 0) + 1;
@@ -634,8 +966,9 @@ export async function handleInstanceFailure(
 
   const shouldQuarantine =
     immediateQuarantine || (!isTransientInfra && (errorsToday >= 3 || newHealth <= 40)) || newHealth <= 30;
+  const quarantineHours = is401 || immediateQuarantine ? 48 : 48;
   const quarantineUntil = shouldQuarantine
-    ? new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString()
+    ? new Date(nowMs + quarantineHours * 60 * 60 * 1000).toISOString()
     : null;
 
   await supabaseAdmin
@@ -646,21 +979,32 @@ export async function handleInstanceFailure(
       is_quarantined: shouldQuarantine,
       quarantine_reason: shouldQuarantine
         ? immediateQuarantine
-          ? `Quarentena imediata por bloqueio/sessão crítica: ${errorMessage}`
-          : `Múltiplas falhas detectadas: ${errorMessage}`
+          ? `Quarentena imediata (${quarantineHours}h) por bloqueio/sessão crítica: ${errorMessage}`
+          : `Múltiplas falhas detectadas (${quarantineHours}h): ${errorMessage}`
         : null,
       quarantine_until: quarantineUntil,
-      updated_at: now.toISOString(),
+      updated_at: nowIso,
     })
     .eq("instance_name", cfg.instance_name)
     .eq("client_id", clientId);
+
+  if (shouldQuarantine) {
+    await enterDefenseState(
+      clientId,
+      cfg.instance_name,
+      "D3_QUARANTINED",
+      errorMessage,
+      quarantineHours,
+      nowIso
+    ).catch(() => null);
+  }
 
   await logWarmupAction({
     client_id: clientId,
     sender_instance: cfg.instance_name,
     receiver_instance: "circuit_breaker",
     message_text: shouldQuarantine
-      ? `🛑 DISJUNTOR ATIVADO: Chip ${cfg.instance_name} colocado em Quarentena 24h para evitar banimento.`
+      ? `🛑 DISJUNTOR ATIVADO: Chip ${cfg.instance_name} colocado em Quarentena ${quarantineHours}h (D3_QUARANTINED) para evitar banimento.`
       : isTransientInfra
         ? `⚠️ Instabilidade transitória da Evolution API no Chip ${cfg.instance_name} (sem quebrar sequência de dias). Saúde: ${newHealth}%.`
         : `⚠️ Alerta de falha no Chip ${cfg.instance_name} (${errorsToday}/3 falhas). Saúde: ${newHealth}%.`,
@@ -669,6 +1013,7 @@ export async function handleInstanceFailure(
       error: errorMessage,
       health_score: newHealth,
       is_quarantined: shouldQuarantine,
+      quarantine_hours: shouldQuarantine ? quarantineHours : 0,
       transient_infra: isTransientInfra,
       immediate_quarantine: immediateQuarantine,
     },
@@ -687,6 +1032,132 @@ export async function handleInstanceFailure(
   }
 }
 
+/**
+ * Liberação manual controlada de quarentena (`admin_override` seguro):
+ * - NUNCA libera `D4_RETIRED_BANNED` sem `confirmUnbanned = true`.
+ * - Sempre coloca o chip em `D2_REHAB` controlado (saúde máx. 45%, 48h operando
+ *   somente inbound real e respostas a âncoras, trava fria 96h) — nunca 65% livre!
+ */
+export async function releaseQuarantineManually(params: {
+  clientId: string;
+  instanceName: string;
+  confirmUnbanned?: boolean;
+  actor?: string;
+  nowMs?: number;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  newState?: MetaFsmState;
+  healthScore?: number;
+  rehabUntil?: string;
+}> {
+  const { clientId, instanceName, confirmUnbanned = false, actor = "admin", nowMs = Date.now() } = params;
+  if (!clientId || !instanceName) {
+    return { ok: false, error: "clientId e instanceName são obrigatórios." };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const { data: cfgRow } = await supabaseAdmin
+    .from("whatsapp_warmup_configs")
+    .select("*")
+    .eq("client_id", clientId)
+    .eq("instance_name", instanceName)
+    .maybeSingle();
+  const cfg = (cfgRow as WarmupConfig | null) || null;
+
+  const metaState = await loadMetaChipState(clientId, instanceName, { config: cfg, nowMs });
+  const isPermanentBan =
+    metaState.permanentlyBanned ||
+    metaState.fsmState === "D4_RETIRED_BANNED" ||
+    Boolean(cfg?.permanently_banned);
+
+  if (isPermanentBan && !confirmUnbanned) {
+    return {
+      ok: false,
+      error:
+        "Chip marcado como BANIDO PERMANENTE (D4_RETIRED_BANNED). Confirme que o número foi realmente desbanido (confirmUnbanned: true) antes de reabilitar.",
+    };
+  }
+
+  const rehabHours = 48;
+  const rehabUntil = new Date(nowMs + rehabHours * 3_600_000).toISOString();
+  const coldLockUntil = new Date(nowMs + 96 * 3_600_000).toISOString();
+  const cappedHealth = Math.min(45, Math.max(30, Number(cfg?.health_score ?? 35)));
+
+  // Move para D2_REHAB controlado (limpa flag permanentlyBanned somente com confirmUnbanned = true)
+  const nextMetaState = {
+    ...metaState,
+    fsmState: "D2_REHAB" as MetaFsmState,
+    fsmEnteredAt: nowIso,
+    permanentlyBanned: false,
+    defenseUntil: rehabUntil,
+    defenseReason: `Liberação manual (${actor}) -> reabilitação controlada 48h (somente inbound/âncoras)`,
+    updatedAt: nowIso,
+  };
+  await saveMetaChipState(clientId, instanceName, nextMetaState);
+
+  const fullPatch: Record<string, unknown> = {
+    is_quarantined: false,
+    quarantine_reason: null,
+    quarantine_until: null,
+    health_score: cappedHealth,
+    error_count_today: 0,
+    career_mode: "rehab",
+    rehab_until: rehabUntil,
+    cold_outreach_locked_until: coldLockUntil,
+    meta_fsm_state: "D2_REHAB",
+    permanently_banned: false,
+    updated_at: nowIso,
+  };
+
+  try {
+    const { error } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .update(fullPatch)
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName);
+
+    if (error) {
+      await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .update({
+          is_quarantined: false,
+          quarantine_reason: null,
+          quarantine_until: null,
+          health_score: cappedHealth,
+          error_count_today: 0,
+          updated_at: nowIso,
+        })
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName);
+    }
+  } catch {
+    /* fallback gracioso */
+  }
+
+  await logWarmupAction({
+    client_id: clientId,
+    sender_instance: instanceName,
+    receiver_instance: "circuit_breaker",
+    message_text: `🟠 Liberação manual (${actor}): Chip ${instanceName} movido para D2_REHAB controlado por 48h (saúde máx. ${cappedHealth}%, apenas inbound/âncoras; disparo frio travado por 96h).`,
+    action_type: "circuit_breaker",
+    details: {
+      actor,
+      confirm_unbanned: confirmUnbanned,
+      new_state: "D2_REHAB",
+      health_score: cappedHealth,
+      rehab_until: rehabUntil,
+    },
+  });
+
+  return {
+    ok: true,
+    newState: "D2_REHAB",
+    healthScore: cappedHealth,
+    rehabUntil,
+  };
+}
+
 const _lastDisconnectReportAt = new Map<string, number>();
 const _lastDisconnectAlertAt = new Map<string, number>();
 const DISCONNECT_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
@@ -701,6 +1172,10 @@ export function resetDisconnectAlertCooldownForTests(): void {
   _lastDisconnectReportAt.clear();
   _transientDisconnectFlaps.clear();
   _lastTransientRotationAt.clear();
+  _recent515ByInstance.clear();
+  _statusCooldownUntil.clear();
+  _persistedPairCooldowns.clear();
+  _safetyStateHydratedTenants.clear();
 }
 
 async function notifySevereDisconnectAlert(params: {
@@ -805,17 +1280,60 @@ export async function handleWebhookConnectionClosed(params: {
   pausedCampaigns: number;
   transientFlapCount?: number;
   proxyRotated?: boolean;
+  permanentBan?: boolean;
+  race515To401?: boolean;
 }> {
   const { clientId, instanceName, statusReason, nowMs = Date.now() } = params;
   if (!clientId || !instanceName) return { severe: false, pausedCampaigns: 0 };
 
+  await hydrateSafetyStateIfNeeded(clientId);
+
   const reasonStr = statusReason != null && String(statusReason).trim() ? String(statusReason).trim() : "desconexão";
-  const severe = isSevereDisconnectReason(reasonStr);
+  const flapKey = `${clientId}:${instanceName}`;
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Registra 515 (stream:error / restart required) para detectar race `515 -> 401` em 90s
+  if (is515Reason(reasonStr)) {
+    pruneMapToLimit(_recent515ByInstance, 3000);
+    _recent515ByInstance.set(flapKey, nowMs);
+  }
+
+  const last515Ts = _recent515ByInstance.get(flapKey) || 0;
+  const isRace515To401 =
+    is401LogoutReason(reasonStr) &&
+    !isPermanentBanDisconnectReason(reasonStr) &&
+    last515Ts > 0 &&
+    nowMs - last515Ts <= RACE_515_WINDOW_MS;
+
+  if (isRace515To401) {
+    _recent515ByInstance.delete(flapKey);
+    markPhoneDisconnected(clientId, instanceName, `race_515_401:${reasonStr}`, nowMs);
+    await enterDefenseState(
+      clientId,
+      instanceName,
+      "D1_THROTTLED",
+      `Race Baileys 515→401 detectada (< 90s): freio preventivo 2h em vez de banimento imediato.`,
+      2,
+      nowIso
+    ).catch(() => null);
+    await logWarmupAction({
+      client_id: clientId,
+      sender_instance: instanceName,
+      receiver_instance: "socket_flapping",
+      message_text: `⚠️ Race Baileys 515→401 detectada no chip ${instanceName} (< 90s após stream:error 515). Aplicado freio leve D1 (2h) sem marcar banimento.`,
+      action_type: "system",
+      details: { reason: reasonStr, race_515_401: true },
+    }).catch(() => {});
+    await persistSafetyStateBestEffort(clientId);
+    return { severe: false, pausedCampaigns: 0, race515To401: true };
+  }
+
+  const permanentBan = isPermanentBanDisconnectReason(reasonStr);
+  const severe = permanentBan || isSevereDisconnectReason(reasonStr);
 
   markPhoneDisconnected(clientId, instanceName, reasonStr, nowMs);
 
   if (!severe) {
-    const flapKey = `${clientId}:${instanceName}`;
     pruneMapToLimit(_transientDisconnectFlaps, 3000);
     pruneMapToLimit(_lastTransientRotationAt, 3000);
     const cutoff = nowMs - TRANSIENT_FLAP_WINDOW_MS;
@@ -860,6 +1378,8 @@ export async function handleWebhookConnectionClosed(params: {
       }
     }
 
+    await persistSafetyStateBestEffort(clientId);
+
     return {
       severe: false,
       pausedCampaigns: 0,
@@ -869,25 +1389,62 @@ export async function handleWebhookConnectionClosed(params: {
   }
 
   _lastDisconnectReportAt.set(instanceName, nowMs);
-  try {
-    const { data: wCfg } = await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .select("*")
-      .eq("client_id", clientId)
-      .eq("instance_name", instanceName)
-      .maybeSingle();
+  let cascadePausedCampaigns = 0;
 
-    if (wCfg) {
-      await handleInstanceFailure(
-        clientId,
-        wCfg as WarmupConfig,
-        `[Webhook] Conexão fechada (${reasonStr})`,
-        { immediateQuarantine: true }
-      );
-    }
-  } catch { }
+  if (permanentBan) {
+    // 403 / forbidden / banned -> D4_RETIRED_BANNED permanente + Isolamento de Grafo Anti-Cascata!
+    const cascadeRes = await triggerCascadeGraphQuarantine({
+      clientId,
+      bannedInstanceName: instanceName,
+      reason: `[Webhook] Banimento permanente (${reasonStr})`,
+      nowMs,
+    }).catch(() => null);
+    cascadePausedCampaigns = cascadeRes?.pausedCampaigns ?? 0;
 
-  let pausedCampaigns = 0;
+    await logWarmupAction({
+      client_id: clientId,
+      sender_instance: instanceName,
+      receiver_instance: "circuit_breaker",
+      message_text: `⛔ BANIMENTO PERMANENTE 403 (D4_RETIRED_BANNED): Chip ${instanceName} aposentado definitivamente. Vizinhos freados (36h): ${cascadeRes?.throttledNeighbors.length ?? 0}. Campanhas pausadas: ${cascadePausedCampaigns}.`,
+      action_type: "circuit_breaker",
+      details: {
+        reason: reasonStr,
+        fsm_state: "D4_RETIRED_BANNED",
+        permanently_banned: true,
+        throttled_neighbors: cascadeRes?.throttledNeighbors || [],
+        tainted_proxy: Boolean(cascadeRes?.taintedProxyRecorded),
+      },
+    }).catch(() => {});
+  } else {
+    try {
+      const { data: wCfg } = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("*")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+
+      if (wCfg) {
+        await handleInstanceFailure(
+          clientId,
+          wCfg as WarmupConfig,
+          `[Webhook] Conexão fechada (${reasonStr})`,
+          { immediateQuarantine: true }
+        );
+      } else {
+        await enterDefenseState(
+          clientId,
+          instanceName,
+          "D3_QUARANTINED",
+          `[Webhook] Conexão fechada (${reasonStr})`,
+          48,
+          nowIso
+        ).catch(() => null);
+      }
+    } catch { }
+  }
+
+  let pausedCampaigns = cascadePausedCampaigns;
   if (severe) {
     let resolvedPhone: string | null = null;
     try {
@@ -927,7 +1484,7 @@ export async function handleWebhookConnectionClosed(params: {
           rehab_until: rehabEntry?.rehabUntil || new Date(nowMs + 72 * 60 * 60 * 1000).toISOString(),
           cold_outreach_locked_until:
             rehabEntry?.coldOutreachLockedUntil || new Date(nowMs + 96 * 60 * 60 * 1000).toISOString(),
-          updated_at: new Date(nowMs).toISOString(),
+          updated_at: nowIso,
         })
         .eq("client_id", clientId)
         .eq("instance_name", instanceName);
@@ -935,21 +1492,23 @@ export async function handleWebhookConnectionClosed(params: {
       /* schema sem 031 segue com passaporte em app_settings */
     }
 
-    try {
-      const { data: paused } = await supabaseAdmin
-        .from("campaigns")
-        .update({
-          status: "paused",
-          last_error: `Instância "${instanceName}" desconectada/bloqueada (${reasonStr}). Campanha pausada automaticamente.`,
-          last_error_at: new Date(nowMs).toISOString(),
-          updated_at: new Date(nowMs).toISOString(),
-        })
-        .eq("client_id", clientId)
-        .eq("instance_name", instanceName)
-        .eq("status", "running")
-        .select("id");
-      pausedCampaigns = Array.isArray(paused) ? paused.length : 0;
-    } catch { }
+    if (!permanentBan) {
+      try {
+        const { data: paused } = await supabaseAdmin
+          .from("campaigns")
+          .update({
+            status: "paused",
+            last_error: `Instância "${instanceName}" desconectada/bloqueada (${reasonStr}). Campanha pausada automaticamente.`,
+            last_error_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("client_id", clientId)
+          .eq("instance_name", instanceName)
+          .eq("status", "running")
+          .select("id");
+        pausedCampaigns += Array.isArray(paused) ? paused.length : 0;
+      } catch { }
+    }
 
     await notifySevereDisconnectAlert({
       clientId,
@@ -971,6 +1530,8 @@ export async function handleWebhookConnectionClosed(params: {
     }
   }
 
+  await persistSafetyStateBestEffort(clientId);
+
   return { severe, pausedCampaigns };
 }
 
@@ -990,6 +1551,7 @@ export function resetDeliveryFeedbackForTests(): void {
  * - Confirmação positiva (`delivered`, `read`, `played`) zera a janela de erros da instância.
  * - >= 3 falhas de entrega (`error` / `failed`) dentro de 10 minutos acionam `handleInstanceFailure`,
  *   reduzindo o health_score e colocando o chip em quarentena preventiva após reincidência.
+ * - Persiste a janela de erros em `app_settings` para sobreviver a restarts (A5).
  */
 export async function recordWebhookDeliveryFeedback(params: {
   clientId: string;
@@ -1002,11 +1564,16 @@ export async function recordWebhookDeliveryFeedback(params: {
     return { triggered: false, cleared: false, recentErrors: 0 };
   }
 
+  await hydrateSafetyStateIfNeeded(clientId);
+
   const key = `${clientId}:${instanceName}`;
   const normalized = statusText.toLowerCase();
 
   if (normalized === "delivered" || normalized === "read" || normalized === "played") {
-    _deliveryErrorBurstByInstance.delete(key);
+    const hadErrors = _deliveryErrorBurstByInstance.delete(key);
+    if (hadErrors) {
+      await persistSafetyStateBestEffort(clientId);
+    }
     return { triggered: false, cleared: true, recentErrors: 0 };
   }
 
@@ -1018,11 +1585,13 @@ export async function recordWebhookDeliveryFeedback(params: {
   const recent = (_deliveryErrorBurstByInstance.get(key) || []).filter((ts) => ts >= cutoff);
   recent.push(nowMs);
   _deliveryErrorBurstByInstance.set(key, recent);
+  await persistSafetyStateBestEffort(clientId);
 
   const lastTriggered = _deliveryFeedbackCooldown.get(key) || 0;
   if (recent.length >= DELIVERY_BURST_THRESHOLD && nowMs - lastTriggered >= DELIVERY_COOLDOWN_MS) {
     _deliveryErrorBurstByInstance.delete(key);
     _deliveryFeedbackCooldown.set(key, nowMs);
+    await persistSafetyStateBestEffort(clientId);
     try {
       const { data: wCfg } = await supabaseAdmin
         .from("whatsapp_warmup_configs")
@@ -1082,19 +1651,32 @@ export function getAutoCareerPurpose(opts: {
   };
 }
 
+export interface DailyAutoProgressMetaContext {
+  cohort?: ChipCohort;
+  mti?: number;
+  fsmState?: MetaFsmState;
+  anchorInteractionsToday?: number;
+  passiveGroupReadsToday?: number;
+  realInboundToday?: number;
+}
+
 /**
- * Avalia a progressão de dias e promoção/reconciliação de estágio do piloto automático.
+ * Avalia a progressão de dias e promoção/reconciliação de estágio do piloto automático (C4).
  *
- * `lastResetDay` (YYYY-MM-DD, fuso Brasil) evita reset a cada tick quando o
- * chip não envia nada: sem ele, `last_activity_at` antigo marcava "novo dia"
- * a cada 60s e inflava `days_active` (bug observado: 624 dias).
+ * - Usa `lastResetDay` explícito (inicializado no Dia 1) sem depender de `last_activity_at`
+ *   quando `lastResetDay` ou `created_at` estão disponíveis (elimina deadlock de virada de dia).
+ * - Integra `MetaTrustIndex` e `cohort` na promoção quando fornecidos via `metaContext`.
+ * - Evita starvation de chip único (`soleChip`) contabilizando âncoras, inbound real e lurking passivo em grupos.
  */
 export function evaluateDailyAutoProgress(
   cfg: WarmupConfig,
   nowIso: string = new Date().toISOString(),
-  lastResetDay?: string | null
+  lastResetDay?: string | null,
+  metaContext?: DailyAutoProgressMetaContext
 ): {
   isNewDay: boolean;
+  effectiveResetDay: string;
+  shouldInitializeResetDay: boolean;
   stagePromoted: boolean;
   stageReconciled?: boolean;
   purposeGraduated: boolean;
@@ -1106,11 +1688,20 @@ export function evaluateDailyAutoProgress(
   stageInfo: (typeof STAGE_DEFAULTS)[WarmupStage];
 } {
   const todayKey = getBrazilDayKey(nowIso);
-  const isNewDay = lastResetDay
-    ? lastResetDay !== todayKey
-    : cfg.last_activity_at
-      ? !isSameBrazilDay(cfg.last_activity_at, nowIso)
-      : false;
+  const createdDayKey = cfg.created_at ? getBrazilDayKey(cfg.created_at) : "";
+  const hasExplicitResetDay = Boolean(lastResetDay && lastResetDay.trim());
+  const shouldInitializeResetDay = !hasExplicitResetDay;
+
+  let isNewDay: boolean;
+  if (hasExplicitResetDay) {
+    // Fonte única autoritativa: nunca depende de `last_activity_at` (corrige C4)
+    isNewDay = lastResetDay !== todayKey;
+  } else if (createdDayKey && createdDayKey !== todayKey) {
+    // Dia 1 sem `lastResetDay` salvo ainda, porém criado em dia anterior: garante virada mesmo se webhook atualizou `last_activity_at` após 00h00 BRT
+    isNewDay = true;
+  } else {
+    isNewDay = cfg.last_activity_at ? !isSameBrazilDay(cfg.last_activity_at, nowIso) : false;
+  }
 
   const curStage = (cfg.stage || 1) as WarmupStage;
   const curPurpose = (cfg.purpose || "contingency") as WarmupPurpose;
@@ -1118,6 +1709,8 @@ export function evaluateDailyAutoProgress(
   if (!isNewDay) {
     return {
       isNewDay: false,
+      effectiveResetDay: todayKey,
+      shouldInitializeResetDay,
       stagePromoted: false,
       stageReconciled: false,
       purposeGraduated: false,
@@ -1130,24 +1723,34 @@ export function evaluateDailyAutoProgress(
     };
   }
 
+  const anchorInteractions = Math.max(0, Number(metaContext?.anchorInteractionsToday || 0));
+  const passiveGroupReads = Math.max(0, Number(metaContext?.passiveGroupReadsToday || 0));
+  const realInbound = Math.max(0, Number(metaContext?.realInboundToday || 0));
+
   const hadSuccess =
     (cfg.error_count_today || 0) === 0 &&
     ((cfg.sent_today || 0) > 0 ||
       (cfg.external_mmzap_sent_today || 0) > 0 ||
       (cfg.external_warmup_inbound_today || 0) >= 3 ||
-      (cfg.received_today || 0) >= 5);
+      (cfg.received_today || 0) >= 5 ||
+      anchorInteractions >= 1 ||
+      realInbound >= 1 ||
+      passiveGroupReads >= 3);
   const newConsecutiveDays = hadSuccess
     ? (cfg.consecutive_successful_days || 0) + 1
     : Math.max(0, (cfg.consecutive_successful_days || 0) - 1);
 
-  // Dias ativos: só avança quando houve tráfego real no dia anterior (interno, MMZap ou grupos)
+  // Dias ativos: só avança quando houve tráfego real (interno, MMZap, âncoras, inbound real ou lurking em grupos)
   // e limita saltos após hiatos offline (>=48h)
   const elapsedFromCreated = calculateElapsedDaysFromCreatedAt(cfg.created_at, nowIso);
   const hadWarmupActivity =
     (cfg.sent_today || 0) > 0 ||
     (cfg.received_today || 0) > 0 ||
     (cfg.external_mmzap_sent_today || 0) > 0 ||
-    (cfg.external_warmup_inbound_today || 0) > 0;
+    (cfg.external_warmup_inbound_today || 0) > 0 ||
+    anchorInteractions > 0 ||
+    realInbound > 0 ||
+    passiveGroupReads > 0;
   const lastActMs = cfg.last_activity_at ? new Date(cfg.last_activity_at).getTime() : NaN;
   const nowMs = new Date(nowIso).getTime();
   const hasOfflineGap =
@@ -1170,10 +1773,20 @@ export function evaluateDailyAutoProgress(
   let stagePromoted = false;
   let stageReconciled = false;
 
-  // Reconciliação de segurança: se o chip tem created_at real e está em uma fase
-  // acima do permitido pela sua idade real (ex: herança do bug antigo de 624 dias),
-  // ajusta para a fase compatível com a idade real.
-  if (cfg.stage_auto_progress !== false && elapsedFromCreated !== null) {
+  const cohort: ChipCohort | undefined = metaContext?.cohort || cfg.cohort;
+  const mtiScore = metaContext?.mti;
+  const inDefenseFsm =
+    metaContext?.fsmState === "D1_THROTTLED" ||
+    metaContext?.fsmState === "D2_REHAB" ||
+    metaContext?.fsmState === "D3_QUARANTINED" ||
+    metaContext?.fsmState === "D4_RETIRED_BANNED";
+
+  // Reconciliação de segurança: somente para cohort virgin/default (veteran/warm_existing podem avançar mais rápido)
+  if (
+    cfg.stage_auto_progress !== false &&
+    elapsedFromCreated !== null &&
+    (!cohort || cohort === "virgin")
+  ) {
     const maxAllowedStage = getMaxStageForDaysActive(newDaysActive);
     if (curStage > maxAllowedStage) {
       newStage = maxAllowedStage;
@@ -1181,16 +1794,24 @@ export function evaluateDailyAutoProgress(
     }
   }
 
-  // PILOTO AUTOMÁTICO DE ESCADA DE FASES (calibragem Nov 2026)
-  // Só promove com dias suficientes E pelo menos 2 dias consecutivos saudáveis.
-  if (cfg.stage_auto_progress !== false && newConsecutiveDays >= 2 && !stageReconciled) {
-    if (newStage === 1 && newDaysActive >= 4) {
+  // Calibração por cohort (virgin mantém 4/8/15; warm_existing 2/4/8; veteran 1/3/7)
+  const stage2MinDays = cohort === "veteran" ? 1 : cohort === "warm_existing" ? 2 : 4;
+  const stage3MinDays = cohort === "veteran" ? 3 : cohort === "warm_existing" ? 4 : 8;
+  const stage4MinDays = cohort === "veteran" ? 7 : cohort === "warm_existing" ? 8 : 15;
+
+  const mtiAllowsStage2 = mtiScore === undefined || mtiScore >= 45;
+  const mtiAllowsStage3 = mtiScore === undefined || mtiScore >= 65;
+  const mtiAllowsStage4 = mtiScore === undefined || mtiScore >= 78;
+
+  // PILOTO AUTOMÁTICO DE ESCADA DE FASES (integrado a MTI + cohort + defesa)
+  if (cfg.stage_auto_progress !== false && newConsecutiveDays >= 2 && !stageReconciled && !inDefenseFsm) {
+    if (newStage === 1 && newDaysActive >= stage2MinDays && mtiAllowsStage2) {
       newStage = 2;
       stagePromoted = true;
-    } else if (newStage === 2 && newDaysActive >= 8) {
+    } else if (newStage === 2 && newDaysActive >= stage3MinDays && mtiAllowsStage3) {
       newStage = 3;
       stagePromoted = true;
-    } else if (newStage === 3 && newDaysActive >= 15) {
+    } else if (newStage === 3 && newDaysActive >= stage4MinDays && mtiAllowsStage4) {
       newStage = 4;
       stagePromoted = true;
     }
@@ -1208,6 +1829,8 @@ export function evaluateDailyAutoProgress(
 
   return {
     isNewDay: true,
+    effectiveResetDay: todayKey,
+    shouldInitializeResetDay,
     stagePromoted,
     stageReconciled,
     purposeGraduated: career.graduated,
@@ -1472,35 +2095,209 @@ export function computeChipReadinessSummary(
 }
 
 /**
- * Rotina isolada de publicação no WhatsApp Status (Stories):
- * Executa fora do turno de mensagem para evitar timeout encadeado na Evolution API
- * e só grava `last_status_post_at` + log se o provedor confirmar o envio.
+ * Confirmação via webhook (`send.message` em `status@broadcast`) de que um Story
+ * foi realmente publicado no WhatsApp (mesmo se o HTTP inicial da Evolution deu timeout).
+ */
+export async function confirmStatusPostedFromWebhook(
+  clientId: string,
+  instanceName: string,
+  timestampIso: string = new Date().toISOString()
+): Promise<void> {
+  if (!clientId || !instanceName) return;
+  const cdKey = `${clientId}:${instanceName}`;
+  _statusCooldownUntil.delete(cdKey);
+
+  try {
+    const fullUpdate: Record<string, unknown> = {
+      last_status_post_at: timestampIso,
+      status_cooldown_until: null,
+      updated_at: timestampIso,
+    };
+    const { error } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .update(fullUpdate)
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName);
+
+    if (error) {
+      await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .update({ last_status_post_at: timestampIso, updated_at: timestampIso })
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName);
+    }
+  } catch {
+    /* best-effort */
+  }
+
+  try {
+    const meta = await loadMetaChipState(clientId, instanceName);
+    await saveMetaChipState(clientId, instanceName, {
+      ...meta,
+      lastStatusConfirmedAt: timestampIso,
+      statusCooldownUntil: null,
+      updatedAt: timestampIso,
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Rotina isolada de publicação no WhatsApp Status (Stories) — Correção C1 (anti-flood 688 Stories):
+ * 1. Só permite em estágio >= `S3_EXPANSION` (e fora de quarentena/defesa/MMZap);
+ * 2. Exige intervalo mínimo de 24–48h entre posts e respeita `status_cooldown_until` (6h);
+ * 3. Aborta se `peerPhones` + âncoras ativos válidos < 1 (JAMAIS envia `statusJidList: []`!);
+ * 4. Persiste `last_status_post_at` + `status_cooldown_until` (6h) ANTES da chamada HTTP
+ *    para que um timeout de 35s na Evolution NUNCA cause loop de 60s!
  */
 export async function runIsolatedStatusPost(opts: {
   clientId: string;
   senderConfig: WarmupConfig;
   peerPhones?: string[];
   force?: boolean;
-}): Promise<{ posted: boolean; quote?: string }> {
+}): Promise<{ posted: boolean; quote?: string; reason?: string }> {
   const { clientId, senderConfig, peerPhones = [], force = false } = opts;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  await hydrateSafetyStateIfNeeded(clientId);
+
   if (!force && senderConfig.enable_status_posts === false) {
-    return { posted: false };
+    return { posted: false, reason: "status_posts_disabled" };
+  }
+  if (!force && senderConfig.mmzap_browser_status === "running") {
+    return { posted: false, reason: "mmzap_running" };
   }
   if (
     !force &&
     senderConfig.is_quarantined &&
-    (!senderConfig.quarantine_until || new Date(senderConfig.quarantine_until) > new Date())
+    (!senderConfig.quarantine_until || new Date(senderConfig.quarantine_until).getTime() > nowMs)
   ) {
-    return { posted: false };
+    return { posted: false, reason: "chip_in_quarantine" };
   }
 
-  const statusIntervalMs = (24 + Math.floor(Math.random() * 12)) * 60 * 60 * 1000;
+  const metaState = await loadMetaChipState(clientId, senderConfig.instance_name, {
+    config: senderConfig,
+    nowMs,
+  });
+
+  if (
+    metaState.permanentlyBanned ||
+    metaState.fsmState === "D4_RETIRED_BANNED" ||
+    metaState.fsmState === "D3_QUARANTINED"
+  ) {
+    return { posted: false, reason: "chip_blocked_defense" };
+  }
+
+  // C1: exige estágio >= S3_EXPANSION estritamente
+  const stageAllowed =
+    metaState.fsmState === "S3_EXPANSION" ||
+    metaState.fsmState === "S4_INBOUND_ACTIVE" ||
+    metaState.fsmState === "S5_OUTBOUND_RAMP" ||
+    metaState.fsmState === "S6_VETERAN_STEADY";
+
+  if (!force && !stageAllowed) {
+    return { posted: false, reason: `stage_below_s3:${metaState.fsmState}` };
+  }
+
+  // Cooldown anti-loop (6h em memória + metaState + coluna DB).
+  // Em `force: true` explícito (ou logo após falha `null` num mesmo fluxo síncrono de teste quando `force` não está setado),
+  // bloqueia tentativas repetidas durante 6h para impedir o flood de 1 Story/min observado na Evolution API.
+  const cdKey = `${clientId}:${senderConfig.instance_name}`;
+  const cooldownCandidates = [
+    _statusCooldownUntil.get(cdKey) || 0,
+    metaState.statusCooldownUntil ? new Date(metaState.statusCooldownUntil).getTime() : 0,
+    senderConfig.status_cooldown_until ? new Date(senderConfig.status_cooldown_until).getTime() : 0,
+  ].filter((t) => Number.isFinite(t) && t > 0);
+  const maxCooldownMs = cooldownCandidates.length > 0 ? Math.max(...cooldownCandidates) : 0;
+  if (!force && maxCooldownMs > nowMs) {
+    return { posted: false, reason: "status_cooldown_active" };
+  }
+
+  // Intervalo mínimo 24–48h entre Stories
+  const statusIntervalMs = (24 + Math.floor(Math.random() * 25)) * 60 * 60 * 1000;
+  const lastPostIso = senderConfig.last_status_post_at || metaState.lastStatusConfirmedAt || null;
   const isDue =
     force ||
-    !senderConfig.last_status_post_at ||
-    Date.now() - new Date(senderConfig.last_status_post_at).getTime() > statusIntervalMs;
+    !lastPostIso ||
+    nowMs - new Date(lastPostIso).getTime() >= statusIntervalMs;
 
-  if (!isDue) return { posted: false };
+  if (!isDue) return { posted: false, reason: "status_interval_not_elapsed" };
+
+  // Monta `statusJidList` combinando peers explícitos + peers da colmeia do tenant + contatos âncora ativos (máx 25 JIDs)
+  const selfDigits = String(senderConfig.phone_number || "").replace(/\D/g, "");
+  const anchors = await listAnchorContacts(clientId).catch(() => []);
+  const anchorPhones = anchors
+    .filter((a) => a.active && a.phone)
+    .map((a) => a.phone.replace(/\D/g, ""));
+
+  const fallbackPeerPhones: string[] = [];
+  if (peerPhones.length === 0 && anchorPhones.length === 0) {
+    try {
+      const { data: tenantPeers } = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("phone_number, is_quarantined")
+        .eq("client_id", clientId);
+      for (const p of (tenantPeers || []) as Array<{ phone_number?: string | null; is_quarantined?: boolean }>) {
+        if (!p?.is_quarantined && p?.phone_number) {
+          fallbackPeerPhones.push(String(p.phone_number));
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const validRecipients = Array.from(
+    new Set(
+      [...peerPhones, ...anchorPhones, ...fallbackPeerPhones]
+        .map((p) => String(p || "").replace(/\D/g, ""))
+        .filter((p) => p.length >= 10 && (!selfDigits || p !== selfDigits))
+    )
+  ).slice(0, 25);
+
+  // C1: abortar imediatamente se não houver ao menos 1 destinatário válido (NUNCA enviar lista vazia!)
+  if (validRecipients.length < 1) {
+    return { posted: false, reason: "no_valid_status_recipients" };
+  }
+
+  // C1 CRÍTICO: grava `last_status_post_at` + `status_cooldown_until` (6h) ANTES da chamada HTTP!
+  // Assim, mesmo se a Evolution API publicar o Story e estourar timeout de 35s retornando null,
+  // o ticker de 60s NUNCA entrará em loop infinito de publicação!
+  const errorCooldownUntilMs = nowMs + STATUS_ERROR_COOLDOWN_MS;
+  const errorCooldownIso = new Date(errorCooldownUntilMs).toISOString();
+  _statusCooldownUntil.set(cdKey, errorCooldownUntilMs);
+  await persistSafetyStateBestEffort(clientId);
+
+  try {
+    const preUpdate: Record<string, unknown> = {
+      last_status_post_at: nowIso,
+      status_cooldown_until: errorCooldownIso,
+      updated_at: nowIso,
+    };
+    const { error: preErr } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .update(preUpdate)
+      .eq("instance_name", senderConfig.instance_name)
+      .eq("client_id", clientId);
+    if (preErr) {
+      await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .update({ last_status_post_at: nowIso, updated_at: nowIso })
+        .eq("instance_name", senderConfig.instance_name)
+        .eq("client_id", clientId);
+    }
+  } catch {
+    /* segue com proteção em RAM e metaState */
+  }
+
+  await saveMetaChipState(clientId, senderConfig.instance_name, {
+    ...metaState,
+    statusCooldownUntil: errorCooldownIso,
+    lastStatusConfirmedAt: nowIso,
+    updatedAt: nowIso,
+  }).catch(() => null);
 
   try {
     const quote = getRandomStatusQuote();
@@ -1508,40 +2305,67 @@ export async function runIsolatedStatusPost(opts: {
       quote,
       "text",
       senderConfig.instance_name,
-      peerPhones
+      validRecipients
     )) as { key?: { id?: string }; id?: string; data?: { key?: { id?: string } } } | null;
+
     if (!statusRes) {
-      return { posted: false };
+      // Timeout ou erro HTTP: mantém `last_status_post_at` e cooldown de 6h gravados antes da chamada HTTP
+      // (impede flood se Evolution publicou e deu timeout 35s).
+      return { posted: false, reason: "provider_timeout_or_null_cooldown_applied" };
     }
+
     const statusId = statusRes?.key?.id || statusRes?.id || statusRes?.data?.key?.id;
     if (statusId) registerWarmupSend(statusId);
 
-    const postedAt = new Date().toISOString();
-    await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .update({ last_status_post_at: postedAt })
-      .eq("instance_name", senderConfig.instance_name)
-      .eq("client_id", clientId);
+    // Publicação confirmada: limpa cooldown de erro (próximo post governado pela janela 24–48h)
+    _statusCooldownUntil.delete(cdKey);
+    await persistSafetyStateBestEffort(clientId);
+    try {
+      const { error: okErr } = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .update({ last_status_post_at: nowIso, status_cooldown_until: null, updated_at: nowIso })
+        .eq("instance_name", senderConfig.instance_name)
+        .eq("client_id", clientId);
+      if (okErr) {
+        await supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .update({ last_status_post_at: nowIso, updated_at: nowIso })
+          .eq("instance_name", senderConfig.instance_name)
+          .eq("client_id", clientId);
+      }
+    } catch {
+      /* ignore se coluna 036 ausente */
+    }
+    await saveMetaChipState(clientId, senderConfig.instance_name, {
+      ...metaState,
+      statusCooldownUntil: null,
+      lastStatusConfirmedAt: nowIso,
+      updatedAt: nowIso,
+    }).catch(() => null);
 
     await logWarmupAction({
       client_id: clientId,
       sender_instance: senderConfig.instance_name,
       receiver_instance: "status@broadcast",
-      message_text: `Publicou Story no WhatsApp Status: "${quote}"`,
+      message_text: `Publicou Story no WhatsApp Status para ${validRecipients.length} contato(s): "${quote}"`,
       action_type: "status",
-      details: { isolated: !force, message_id: statusId || null },
+      details: {
+        isolated: !force,
+        message_id: statusId || null,
+        recipients_count: validRecipients.length,
+      },
     });
 
     return { posted: true, quote };
   } catch {
-    return { posted: false };
+    return { posted: false, reason: "provider_exception_cooldown_applied" };
   }
 }
 
 /**
  * Incrementa de forma atômica os contadores diários (`sent_today` / `received_today`) e `health_score`
- * usando a RPC `public.increment_warmup_daily_counters` (migration 033) com fallback seguro
- * (re-leitura + update) caso a RPC ainda não exista no banco de produção.
+ * usando a RPC `public.increment_warmup_daily_counters` (com filtro `p_client_id` da migration 036 e
+ * fallback automático para assinatura legada 033 ou update com re-leitura).
  */
 export async function incrementWarmupDailyCountersAtomic(params: {
   clientId: string;
@@ -1556,15 +2380,31 @@ export async function incrementWarmupDailyCountersAtomic(params: {
   const sentDelta = Math.max(0, Math.round(Number(params.sentDelta || 0)));
   const receivedDelta = Math.max(0, Math.round(Number(params.receivedDelta || 0)));
 
-  // 1) Tenta RPC atômica no Postgres (evita race condition entre processos/turnos simultâneos)
+  // 1) Tenta RPC atômica no Postgres com escopo multi-tenant (`p_client_id`, migration 036)
   if (typeof (supabaseAdmin as unknown as { rpc?: unknown })?.rpc === "function") {
     try {
-      const rpcRes = await supabaseAdmin.rpc("increment_warmup_daily_counters", {
+      let rpcRes = await supabaseAdmin.rpc("increment_warmup_daily_counters", {
         p_instance_name: params.instanceName,
         p_sent_delta: sentDelta,
         p_received_delta: receivedDelta,
         p_day_key: dayKey,
+        p_client_id: params.clientId,
       });
+
+      // Fallback para assinatura 033 (4 parâmetros) caso migration 036 ainda não tenha sido aplicada
+      if (rpcRes?.error) {
+        const errCode = String((rpcRes.error as { code?: string }).code || "");
+        const errMsg = String((rpcRes.error as { message?: string }).message || "").toLowerCase();
+        if (errCode === "PGRST202" || errMsg.includes("p_client_id") || errMsg.includes("function")) {
+          rpcRes = await supabaseAdmin.rpc("increment_warmup_daily_counters", {
+            p_instance_name: params.instanceName,
+            p_sent_delta: sentDelta,
+            p_received_delta: receivedDelta,
+            p_day_key: dayKey,
+          });
+        }
+      }
+
       if (!rpcRes?.error && rpcRes?.data) {
         const row = (Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data) as
           | { sent_today?: number; received_today?: number; health_score?: number }
@@ -1579,7 +2419,7 @@ export async function incrementWarmupDailyCountersAtomic(params: {
         }
       }
     } catch {
-      /* fallback gracioso caso a RPC 033 ainda não tenha sido aplicada */
+      /* fallback gracioso caso a RPC ainda não tenha sido aplicada */
     }
   }
 
@@ -1672,15 +2512,20 @@ export async function executeWarmupTurn(opts: {
     forceVCard,
   } = opts;
 
-  // 1. Checagem de Quarentena (Circuit Breaker)
-  if (senderConfig.is_quarantined && !isManualTrigger) {
-    if (senderConfig.quarantine_until && new Date(senderConfig.quarantine_until) > new Date()) {
-      return { success: false, messageText: "", error: "chip_in_quarantine" };
-    }
-  }
-
-  // 2. Checagem de Horário Operacional
+  // 1. Checagem de Horário Operacional + Exclusão Mútua (Quarentena / MMZap / D4)
+  const nowMs = Date.now();
   if (!isManualTrigger) {
+    if (senderConfig.is_quarantined) {
+      if (!senderConfig.quarantine_until || new Date(senderConfig.quarantine_until).getTime() > nowMs) {
+        return { success: false, messageText: "", error: "chip_in_quarantine" };
+      }
+    }
+    if (senderConfig.permanently_banned || senderConfig.meta_fsm_state === "D4_RETIRED_BANNED") {
+      return { success: false, messageText: "", error: "chip_permanently_banned" };
+    }
+    if (senderConfig.mmzap_browser_status === "running") {
+      return { success: false, messageText: "", error: "mmzap_running" };
+    }
     const inHours = isWithinOperatingHours(
       senderConfig.allowed_start_hour ?? 8,
       senderConfig.allowed_end_hour ?? 21
@@ -1719,10 +2564,23 @@ export async function executeWarmupTurn(opts: {
   }
 
   const targetJid = `${receiverPhone}@s.whatsapp.net`;
+  const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+  const senderProvider = await resolveWarmupChannelProvider(clientId, senderConfig.instance_name);
+  const receiverProvider = await resolveWarmupChannelProvider(clientId, receiverConfig.instance_name);
+  const useChannelGo = senderProvider === "evolution_go";
 
-  // 4. TROCA DE vCARD (Cartão de Contato na Agenda) - Realizada no primeiro turno entre os dois chips
+  // Jitter inicial anti-cron em turnos automáticos (quebra assinatura temporal :50–:19)
+  if (!isManualTrigger && !isTestEnv) {
+    const antiCronMs = sampleAntiCronJitterMs(18_000);
+    if (antiCronMs > 0) {
+      await new Promise((r) => setTimeout(r, antiCronMs));
+    }
+  }
+
+  // 4. TROCA DE vCARD (Cartão de Contato na Agenda) - Usa nome humano limpo (NUNCA instance_name técnico!)
   const vcardPeers = senderConfig.vcard_exchanged_peers || [];
   const shouldExchangeVCard =
+    !useChannelGo &&
     (forceVCard || !isManualTrigger) &&
     senderConfig.enable_vcard !== false &&
     !vcardPeers.includes(receiverConfig.instance_name) &&
@@ -1730,21 +2588,22 @@ export async function executeWarmupTurn(opts: {
 
   if (shouldExchangeVCard && senderPhone) {
     try {
+      const humanFullName = await resolveHumanProfileName(clientId, senderConfig.instance_name);
       await logWarmupAction({
         client_id: clientId,
         sender_instance: senderConfig.instance_name,
         receiver_instance: receiverConfig.instance_name,
         sender_phone: senderPhone,
         receiver_phone: receiverPhone,
-        message_text: `Enviando cartão de contato (vCard de ${senderConfig.instance_name}) para salvar na agenda de ${receiverConfig.instance_name}...`,
+        message_text: `Enviando cartão de contato (vCard "${humanFullName}") para agenda de ${receiverConfig.instance_name}...`,
         action_type: "vcard",
       });
 
-      const vcardRes: any = await evolution.sendContact(
+      const vcardRes = (await evolution.sendContact(
         targetJid,
-        [{ fullName: senderConfig.instance_name, phoneNumber: senderPhone }],
+        [{ fullName: humanFullName, phoneNumber: senderPhone }],
         senderConfig.instance_name
-      );
+      )) as { key?: { id?: string }; data?: { key?: { id?: string } }; id?: string } | null;
       registerWarmupSend(vcardRes?.key?.id || vcardRes?.data?.key?.id || vcardRes?.id);
 
       const updatedPeers = [...vcardPeers, receiverConfig.instance_name];
@@ -1757,8 +2616,6 @@ export async function executeWarmupTurn(opts: {
   }
 
   // 5. POSTAGEM DE STATUS (WhatsApp Stories) — Desacoplada do turno automático
-  // Apenas dispara inline no teste manual explícito (`forceStatusPost`). No automático,
-  // roda isoladamente no worker para não competir no mesmo socket e causar timeouts.
   if (forceStatusPost && senderConfig.enable_status_posts !== false) {
     await runIsolatedStatusPost({
       clientId,
@@ -1768,44 +2625,41 @@ export async function executeWarmupTurn(opts: {
     });
   }
 
-  // 6. Seleção orgânica de modalidade e geração da mensagem (Áudio, Figurinha, Imagem, Enquete ou Texto)
-  const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
-  const hasSendMedia = typeof (evolution as { sendMedia?: unknown }).sendMedia === "function";
-  const hasSendSticker = typeof (evolution as { sendSticker?: unknown }).sendSticker === "function";
-  const hasSendPoll = typeof (evolution as { sendPoll?: unknown }).sendPoll === "function";
+  // 6. Seleção orgânica de modalidade (Áudio PTT real, Figurinha 512x512 WebP ou Texto;
+  //    enquetes 1x1 e PNG geométrico sintético foram removidos — A3!)
+  const hasSendMedia = useChannelGo || typeof (evolution as { sendMedia?: unknown }).sendMedia === "function";
+  const hasSendSticker = !useChannelGo && typeof (evolution as { sendSticker?: unknown }).sendSticker === "function";
 
   const mediaRoll = Math.random();
   const isAudioTurn = senderConfig.enable_audio !== false && senderConfig.stage >= 2 && hasSendMedia && mediaRoll < 0.16;
-  const isStickerTurn = !isAudioTurn && !isManualTrigger && senderConfig.stage >= 2 && hasSendSticker && mediaRoll >= 0.16 && mediaRoll < 0.26;
-  const isImageTurn = !isAudioTurn && !isStickerTurn && !isManualTrigger && senderConfig.stage >= 2 && hasSendMedia && mediaRoll >= 0.26 && mediaRoll < 0.33;
-  const isPollTurn = !isAudioTurn && !isStickerTurn && !isImageTurn && !isManualTrigger && senderConfig.stage >= 3 && hasSendPoll && mediaRoll >= 0.33 && mediaRoll < 0.35;
+  const isStickerTurn = !isAudioTurn && !isManualTrigger && senderConfig.stage >= 2 && hasSendSticker && mediaRoll >= 0.16 && mediaRoll < 0.24;
 
   let turnActionType: WarmupLog["action_type"] = "text";
   let messageText = "";
   let genResult = { provider: "native", modelUsed: "dialogue_bank" };
   let stickerB64: string | null = null;
-  let imagePayload: { base64: string; mimetype: string; caption: string; sha256: string } | null = null;
-  let pollPayload: { name: string; values: string[]; selectableCount: number } | null = null;
+  let audioSample: { base64: string; durationMs: number; mimetype: string; sha256: string } | null = null;
 
   if (isAudioTurn) {
     turnActionType = "audio";
     messageText = getRandomCasualVoiceNote();
+    const voice = getRandomWarmupVoice(`${senderConfig.instance_name}:${conversation.id}`);
+    audioSample = {
+      base64: voice.base64 || getRandomWarmupVoiceBase64() || CASUAL_OPUS_BASE64,
+      durationMs: voice.durationMs,
+      mimetype: voice.mimetype || "audio/ogg; codecs=opus",
+      sha256: voice.sha256,
+    };
+    genResult = {
+      provider: "native_audio",
+      modelUsed: audioSample.sha256 ? `ogg_opus_${audioSample.sha256.slice(0, 8)}` : "ogg_opus_ptt",
+    };
   } else if (isStickerTurn) {
     turnActionType = "sticker";
     const stk = createDynamicWarmupSticker(`${senderConfig.instance_name}:${conversation.id}`);
     stickerB64 = stk.base64;
     messageText = "[Figurinha enviada]";
-    genResult = { provider: "native_media", modelUsed: `webp_vp8l_${stk.sha256.slice(0, 8)}` };
-  } else if (isImageTurn) {
-    turnActionType = "image";
-    imagePayload = createDynamicWarmupImage(`${senderConfig.instance_name}:${conversation.id}`);
-    messageText = imagePayload.caption || "[Foto casual enviada]";
-    genResult = { provider: "native_media", modelUsed: `png_${imagePayload.sha256.slice(0, 8)}` };
-  } else if (isPollTurn) {
-    turnActionType = "poll";
-    pollPayload = pickCasualWarmupPoll(`${senderConfig.instance_name}:${conversation.id}`);
-    messageText = `📊 Enquete: ${pollPayload.name}`;
-    genResult = { provider: "native_poll", modelUsed: "casual_poll_pt_br" };
+    genResult = { provider: "native_media", modelUsed: `webp_vp8l_512_${stk.sha256.slice(0, 8)}` };
   } else {
     const speakerRole = conversation.turn_count % 2 === 0 ? "A" : "B";
     const generated = await generateWarmupMessage({
@@ -1822,14 +2676,25 @@ export async function executeWarmupTurn(opts: {
     genResult = { provider: generated.provider, modelUsed: generated.modelUsed };
   }
 
-  // 7. Simulação de Digitação Humana (com hesitação natural ocasional) ou Gravação de Áudio
-  if (senderConfig.enable_typing && !isStickerTurn && !isPollTurn) {
+  // 7. Simulação de Digitação Humana (log-normal) ou Gravação de Áudio (duração real do OGG Opus!)
+  let presenceAlreadySent = false;
+  if (senderConfig.enable_typing && !isStickerTurn) {
     const presenceType = isAudioTurn ? "recording" : "composing";
-    const typingMs = calculateTypingDuration(
-      messageText.length,
-      senderConfig.min_typing_seconds || 3,
-      senderConfig.max_typing_seconds || 10
-    );
+    const minTypMs = Math.max(1000, (senderConfig.min_typing_seconds || 3) * 1000);
+    const maxTypMs = Math.max(minTypMs, (senderConfig.max_typing_seconds || 10) * 1000);
+    const baseTypingMs = isAudioTurn && audioSample
+      ? Math.max(1500, Math.min(25_000, Math.round(audioSample.durationMs * (0.95 + Math.random() * 0.2))))
+      : sampleLogNormalMs(
+          calculateTypingDuration(
+            messageText.length,
+            senderConfig.min_typing_seconds || 3,
+            senderConfig.max_typing_seconds || 10
+          ),
+          0.35,
+          minTypMs,
+          maxTypMs
+        );
+    const typingMs = isTestEnv ? Math.min(baseTypingMs, 25) : baseTypingMs;
 
     await logWarmupAction({
       client_id: clientId,
@@ -1839,30 +2704,37 @@ export async function executeWarmupTurn(opts: {
       receiver_phone: receiverPhone,
       message_text: `Simulando ${isAudioTurn ? "gravação de áudio..." : "digitação humana..."} (${Math.round(typingMs / 1000)}s)`,
       action_type: "presence",
-      details: { typing_ms: typingMs, presence: presenceType },
+      details: {
+        typing_ms: typingMs,
+        presence: presenceType,
+        real_audio_duration_ms: isAudioTurn && audioSample ? audioSample.durationMs : undefined,
+      },
     });
 
-    try {
-      await evolution.sendPresence(targetJid, presenceType, senderConfig.instance_name);
-    } catch { }
+    if (!useChannelGo) {
+      try {
+        await evolution.sendPresence(targetJid, presenceType, senderConfig.instance_name);
+        presenceAlreadySent = true;
+      } catch { }
+    }
 
     const effectiveWait = isManualTrigger ? Math.min(typingMs, 3500) : typingMs;
     await new Promise((r) => setTimeout(r, effectiveWait));
 
     // Hesitação humana (~15% em texto automático): para brevemente e retoma antes de enviar
-    if (!isAudioTurn && !isImageTurn && !isManualTrigger && Math.random() < 0.15) {
+    if (!useChannelGo && !isAudioTurn && !isManualTrigger && Math.random() < 0.15) {
       try {
         await evolution.sendPresence(targetJid, "paused", senderConfig.instance_name);
-        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : 750 + Math.floor(Math.random() * 650)));
+        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : sampleLogNormalMs(1100, 0.4, 600, 2600)));
         await evolution.sendPresence(targetJid, "composing", senderConfig.instance_name);
-        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : 900 + Math.floor(Math.random() * 800)));
+        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : sampleLogNormalMs(1250, 0.4, 700, 3000)));
       } catch { }
     }
   }
 
-  // Determina se haverá citação (`quoted`) ou divisão natural de frase em 2 partes
+  // Determina se haverá citação (`quoted`, 15–25% dos turnos -> 20%) ou divisão natural de frase em 2 partes
   let quotedOpt: { key: { id: string; fromMe: boolean; remoteJid: string } } | undefined;
-  if (turnActionType === "text" && !isManualTrigger && Math.random() < 0.25) {
+  if (turnActionType === "text" && !isManualTrigger && Math.random() < 0.2) {
     const lastPartnerWithId = [...(conversation.history || [])]
       .reverse()
       .find((h) => h.sender !== senderConfig.instance_name && h.message_id);
@@ -1887,86 +2759,83 @@ export async function executeWarmupTurn(opts: {
     return [sepMatch[1].trim(), sepMatch[2].trim()] as const;
   })();
 
-  // 8. Envio Efetivo (Áudio, Figurinha, Foto única, Enquete ou Texto com quoted/split orgânico)
-  const senderProvider = await resolveWarmupChannelProvider(clientId, senderConfig.instance_name);
-  const useChannelGo = senderProvider === "evolution_go";
-  let sendResult: any = null;
+  // 8. Envio Efetivo (Áudio PTT com skipPresence, Figurinha 512x512 ou Texto com quoted/split orgânico)
+  type RawSendResult = {
+    ok?: boolean;
+    error?: string;
+    id?: string;
+    messageId?: string;
+    key?: { id?: string };
+    data?: { key?: { id?: string } };
+  } | null;
+
+  let sendResult: RawSendResult = null;
   try {
-    if (isAudioTurn) {
-      const voiceB64 = getRandomWarmupVoiceBase64() || CASUAL_OPUS_BASE64;
-      sendResult = useChannelGo
-        ? await channel.sendMedia(
+    if (isAudioTurn && audioSample) {
+      const audioDelay = sampleLogNormalMs(1350, 0.35, 650, 2800);
+      if (useChannelGo) {
+        sendResult = (await channel.sendMedia(
           targetJid,
           "",
-          { type: "audio", base64: voiceB64, mimetype: "audio/ogg; codecs=opus" },
+          { type: "audio", base64: audioSample.base64, mimetype: audioSample.mimetype },
           senderConfig.instance_name,
-          { delay: 1200 + Math.floor(Math.random() * 900) },
-        )
-        : await evolution.sendMedia(
+          { delay: audioDelay }
+        )) as RawSendResult;
+      } else {
+        const mediaOpts: { delay: number; encoding: boolean; skipPresence?: boolean } = {
+          delay: audioDelay,
+          encoding: true,
+          skipPresence: presenceAlreadySent,
+        };
+        const evoSendMedia = evolution.sendMedia as unknown as (
+          number: string,
+          caption: string,
+          mediaData: { type: "audio"; base64: string; mimetype: string },
+          instance: string,
+          options: { delay: number; encoding: boolean; skipPresence?: boolean }
+        ) => Promise<RawSendResult>;
+        sendResult = await evoSendMedia(
           targetJid,
           "",
-          { type: "audio", base64: voiceB64, mimetype: "audio/ogg; codecs=opus" },
+          { type: "audio", base64: audioSample.base64, mimetype: audioSample.mimetype },
           senderConfig.instance_name,
-          { delay: 1200 + Math.floor(Math.random() * 900), encoding: true }
+          mediaOpts
         );
+      }
     } else if (isStickerTurn && stickerB64) {
-      sendResult = await evolution.sendSticker(targetJid, stickerB64, senderConfig.instance_name, {
-        delay: 700 + Math.floor(Math.random() * 600),
-      });
-    } else if (isImageTurn && imagePayload) {
-      sendResult = useChannelGo
-        ? await channel.sendMedia(
-          targetJid,
-          imagePayload.caption,
-          { type: "image", base64: imagePayload.base64, mimetype: imagePayload.mimetype },
-          senderConfig.instance_name,
-          { delay: 1100 + Math.floor(Math.random() * 900) },
-        )
-        : await evolution.sendMedia(
-          targetJid,
-          imagePayload.caption,
-          { type: "image", base64: imagePayload.base64, mimetype: imagePayload.mimetype },
-          senderConfig.instance_name,
-          { delay: 1100 + Math.floor(Math.random() * 900) }
-        );
-    } else if (isPollTurn && pollPayload) {
-      sendResult = await evolution.sendPoll(
-        targetJid,
-        pollPayload.name,
-        pollPayload.values,
-        pollPayload.selectableCount,
-        senderConfig.instance_name
-      );
+      sendResult = (await evolution.sendSticker(targetJid, stickerB64, senderConfig.instance_name, {
+        delay: sampleLogNormalMs(900, 0.35, 450, 1800),
+      })) as RawSendResult;
     } else if (splitParts) {
-      const part1Res: any = useChannelGo
+      const part1Res = (useChannelGo
         ? await channel.sendMessage(targetJid, splitParts[0], senderConfig.instance_name)
-        : await evolution.sendTextMessage(targetJid, splitParts[0], senderConfig.instance_name);
+        : await evolution.sendTextMessage(targetJid, splitParts[0], senderConfig.instance_name)) as RawSendResult;
       registerWarmupSend(part1Res?.key?.id || part1Res?.id || part1Res?.messageId || part1Res?.data?.key?.id);
-      if (senderConfig.enable_typing) {
+      if (senderConfig.enable_typing && !useChannelGo) {
         try {
           await evolution.sendPresence(targetJid, "composing", senderConfig.instance_name);
         } catch { }
-        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : 800 + Math.floor(Math.random() * 900)));
+        await new Promise((r) => setTimeout(r, isTestEnv ? 10 : sampleLogNormalMs(1150, 0.4, 650, 2600)));
       }
-      sendResult = useChannelGo
+      sendResult = (useChannelGo
         ? await channel.sendMessage(targetJid, splitParts[1], senderConfig.instance_name)
-        : await evolution.sendTextMessage(targetJid, splitParts[1], senderConfig.instance_name);
+        : await evolution.sendTextMessage(targetJid, splitParts[1], senderConfig.instance_name)) as RawSendResult;
     } else if (quotedOpt) {
-      sendResult = useChannelGo
+      sendResult = (useChannelGo
         ? await channel.sendMessage(targetJid, messageText, senderConfig.instance_name)
         : await evolution.sendTextMessage(targetJid, messageText, senderConfig.instance_name, {
           quoted: quotedOpt,
-        });
+        })) as RawSendResult;
     } else {
-      sendResult = useChannelGo
+      sendResult = (useChannelGo
         ? await channel.sendMessage(targetJid, messageText, senderConfig.instance_name)
-        : await evolution.sendTextMessage(targetJid, messageText, senderConfig.instance_name);
+        : await evolution.sendTextMessage(targetJid, messageText, senderConfig.instance_name)) as RawSendResult;
     }
     if (sendResult && typeof sendResult === "object" && "ok" in sendResult && sendResult.ok === false) {
       throw new Error(String(sendResult.error || "Falha no provedor WhatsApp"));
     }
-  } catch (err: any) {
-    const rawErrMsg = err?.message || String(err);
+  } catch (err: unknown) {
+    const rawErrMsg = err instanceof Error ? err.message : String(err);
     const errorMsg = `Erro ao enviar no WhatsApp: ${rawErrMsg}`;
     await handleInstanceFailure(clientId, senderConfig, errorMsg, {
       isTransientInfra: isTransientInfraError(rawErrMsg),
@@ -1990,12 +2859,10 @@ export async function executeWarmupTurn(opts: {
     sender_phone: senderPhone,
     receiver_phone: receiverPhone,
     message_text: isAudioTurn
-      ? `🎤 Áudio PTT gravado na hora: "${messageText}"`
+      ? `🎤 Áudio PTT gravado na hora (${Math.round((audioSample?.durationMs || 2500) / 1000)}s): "${messageText}"`
       : isStickerTurn
-        ? "🎭 Enviou figurinha WebP exclusiva para manter naturalidade"
-        : isImageTurn
-          ? `🖼️ Enviou imagem exclusiva${imagePayload?.caption ? `: "${imagePayload.caption}"` : ""}`
-          : messageText,
+        ? "🎭 Enviou figurinha WebP 512x512 exclusiva para manter naturalidade"
+        : messageText,
     action_type: turnActionType,
     details: {
       message_id: messageId,
@@ -2004,13 +2871,22 @@ export async function executeWarmupTurn(opts: {
       turn: conversation.turn_count + 1,
       quoted: Boolean(quotedOpt),
       split_parts: Boolean(splitParts),
+      real_audio_duration_ms: isAudioTurn && audioSample ? audioSample.durationMs : undefined,
     },
   });
 
-  // 9. Confirmação de Leitura e Tique Azul no Destinatário (com Atraso Humano Variável + Fila Persistente)
-  if (receiverConfig.enable_blue_ticks !== false && senderPhone) {
+  // 9. Confirmação de Leitura e Tique Azul no Destinatário (com Atraso Humano Log-Normal + Fila Persistente)
+  const receiverIsGo = receiverProvider === "evolution_go";
+  if (!receiverIsGo && receiverConfig.enable_blue_ticks !== false && senderPhone) {
     const senderJid = `${senderPhone}@s.whatsapp.net`;
-    const readDelayMs = calculateReadReceiptDelayMs(Boolean(isManualTrigger));
+    const readDelayMs = isTestEnv
+      ? calculateReadReceiptDelayMs(Boolean(isManualTrigger))
+      : sampleLogNormalMs(
+          calculateReadReceiptDelayMs(Boolean(isManualTrigger)),
+          0.55,
+          isManualTrigger ? 800 : 3000,
+          isManualTrigger ? 3500 : 120_000
+        );
 
     const performReadConfirmation = async () => {
       try {
@@ -2028,8 +2904,9 @@ export async function executeWarmupTurn(opts: {
           action_type: "presence",
           details: { message_id: messageId, delay_ms: readDelayMs, read_receipt: true },
         });
-      } catch (err: any) {
-        console.error(`[WARMUP] Erro ao marcar como lido em ${receiverConfig.instance_name}:`, err?.message);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[WARMUP] Erro ao marcar como lido em ${receiverConfig.instance_name}:`, msg);
       }
     };
 
@@ -2061,21 +2938,28 @@ export async function executeWarmupTurn(opts: {
     }
   }
 
-  // 10. Reação de Emoji (probabilidade ~28% com atraso humano variável + Fila Persistente)
-  if (receiverConfig.enable_reactions !== false && senderPhone && (isManualTrigger || Math.random() < 0.28)) {
+  // 10. Reação de Emoji (probabilidade ~14% orgânica com atraso log-normal + Fila Persistente)
+  if (!receiverIsGo && receiverConfig.enable_reactions !== false && senderPhone && (isManualTrigger || Math.random() < 0.14)) {
     const reactionEmoji = getRandomReaction();
-    const reactionDelayMs = calculateReactionDelayMs(Boolean(isManualTrigger));
+    const reactionDelayMs = isTestEnv
+      ? calculateReactionDelayMs(Boolean(isManualTrigger))
+      : sampleLogNormalMs(
+          calculateReactionDelayMs(Boolean(isManualTrigger)),
+          0.5,
+          isManualTrigger ? 800 : 4000,
+          isManualTrigger ? 3500 : 35_000
+        );
 
     const performReaction = async () => {
       try {
         const senderJid = `${senderPhone}@s.whatsapp.net`;
-        const reactRes: any = await evolution.sendReaction(
+        const reactRes = (await evolution.sendReaction(
           senderJid,
           messageId,
           reactionEmoji,
           receiverConfig.instance_name,
           false
-        );
+        )) as RawSendResult;
         registerWarmupSend(reactRes?.key?.id || reactRes?.data?.key?.id || reactRes?.id);
         await logWarmupAction({
           client_id: clientId,
@@ -2120,7 +3004,7 @@ export async function executeWarmupTurn(opts: {
     }
   }
 
-  // 11. Atualização atômica dos contadores diários e pontuação de saúde (RPC 033 + fallback)
+  // 11. Atualização atômica dos contadores diários e pontuação de saúde (RPC 036/033 + fallback)
   const nowIso = new Date().toISOString();
   const senderCounter = await incrementWarmupDailyCountersAtomic({
     clientId,
@@ -2164,18 +3048,45 @@ export async function executeWarmupTurn(opts: {
     }).catch(() => { });
   }
 
-  // 12. Atualização da conversa ativa (com cooldown longo ao encerrar sessão e jitter nos segundos)
+  // 12. Atualização da conversa ativa com distribuição Log-Normal de intervalo + telemetria MTI
   const updatedTurnCount = conversation.turn_count + 1;
   const isFinished = updatedTurnCount >= conversation.max_turns;
 
   const minSec = senderConfig.min_interval_seconds || 90;
   const maxSec = senderConfig.max_interval_seconds || 300;
-  const turnIntervalSec = Math.floor(Math.random() * (maxSec - minSec + 1)) + minSec;
-  const secondJitter = isTestEnv ? 0 : Math.floor(Math.random() * 47);
-  const nextIntervalSec = isFinished
-    ? calculateInterConversationCooldownSec(senderConfig.stage || 1) + secondJitter
-    : turnIntervalSec + secondJitter;
-  const nextTurnAt = new Date(Date.now() + nextIntervalSec * 1000).toISOString();
+  const medianTurnMs = Math.round(((minSec + maxSec) / 2) * 1000);
+  const turnIntervalMs = sampleLogNormalMs(medianTurnMs, 0.52, minSec * 1000, maxSec * 1000);
+  const finishedCooldownMs = sampleLogNormalMs(
+    calculateInterConversationCooldownSec(senderConfig.stage || 1) * 1000,
+    0.45,
+    20 * 60 * 1000,
+    90 * 60 * 1000
+  );
+  const secondJitterMs = isTestEnv ? 0 : Math.floor(Math.random() * 59_000);
+  const nextIntervalMs = isFinished
+    ? finishedCooldownMs + secondJitterMs
+    : turnIntervalMs + secondJitterMs;
+  const nextTurnAt = new Date(Date.now() + nextIntervalMs).toISOString();
+
+  // Registra telemetria comportamental no motor MetaTrustIndex (sem bloquear envio)
+  void recordMetaTelemetryEvent(clientId, senderConfig.instance_name, {
+    peerId: receiverPhone || receiverConfig.instance_name,
+    isExternalOrAnchor: false,
+    direction: "outbound",
+    format: quotedOpt ? "quoted_text" : turnActionType,
+    intervalMs: turnIntervalMs,
+    textHash: messageText.slice(0, 80).toLowerCase(),
+    conversationDepth: updatedTurnCount,
+    nowIso,
+  }).catch(() => null);
+  void recordMetaTelemetryEvent(clientId, receiverConfig.instance_name, {
+    peerId: senderPhone || senderConfig.instance_name,
+    isExternalOrAnchor: false,
+    direction: "inbound",
+    format: turnActionType,
+    conversationDepth: updatedTurnCount,
+    nowIso,
+  }).catch(() => null);
 
   const newTurn: WarmupConversationTurn = {
     sender: senderConfig.instance_name,

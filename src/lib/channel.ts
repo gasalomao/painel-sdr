@@ -292,7 +292,7 @@ export async function sendMedia(
   caption: string,
   mediaData: MediaData,
   instanceName: string,
-  options?: { delay?: number }
+  options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
 ): Promise<SendResult> {
   // GARANTIA ANTI-LINK: baixa a URL server-side e converte pra base64 ANTES
   // de chamar o provider. Sem isso, quando o agente IA envia uma foto de
@@ -305,7 +305,7 @@ export async function sendMedia(
   if (ch.provider === "whatsapp_cloud") {
     const cfg = ensureCloudConfig(ch);
     return whatsappCloud.sendMedia(cfg, remoteJid, {
-      type: resolvedMedia.type === "audio" ? "audio" : (resolvedMedia.type as any),
+      type: resolvedMedia.type,
       base64: resolvedMedia.base64,
       fileName: resolvedMedia.fileName,
       mimetype: resolvedMedia.mimetype,
@@ -326,12 +326,340 @@ export async function sendMedia(
     if (fallbackRes.ok) return fallbackRes;
   }
 
-  if (fallback) {
-    const fallbackRes = await fallback.sendMedia(remoteJid, caption, resolvedMedia, instanceName, options);
-    if (fallbackRes.ok) return fallbackRes;
+  return res;
+}
+
+interface EvolutionGoConnectionCreds {
+  url: string;
+  apiKey: string;
+  token: string;
+}
+
+async function resolveEvolutionGoCredentials(instanceName: string): Promise<EvolutionGoConnectionCreds | null> {
+  let goUrl = process.env.EVOLUTION_GO_URL || "";
+  let goKey = process.env.EVOLUTION_GO_KEY || "";
+
+  try {
+    const settingsQuery = supabase.from("app_settings").select("key, value");
+    if (settingsQuery && typeof settingsQuery.in === "function") {
+      const { data: settings } = await settingsQuery.in("key", ["evolution_go_url", "evolution_go_key"]);
+      for (const r of (settings || []) as Array<{ key?: string; value?: string | null }>) {
+        if (r.key === "evolution_go_url" && r.value) goUrl = r.value;
+        if (r.key === "evolution_go_key" && r.value) goKey = r.value;
+      }
+    }
+  } catch {
+    /* fallback para env */
   }
 
-  return res;
+  const cleanUrl = goUrl.trim().replace(/\/+$/, "");
+  if (!cleanUrl) return null;
+
+  let token = goKey;
+  try {
+    const { data: connData } = await supabase
+      .from("channel_connections")
+      .select("provider_config")
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const cfg = (connData as { provider_config?: Record<string, unknown> } | null)?.provider_config;
+    const dedicated = typeof cfg?.evo_go_token === "string" ? cfg.evo_go_token.trim() : "";
+    if (dedicated) token = dedicated;
+  } catch {
+    /* fallback para goKey */
+  }
+
+  return { url: cleanUrl, apiKey: goKey, token: token || goKey };
+}
+
+function formatGoNumberTarget(remoteJid: string): string {
+  const cleaned = String(remoteJid || "").replace(/^phone:/i, "").trim();
+  if (!cleaned) return "";
+  if (cleaned.includes("@g.us") || cleaned.includes("@lid")) return cleaned;
+  return cleaned.replace(/@.*$/, "").replace(/\D/g, "");
+}
+
+async function postEvolutionGoAction(
+  instanceName: string,
+  path: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number = 8000
+): Promise<{ ok: boolean; data?: unknown }> {
+  const creds = await resolveEvolutionGoCredentials(instanceName);
+  if (!creds) return { ok: false };
+  try {
+    const res = await fetch(`${creds.url}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: creds.apiKey,
+        token: creds.token,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false };
+    const data: unknown = await res.json().catch(() => ({}));
+    return { ok: true, data };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Envia estado de presença ("composing" | "recording" | "paused") de forma consistente
+ * para `evolution` e `evolution_go`, com fallback limpo e fail-safe (nunca lança erro fatal).
+ */
+export async function sendPresence(
+  remoteJid: string,
+  presence: "composing" | "recording" | "paused",
+  instanceName: string,
+  delayMs?: number
+): Promise<boolean> {
+  const ch = await resolveChannel(instanceName);
+  if (ch.provider === "whatsapp_cloud") return false;
+
+  const resolvedDelay =
+    delayMs !== undefined && Number.isFinite(delayMs) && delayMs > 0
+      ? Math.max(400, Math.min(30_000, Math.round(delayMs)))
+      : 900 + Math.floor(Math.random() * 1600);
+
+  const tryGo = async (): Promise<boolean> => {
+    const target = formatGoNumberTarget(remoteJid);
+    if (!target) return false;
+    const res = await postEvolutionGoAction(
+      instanceName,
+      "/message/presence",
+      {
+        instance: instanceName,
+        number: target,
+        presence,
+        state: presence,
+        delay: resolvedDelay,
+      },
+      Math.max(6000, Math.min(15_000, resolvedDelay + 3000))
+    );
+    return res.ok;
+  };
+
+  const tryV2 = async (): Promise<boolean> => {
+    try {
+      const { evolution } = await import("@/lib/evolution");
+      const res = await evolution.sendPresence(remoteJid, presence, instanceName, resolvedDelay);
+      return Boolean(res);
+    } catch {
+      return false;
+    }
+  };
+
+  if (ch.provider === "evolution_go") {
+    if (await tryGo()) return true;
+    return tryV2();
+  }
+
+  if (await tryV2()) return true;
+  return tryGo();
+}
+
+/**
+ * Marca mensagens como lidas (tiques azuis) de forma consistente para `evolution` e `evolution_go`,
+ * com fallback limpo sem quebrar o chamador.
+ */
+export async function markAsRead(
+  messages: Array<{ remoteJid: string; id: string; fromMe?: boolean }>,
+  instanceName: string
+): Promise<boolean> {
+  if (!messages || messages.length === 0) return false;
+  const ch = await resolveChannel(instanceName);
+  if (ch.provider === "whatsapp_cloud") return false;
+
+  const tryGo = async (): Promise<boolean> => {
+    let anyOk = false;
+    for (const msg of messages) {
+      const target = formatGoNumberTarget(msg.remoteJid);
+      if (!target || !msg.id) continue;
+      const res = await postEvolutionGoAction(
+        instanceName,
+        "/message/markread",
+        {
+          instance: instanceName,
+          number: target,
+          remoteJid: msg.remoteJid,
+          id: msg.id,
+          messageId: msg.id,
+          messageIds: [msg.id],
+          fromMe: Boolean(msg.fromMe),
+        },
+        6000
+      );
+      if (res.ok) anyOk = true;
+    }
+    return anyOk;
+  };
+
+  const tryV2 = async (): Promise<boolean> => {
+    try {
+      const { evolution } = await import("@/lib/evolution");
+      const res = await evolution.markMessageAsRead(messages, instanceName);
+      return Boolean(res);
+    } catch {
+      return false;
+    }
+  };
+
+  if (ch.provider === "evolution_go") {
+    if (await tryGo()) return true;
+    return tryV2();
+  }
+
+  if (await tryV2()) return true;
+  return tryGo();
+}
+
+/**
+ * Envia reação com emoji em uma mensagem de forma consistente para `evolution` e `evolution_go`,
+ * com fallback limpo sem quebrar o chamador.
+ */
+export async function sendReaction(
+  remoteJid: string,
+  messageId: string,
+  reaction: string,
+  instanceName: string,
+  options?: { fromMe?: boolean; participant?: string }
+): Promise<boolean> {
+  if (!remoteJid || !messageId) return false;
+  const ch = await resolveChannel(instanceName);
+  if (ch.provider === "whatsapp_cloud") return false;
+
+  const tryGo = async (): Promise<boolean> => {
+    const target = formatGoNumberTarget(remoteJid);
+    if (!target) return false;
+    const payload: Record<string, unknown> = {
+      instance: instanceName,
+      number: target,
+      remoteJid,
+      id: messageId,
+      messageId,
+      reaction,
+      emoji: reaction,
+      fromMe: Boolean(options?.fromMe),
+    };
+    if (options?.participant) {
+      payload.participant = options.participant;
+    }
+    const res = await postEvolutionGoAction(instanceName, "/message/react", payload, 8000);
+    return res.ok;
+  };
+
+  const tryV2 = async (): Promise<boolean> => {
+    try {
+      const { evolution } = await import("@/lib/evolution");
+      const res = await evolution.sendReaction(
+        remoteJid,
+        messageId,
+        reaction,
+        instanceName,
+        Boolean(options?.fromMe),
+        options?.participant
+      );
+      return Boolean(res);
+    } catch {
+      return false;
+    }
+  };
+
+  if (ch.provider === "evolution_go") {
+    if (await tryGo()) return true;
+    return tryV2();
+  }
+
+  if (await tryV2()) return true;
+  return tryGo();
+}
+
+/**
+ * Envia áudio PTT nativo do WhatsApp de forma consistente para `evolution`, `evolution_go`
+ * e `whatsapp_cloud`, respeitando `skipPresence` e com fallback limpo entre providers Evolution.
+ */
+export async function sendWhatsAppAudio(
+  remoteJid: string,
+  audio: {
+    base64?: string;
+    url?: string;
+    mediaUrl?: string;
+    fileName?: string;
+    mimetype?: string;
+  },
+  instanceName: string,
+  options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
+): Promise<SendResult> {
+  const resolvedMedia = await ensureBase64({
+    type: "audio",
+    base64: audio.base64,
+    url: audio.url,
+    mediaUrl: audio.mediaUrl,
+    fileName: audio.fileName || "audio.ogg",
+    mimetype: audio.mimetype || "audio/ogg; codecs=opus",
+  });
+
+  const ch = await resolveChannel(instanceName);
+  if (ch.provider === "whatsapp_cloud") {
+    const cfg = ensureCloudConfig(ch);
+    return whatsappCloud.sendMedia(cfg, remoteJid, {
+      type: "audio",
+      base64: resolvedMedia.base64,
+      fileName: resolvedMedia.fileName,
+      mimetype: resolvedMedia.mimetype,
+      caption: "",
+    });
+  }
+
+  const audioSource = resolvedMedia.base64 || resolvedMedia.mediaUrl || resolvedMedia.url || "";
+  if (!audioSource) {
+    return { ok: false, error: "Áudio sem base64 nem URL — nada para enviar." };
+  }
+
+  const sendViaV2 = async (): Promise<SendResult> => {
+    try {
+      const { evolution } = await import("@/lib/evolution");
+      const res = await evolution.sendWhatsAppAudio(remoteJid, audioSource, instanceName, options);
+      const dataObj = res as { key?: { id?: string }; messageId?: string; id?: string; data?: { key?: { id?: string } } } | null;
+      const msgId = dataObj?.key?.id || dataObj?.messageId || dataObj?.id || dataObj?.data?.key?.id;
+      return { ok: true, messageId: msgId, status: "sent" };
+    } catch (err: unknown) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const sendViaGo = async (): Promise<SendResult> => {
+    if (!options?.skipPresence) {
+      await postEvolutionGoAction(
+        instanceName,
+        "/message/presence",
+        {
+          instance: instanceName,
+          number: formatGoNumberTarget(remoteJid),
+          presence: "recording",
+          state: "recording",
+          delay: options?.presenceDelayMs ?? 1500,
+        },
+        6000
+      ).catch(() => {});
+    }
+    return evolutionGo.sendMedia(remoteJid, "", resolvedMedia, instanceName, options);
+  };
+
+  if (ch.provider === "evolution_go") {
+    const primaryRes = await sendViaGo();
+    if (primaryRes.ok) return primaryRes;
+    const fallbackRes = await sendViaV2();
+    return fallbackRes.ok ? fallbackRes : primaryRes;
+  }
+
+  const primaryRes = await sendViaV2();
+  if (primaryRes.ok) return primaryRes;
+  const fallbackRes = await sendViaGo();
+  return fallbackRes.ok ? fallbackRes : primaryRes;
 }
 
 export async function checkWhatsAppNumbers(numbers: string[], instanceName: string): Promise<Record<string, boolean>> {

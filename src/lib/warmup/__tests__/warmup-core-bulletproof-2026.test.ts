@@ -389,23 +389,38 @@ describe("Warmup Core Bulletproof 2026 — Deliverables 1-7 + Audit Fixes", () =
     ).toBe(true);
   });
 
-  it("D2: grace period de 15 min no unanswered_brake + janela >= allowed_end_hour + auto-recuperação 3h e detecção sessionLoggedOut/qr_pending", async () => {
+  it("D2: grace period de 3 min (com kill-switch imediato em >= 2 sem resposta) + janela >= allowed_end_hour + auto-recuperação 3h e detecção sessionLoggedOut/qr_pending", async () => {
     const settings = { ...DEFAULT_MMZAP_GOVERNOR_SETTINGS, allowed_start_hour: 8, allowed_end_hour: 20 };
 
-    // 10 min após início do turno -> grace period de 15 min impede freio precoce
+    // 1 min após início do turno (com 1 envio ainda no grace de 3 min) -> não dispara freio precoce
     const duringGrace = evaluateMmzapShiftGovernor({
       stage: 2,
       mmzapSentToday: 4,
       mmzapInboundToday: 0,
       internalSentToday: 0,
       dailyTarget: 25,
-      mmzapShiftStartedAt: new Date(NOON_BRT_MS - 10 * 60_000).toISOString(),
+      mmzapShiftStartedAt: new Date(NOON_BRT_MS - 60_000).toISOString(),
       governorSettings: settings,
       nowMs: NOON_BRT_MS,
     });
     expect(duringGrace.shouldStop).toBe(false);
 
-    // 16 min após início do turno -> grace period expirou, unanswered_brake dispara
+    // Kill-switch imediato C5: consecutiveUnansweredSends >= 2 dispara freio mesmo durante os 3 min iniciais
+    const killSwitch = evaluateMmzapShiftGovernor({
+      stage: 2,
+      mmzapSentToday: 2,
+      mmzapInboundToday: 0,
+      internalSentToday: 0,
+      dailyTarget: 25,
+      mmzapShiftStartedAt: new Date(NOON_BRT_MS - 60_000).toISOString(),
+      consecutiveUnansweredSends: 2,
+      governorSettings: settings,
+      nowMs: NOON_BRT_MS,
+    });
+    expect(killSwitch.shouldStop).toBe(true);
+    expect(killSwitch.reason).toBe("unanswered_brake");
+
+    // Após expirar grace period de 3 min -> unanswered_brake dispara
     const afterGrace = evaluateMmzapShiftGovernor({
       stage: 2,
       mmzapSentToday: 4,

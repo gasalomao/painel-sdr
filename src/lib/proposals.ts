@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { BRAND } from "@/lib/brand";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export const CRM_SERVICE_TAG_OPTIONS = [
@@ -327,7 +328,7 @@ CONTRATADA: {{contratada_responsavel}} ({{contratada_nome}})`;
 
 export function createDefaultProposalTemplate(): ProposalStudioTemplate {
   return {
-    studioName: "Salomão Web Studio",
+    studioName: BRAND.name,
     specialistName: "Especialista Digital",
     studioWhatsapp: "",
     studioDocument: "",
@@ -743,7 +744,7 @@ export function renderGovBrContract(params: {
     contratante_telefone: clientInfo.phone || "não informado",
     contratante_email: clientInfo.email || "não informado",
     contratante_endereco: clientInfo.address || "endereço comercial cadastrado",
-    contratada_nome: template.studioName || "Estúdio Digital",
+    contratada_nome: template.studioName || BRAND.name,
     contratada_responsavel: template.specialistName || "Responsável Comercial",
     contratada_documento: template.studioDocument || "a informar",
     contratada_cidade: template.studioCity || "Brasil",

@@ -404,11 +404,13 @@ import {
   tickAutoPromote,
   tickReminders,
 } from "@/lib/appointment-worker";
+import { resetGovernorForTests } from "@/lib/warmup/chip-reputation-governor";
 
 const CLIENT_ID = "tenant-1";
 
 describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
   beforeEach(() => {
+    resetGovernorForTests();
     for (const k of Object.keys(dbState)) dbState[k] = [];
     dbFlags.rejectAttendanceColumns = false;
     dbFlags.rejectNotesColumn = false;
@@ -569,7 +571,21 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
       label: "Comercial 2",
     });
 
-    // Quando nenhum alternativo tem WhatsApp -> found: false
+    // Segunda chamada imediata usa o cache 30d onWhatsApp sem disparar nova consulta na Evolution
+    const cachedFailover = await tryAlternativePhoneFailover({
+      clientId: CLIENT_ID,
+      targetRemoteJid: "551133334444@s.whatsapp.net",
+      primaryPhone: "551133334444",
+      instanceName: "chip_1",
+      leadId: 77,
+    });
+    expect(cachedFailover.found).toBe(true);
+    expect(checkWhatsAppNumbersDetailedMock).toHaveBeenCalledTimes(1);
+
+    // Quando o cache (tabela phone_wa_validation_cache + app_settings) é limpo e nenhum alternativo tem WhatsApp -> found: false
+    resetGovernorForTests();
+    dbState.app_settings = [];
+    dbState.phone_wa_validation_cache = [];
     checkWhatsAppNumbersDetailedMock.mockResolvedValueOnce({
       "5511999887766": { exists: false, jid: null },
       "5511977665544": { exists: false, jid: null },

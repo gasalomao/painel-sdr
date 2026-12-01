@@ -52,8 +52,41 @@ import {
   syncGreetingToCurrentHour,
 } from "@/lib/antiban-mixer";
 import { isFranchiseLead } from "@/lib/mentor-presets";
+import {
+  canDispatchOnInstance,
+  getCachedWaValidation,
+  recordColdOutcome,
+  recordMessageAck,
+  reserveOutboundSlot,
+  setCachedWaValidation,
+  type CanDispatchDecision,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipState, loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
 
 export { isFranchiseLead };
+
+async function isCampaignInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  try {
+    const { data } = await supabase
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    return Boolean(data?.instance_name);
+  } catch {
+    return false;
+  }
+}
 
 export type ColdOutreachPolicy = {
   allowed: boolean;
@@ -1201,26 +1234,34 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
       return { ok: false, error: `Falha ao consultar canal: ${err.message}.` };
     }
 
-    // Proteção cruzada com Aquecedor de Chips: impede iniciar disparo frio em massa
-    // se o chip estiver em quarentena preventiva (Circuit Breaker ativo).
-    // Pulado quando a campanha desligou a Proteção Anti-Ban.
-    if (coldShieldEnabled) try {
-      const { data: warmupCfg } = await supabase
-        .from("whatsapp_warmup_configs")
-        .select("is_quarantined, quarantine_until, quarantine_reason")
-        .eq("client_id", c.client_id)
-        .eq("instance_name", c.instance_name)
-        .maybeSingle();
-
-      if (
-        warmupCfg?.is_quarantined &&
-        warmupCfg.quarantine_until &&
-        new Date(warmupCfg.quarantine_until) > new Date()
-      ) {
-        return {
-          ok: false,
-          error: `O chip "${c.instance_name}" está em quarentena preventiva anti-ban no Aquecedor de Chips (${warmupCfg.quarantine_reason || "múltiplas falhas recentes"}). Aguarde o término da quarentena antes de disparar campanhas.`,
-        };
+    // Trava dura A7 + C3: mesmo quando cold_shield = false, bloqueia D4, D3, D2, quarentena, MMZap e < S5_OUTBOUND_RAMP
+    try {
+      const governed = await isCampaignInstanceGovernedByMeta(c.client_id, c.instance_name);
+      if (governed) {
+        const govPreflight = await canDispatchOnInstance({
+          clientId: c.client_id,
+          instanceName: c.instance_name,
+          kind: "cold",
+          bypassColdShield: !coldShieldEnabled,
+        });
+        if (!govPreflight.allowed) {
+          const reasonMsg =
+            govPreflight.reason ||
+            `Chip "${c.instance_name}" bloqueado pelo governador Anti-Ban (${govPreflight.fsmState}).`;
+          if (govPreflight.hardBlocked && c.status === "running") {
+            await supabase
+              .from("campaigns")
+              .update({
+                status: "paused",
+                last_error: reasonMsg.slice(0, 500),
+                last_error_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", campaignId)
+              .eq("client_id", c.client_id);
+          }
+          return { ok: false, error: reasonMsg };
+        }
       }
     } catch {
       /* tabela opcional em ambientes antigos */
@@ -1475,24 +1516,6 @@ export async function persistOutgoingMessage(opts: {
 }
 const _lastSelectedInstanceByCampaign = new Map<string, { instanceName: string; stageMinIntervalSec?: number; coldShieldEnabled?: boolean }>();
 
-/**
- * Encerra preventivamente o turno ativo do MMZap Browser antes de disparar via Evolution,
- * garantindo ZERO colisão simultânea (duplo-bot no mesmo número WhatsApp).
- */
-async function stopActiveMmzapBeforeSend(clientId: string, instanceName: string): Promise<boolean> {
-  if (!clientId || !instanceName) return false;
-  try {
-    const mod = await import("@/lib/warmup/mmzap-browser-orchestrator");
-    if (typeof mod.stopMmzapSessionForChip === "function") {
-      const res = await mod.stopMmzapSessionForChip(clientId, instanceName, "campaign_active");
-      return Boolean(res?.stopped);
-    }
-  } catch {
-    /* fail-open se worker/orquestrador MMZap não estiver habilitado */
-  }
-  return false;
-}
-
 export async function resolveHealthyCampaignChip(
   clientId: string,
   primaryInstanceName: string,
@@ -1503,9 +1526,9 @@ export async function resolveHealthyCampaignChip(
     hourlyFactor?: number;
     /** Tipo de envio: "cold" (prospecção fria) ou "followup" (cota dedicada dentro do teto combinado). */
     mode?: "cold" | "followup";
-    /** Desliga a Proteção Anti-Ban (cotas, berçário, saúde, quarentena e freio de vácuo) só para este envio. */
+    /** Relaxa cotas suaves de volume; travas duras (D4/D3/D2/quarentena/MMZap/<S5) permanecem invioláveis (A7). */
     bypassColdShield?: boolean;
-    /** Somente consulta elegibilidade sem executar handover de parada do MMZap. */
+    /** Somente consulta elegibilidade sem efeitos colaterais. */
     dryRun?: boolean;
   } = Date.now()
 ): Promise<{
@@ -1514,6 +1537,8 @@ export async function resolveHealthyCampaignChip(
   rotated: boolean;
   policy: ColdOutreachPolicy | null;
   reason?: string;
+  hardBlocked?: boolean;
+  safeDailyColdCapacity?: number;
   mmzapBrowserStatus?: string | null;
   mmzapHandoverStopped?: boolean;
 }> {
@@ -1531,8 +1556,7 @@ export async function resolveHealthyCampaignChip(
     typeof nowMsOrOpts === "object" && nowMsOrOpts?.mode === "followup" ? "followup" : "cold";
   const bypassColdShield =
     typeof nowMsOrOpts === "object" ? Boolean(nowMsOrOpts?.bypassColdShield) : false;
-  const dryRun =
-    typeof nowMsOrOpts === "object" ? Boolean(nowMsOrOpts?.dryRun) : false;
+  const governorKind = outreachMode === "followup" ? "followup" : "cold";
   const targetDdd = extractBrazilDdd(targetRemoteJid);
 
   try {
@@ -1543,7 +1567,7 @@ export async function resolveHealthyCampaignChip(
 
     let { data: warmupRows, error } = await supabase
       .from("whatsapp_warmup_configs")
-      .select("instance_name, phone_number, enabled, stage, days_active, health_score, is_quarantined, quarantine_until, purpose, sent_today, career_mode, cold_outreach_locked_until, mmzap_browser_status, external_warmup_mode")
+      .select("instance_name, phone_number, enabled, stage, days_active, health_score, is_quarantined, quarantine_until, purpose, sent_today, career_mode, rehab_until, cold_outreach_locked_until, mmzap_browser_status, external_warmup_mode, permanently_banned, meta_fsm_state, cohort, banned_reason")
       .eq("client_id", clientId);
 
     if (
@@ -1554,10 +1578,23 @@ export async function resolveHealthyCampaignChip(
     ) {
       const legacyRes = await supabase
         .from("whatsapp_warmup_configs")
-        .select("instance_name, phone_number, enabled, stage, health_score, is_quarantined, quarantine_until, purpose, sent_today")
+        .select("instance_name, phone_number, enabled, stage, days_active, health_score, is_quarantined, quarantine_until, purpose, sent_today, career_mode, cold_outreach_locked_until, mmzap_browser_status, external_warmup_mode")
         .eq("client_id", clientId);
       warmupRows = legacyRes.data as typeof warmupRows;
       error = legacyRes.error;
+    }
+    if (
+      error &&
+      (String(error.code || "") === "42703" ||
+        String(error.code || "") === "PGRST204" ||
+        /column/i.test(String(error.message || "")))
+    ) {
+      const baseRes = await supabase
+        .from("whatsapp_warmup_configs")
+        .select("instance_name, phone_number, enabled, stage, health_score, is_quarantined, quarantine_until, purpose, sent_today")
+        .eq("client_id", clientId);
+      warmupRows = baseRes.data as typeof warmupRows;
+      error = baseRes.error;
     }
 
     const { data: connRows } = await supabase
@@ -1582,22 +1619,62 @@ export async function resolveHealthyCampaignChip(
       }
     }
 
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+
     if (error || !Array.isArray(warmupRows) || warmupRows.length === 0) {
       if (isAutoPoolInstance(primaryInstanceName)) {
         if (openConns.length > 0) {
-          return { ok: true, instanceName: openConns[0], rotated: true, policy: null, reason: "auto_pool" };
+          for (const candidateInst of openConns) {
+            if (metaMap && metaMap[candidateInst]) {
+              const gov = await canDispatchOnInstance({
+                clientId,
+                instanceName: candidateInst,
+                kind: governorKind,
+                bypassColdShield,
+                nowMs,
+              }).catch(() => null);
+              if (gov && !gov.allowed) continue;
+            }
+            return { ok: true, instanceName: candidateInst, rotated: true, policy: null, reason: "auto_pool" };
+          }
+          return { ok: false, instanceName: "", rotated: false, policy: null, reason: "no_eligible_pool_chip", hardBlocked: true };
         }
         return { ok: false, instanceName: "", rotated: false, policy: null, reason: "no_connected_pool_chip" };
+      }
+      if (metaMap && metaMap[primaryInstanceName]) {
+        const gov = await canDispatchOnInstance({
+          clientId,
+          instanceName: primaryInstanceName,
+          kind: governorKind,
+          bypassColdShield,
+          nowMs,
+        }).catch(() => null);
+        if (gov && !gov.allowed) {
+          return {
+            ok: false,
+            instanceName: primaryInstanceName,
+            rotated: false,
+            policy: null,
+            reason: gov.reason || "governor_blocked",
+            hardBlocked: gov.hardBlocked,
+          };
+        }
       }
       return { ok: true, instanceName: primaryInstanceName, rotated: false, policy: null };
     }
 
-    const isChipEligible = (row: any): { eligible: boolean; policy: ColdOutreachPolicy; hourlyCount: number; dailyCount: number; ddd: string | null; reason?: string } => {
+    const isChipEligible = (row: any): { eligible: boolean; hardBlocked?: boolean; policy: ColdOutreachPolicy; hourlyCount: number; dailyCount: number; ddd: string | null; reason?: string } => {
       const inst = String(row.instance_name || "");
       const isQuarantined =
         Boolean(row.is_quarantined) &&
-        Boolean(row.quarantine_until) &&
-        new Date(String(row.quarantine_until)).getTime() > nowMs;
+        (!row.quarantine_until || new Date(String(row.quarantine_until)).getTime() > nowMs);
+      const isPermanentlyBanned =
+        Boolean(row.permanently_banned) || row.meta_fsm_state === "D4_RETIRED_BANNED";
+      const isMmzapRunning = String(row.mmzap_browser_status || "").toLowerCase() === "running";
+      const isRehab =
+        row.meta_fsm_state === "D2_REHAB" ||
+        (row.career_mode === "rehab" &&
+          (!row.rehab_until || new Date(String(row.rehab_until)).getTime() > nowMs));
       const zeroReplyUntil = _zeroReplyBrakeUntil.get(inst) || 0;
       const normalizedStage = Math.max(1, Math.min(4, Math.floor(Number(row.stage || 1))));
       const parsedDaysActive =
@@ -1630,19 +1707,44 @@ export async function resolveHealthyCampaignChip(
           : modeHourlyCap;
       const ddd = extractBrazilDdd(row.phone_number || connPhoneByInstance.get(inst) || null);
 
-      if (bypassColdShield) {
-        // Proteção Anti-Ban desligada para esta campanha: o chip entra na fila
-        // mesmo com cota cheia, berçário, saúde baixa ou quarentena.
-        return { eligible: true, policy, hourlyCount, dailyCount, ddd };
+      // A7: Travas duras INVIOLÁVEIS mesmo quando bypassColdShield === true (cold_shield = false)
+      if (isPermanentlyBanned) {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "chip_retired_banned" };
       }
-      if (isQuarantined) {
-        return { eligible: false, policy, hourlyCount, dailyCount, ddd, reason: "quarantined" };
+      if (isQuarantined || row.meta_fsm_state === "D3_QUARANTINED") {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "quarantined" };
+      }
+      if (isRehab) {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "d2_rehab" };
+      }
+      if (isMmzapRunning) {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "mmzap_running" };
+      }
+      if (normalizedStage <= 1) {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "nursery_stage_1" };
+      }
+      if (outreachMode === "cold") {
+        if (policy.reason === "insufficient_active_days") {
+          return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "insufficient_active_days" };
+        }
+        if (
+          row.meta_fsm_state &&
+          row.meta_fsm_state !== "S5_OUTBOUND_RAMP" &&
+          row.meta_fsm_state !== "S6_VETERAN_STEADY"
+        ) {
+          return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "below_outbound_ramp" };
+        }
+      }
+
+      if (bypassColdShield) {
+        // Switch desligado relaxa apenas cotas de volume/freio zero-reply, nunca segurança dura (A7).
+        return { eligible: true, policy, hourlyCount, dailyCount, ddd };
       }
       if (zeroReplyUntil > nowMs) {
         return { eligible: false, policy, hourlyCount, dailyCount, ddd, reason: "zero_reply_brake" };
       }
       if (!policy.allowed) {
-        return { eligible: false, policy, hourlyCount, dailyCount, ddd, reason: policy.reason || "policy_blocked" };
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: policy.reason || "policy_blocked" };
       }
       if (hourlyCount >= effectiveHourlyCap || combinedHourlyCount >= MAX_COMBINED_HOURLY_PER_CHIP) {
         return {
@@ -1677,6 +1779,52 @@ export async function resolveHealthyCampaignChip(
       return { eligible: true, policy, hourlyCount, dailyCount, ddd };
     };
 
+    const checkGovernorForRow = async (
+      row: Record<string, unknown>,
+      ev: ReturnType<typeof isChipEligible>
+    ): Promise<{ allowed: boolean; hardBlocked: boolean; reason?: string; decision: CanDispatchDecision | null }> => {
+      const inst = String(row.instance_name || "");
+      if (!metaMap || !metaMap[inst]) {
+        await loadMetaChipState(clientId, inst, {
+          config: row as Record<string, unknown> as Partial<import("@/lib/warmup/warmup-types").WarmupConfig>,
+          connectionStatus: openSet.has(inst) ? "open" : null,
+          nowMs,
+        }).catch(() => null);
+      }
+      const decision = await canDispatchOnInstance({
+        clientId,
+        instanceName: inst,
+        kind: governorKind,
+        bypassColdShield,
+        nowMs,
+      }).catch(() => null);
+      if (!decision) {
+        return { allowed: ev.eligible, hardBlocked: Boolean(ev.hardBlocked), reason: ev.reason, decision: null };
+      }
+      if (!decision.allowed) {
+        return {
+          allowed: false,
+          hardBlocked: decision.hardBlocked || Boolean(ev.hardBlocked),
+          reason: decision.reason || ev.reason || "governor_blocked",
+          decision,
+        };
+      }
+      // Anti-"Degrau Mortal": limita disparo frio diário ao teto seguro dinâmico do governador
+      if (
+        outreachMode === "cold" &&
+        !bypassColdShield &&
+        ev.dailyCount >= decision.safeDailyColdCapacity
+      ) {
+        return {
+          allowed: false,
+          hardBlocked: false,
+          reason: "safe_daily_cold_cap",
+          decision,
+        };
+      }
+      return { allowed: true, hardBlocked: false, decision };
+    };
+
     const scoreChipCandidate = (row: any, ev: ReturnType<typeof isChipEligible>, isPrimary: boolean): number => {
       let score = Number(row.health_score ?? 100);
       score -= ev.hourlyCount * 22;
@@ -1704,39 +1852,67 @@ export async function resolveHealthyCampaignChip(
     if (!isAutoPool) {
       const primaryRow = warmupRows.find((r: any) => r.instance_name === primaryInstanceName);
       if (!primaryRow) {
+        if (metaMap && metaMap[primaryInstanceName]) {
+          const gov = await canDispatchOnInstance({
+            clientId,
+            instanceName: primaryInstanceName,
+            kind: governorKind,
+            bypassColdShield,
+            nowMs,
+          }).catch(() => null);
+          if (gov && !gov.allowed) {
+            return {
+              ok: false,
+              instanceName: primaryInstanceName,
+              rotated: false,
+              policy: null,
+              reason: gov.reason || "governor_blocked",
+              hardBlocked: gov.hardBlocked,
+            };
+          }
+        }
         return { ok: true, instanceName: primaryInstanceName, rotated: false, policy: null };
       }
 
       const primaryEval = isChipEligible(primaryRow);
-      if (primaryEval.eligible) {
-        const mmzapStatus = String((primaryRow as any).mmzap_browser_status || "").toLowerCase() || null;
-        let mmzapHandoverStopped = false;
-        if (!dryRun && mmzapStatus === "running") {
-          mmzapHandoverStopped = await stopActiveMmzapBeforeSend(clientId, primaryInstanceName);
-        }
+      if (!primaryEval.eligible) {
         return {
-          ok: true,
+          ok: false,
           instanceName: primaryInstanceName,
           rotated: false,
           policy: primaryEval.policy,
-          mmzapBrowserStatus: mmzapStatus,
-          ...(mmzapHandoverStopped ? { mmzapHandoverStopped: true } : {}),
+          reason: primaryEval.reason || "cold_cap_reached",
+          hardBlocked: Boolean(primaryEval.hardBlocked),
         };
       }
 
-      // Chip fixo selecionado: nunca rotaciona para outro chip; aguarda no próprio chip.
+      const govRes = await checkGovernorForRow(primaryRow, primaryEval);
+      if (!govRes.allowed) {
+        return {
+          ok: false,
+          instanceName: primaryInstanceName,
+          rotated: false,
+          policy: primaryEval.policy,
+          reason: govRes.reason || "governor_blocked",
+          hardBlocked: govRes.hardBlocked,
+          safeDailyColdCapacity: govRes.decision?.safeDailyColdCapacity,
+        };
+      }
+
+      const mmzapStatus = String((primaryRow as any).mmzap_browser_status || "").toLowerCase() || null;
       return {
-        ok: false,
+        ok: true,
         instanceName: primaryInstanceName,
         rotated: false,
         policy: primaryEval.policy,
-        reason: primaryEval.reason || "cold_cap_reached",
+        safeDailyColdCapacity: govRes.decision?.safeDailyColdCapacity,
+        mmzapBrowserStatus: mmzapStatus,
       };
     }
 
     // Modo Pool Automático (__auto_pool__): avalia candidatos conectados e escolhe o melhor chip saudável
     const hasConnInventory = Array.isArray(connRows) && connRows.length > 0;
-    const poolCandidates = warmupRows
+    const preCandidates = warmupRows
       .filter((r: any) => {
         if (!r?.instance_name) return false;
         if (r.enabled === false && r.purpose !== "outbound") return false;
@@ -1751,14 +1927,12 @@ export async function resolveHealthyCampaignChip(
       .filter((item) => item.eval.eligible)
       .sort((a, b) => b.score - a.score);
 
-    if (poolCandidates.length > 0) {
-      const chosen = poolCandidates[0];
+    for (const chosen of preCandidates) {
+      const govRes = await checkGovernorForRow(chosen.row, chosen.eval);
+      if (!govRes.allowed) continue;
+
       const chosenName = String(chosen.row.instance_name);
       const mmzapStatus = String((chosen.row as any).mmzap_browser_status || "").toLowerCase() || null;
-      let mmzapHandoverStopped = false;
-      if (!dryRun && mmzapStatus === "running") {
-        mmzapHandoverStopped = await stopActiveMmzapBeforeSend(clientId, chosenName);
-      }
       const reason =
         preferredInstanceName && chosen.row.instance_name === preferredInstanceName
           ? "sticky_sender"
@@ -1771,8 +1945,8 @@ export async function resolveHealthyCampaignChip(
         rotated: true,
         policy: chosen.eval.policy,
         reason,
+        safeDailyColdCapacity: govRes.decision?.safeDailyColdCapacity,
         mmzapBrowserStatus: mmzapStatus,
-        ...(mmzapHandoverStopped ? { mmzapHandoverStopped: true } : {}),
       };
     }
 
@@ -1976,7 +2150,28 @@ export async function tryAlternativePhoneFailover(params: {
     if (candidates.length === 0) return { found: false };
 
     const candidateDigits = candidates.map((c) => c.digits);
-    const checkMap = await channel.checkWhatsAppNumbersDetailed(candidateDigits, instanceName);
+    const checkMap: Record<string, { exists?: boolean; jid?: string | null }> = {};
+    const uncachedDigits: string[] = [];
+    for (const digits of candidateDigits) {
+      const waHit = await getCachedWaValidation(clientId, digits).catch(() => null);
+      if (waHit && waHit.hit) {
+        checkMap[digits] = { exists: waHit.exists, jid: waHit.jid };
+      } else {
+        uncachedDigits.push(digits);
+      }
+    }
+    if (uncachedDigits.length > 0) {
+      const liveMap = await channel.checkWhatsAppNumbersDetailed(uncachedDigits, instanceName);
+      for (const [k, v] of Object.entries(liveMap || {})) {
+        checkMap[k] = v;
+        const cleanDigits = k.replace(/\D/g, "");
+        if (cleanDigits) {
+          await setCachedWaValidation(clientId, cleanDigits, v?.exists !== false, v?.jid || null).catch(
+            () => null
+          );
+        }
+      }
+    }
 
     for (const cand of candidates) {
       const variants = getBrazilPhoneVariants(cand.digits);
@@ -2331,6 +2526,40 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
     bypassColdShield: !coldShieldEnabled,
   });
   if (!chipResolution.ok) {
+    const isFixedInstance = !isAutoPoolInstance(c.instance_name);
+    const pauseReasons = new Set([
+      "nursery_stage_1",
+      "insufficient_active_days",
+      "quarantined",
+      "chip_retired_banned",
+      "d2_rehab",
+      "below_outbound_ramp",
+      "mmzap_running",
+      "cold_outreach_locked",
+      "low_health_blocked",
+    ]);
+    const shouldPauseFixedCampaign =
+      isFixedInstance &&
+      (Boolean(chipResolution.hardBlocked) || pauseReasons.has(chipResolution.reason || ""));
+
+    if (shouldPauseFixedCampaign) {
+      const pauseMsg = `⛔ Campanha pausada automaticamente (C3/A7): o chip fixo "${c.instance_name}" não está elegível para prospecção fria (${chipResolution.reason || "chip_blocked"}). Aguarde maturação (>= S5_OUTBOUND_RAMP) ou liberação antes de retomar.`;
+      console.warn(`[CAMPAIGN ${c.name}] ${pauseMsg}`);
+      const nowPauseIso = new Date().toISOString();
+      await supabase
+        .from("campaigns")
+        .update({
+          status: "paused",
+          last_error: pauseMsg.slice(0, 500),
+          last_error_at: nowPauseIso,
+          updated_at: nowPauseIso,
+        })
+        .eq("id", campaignId)
+        .eq("client_id", clientId);
+      await addCampaignLog(campaignId, pauseMsg, "error");
+      return "stopped";
+    }
+
     const restMsg =
       chipResolution.reason === "nursery_stage_1" || chipResolution.reason === "insufficient_active_days"
         ? `🍼 Proteção Berçário Anti-Ban: o chip "${c.instance_name}" ainda está em maturação inicial (dias 1–6 / Fase 1 — mínimo 7 dias antes de prospecção fria). Aguardando amadurecer ou outro chip disponível.`
@@ -2472,11 +2701,22 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
   if (!target.remote_jid.includes("@g.us") && !target.remote_jid.includes("@lid")) {
     const phone = target.remote_jid.replace(/@.*$/, "").replace(/\D/g, "");
     if (phone) {
-      // 1. Consulta primeiro o cache pré-validado para evitar a assinatura robótica
-      //    de disparar `USyncQuery (onWhatsApp)` milissegundos antes de `sendMessage`.
+      // 1. Consulta primeiro o cache em memória e o cache persistente de 30 dias (`getCachedWaValidation`)
+      //    para evitar disparar `USyncQuery (onWhatsApp)` repetidamente antes de `sendMessage`.
       const cachedEntry = getCachedCanonicalJid(effectiveInstanceName, phone);
       let entry: { exists?: boolean; jid?: string | null } | null = cachedEntry;
       let checkedLiveNow = false;
+
+      if (!entry) {
+        const persistentCache = await getCachedWaValidation(clientId, phone).catch(() => null);
+        if (persistentCache && persistentCache.hit) {
+          entry = { exists: persistentCache.exists, jid: persistentCache.jid };
+          cacheVerifiedCanonicalJid(effectiveInstanceName, phone, {
+            exists: persistentCache.exists,
+            jid: persistentCache.jid,
+          });
+        }
+      }
 
       if (!entry) {
         const check = await channel.checkWhatsAppNumbersDetailed([phone], effectiveInstanceName);
@@ -2488,6 +2728,9 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
             exists: entry.exists !== false,
             jid: entry.jid,
           });
+          await setCachedWaValidation(clientId, phone, entry.exists !== false, entry.jid || null).catch(
+            () => null
+          );
         }
       }
 
@@ -2839,281 +3082,327 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
       console.warn(`[CAMPAIGN ${c.name}] Erro ao resolver typing delay:`, delayErr?.message);
     }
 
-    for (let i = 0; i < chunks.length; i++) {
-      const chunkText = chunks[i];
-      if (!chunkText) continue;
-
-      // Delay de digitação entre chunks (2 a 5s em ms inteiro) — pula no primeiro.
-      // Mesma fórmula do agente: ~15 chars/seg, clamp [2,5].
-      if (i > 0) {
-        await new Promise((r) => setTimeout(r, calculateChunkTypingMs(chunkText.length)));
-      }
-
-      // Registra cada chunk anti-echo (webhook pode chegar antes de persistir).
-      registerPendingAutomatedSend(effectiveInstanceName, sendJid, chunkText);
-
-      // Envia com delay de presença "digitando..." e linkPreview desativado em 1º contato frio (anti-ban)
-      const result = await channel.sendMessage(sendJid, chunkText, effectiveInstanceName, {
-        delay: typingDelayMs,
-        linkPreview: false,
+    const governedByMeta = await isCampaignInstanceGovernedByMeta(clientId, effectiveInstanceName);
+    let outboundSlot: ReserveSlotResult | null = null;
+    if (governedByMeta) {
+      outboundSlot = await reserveOutboundSlot({
+        clientId,
+        instanceName: effectiveInstanceName,
+        kind: "cold",
+        remoteJid: sendJid,
+        bypassColdShield: !coldShieldEnabled,
       });
-      if (!result || result.ok === false) {
-        throw new Error(result?.error || "Provider recusou o envio da campanha");
-      }
-      const chunkMsgId = (result as any)?.messageId || (result as any)?.key?.id || (result as any)?.data?.key?.id || `bulk-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
-      lastMsgId = chunkMsgId;
-
-      // Persiste cada chunk no chat (pra IA ter contexto de todas as partes).
-      try {
-        await persistOutgoingMessage({
-          sessionId: sess?.sessionId || null,
-          remoteJid: sendJid,
-          instanceName: effectiveInstanceName,
-          msgId: chunkMsgId,
-          text: chunkText,
-          clientId,
-        });
-      } catch (persistErr: any) {
-        const m = `⚠ Mensagem foi enviada no WhatsApp mas falhou ao salvar no chats_dashboard: ${persistErr?.message || persistErr}. Vai precisar refresh no /chat pra aparecer.`;
-        console.warn(`[CAMPAIGN ${c.name}] ${m}`);
-        await addCampaignLog(campaignId, m, "warning");
+      if (!outboundSlot.granted) {
+        await supabase
+          .from("campaign_targets")
+          .update({ status: "pending" })
+          .eq("id", target.id);
+        await addCampaignLog(
+          campaignId,
+          `⏸️ Mutex/Orçamento Anti-Ban (${effectiveInstanceName}): ${outboundSlot.reason || "slot indisponível"}. Lead devolvido à fila.`,
+          "warning"
+        );
+        return outboundSlot.retryAfterMs >= 30 * 60 * 1000 ? "cold_cap_rest" : "too_soon";
       }
     }
 
-    // ── Mídia anexa: envia logo após o texto ──
-    if (c.media_url && c.media_type) {
-      try {
-        await new Promise((r) => setTimeout(r, 1500)); // gap natural entre texto e mídia
-        let renderedCaption = c.media_caption
-          ? syncGreetingToCurrentHour(
-              renderTemplate(String(c.media_caption), renderCtx, { spintax: true }),
-              new Date()
-            )
-          : "";
-        if (renderedCaption && /\{\{.*?\}\}|\{.*?\}/.test(renderedCaption)) {
-          renderedCaption = renderedCaption
-            .replace(/\{\{\s*[\w-]+\s*\}\}/g, "")
-            .replace(/\{\s*[\w-]+\s*\}/g, "")
-            .replace(/[ \t]{2,}/g, " ")
-            .replace(/\s+([.,!?])/g, "$1")
-            .trim();
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunkText = chunks[i];
+        if (!chunkText) continue;
+
+        // Delay de digitação entre chunks (2 a 5s em ms inteiro) — pula no primeiro.
+        // Mesma fórmula do agente: ~15 chars/seg, clamp [2,5].
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, calculateChunkTypingMs(chunkText.length)));
         }
-        if (typeof registerPendingAutomatedMedia === "function") {
-          registerPendingAutomatedMedia(effectiveInstanceName, sendJid);
+
+        // Registra cada chunk anti-echo (webhook pode chegar antes de persistir).
+        registerPendingAutomatedSend(effectiveInstanceName, sendJid, chunkText);
+
+        // Envia com delay de presença "digitando..." e linkPreview desativado em 1º contato frio (anti-ban)
+        const result = await channel.sendMessage(sendJid, chunkText, effectiveInstanceName, {
+          delay: typingDelayMs,
+          linkPreview: false,
+        });
+        if (!result || result.ok === false) {
+          throw new Error(result?.error || "Provider recusou o envio da campanha");
         }
-        if (renderedCaption) {
-          registerPendingAutomatedSend(effectiveInstanceName, sendJid, renderedCaption);
+        const chunkMsgId = (result as any)?.messageId || (result as any)?.key?.id || (result as any)?.data?.key?.id || `bulk-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
+        lastMsgId = chunkMsgId;
+
+        if (governedByMeta) {
+          await recordMessageAck({
+            clientId,
+            instanceName: effectiveInstanceName,
+            messageId: chunkMsgId,
+            remoteJid: sendJid,
+            ackLevel: "sent",
+          }).catch(() => null);
         }
-        const mediaResult = await channel.sendMedia(
-          sendJid,
-          renderedCaption,
-          {
-            type: c.media_type as "image" | "video" | "audio" | "document",
-            mediaUrl: c.media_url,
-            fileName: c.media_file_name || undefined,
-            mimetype: c.media_mimetype || undefined,
-          },
-          effectiveInstanceName,
-          { delay: typingDelayMs },
-        );
-        if (!mediaResult || mediaResult.ok === false) {
-          throw new Error(mediaResult?.error || "Provider recusou o envio da mídia");
-        }
-        const mediaMsgId = (mediaResult as any)?.messageId || (mediaResult as any)?.key?.id || `media-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        registerAiSend(mediaMsgId);
-        await addCampaignLog(campaignId, `📎 Mídia enviada → ${target.nome_negocio || target.remote_jid}`, "info");
+
+        // Persiste cada chunk no chat (pra IA ter contexto de todas as partes).
         try {
           await persistOutgoingMessage({
             sessionId: sess?.sessionId || null,
             remoteJid: sendJid,
             instanceName: effectiveInstanceName,
-            msgId: mediaMsgId,
-            text: renderedCaption,
+            msgId: chunkMsgId,
+            text: chunkText,
             clientId,
           });
-        } catch { /* best-effort */ }
-      } catch (mediaErr: any) {
-        console.warn(`[CAMPAIGN ${c.name}] Mídia falhou: ${mediaErr?.message}`);
-        await addCampaignLog(campaignId, `⚠ Mídia falhou: ${mediaErr?.message}`, "warning");
-      }
-    }
-
-    const msgId = lastMsgId || `bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-    const targetUpdate: Record<string, any> = {
-      status: "sent",
-      message_id: msgId,
-      rendered_message: finalText,
-      sent_at: new Date().toISOString(),
-      attempts: (target.attempts || 0) + 1,
-    };
-    if (aiInputText) targetUpdate.ai_input = aiInputText;
-    let tgtUpd = await supabase.from("campaign_targets").update(targetUpdate).eq("id", target.id);
-    // Fallback: se a coluna ai_input ainda não foi migrada, tenta sem ela
-    if (tgtUpd.error && (tgtUpd.error as any).code === "PGRST204" && "ai_input" in targetUpdate) {
-      delete targetUpdate.ai_input;
-      tgtUpd = await supabase.from("campaign_targets").update(targetUpdate).eq("id", target.id);
-      console.warn("[CAMPAIGN] coluna ai_input não existe. Rode criar_campaign_logs.sql pra habilitar histórico do input da IA.");
-    }
-
-    await supabase.from("campaigns").update({
-      sent_count: (c.sent_count || 0) + 1,
-      updated_at: new Date().toISOString(),
-    }).eq("id", campaignId);
-
-    if (chosenAbVariant) {
-      await recordCampaignAbSend(c.id, clientId, sendJid, chosenAbVariant).catch(() => {});
-    }
-
-    // ───────── CONTABILIZAÇÃO ANTI-BAN & PULSO SIMBIÓTICO + FREIO DE VÁCUO SILENCIOSO ─────────
-    const batchState = recordColdOutreachSend(effectiveInstanceName, Date.now(), clientId);
-    const brakeRes = coldShieldEnabled
-      ? await checkZeroReplyBrakeForInstance(
-          clientId,
-          effectiveInstanceName,
-          sendJid,
-          Date.now(),
-          chipResolution.policy?.zeroReplyThreshold
-        )
-      : { brakeTriggered: false, checkedCount: 0, threshold: ZERO_REPLY_BATCH_THRESHOLD, replyRate: null };
-    if (brakeRes.brakeTriggered) {
-      await addCampaignLog(
-        campaignId,
-        `⚠️ Freio de Vácuo Silencioso: ${brakeRes.checkedCount} abordagens seguidas sem resposta em "${effectiveInstanceName}" — descansando 25 min + acionando aquecimento simbiótico.`,
-        "warning"
-      );
-      setTimeout(async () => {
-        try {
-          const { triggerSymbioticWarmupPulse } = await import("@/lib/warmup/warmup-worker");
-          await triggerSymbioticWarmupPulse(clientId, effectiveInstanceName);
-        } catch {}
-      }, process.env.VITEST === "true" || process.env.NODE_ENV === "test" ? 0 : 8000);
-    }
-
-    const symbioticEveryN = chipResolution.policy?.symbioticEveryN ?? 3;
-    if (batchState.sendsSincePulse >= symbioticEveryN) {
-      markSymbioticPulseTriggered(effectiveInstanceName);
-      const pulseDelayMs =
-        process.env.VITEST === "true" || process.env.NODE_ENV === "test"
-          ? 0
-          : 12_000 + Math.floor(Math.random() * 18_000);
-      setTimeout(async () => {
-        try {
-          const { triggerSymbioticWarmupPulse } = await import("@/lib/warmup/warmup-worker");
-          const pulse = await triggerSymbioticWarmupPulse(clientId, effectiveInstanceName);
-          if (pulse.triggered && pulse.peerInstance) {
-            await addCampaignLog(
-              campaignId,
-              `🛡️ Escudo Simbiótico: interação bidirecional intercalada (${pulse.peerInstance} ⇄ ${effectiveInstanceName}) para diluir vácuo de respostas na Meta.`,
-              "info"
-            );
-          }
-        } catch {}
-      }, pulseDelayMs);
-    }
-
-    // Disparo enviado com sucesso → move o lead para "primeiro_contato" no Kanban.
-    // Regra: move quando o status atual está ANTES de primeiro_contato na hierarquia.
-    // Preserva leads já mais avançados (interessado/follow-up/agendado/fechado).
-    try {
-      const { data: existingLead } = await supabase
-        .from("leads_extraidos")
-        .select("id, status, instance_name")
-        .eq("remoteJid", target.remote_jid)
-        .eq("client_id", clientId)
-        .maybeSingle();
-
-      const nowIso = new Date().toISOString();
-      // Mesma hierarquia usada em /api/ai-organize
-      const STATUS_RANK: Record<string, number> = {
-        "": 0, "novo": 0,
-        "primeiro_contato": 1,
-        "interessado": 2,
-        "follow-up": 3,
-        "agendado": 4,
-        "fechado": 5,
-      };
-      const PRIMEIRO_RANK = 1;
-
-      if (existingLead) {
-        const currentRank = STATUS_RANK[existingLead.status || ""] ?? 0;
-        if (currentRank < PRIMEIRO_RANK) {
-          const { error: updErr } = await supabase
-            .from("leads_extraidos")
-            .update({
-              status: "primeiro_contato",
-              instance_name: effectiveInstanceName,
-              primeiro_contato_at: nowIso,
-              primeiro_contato_source: "disparo",
-              updated_at: nowIso,
-            })
-            .eq("id", existingLead.id)
-            .eq("client_id", clientId);
-          if (updErr) {
-            // Fallback: algumas colunas podem não existir ainda
-            if ((updErr as any).code === "PGRST204") {
-              await supabase.from("leads_extraidos")
-                .update({ status: "primeiro_contato", instance_name: effectiveInstanceName })
-                .eq("id", existingLead.id)
-                .eq("client_id", clientId);
-              console.warn(`[CAMPAIGN ${c.name}] leads_extraidos sem colunas primeiro_contato_at/source. Rode a migração correspondente.`);
-            } else {
-              throw updErr;
-            }
-          }
-          await addCampaignLog(campaignId, `Lead ${target.nome_negocio || target.remote_jid} movido p/ primeiro_contato`, "info");
-        } else {
-          // Sticky Sender: registra o chip que abordou caso o lead vindo do scraper ainda não tenha instance_name
-          if (!existingLead.instance_name) {
-            await supabase
-              .from("leads_extraidos")
-              .update({ instance_name: effectiveInstanceName })
-              .eq("id", existingLead.id)
-              .eq("client_id", clientId)
-              .then(() => {}, () => {});
-          }
-          await addCampaignLog(campaignId, `Lead ${target.nome_negocio || target.remote_jid} mantido no status "${existingLead.status}" (mais avançado que primeiro_contato)`, "info");
+        } catch (persistErr: any) {
+          const m = `⚠ Mensagem foi enviada no WhatsApp mas falhou ao salvar no chats_dashboard: ${persistErr?.message || persistErr}. Vai precisar refresh no /chat pra aparecer.`;
+          console.warn(`[CAMPAIGN ${c.name}] ${m}`);
+          await addCampaignLog(campaignId, m, "warning");
         }
-      } else {
-        // Sem lead — cria no estágio primeiro_contato direto vinculando ao chip real que disparou (Sticky Sender)
-        const { error: insErr } = await supabase.from("leads_extraidos").insert({
-          client_id: clientId,
-          instance_name: effectiveInstanceName,
-          remoteJid: target.remote_jid,
-          nome_negocio: target.nome_negocio || `Lead Disparo (${target.remote_jid.split("@")[0]})`,
-          ramo_negocio: target.ramo_negocio || null,
-          status: "primeiro_contato",
-          primeiro_contato_at: nowIso,
-          primeiro_contato_source: "disparo",
-        });
-        if (insErr && (insErr as any).code === "PGRST204") {
-          await supabase.from("leads_extraidos").insert({
+      }
+
+      // ── Mídia anexa: envia logo após o texto ──
+      if (c.media_url && c.media_type) {
+        try {
+          await new Promise((r) => setTimeout(r, 1500)); // gap natural entre texto e mídia
+          let renderedCaption = c.media_caption
+            ? syncGreetingToCurrentHour(
+                renderTemplate(String(c.media_caption), renderCtx, { spintax: true }),
+                new Date()
+              )
+            : "";
+          if (renderedCaption && /\{\{.*?\}\}|\{.*?\}/.test(renderedCaption)) {
+            renderedCaption = renderedCaption
+              .replace(/\{\{\s*[\w-]+\s*\}\}/g, "")
+              .replace(/\{\s*[\w-]+\s*\}/g, "")
+              .replace(/[ \t]{2,}/g, " ")
+              .replace(/\s+([.,!?])/g, "$1")
+              .trim();
+          }
+          if (typeof registerPendingAutomatedMedia === "function") {
+            registerPendingAutomatedMedia(effectiveInstanceName, sendJid);
+          }
+          if (renderedCaption) {
+            registerPendingAutomatedSend(effectiveInstanceName, sendJid, renderedCaption);
+          }
+          const mediaResult = await channel.sendMedia(
+            sendJid,
+            renderedCaption,
+            {
+              type: c.media_type as "image" | "video" | "audio" | "document",
+              mediaUrl: c.media_url,
+              fileName: c.media_file_name || undefined,
+              mimetype: c.media_mimetype || undefined,
+            },
+            effectiveInstanceName,
+            { delay: typingDelayMs },
+          );
+          if (!mediaResult || mediaResult.ok === false) {
+            throw new Error(mediaResult?.error || "Provider recusou o envio da mídia");
+          }
+          const mediaMsgId = (mediaResult as any)?.messageId || (mediaResult as any)?.key?.id || `media-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          registerAiSend(mediaMsgId);
+          await addCampaignLog(campaignId, `📎 Mídia enviada → ${target.nome_negocio || target.remote_jid}`, "info");
+          try {
+            await persistOutgoingMessage({
+              sessionId: sess?.sessionId || null,
+              remoteJid: sendJid,
+              instanceName: effectiveInstanceName,
+              msgId: mediaMsgId,
+              text: renderedCaption,
+              clientId,
+            });
+          } catch { /* best-effort */ }
+        } catch (mediaErr: any) {
+          console.warn(`[CAMPAIGN ${c.name}] Mídia falhou: ${mediaErr?.message}`);
+          await addCampaignLog(campaignId, `⚠ Mídia falhou: ${mediaErr?.message}`, "warning");
+        }
+      }
+
+      const msgId = lastMsgId || `bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      const targetUpdate: Record<string, any> = {
+        status: "sent",
+        message_id: msgId,
+        rendered_message: finalText,
+        sent_at: new Date().toISOString(),
+        attempts: (target.attempts || 0) + 1,
+      };
+      if (aiInputText) targetUpdate.ai_input = aiInputText;
+      let tgtUpd = await supabase.from("campaign_targets").update(targetUpdate).eq("id", target.id);
+      // Fallback: se a coluna ai_input ainda não foi migrada, tenta sem ela
+      if (tgtUpd.error && (tgtUpd.error as any).code === "PGRST204" && "ai_input" in targetUpdate) {
+        delete targetUpdate.ai_input;
+        tgtUpd = await supabase.from("campaign_targets").update(targetUpdate).eq("id", target.id);
+        console.warn("[CAMPAIGN] coluna ai_input não existe. Rode criar_campaign_logs.sql pra habilitar histórico do input da IA.");
+      }
+
+      await supabase.from("campaigns").update({
+        sent_count: (c.sent_count || 0) + 1,
+        updated_at: new Date().toISOString(),
+      }).eq("id", campaignId);
+
+      if (chosenAbVariant) {
+        await recordCampaignAbSend(c.id, clientId, sendJid, chosenAbVariant).catch(() => {});
+      }
+
+      // ───────── CONTABILIZAÇÃO ANTI-BAN & PULSO SIMBIÓTICO + FREIO DE VÁCUO SILENCIOSO ─────────
+      const batchState = recordColdOutreachSend(effectiveInstanceName, Date.now(), clientId);
+      if (governedByMeta) {
+        await recordColdOutcome({
+          clientId,
+          instanceName: effectiveInstanceName,
+          answered: false,
+          remoteJid: sendJid,
+        }).catch(() => null);
+      }
+      const brakeRes = coldShieldEnabled
+        ? await checkZeroReplyBrakeForInstance(
+            clientId,
+            effectiveInstanceName,
+            sendJid,
+            Date.now(),
+            chipResolution.policy?.zeroReplyThreshold
+          )
+        : { brakeTriggered: false, checkedCount: 0, threshold: ZERO_REPLY_BATCH_THRESHOLD, replyRate: null };
+      if (brakeRes.brakeTriggered) {
+        await addCampaignLog(
+          campaignId,
+          `⚠️ Freio de Vácuo Silencioso: ${brakeRes.checkedCount} abordagens seguidas sem resposta em "${effectiveInstanceName}" — descansando 25 min + acionando aquecimento simbiótico.`,
+          "warning"
+        );
+        setTimeout(async () => {
+          try {
+            const { triggerSymbioticWarmupPulse } = await import("@/lib/warmup/warmup-worker");
+            await triggerSymbioticWarmupPulse(clientId, effectiveInstanceName);
+          } catch {}
+        }, process.env.VITEST === "true" || process.env.NODE_ENV === "test" ? 0 : 8000);
+      }
+
+      const symbioticEveryN = chipResolution.policy?.symbioticEveryN ?? 3;
+      if (batchState.sendsSincePulse >= symbioticEveryN) {
+        markSymbioticPulseTriggered(effectiveInstanceName);
+        const pulseDelayMs =
+          process.env.VITEST === "true" || process.env.NODE_ENV === "test"
+            ? 0
+            : 12_000 + Math.floor(Math.random() * 18_000);
+        setTimeout(async () => {
+          try {
+            const { triggerSymbioticWarmupPulse } = await import("@/lib/warmup/warmup-worker");
+            const pulse = await triggerSymbioticWarmupPulse(clientId, effectiveInstanceName);
+            if (pulse.triggered && pulse.peerInstance) {
+              await addCampaignLog(
+                campaignId,
+                `🛡️ Escudo Simbiótico: interação bidirecional intercalada (${pulse.peerInstance} ⇄ ${effectiveInstanceName}) para diluir vácuo de respostas na Meta.`,
+                "info"
+              );
+            }
+          } catch {}
+        }, pulseDelayMs);
+      }
+
+      // Disparo enviado com sucesso → move o lead para "primeiro_contato" no Kanban.
+      // Regra: move quando o status atual está ANTES de primeiro_contato na hierarquia.
+      // Preserva leads já mais avançados (interessado/follow-up/agendado/fechado).
+      try {
+        const { data: existingLead } = await supabase
+          .from("leads_extraidos")
+          .select("id, status, instance_name")
+          .eq("remoteJid", target.remote_jid)
+          .eq("client_id", clientId)
+          .maybeSingle();
+
+        const nowIso = new Date().toISOString();
+        // Mesma hierarquia usada em /api/ai-organize
+        const STATUS_RANK: Record<string, number> = {
+          "": 0, "novo": 0,
+          "primeiro_contato": 1,
+          "interessado": 2,
+          "follow-up": 3,
+          "agendado": 4,
+          "fechado": 5,
+        };
+        const PRIMEIRO_RANK = 1;
+
+        if (existingLead) {
+          const currentRank = STATUS_RANK[existingLead.status || ""] ?? 0;
+          if (currentRank < PRIMEIRO_RANK) {
+            const { error: updErr } = await supabase
+              .from("leads_extraidos")
+              .update({
+                status: "primeiro_contato",
+                instance_name: effectiveInstanceName,
+                primeiro_contato_at: nowIso,
+                primeiro_contato_source: "disparo",
+                updated_at: nowIso,
+              })
+              .eq("id", existingLead.id)
+              .eq("client_id", clientId);
+            if (updErr) {
+              // Fallback: algumas colunas podem não existir ainda
+              if ((updErr as any).code === "PGRST204") {
+                await supabase.from("leads_extraidos")
+                  .update({ status: "primeiro_contato", instance_name: effectiveInstanceName })
+                  .eq("id", existingLead.id)
+                  .eq("client_id", clientId);
+                console.warn(`[CAMPAIGN ${c.name}] leads_extraidos sem colunas primeiro_contato_at/source. Rode a migração correspondente.`);
+              } else {
+                throw updErr;
+              }
+            }
+            await addCampaignLog(campaignId, `Lead ${target.nome_negocio || target.remote_jid} movido p/ primeiro_contato`, "info");
+          } else {
+            // Sticky Sender: registra o chip que abordou caso o lead vindo do scraper ainda não tenha instance_name
+            if (!existingLead.instance_name) {
+              await supabase
+                .from("leads_extraidos")
+                .update({ instance_name: effectiveInstanceName })
+                .eq("id", existingLead.id)
+                .eq("client_id", clientId)
+                .then(() => {}, () => {});
+            }
+            await addCampaignLog(campaignId, `Lead ${target.nome_negocio || target.remote_jid} mantido no status "${existingLead.status}" (mais avançado que primeiro_contato)`, "info");
+          }
+        } else {
+          // Sem lead — cria no estágio primeiro_contato direto vinculando ao chip real que disparou (Sticky Sender)
+          const { error: insErr } = await supabase.from("leads_extraidos").insert({
             client_id: clientId,
             instance_name: effectiveInstanceName,
             remoteJid: target.remote_jid,
             nome_negocio: target.nome_negocio || `Lead Disparo (${target.remote_jid.split("@")[0]})`,
             ramo_negocio: target.ramo_negocio || null,
             status: "primeiro_contato",
+            primeiro_contato_at: nowIso,
+            primeiro_contato_source: "disparo",
           });
-        } else if (insErr) {
-          throw insErr;
+          if (insErr && (insErr as any).code === "PGRST204") {
+            await supabase.from("leads_extraidos").insert({
+              client_id: clientId,
+              instance_name: effectiveInstanceName,
+              remoteJid: target.remote_jid,
+              nome_negocio: target.nome_negocio || `Lead Disparo (${target.remote_jid.split("@")[0]})`,
+              ramo_negocio: target.ramo_negocio || null,
+              status: "primeiro_contato",
+            });
+          } else if (insErr) {
+            throw insErr;
+          }
+          await addCampaignLog(campaignId, `Lead criado p/ ${target.remote_jid} em primeiro_contato`, "info");
         }
-        await addCampaignLog(campaignId, `Lead criado p/ ${target.remote_jid} em primeiro_contato`, "info");
+      } catch (leadErr: any) {
+        const msg = `⚠ Falha ao mover lead para primeiro_contato: ${leadErr?.message || leadErr}`;
+        console.warn(`[CAMPAIGN ${c.name}] ${msg}`);
+        await addCampaignLog(campaignId, msg, "warning");
       }
-    } catch (leadErr: any) {
-      const msg = `⚠ Falha ao mover lead para primeiro_contato: ${leadErr?.message || leadErr}`;
-      console.warn(`[CAMPAIGN ${c.name}] ${msg}`);
-      await addCampaignLog(campaignId, msg, "warning");
-    }
 
-    consecutiveFailures.set(campaignId, 0);
-    // Log com a MENSAGEM REAL enviada (truncada pra 240 chars). Operador
-    // precisa ver o que foi enviado pra cada lead, não só "OK".
-    const preview = String(finalText || "").replace(/\s+/g, " ").slice(0, 240);
-    const successMsg = `✓ Enviada → ${target.nome_negocio || target.remote_jid}${chunks.length > 1 ? ` (${chunks.length} partes)` : ""}\n📨 "${preview}${(finalText || "").length > 240 ? "…" : ""}"`;
-    console.log(`[CAMPAIGN ${c.name}] ${successMsg}`);
-    await addCampaignLog(campaignId, successMsg, "success");
-    return "continue";
+      consecutiveFailures.set(campaignId, 0);
+      // Log com a MENSAGEM REAL enviada (truncada pra 240 chars). Operador
+      // precisa ver o que foi enviado pra cada lead, não só "OK".
+      const preview = String(finalText || "").replace(/\s+/g, " ").slice(0, 240);
+      const successMsg = `✓ Enviada → ${target.nome_negocio || target.remote_jid}${chunks.length > 1 ? ` (${chunks.length} partes)` : ""}\n📨 "${preview}${(finalText || "").length > 240 ? "…" : ""}"`;
+      console.log(`[CAMPAIGN ${c.name}] ${successMsg}`);
+      await addCampaignLog(campaignId, successMsg, "success");
+      return "continue";
+    } finally {
+      outboundSlot?.release();
+    }
   } catch (err: any) {
     const msg = err?.message || String(err);
     const is429 = /429|rate|too many/i.test(msg);
@@ -3411,6 +3700,31 @@ export async function preValidateCampaignNumbers(
       if (!phone) continue;
       if (getCachedCanonicalJid(checkInstance, phone)) continue;
 
+      const waCached = await getCachedWaValidation(c.client_id, phone).catch(() => null);
+      if (waCached && waCached.hit) {
+        cacheVerifiedCanonicalJid(checkInstance, phone, {
+          exists: waCached.exists,
+          jid: waCached.jid,
+        });
+        if (!waCached.exists) {
+          skippedInvalid++;
+          await supabase
+            .from("campaign_targets")
+            .update({
+              status: "skipped",
+              error_message: "Número não existe no WhatsApp (pré-validação em cache)",
+              attempts: 1,
+            })
+            .eq("id", (t as any).id);
+        } else if (waCached.jid && waCached.jid !== rjid) {
+          await supabase
+            .from("campaign_targets")
+            .update({ remote_jid: waCached.jid })
+            .eq("id", (t as any).id);
+        }
+        continue;
+      }
+
       if (checked > 0 && process.env.VITEST !== "true" && process.env.NODE_ENV !== "test") {
         await new Promise((r) => setTimeout(r, calculatePreValidateJitterMs()));
       }
@@ -3424,6 +3738,12 @@ export async function preValidateCampaignNumbers(
             exists: entry.exists !== false,
             jid: entry.jid,
           });
+          await setCachedWaValidation(
+            c.client_id,
+            phone,
+            entry.exists !== false,
+            entry.jid || null
+          ).catch(() => null);
           if (entry.exists === false) {
             skippedInvalid++;
             await supabase

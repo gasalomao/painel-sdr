@@ -43,10 +43,12 @@ export interface EvaluateMmzapGovernorInput {
   mmzapSentToday: number;
   mmzapInboundToday: number;
   internalSentToday: number;
+  receivedToday?: number;
   dailyTarget: number;
   mmzapMaxSendsOverride?: number | null;
   mmzapShiftStartedAt?: string | null;
   mmzapBrowserStatus?: string | null;
+  consecutiveUnansweredSends?: number;
   governorSettings: MmzapGovernorSettings;
   nowMs?: number;
 }
@@ -57,6 +59,7 @@ export type MmzapStopReason =
   | "unanswered_brake"
   | "shift_timeout"
   | "daily_budget_reached"
+  | "mmzap_share_cap_reached"
   | "auto_disabled_stage"
   | "outside_window";
 
@@ -80,7 +83,12 @@ export function resolveMmzapMaxSendsCap(
   return governorSettings.max_sends_stage4;
 }
 
-export const MMZAP_UNANSWERED_GRACE_MS = 15 * 60_000;
+/** Janela real de graça reduzida para 3 min (substitui ponto cego de 15 min — C5). */
+export const MMZAP_UNANSWERED_GRACE_MS = 3 * 60_000;
+/** Freio duro: 2 envios consecutivos do MMZap sem resposta disparam kill-switch imediato. */
+export const MMZAP_CONSECUTIVE_UNANSWERED_BRAKE_THRESHOLD = 2;
+/** Política Meta-Aware: auto-desliga MMZap em estágios avançados (Fase >= 3). */
+export const MMZAP_EFFECTIVE_AUTO_DISABLE_STAGE = 3;
 
 export function evaluateMmzapShiftGovernor(
   input: EvaluateMmzapGovernorInput
@@ -93,6 +101,7 @@ export function evaluateMmzapShiftGovernor(
     dailyTarget,
     mmzapMaxSendsOverride = null,
     mmzapShiftStartedAt = null,
+    consecutiveUnansweredSends,
     governorSettings,
     nowMs = Date.now(),
   } = input;
@@ -103,8 +112,13 @@ export function evaluateMmzapShiftGovernor(
     mmzapMaxSendsOverride
   );
 
+  const effectiveAutoDisableStage = Math.min(
+    MMZAP_EFFECTIVE_AUTO_DISABLE_STAGE,
+    Math.max(1, Number(governorSettings.auto_disable_stage || MMZAP_EFFECTIVE_AUTO_DISABLE_STAGE))
+  );
+
   if (
-    stage >= governorSettings.auto_disable_stage &&
+    stage >= effectiveAutoDisableStage &&
     (mmzapMaxSendsOverride === null || mmzapMaxSendsOverride === undefined)
   ) {
     return { shouldStop: true, reason: "auto_disabled_stage", maxSendsCap };
@@ -130,6 +144,20 @@ export function evaluateMmzapShiftGovernor(
     return { shouldStop: true, reason: "max_sends_reached", maxSendsCap };
   }
 
+  const effectiveUnansweredThreshold = Math.min(
+    MMZAP_CONSECUTIVE_UNANSWERED_BRAKE_THRESHOLD,
+    Math.max(1, Number(governorSettings.unanswered_brake_threshold || MMZAP_CONSECUTIVE_UNANSWERED_BRAKE_THRESHOLD))
+  );
+
+  // Kill-switch imediato: 2 envios consecutivos do MMZap sem resposta disparam freio sem esperar grace!
+  if (
+    typeof consecutiveUnansweredSends === "number" &&
+    Number.isFinite(consecutiveUnansweredSends) &&
+    consecutiveUnansweredSends >= effectiveUnansweredThreshold
+  ) {
+    return { shouldStop: true, reason: "unanswered_brake", maxSendsCap };
+  }
+
   const startedMs = mmzapShiftStartedAt ? new Date(mmzapShiftStartedAt).getTime() : NaN;
   const elapsedShiftMs = Number.isFinite(startedMs) ? nowMs - startedMs : NaN;
   const withinUnansweredGrace =
@@ -140,7 +168,7 @@ export function evaluateMmzapShiftGovernor(
   if (
     !withinUnansweredGrace &&
     mmzapSentToday > 0 &&
-    mmzapSentToday - mmzapInboundToday >= governorSettings.unanswered_brake_threshold
+    mmzapSentToday - mmzapInboundToday >= effectiveUnansweredThreshold
   ) {
     return { shouldStop: true, reason: "unanswered_brake", maxSendsCap };
   }
@@ -164,6 +192,7 @@ export interface CheckExternalWarmupInboundInput {
   messageId?: string | null;
   messageText?: string | null;
   fromMe?: boolean;
+  source?: "evolution" | "evolution_go" | string;
   nowMs?: number;
 }
 
@@ -173,6 +202,19 @@ export interface CheckExternalWarmupInboundResult {
   reason?: string;
   mode?: ExternalWarmupMode;
   canonicalPhone?: string | null;
+  duplicate?: boolean;
+  consecutiveUnansweredSends?: number;
+}
+
+export interface MmzapShieldRuntimeState {
+  dayKey: string;
+  consecutiveUnansweredSends: number;
+  mmzapSentToday: number;
+  mmzapInboundToday: number;
+  lastSendAt: string | null;
+  lastInboundAt: string | null;
+  recentMessageIds: string[];
+  updatedAt: string;
 }
 
 export interface ExternalQuarantineEntry {
@@ -192,11 +234,175 @@ export interface ExternalQuarantineEntry {
   promoted_to_crm_at: string | null;
 }
 
-const CONFIG_CACHE_TTL_MS = 30_000;
+const CONFIG_CACHE_TTL_MS = 10_000;
+const MAX_RECENT_MESSAGE_IDS = 120;
 const _shieldConfigCache = new Map<
   string,
   { expiresAt: number; data: ExternalShieldConfigSnapshot | null }
 >();
+const _runtimeStateCache = new Map<string, MmzapShieldRuntimeState>();
+const _shieldOpQueue = new Map<string, Promise<unknown>>();
+
+function getBrazilDayKey(nowMs: number): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(nowMs));
+}
+
+function shieldStateSettingsKey(clientId: string, instanceName: string): string {
+  return `mmzap_shield_state:${clientId}:${instanceName}`;
+}
+
+function createEmptyRuntimeState(nowMs: number): MmzapShieldRuntimeState {
+  return {
+    dayKey: getBrazilDayKey(nowMs),
+    consecutiveUnansweredSends: 0,
+    mmzapSentToday: 0,
+    mmzapInboundToday: 0,
+    lastSendAt: null,
+    lastInboundAt: null,
+    recentMessageIds: [],
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+}
+
+function normalizeWebhookRemoteJid(raw: string): string {
+  const clean = String(raw || "").replace(/^phone:/i, "").trim();
+  if (!clean) return "";
+  if (clean.endsWith("@c.us")) {
+    return clean.replace(/@c\.us$/i, "@s.whatsapp.net");
+  }
+  if (clean.includes("@")) return clean;
+  const digits = clean.replace(/\D/g, "");
+  return digits ? `${digits}@s.whatsapp.net` : clean;
+}
+
+async function withShieldInstanceLock<T>(
+  cacheKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = _shieldOpQueue.get(cacheKey) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  _shieldOpQueue.set(cacheKey, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (_shieldOpQueue.get(cacheKey) === chained) {
+      _shieldOpQueue.delete(cacheKey);
+    }
+  }
+}
+
+/**
+ * Carrega estado durável do freio de não-respondidas e idempotência do MMZap em `app_settings`
+ * (sobrevive a restarts de container e evita perda de dados do cache RAM).
+ */
+export async function loadMmzapShieldRuntimeState(
+  clientId: string,
+  instanceName: string,
+  nowMs: number = Date.now()
+): Promise<MmzapShieldRuntimeState> {
+  const dayKey = getBrazilDayKey(nowMs);
+  const key = shieldStateSettingsKey(clientId, instanceName);
+  const mem = _runtimeStateCache.get(key);
+
+  let loaded: MmzapShieldRuntimeState | null = null;
+  try {
+    if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
+      const { data } = await supabaseAdmin
+        .from("app_settings")
+        .select("value")
+        .eq("key", key)
+        .maybeSingle();
+      const raw = (data as { value?: string | null } | null)?.value;
+      if (typeof raw === "string" && raw.trim().startsWith("{")) {
+        const parsed = JSON.parse(raw) as Partial<MmzapShieldRuntimeState>;
+        if (parsed.dayKey === dayKey) {
+          loaded = {
+            dayKey,
+            consecutiveUnansweredSends: Math.max(0, Number(parsed.consecutiveUnansweredSends || 0)),
+            mmzapSentToday: Math.max(0, Number(parsed.mmzapSentToday || 0)),
+            mmzapInboundToday: Math.max(0, Number(parsed.mmzapInboundToday || 0)),
+            lastSendAt: typeof parsed.lastSendAt === "string" ? parsed.lastSendAt : null,
+            lastInboundAt: typeof parsed.lastInboundAt === "string" ? parsed.lastInboundAt : null,
+            recentMessageIds: Array.isArray(parsed.recentMessageIds)
+              ? parsed.recentMessageIds.map((id) => String(id)).filter(Boolean).slice(-MAX_RECENT_MESSAGE_IDS)
+              : [],
+            updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(nowMs).toISOString(),
+          };
+        }
+      }
+    }
+  } catch {
+    /* fallback seguro para RAM ou estado limpo */
+  }
+
+  const base = loaded || (mem && mem.dayKey === dayKey ? { ...mem, recentMessageIds: [...mem.recentMessageIds] } : createEmptyRuntimeState(nowMs));
+  if (mem && mem.dayKey === dayKey) {
+    // Mescla IDs recentes em RAM para não perder deduplicação mesmo se app_settings falhou momentaneamente
+    const mergedIds = Array.from(new Set([...base.recentMessageIds, ...mem.recentMessageIds])).slice(-MAX_RECENT_MESSAGE_IDS);
+    base.recentMessageIds = mergedIds;
+    base.mmzapSentToday = Math.max(base.mmzapSentToday, mem.mmzapSentToday);
+    base.mmzapInboundToday = Math.max(base.mmzapInboundToday, mem.mmzapInboundToday);
+  }
+  _runtimeStateCache.set(key, base);
+  return base;
+}
+
+async function saveMmzapShieldRuntimeState(
+  clientId: string,
+  instanceName: string,
+  state: MmzapShieldRuntimeState
+): Promise<void> {
+  const key = shieldStateSettingsKey(clientId, instanceName);
+  const trimmed: MmzapShieldRuntimeState = {
+    ...state,
+    recentMessageIds: state.recentMessageIds.slice(-MAX_RECENT_MESSAGE_IDS),
+  };
+  _runtimeStateCache.set(key, trimmed);
+
+  try {
+    if (supabaseAdmin && typeof supabaseAdmin.from === "function") {
+      await supabaseAdmin
+        .from("app_settings")
+        .upsert(
+          {
+            key,
+            value: JSON.stringify(trimmed),
+            updated_at: trimmed.updatedAt,
+          },
+          { onConflict: "key" }
+        );
+    }
+  } catch {
+    /* persistência best-effort */
+  }
+}
+
+/** Zera a sequência de envios consecutivos sem resposta ao iniciar um novo turno limpo ou virar o dia. */
+export async function resetMmzapShieldConsecutiveStreak(
+  clientId: string,
+  instanceName: string,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const cacheKey = `${clientId}:${instanceName}`;
+  await withShieldInstanceLock(cacheKey, async () => {
+    const state = await loadMmzapShieldRuntimeState(clientId, instanceName, nowMs);
+    state.consecutiveUnansweredSends = 0;
+    state.updatedAt = new Date(nowMs).toISOString();
+    await saveMmzapShieldRuntimeState(clientId, instanceName, state);
+  });
+}
 
 const COMMERCIAL_LEAD_KEYWORDS =
   /\b(site|website|or[cç]amento|pre[cç]o|valor|valores|proposta|pr[eé]via|instagram|google|meu neg[oó]cio|card[aá]pio|agendamento|atendimento|cl[ií]nica|empresa|loja|consult[oó]rio|contrato|pagamento|pix|reuni[aã]o|call|sim,?\s*pode|manda|quero ver)\b/i;
@@ -210,15 +416,21 @@ const EXTERNAL_WARMUP_PATTERNS = [
 export function invalidateExternalShieldCache(clientId?: string, instanceName?: string): void {
   if (!clientId) {
     _shieldConfigCache.clear();
+    _runtimeStateCache.clear();
     return;
   }
   if (instanceName) {
     _shieldConfigCache.delete(`${clientId}:${instanceName}`);
+    _runtimeStateCache.delete(shieldStateSettingsKey(clientId, instanceName));
     return;
   }
   const prefix = `${clientId}:`;
   for (const key of _shieldConfigCache.keys()) {
     if (key.startsWith(prefix)) _shieldConfigCache.delete(key);
+  }
+  const statePrefix = `mmzap_shield_state:${clientId}:`;
+  for (const key of _runtimeStateCache.keys()) {
+    if (key.startsWith(statePrefix)) _runtimeStateCache.delete(key);
   }
 }
 
@@ -257,11 +469,12 @@ function resolveSenderPhoneVariants(remoteJid: string, remoteJidAlt?: string | n
 async function loadExternalShieldConfig(
   clientId: string,
   instanceName: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  forceFresh = false
 ): Promise<ExternalShieldConfigSnapshot | null> {
   const cacheKey = `${clientId}:${instanceName}`;
   const cached = _shieldConfigCache.get(cacheKey);
-  if (cached && cached.expiresAt > nowMs) {
+  if (!forceFresh && cached && cached.expiresAt > nowMs) {
     return cached.data;
   }
 
@@ -479,8 +692,9 @@ async function recordQuarantineAndStats(params: {
   messageText?: string | null;
   classification: "external_warmup_inbound" | "self_echo" | "quarantined_unknown";
   snap: ExternalShieldConfigSnapshot;
+  runtimeState: MmzapShieldRuntimeState;
   nowMs: number;
-}): Promise<void> {
+}): Promise<{ consecutiveUnansweredSends: number }> {
   const {
     clientId,
     instanceName,
@@ -491,10 +705,17 @@ async function recordQuarantineAndStats(params: {
     messageText,
     classification,
     snap,
+    runtimeState,
     nowMs,
   } = params;
   const nowIso = new Date(nowMs).toISOString();
   const preview = messageText ? String(messageText).trim().slice(0, 180) : null;
+
+  // Marca messageId no estado durável imediatamente para garantir idempotência entre retries/webhooks
+  const cleanMsgId = messageId ? String(messageId).trim() : "";
+  if (cleanMsgId && !runtimeState.recentMessageIds.includes(cleanMsgId)) {
+    runtimeState.recentMessageIds.push(cleanMsgId);
+  }
 
   try {
     const { data: existing, error: selErr } = await supabaseAdmin
@@ -586,10 +807,17 @@ async function recordQuarantineAndStats(params: {
   }
 
   if (classification === "self_echo") {
-    const nextMmzapSentToday = (snap.external_mmzap_sent_today || 0) + 1;
+    const baseMmzapSentToday = Math.max(snap.external_mmzap_sent_today || 0, runtimeState.mmzapSentToday || 0);
+    const nextMmzapSentToday = baseMmzapSentToday + 1;
     const nextMmzapSentTotal = (snap.external_mmzap_sent_total || 0) + 1;
     snap.external_mmzap_sent_today = nextMmzapSentToday;
     snap.external_mmzap_sent_total = nextMmzapSentTotal;
+
+    runtimeState.consecutiveUnansweredSends = Math.max(0, runtimeState.consecutiveUnansweredSends || 0) + 1;
+    runtimeState.mmzapSentToday = nextMmzapSentToday;
+    runtimeState.lastSendAt = nowIso;
+    runtimeState.updatedAt = nowIso;
+    await saveMmzapShieldRuntimeState(clientId, instanceName, runtimeState);
 
     try {
       const { error } = await supabaseAdmin
@@ -631,12 +859,20 @@ async function recordQuarantineAndStats(params: {
       ).catch(() => null);
     }
   } else {
+    const baseExtToday = Math.max(snap.external_warmup_inbound_today || 0, runtimeState.mmzapInboundToday || 0);
     const nextReceived = (snap.received_today || 0) + 1;
-    const nextExtToday = (snap.external_warmup_inbound_today || 0) + 1;
+    const nextExtToday = baseExtToday + 1;
     const nextExtTotal = (snap.external_warmup_inbound_total || 0) + 1;
     snap.received_today = nextReceived;
     snap.external_warmup_inbound_today = nextExtToday;
     snap.external_warmup_inbound_total = nextExtTotal;
+
+    // Resposta recebida zera imediatamente a sequência de envios sem resposta!
+    runtimeState.consecutiveUnansweredSends = 0;
+    runtimeState.mmzapInboundToday = nextExtToday;
+    runtimeState.lastInboundAt = nowIso;
+    runtimeState.updatedAt = nowIso;
+    await saveMmzapShieldRuntimeState(clientId, instanceName, runtimeState);
 
     try {
       const { error } = await supabaseAdmin
@@ -681,8 +917,8 @@ async function recordQuarantineAndStats(params: {
     }
   }
 
-  // Kill-switch em tempo real: se uma sessão MMZap estiver rodando e atingir teto/freio/meta,
-  // solicita parada imediata sem esperar o próximo tick de 1 minuto.
+  // Kill-switch em tempo real (C5): avalia imediatamente após cada eco/inbound usando estado durável
+  // (inclusive freio de 2 envios consecutivos sem resposta -> stop imediato sem esperar próximo tick!).
   if (snap.mmzap_browser_status === "running") {
     try {
       const governor = await getMmzapGovernorSettings(clientId);
@@ -691,10 +927,12 @@ async function recordQuarantineAndStats(params: {
         mmzapSentToday: snap.external_mmzap_sent_today || 0,
         mmzapInboundToday: snap.external_warmup_inbound_today || 0,
         internalSentToday: snap.sent_today || 0,
+        receivedToday: snap.received_today || 0,
         dailyTarget: snap.daily_target || 20,
         mmzapMaxSendsOverride: snap.mmzap_max_sends_override ?? null,
         mmzapShiftStartedAt: snap.mmzap_shift_started_at ?? null,
         mmzapBrowserStatus: snap.mmzap_browser_status,
+        consecutiveUnansweredSends: runtimeState.consecutiveUnansweredSends,
         governorSettings: governor,
         nowMs,
       });
@@ -713,15 +951,13 @@ async function recordQuarantineAndStats(params: {
       /* fail-open para nunca travar o webhook */
     }
   }
+
+  return { consecutiveUnansweredSends: runtimeState.consecutiveUnansweredSends };
 }
 
 /**
  * Escudo de Compatibilidade Externa (ex: extensão MMZap no WhatsApp Web em multi-dispositivo).
- * - Modo `receive_only`: intercepta mensagens recebidas de desconhecidos que NÃO são leads do CRM/campanha,
- *   impede criação de contato/sessão e bloqueia resposta de IA (zero envio de volta = zero risco de flood),
- *   marcando apenas leitura passiva (tick azul opcional) e contabilizando aquecimento inbound real.
- * - Modo `hybrid_quarantine`: coloca desconhecidos suspeitos de aquecimento externo em quarentena revisável,
- *   enquanto preserva leads reais (CRM, campanhas ou intenção comercial explícita).
+ * Idempotente por `messageId` e compatível com webhooks `whatsapp` (Evolution v2) e `evolution-go`.
  */
 export async function checkExternalWarmupInbound(
   input: CheckExternalWarmupInboundInput
@@ -729,8 +965,8 @@ export async function checkExternalWarmupInbound(
   const {
     clientId,
     instanceName,
-    remoteJid,
-    remoteJidAlt,
+    remoteJid: rawRemoteJid,
+    remoteJidAlt: rawRemoteJidAlt,
     senderName,
     messageId,
     messageText,
@@ -738,9 +974,13 @@ export async function checkExternalWarmupInbound(
     nowMs = Date.now(),
   } = input;
 
-  if (!clientId || !instanceName || !remoteJid) {
+  if (!clientId || !instanceName || !rawRemoteJid) {
     return { blocked: false, classification: "none" };
   }
+
+  const remoteJid = normalizeWebhookRemoteJid(rawRemoteJid);
+  const remoteJidAlt = rawRemoteJidAlt ? normalizeWebhookRemoteJid(rawRemoteJidAlt) : null;
+
   if (remoteJid.includes("@g.us") || remoteJid === "status@broadcast" || remoteJid.includes("@newsletter")) {
     return { blocked: false, classification: "none" };
   }
@@ -749,111 +989,134 @@ export async function checkExternalWarmupInbound(
     return { blocked: false, classification: "none" };
   }
 
-  const snap = await loadExternalShieldConfig(clientId, instanceName, nowMs);
-  if (!snap || snap.external_warmup_mode === "off") {
-    return { blocked: false, classification: "none" };
-  }
+  const lockKey = `${clientId}:${instanceName}`;
+  return withShieldInstanceLock(lockKey, async () => {
+    // Em fromMe=true, sempre lê estado fresco do DB (evita race com cache RAM de 10s/30s)
+    const snap = await loadExternalShieldConfig(clientId, instanceName, nowMs, Boolean(fromMe));
+    if (!snap || snap.external_warmup_mode === "off") {
+      return { blocked: false, classification: "none" };
+    }
 
-  const { canonical, variants } = resolveSenderPhoneVariants(remoteJid, remoteJidAlt);
+    const { canonical, variants } = resolveSenderPhoneVariants(remoteJid, remoteJidAlt);
+    const runtimeState = await loadMmzapShieldRuntimeState(clientId, instanceName, nowMs);
+    const cleanMsgId = messageId ? String(messageId).trim() : "";
 
-  if (fromMe) {
-    // Só classifica fromMe como self_echo do MMZap quando houver turno MMZap realmente ativo;
-    // caso contrário, mensagens manuais do operador no celular para novos leads passam livremente.
-    if (snap.mmzap_browser_status !== "running") {
-      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-    }
-    if (
-      (messageId && (isAiSend(messageId) || isWarmupSend(messageId) || isManualSend(messageId))) ||
-      isPendingAutomatedSend(instanceName, remoteJid, messageText || "")
-    ) {
-      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-    }
-    const isCrmLead = await isKnownCrmOrCampaignSender(clientId, remoteJid, variants);
-    if (isCrmLead) {
-      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-    }
-    if (snap.external_warmup_mode === "receive_only" || looksLikeExternalWarmupText(messageText)) {
-      await recordQuarantineAndStats({
-        clientId,
-        instanceName,
-        canonicalPhone: canonical,
-        remoteJid,
-        senderName,
-        messageId,
-        messageText,
-        classification: "self_echo",
-        snap,
-        nowMs,
-      });
+    // Idempotência entre retries do webhook whatsapp e evolution-go
+    if (cleanMsgId && runtimeState.recentMessageIds.includes(cleanMsgId)) {
       return {
         blocked: true,
-        classification: "self_echo",
-        reason: "external_warmup_self_echo",
+        classification: fromMe ? "self_echo" : "external_warmup_inbound",
+        reason: "external_warmup_duplicate_ignored",
         mode: snap.external_warmup_mode,
         canonicalPhone: canonical,
+        duplicate: true,
+        consecutiveUnansweredSends: runtimeState.consecutiveUnansweredSends,
       };
     }
-    return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-  }
 
-  // Leads reais do CRM ou alvos ativos de campanha NUNCA são interceptados
-  const isKnownLead = await isKnownCrmOrCampaignSender(clientId, remoteJid, variants);
-  if (isKnownLead) {
-    return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-  }
+    if (fromMe) {
+      // Só classifica fromMe como self_echo do MMZap quando houver turno MMZap realmente ativo;
+      // caso contrário, mensagens manuais do operador no celular para novos leads passam livremente.
+      if (snap.mmzap_browser_status !== "running") {
+        return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+      }
+      if (
+        (cleanMsgId && (isAiSend(cleanMsgId) || isWarmupSend(cleanMsgId) || isManualSend(cleanMsgId))) ||
+        isPendingAutomatedSend(instanceName, remoteJid, messageText || "")
+      ) {
+        return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+      }
+      const isCrmLead = await isKnownCrmOrCampaignSender(clientId, remoteJid, variants);
+      if (isCrmLead) {
+        return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+      }
+      if (snap.external_warmup_mode === "receive_only" || looksLikeExternalWarmupText(messageText)) {
+        const stats = await recordQuarantineAndStats({
+          clientId,
+          instanceName,
+          canonicalPhone: canonical,
+          remoteJid,
+          senderName,
+          messageId: cleanMsgId || null,
+          messageText,
+          classification: "self_echo",
+          snap,
+          runtimeState,
+          nowMs,
+        });
+        return {
+          blocked: true,
+          classification: "self_echo",
+          reason: "external_warmup_self_echo",
+          mode: snap.external_warmup_mode,
+          canonicalPhone: canonical,
+          consecutiveUnansweredSends: stats.consecutiveUnansweredSends,
+        };
+      }
+      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+    }
 
-  const promoted = await isPromotedFromQuarantine(clientId, instanceName, canonical);
-  if (promoted) {
-    return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-  }
+    // Leads reais do CRM ou alvos ativos de campanha NUNCA são interceptados
+    const isKnownLead = await isKnownCrmOrCampaignSender(clientId, remoteJid, variants);
+    if (isKnownLead) {
+      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+    }
 
-  // Em hybrid_quarantine, mensagens com intenção comercial clara passam direto para a Sarah/CRM
-  if (snap.external_warmup_mode === "hybrid_quarantine" && !looksLikeExternalWarmupText(messageText)) {
-    return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
-  }
+    const promoted = await isPromotedFromQuarantine(clientId, instanceName, canonical);
+    if (promoted) {
+      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+    }
 
-  const classification: "external_warmup_inbound" | "quarantined_unknown" =
-    looksLikeExternalWarmupText(messageText) ? "external_warmup_inbound" : "quarantined_unknown";
+    // Em hybrid_quarantine, mensagens com intenção comercial clara passam direto para a Sarah/CRM
+    if (snap.external_warmup_mode === "hybrid_quarantine" && !looksLikeExternalWarmupText(messageText)) {
+      return { blocked: false, classification: "none", mode: snap.external_warmup_mode, canonicalPhone: canonical };
+    }
 
-  await recordQuarantineAndStats({
-    clientId,
-    instanceName,
-    canonicalPhone: canonical,
-    remoteJid,
-    senderName,
-    messageId,
-    messageText,
-    classification,
-    snap,
-    nowMs,
+    const classification: "external_warmup_inbound" | "quarantined_unknown" =
+      looksLikeExternalWarmupText(messageText) ? "external_warmup_inbound" : "quarantined_unknown";
+
+    const stats = await recordQuarantineAndStats({
+      clientId,
+      instanceName,
+      canonicalPhone: canonical,
+      remoteJid,
+      senderName,
+      messageId: cleanMsgId || null,
+      messageText,
+      classification,
+      snap,
+      runtimeState,
+      nowMs,
+    });
+
+    // Marca leitura passiva (tick azul) com atraso humano, mas JAMAIS responde de volta
+    if (snap.enable_blue_ticks && cleanMsgId) {
+      const readDelayMs = calculateReadReceiptDelayMs(false);
+      await enqueuePendingWarmupAction(clientId, {
+        type: "read",
+        dueAt: nowMs + readDelayMs,
+        actorInstance: instanceName,
+        peerInstance: "external_mmzap",
+        actorPhone: snap.phone_number || "",
+        peerPhone: canonical,
+        targetJid: remoteJid,
+        messageId: cleanMsgId,
+        delayMs: readDelayMs,
+      }).catch(() => {});
+    }
+
+    return {
+      blocked: true,
+      classification,
+      reason:
+        snap.external_warmup_mode === "receive_only"
+          ? "external_warmup_receive_only"
+          : "external_warmup_hybrid_quarantine",
+      mode: snap.external_warmup_mode,
+      canonicalPhone: canonical,
+      consecutiveUnansweredSends: stats.consecutiveUnansweredSends,
+    };
   });
-
-  // Marca leitura passiva (tick azul) com atraso humano, mas JAMAIS responde de volta
-  if (snap.enable_blue_ticks && messageId) {
-    const readDelayMs = calculateReadReceiptDelayMs(false);
-    await enqueuePendingWarmupAction(clientId, {
-      type: "read",
-      dueAt: nowMs + readDelayMs,
-      actorInstance: instanceName,
-      peerInstance: "external_mmzap",
-      actorPhone: snap.phone_number || "",
-      peerPhone: canonical,
-      targetJid: remoteJid,
-      messageId,
-      delayMs: readDelayMs,
-    }).catch(() => {});
-  }
-
-  return {
-    blocked: true,
-    classification,
-    reason:
-      snap.external_warmup_mode === "receive_only"
-        ? "external_warmup_receive_only"
-        : "external_warmup_hybrid_quarantine",
-    mode: snap.external_warmup_mode,
-    canonicalPhone: canonical,
-  };
 }
 
 export async function listExternalQuarantineEntries(

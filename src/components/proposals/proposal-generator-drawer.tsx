@@ -1168,7 +1168,7 @@ export function ProposalGeneratorDrawer({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="studio-name" className="text-xs text-[#a5b1a8] block mb-1">
-                      Nome da marca / estúdio
+                      Nome da empresa / marca
                     </label>
                     <Input
                       id="studio-name"

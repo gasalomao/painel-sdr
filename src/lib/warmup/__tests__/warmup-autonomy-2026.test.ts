@@ -504,14 +504,30 @@ describe("Aquecedor Autônomo 2026 — Passaporte por Telefone, Anti-Ban e Escal
     Math.random = origRand;
     expect(mocks.sendStatus).not.toHaveBeenCalled();
 
-    // B) Rotina isolada só grava last_status_post_at quando sendStatus retorna verdadeiramente
+    // B) Rotina isolada grava last_status_post_at + cooldown 6h ANTES do HTTP mesmo se sendStatus falhar (C1 anti-flood)
     mocks.sendStatus.mockResolvedValueOnce(null);
     const stFail = await runIsolatedStatusPost({ clientId, senderConfig: chipA });
     expect(stFail.posted).toBe(false);
-    expect(db.whatsapp_warmup_configs[0].last_status_post_at).toBeNull();
+    expect(stFail.reason).toBe("provider_timeout_or_null_cooldown_applied");
+    expect(db.whatsapp_warmup_configs[0].last_status_post_at).toBeTruthy();
+    expect(db.whatsapp_warmup_configs[0].status_cooldown_until).toBeTruthy();
 
+    // Segunda chamada sem force é bloqueada pelo cooldown de 6h sem chamar sendStatus novamente
+    const stCooldownBlocked = await runIsolatedStatusPost({
+      clientId,
+      senderConfig: db.whatsapp_warmup_configs[0] as WarmupConfig,
+    });
+    expect(stCooldownBlocked.posted).toBe(false);
+    expect(stCooldownBlocked.reason).toBe("status_cooldown_active");
+    expect(mocks.sendStatus).toHaveBeenCalledTimes(1);
+
+    // Chamada manual explícita (force: true) após falha publica e limpa o cooldown de erro
     mocks.sendStatus.mockResolvedValueOnce({ key: { id: "st-ok-1" } });
-    const stOk = await runIsolatedStatusPost({ clientId, senderConfig: chipA });
+    const stOk = await runIsolatedStatusPost({
+      clientId,
+      senderConfig: db.whatsapp_warmup_configs[0] as WarmupConfig,
+      force: true,
+    });
     expect(stOk.posted).toBe(true);
     expect(db.whatsapp_warmup_configs[0].last_status_post_at).toBeTruthy();
 
@@ -760,9 +776,17 @@ describe("Aquecedor Autônomo 2026 — Passaporte por Telefone, Anti-Ban e Escal
       })
     ).toBe(true);
 
-    // Sync respeita teto máximo de 6 entradas por rodada mesmo com vários chips e grupos
+    // Sync respeita teto lento Anti-Ban Meta-Aware (MAX_JOINS_PER_RUN = 1 entrada por execução)
     for (let i = 1; i <= 5; i++) {
-      db.whatsapp_warmup_configs.push(makeWarmupConfig({ client_id: clientId, instance_name: `joiner-${i}`, group_auto_join: true }));
+      db.whatsapp_warmup_configs.push(
+        makeWarmupConfig({
+          client_id: clientId,
+          instance_name: `joiner-${i}`,
+          group_auto_join: true,
+          allowed_start_hour: 0,
+          allowed_end_hour: 24,
+        })
+      );
     }
     for (let g = 1; g <= 3; g++) {
       db.whatsapp_warmup_groups.push({
@@ -773,7 +797,7 @@ describe("Aquecedor Autônomo 2026 — Passaporte por Telefone, Anti-Ban e Escal
       });
     }
     const syncRes = await syncGroupMembershipForChips(clientId);
-    expect(syncRes.joinedCount).toBe(6);
+    expect(syncRes.joinedCount).toBe(1);
 
     // Radar de Rede / Proxy / Flaps (> 8 quedas em 24h + IP compartilhado + datacenter estrangeiro)
     for (let k = 0; k < 10; k++) {

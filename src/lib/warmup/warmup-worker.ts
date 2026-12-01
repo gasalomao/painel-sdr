@@ -8,11 +8,12 @@ import {
   evaluateExternalShieldGraduation,
   evaluateRehabGraduation,
   executeWarmupTurn,
+  generateWarmupMessage,
   getAutoCareerPurpose,
-  getBrazilDayKey,
   getCircadianHourlyCap,
   getMaxStageForDaysActive,
   getOrganicScheduleDecision,
+  incrementWarmupDailyCountersAtomic,
   isBrazilWeekend,
   isWithinOperatingHours,
   logWarmupAction,
@@ -22,7 +23,13 @@ import {
   calculateInterConversationCooldownSec,
   pickEffectiveConversationTheme,
 } from "./warmup-dialogues";
-import { STAGE_DEFAULTS, type WarmupConfig, type WarmupConversation, type WarmupStage } from "./warmup-types";
+import {
+  STAGE_DEFAULTS,
+  type AnchorContact,
+  type WarmupConfig,
+  type WarmupConversation,
+  type WarmupStage,
+} from "./warmup-types";
 import {
   cleanupDeadWarmupGroups,
   hydrateChipProfile,
@@ -60,8 +67,31 @@ import {
   tickMmzapBrowserOrchestrator,
 } from "./mmzap-browser-orchestrator";
 import { maybeSendDailyWarmupOwnerSummary } from "./warmup-owner-report";
-import { isMmzapWorkerConfigured } from "./mmzap-browser-client";
+import { ensureMmzapWorkerConfigured, isMmzapWorkerConfigured } from "./mmzap-browser-client";
 import { invalidateExternalShieldCache } from "./warmup-external-shield";
+import {
+  advanceOutboundRampIfEligible,
+  enterDefenseState,
+  evaluateMetaFsmState,
+  loadMetaChipState,
+  loadMetaChipStateMap,
+  recordMetaTelemetryEvent,
+  resetMetaTrustEngineForTests,
+  saveMetaChipState,
+  type MetaChipState,
+} from "./meta-trust-engine";
+import {
+  consumeMaintenanceDue,
+  evaluateShadowbanRisk,
+  getGovernorBudgetSnapshot,
+  listAnchorContacts,
+  pickAnchorForChip,
+  recordAnchorInteraction,
+  recordCanaryProbeResult,
+  reserveOutboundSlot,
+  resetGovernorForTests,
+} from "./chip-reputation-governor";
+import * as channel from "@/lib/channel";
 
 const _lastWarningLogged: Record<string, number> = {};
 
@@ -84,6 +114,10 @@ export function resetWarmupWorkerRuntimeState(): void {
   _lastSymbioticPulseAt.clear();
   _hydratedWarmupTenants.clear();
   _lastCampaignSkipWarnAt.clear();
+  if (process.env.VITEST === "true" || process.env.NODE_ENV === "test") {
+    resetMetaTrustEngineForTests();
+    resetGovernorForTests();
+  }
 }
 
 async function hydrateWarmupHourlyCountsIfNeeded(clientId: string, nowMs = Date.now()): Promise<void> {
@@ -105,9 +139,13 @@ async function hydrateWarmupHourlyCountsIfNeeded(clientId: string, nowMs = Date.
     const { data } = await q.gte("created_at", oneHourAgoIso);
     if (!Array.isArray(data)) return;
 
+    // M2: contabiliza todos os envios reais (text, audio, sticker, image, poll, anchor, vcard, status),
+    // ignorando apenas logs internos/não-envio.
+    const nonOutboundActionTypes = new Set(["system", "circuit_breaker", "presence", "reaction"]);
     for (const row of data) {
       if (!row?.sender_instance) continue;
-      if (row.action_type !== "text" && row.action_type !== "audio") continue;
+      const actionType = String(row.action_type || "").trim().toLowerCase();
+      if (!actionType || nonOutboundActionTypes.has(actionType)) continue;
       const ts = row.created_at ? new Date(String(row.created_at)).getTime() : 0;
       if (!Number.isFinite(ts) || ts <= nowMs - 60 * 60 * 1000) continue;
       const prev = _hourlySendTimestamps.get(row.sender_instance) || [];
@@ -239,6 +277,255 @@ function scheduleGroupSync(clientId: string): void {
 const MAX_TURNS_PER_CHIP_PER_TICK = 1;
 const _lastCampaignSkipWarnAt = new Map<string, number>();
 const CAMPAIGN_SKIP_WARN_COOLDOWN_MS = 30 * 60 * 1000;
+
+const _lastShadowbanCanaryAt = new Map<string, number>();
+const SHADOWBAN_CANARY_COOLDOWN_MS = 15 * 60 * 1000;
+
+/**
+ * C3: Identifica se o chip está bloqueado/imaturo para campanha (berçário, rehab, quarentena ou < S5 em disparo frio),
+ * impedindo que uma campanha fixa apontando para chip inapto cause deadlock no aquecedor.
+ */
+export function isChipBlockedFromCampaign(
+  cfg: WarmupConfig,
+  isColdCampaign: boolean
+): boolean {
+  if (cfg.is_quarantined || cfg.permanently_banned || cfg.meta_fsm_state === "D4_RETIRED_BANNED") {
+    return true;
+  }
+  if (cfg.career_mode === "rehab" || cfg.meta_fsm_state === "D2_REHAB") {
+    return true;
+  }
+  if ((cfg.stage ?? 1) <= 1) {
+    return true;
+  }
+  if (isColdCampaign) {
+    if (
+      cfg.meta_fsm_state &&
+      cfg.meta_fsm_state !== "S5_OUTBOUND_RAMP" &&
+      cfg.meta_fsm_state !== "S6_VETERAN_STEADY"
+    ) {
+      return true;
+    }
+    if ((cfg.stage ?? 1) < 3 && (cfg.days_active ?? 0) < 7) {
+      return true;
+    }
+    return false;
+  }
+  if (
+    cfg.meta_fsm_state &&
+    ["S0_PREFLIGHT", "S1_QR_QUARANTINE", "S2_SEEDING", "D3_QUARANTINED"].includes(cfg.meta_fsm_state)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildEffectiveRunningInstancesForChip(
+  cfg: WarmupConfig,
+  runningColdInstances: string[],
+  runningFollowupInstances: string[]
+): string[] {
+  const chipKey = String(cfg.instance_name || "").trim().toLowerCase();
+  const out: string[] = [];
+
+  for (const inst of runningColdInstances) {
+    const k = String(inst || "").trim().toLowerCase();
+    if (!k) continue;
+    if (k === "__auto_pool__") {
+      out.push(inst);
+      continue;
+    }
+    if (k === chipKey && isChipBlockedFromCampaign(cfg, true)) {
+      continue;
+    }
+    out.push(inst);
+  }
+
+  for (const inst of runningFollowupInstances) {
+    const k = String(inst || "").trim().toLowerCase();
+    if (!k) continue;
+    if (k === "__auto_pool__") {
+      out.push(inst);
+      continue;
+    }
+    if (k === chipKey && isChipBlockedFromCampaign(cfg, false)) {
+      continue;
+    }
+    out.push(inst);
+  }
+
+  return out;
+}
+
+async function runShadowbanCanaryProbeIfNeeded(params: {
+  clientId: string;
+  cfg: WarmupConfig;
+  nowMs: number;
+}): Promise<boolean> {
+  const { clientId, cfg, nowMs } = params;
+  if (cfg.mmzap_browser_status === "running" || cfg.is_quarantined || cfg.permanently_banned) {
+    return false;
+  }
+  const metrics = await evaluateShadowbanRisk(clientId, cfg.instance_name, nowMs).catch(() => null);
+  if (!metrics || !metrics.suspectedShadowban) return false;
+
+  const lastAt =
+    _lastShadowbanCanaryAt.get(`${clientId}:${cfg.instance_name}`) ||
+    (metrics.canaryLastRunAt ? new Date(metrics.canaryLastRunAt).getTime() : 0);
+  if (lastAt && nowMs - lastAt < SHADOWBAN_CANARY_COOLDOWN_MS) {
+    return false;
+  }
+
+  const anchor = await pickAnchorForChip(clientId, cfg.instance_name, nowMs).catch(() => null);
+  if (!anchor) return false;
+  const anchorDigits = anchor.phone.replace(/\D/g, "");
+  if (anchorDigits.length < 10) return false;
+  const anchorJid = `${anchorDigits}@s.whatsapp.net`;
+
+  const slot = await reserveOutboundSlot({
+    clientId,
+    instanceName: cfg.instance_name,
+    kind: "anchor_reply",
+    remoteJid: anchorJid,
+    nowMs,
+  }).catch(() => null);
+  if (!slot || !slot.granted) return false;
+
+  _lastShadowbanCanaryAt.set(`${clientId}:${cfg.instance_name}`, nowMs);
+  pruneMapToLimit(_lastShadowbanCanaryAt, 2000);
+
+  let ok = false;
+  try {
+    const probeOptions = [
+      "Oi! Tudo certo por aí?",
+      "Bom dia, conseguiu ver aquela mensagem?",
+      "E aí, tudo bem?",
+      "Oi! Só passando pra dar um oi rápido 😊",
+    ];
+    const probeText = probeOptions[Math.floor(Math.random() * probeOptions.length)];
+    const sendRes = await channel.sendMessage(anchorJid, probeText, cfg.instance_name);
+    ok = Boolean(sendRes?.ok);
+    await recordCanaryProbeResult(clientId, cfg.instance_name, ok, nowMs).catch(() => null);
+    if (ok) {
+      await recordAnchorInteraction(clientId, anchor.id, cfg.instance_name, nowMs).catch(() => null);
+      await recordMetaTelemetryEvent(clientId, cfg.instance_name, {
+        peerId: `anchor:${anchor.id}`,
+        isExternalOrAnchor: true,
+        isSavedAnchor: anchor.savedInPhonebook,
+        direction: "outbound",
+        format: "anchor",
+        nowIso: new Date(nowMs).toISOString(),
+      }).catch(() => null);
+    }
+    await logWarmupAction({
+      client_id: clientId,
+      sender_instance: cfg.instance_name,
+      receiver_instance: `anchor:${anchor.name || anchor.id}`,
+      receiver_phone: anchorDigits,
+      message_text: ok
+        ? `🐤 Sonda Canário enviada para âncora ${anchor.name || anchorDigits} (entrega ok=${ok}; aguardando ACK).`
+        : `⚠️ Sonda Canário falhou ao enviar para âncora ${anchor.name || anchorDigits}: chip rebaixado para D1_THROTTLED.`,
+      action_type: ok ? "text" : "circuit_breaker",
+    });
+  } catch {
+    await recordCanaryProbeResult(clientId, cfg.instance_name, false, nowMs).catch(() => null);
+  } finally {
+    slot.release();
+  }
+  return ok;
+}
+
+async function tryExecuteAnchorWarmupTurn(params: {
+  clientId: string;
+  chip: WarmupConfig;
+  nowMs: number;
+  consumeMaintenance?: boolean;
+}): Promise<boolean> {
+  const { clientId, chip, nowMs, consumeMaintenance = false } = params;
+  if (chip.mmzap_browser_status === "running" || chip.is_quarantined || chip.permanently_banned) {
+    return false;
+  }
+
+  const anchor: AnchorContact | null = await pickAnchorForChip(clientId, chip.instance_name, nowMs).catch(
+    () => null
+  );
+  if (!anchor) return false;
+  const anchorDigits = anchor.phone.replace(/\D/g, "");
+  if (anchorDigits.length < 10) return false;
+  const anchorJid = `${anchorDigits}@s.whatsapp.net`;
+
+  const slot = await reserveOutboundSlot({
+    clientId,
+    instanceName: chip.instance_name,
+    kind: "anchor_reply",
+    remoteJid: anchorJid,
+    nowMs,
+  }).catch(() => null);
+  if (!slot || !slot.granted) return false;
+
+  try {
+    const generated = await generateWarmupMessage({
+      theme: pickEffectiveConversationTheme(chip.ai_theme),
+      speakerRole: "A",
+      history: [],
+      aiModel: chip.ai_model,
+      customPrompt: chip.custom_prompt,
+      senderInstance: chip.instance_name,
+      clientId,
+      now: new Date(nowMs),
+    });
+    const text = String(generated?.text || "").trim();
+    if (!text) return false;
+
+    const sendRes = await channel.sendMessage(anchorJid, text, chip.instance_name);
+    if (!sendRes?.ok) return false;
+
+    const nowIso = new Date(nowMs).toISOString();
+    await recordAnchorInteraction(clientId, anchor.id, chip.instance_name, nowMs).catch(() => null);
+    if (consumeMaintenance) {
+      await consumeMaintenanceDue(clientId, chip.instance_name, 1, nowMs).catch(() => null);
+    }
+    await recordMetaTelemetryEvent(clientId, chip.instance_name, {
+      peerId: `anchor:${anchor.id}`,
+      isExternalOrAnchor: true,
+      isSavedAnchor: anchor.savedInPhonebook,
+      direction: "outbound",
+      format: "anchor",
+      nowIso,
+    }).catch(() => null);
+
+    const counters = await incrementWarmupDailyCountersAtomic({
+      clientId,
+      instanceName: chip.instance_name,
+      sentDelta: 1,
+      nowIso,
+      fallbackConfig: {
+        sent_today: chip.sent_today || 0,
+        received_today: chip.received_today || 0,
+        health_score: chip.health_score ?? 100,
+        last_activity_at: chip.last_activity_at ?? null,
+      },
+    }).catch(() => null);
+    chip.sent_today = counters?.sentToday ?? (chip.sent_today || 0) + 1;
+    chip.last_activity_at = nowIso;
+    recordChipHourSend(chip.instance_name, nowMs);
+
+    await logWarmupAction({
+      client_id: clientId,
+      sender_instance: chip.instance_name,
+      receiver_instance: `anchor:${anchor.name || anchor.id}`,
+      receiver_phone: anchorDigits,
+      message_text: `⚓ Âncora (${anchor.name || anchorDigits}): ${text}`,
+      action_type: "text",
+      details: { anchor_id: anchor.id, saved_in_phonebook: anchor.savedInPhonebook },
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    slot.release();
+  }
+}
 
 /**
  * Exclui do tick de aquecimento/MMZap chips que possuem campanha fria ou follow-up ativo (`running`),
@@ -401,61 +688,91 @@ export async function tickWarmupWorker(): Promise<{
 
         // 2.0 Liberação de quarentena vencida ANTES do filtro de conexão
         // (impede que um chip fique preso em quarentena eterna caso tenha oscilado para "connecting").
+        // Chips banidos permanentemente (D4_RETIRED_BANNED) NUNCA auto-liberam.
         for (const cfg of enabledConfigs) {
+          if (cfg.permanently_banned || cfg.meta_fsm_state === "D4_RETIRED_BANNED") {
+            continue;
+          }
           if (cfg.is_quarantined && cfg.quarantine_until && new Date(cfg.quarantine_until) <= now) {
+            const rehabUntilIso = new Date(nowMs + 48 * 3_600_000).toISOString();
             cfg.is_quarantined = false;
             cfg.quarantine_reason = null;
             cfg.health_score = 60;
             cfg.error_count_today = 0;
-            await supabaseAdmin
+            cfg.career_mode = "rehab";
+            cfg.rehab_until = rehabUntilIso;
+            cfg.meta_fsm_state = "D2_REHAB";
+
+            const unqPatch: Record<string, unknown> = {
+              is_quarantined: false,
+              quarantine_reason: null,
+              health_score: 60,
+              error_count_today: 0,
+              career_mode: "rehab",
+              rehab_until: rehabUntilIso,
+              meta_fsm_state: "D2_REHAB",
+              updated_at: nowIso,
+            };
+            const { error: unqErr } = await supabaseAdmin
               .from("whatsapp_warmup_configs")
-              .update({
-                is_quarantined: false,
-                quarantine_reason: null,
-                health_score: 60,
-                error_count_today: 0,
-                updated_at: nowIso,
-              })
+              .update(unqPatch)
               .eq("id", cfg.id)
               .eq("client_id", clientId);
+            if (unqErr) {
+              await supabaseAdmin
+                .from("whatsapp_warmup_configs")
+                .update({
+                  is_quarantined: false,
+                  quarantine_reason: null,
+                  health_score: 60,
+                  error_count_today: 0,
+                  updated_at: nowIso,
+                })
+                .eq("id", cfg.id)
+                .eq("client_id", clientId);
+            }
+
+            await loadMetaChipState(clientId, cfg.instance_name, {
+              config: { ...cfg, is_quarantined: false, career_mode: "rehab", rehab_until: rehabUntilIso },
+              nowMs,
+            }).catch(() => null);
+            await enterDefenseState(
+              clientId,
+              cfg.instance_name,
+              "D2_REHAB",
+              "Retorno pós-quarentena em reabilitação controlada (48h).",
+              48,
+              nowIso
+            ).catch(() => null);
 
             await logWarmupAction({
               client_id: clientId,
               sender_instance: cfg.instance_name,
               receiver_instance: "circuit_breaker",
-              message_text: `✅ Quarentena preventiva de 24h concluída para o Chip ${cfg.instance_name}. Tráfego reativado em marcha reduzida (50%, saúde inicial 60%).`,
+              message_text: `✅ Quarentena preventiva de 24h concluída para o Chip ${cfg.instance_name}. Tráfego reativado em reabilitação D2_REHAB / marcha reduzida (50%, saúde inicial 60%).`,
               action_type: "circuit_breaker",
             });
           }
         }
 
-        // Chip desconectado não recebe envio. Config sem linha de conexão mantém
-        // comportamento legado (evita parar tenants antigos sem channel_connections).
         const statusByInstance = new Map(connections.map((c) => [c.instance_name, c.status]));
-        const configs = enabledConfigs.filter((c) => {
-          const status = statusByInstance.get(c.instance_name);
-          return status ? isConnectedStatus(status) : true;
-        });
-        if (configs.length === 0) continue;
 
-        // Drena ações comportamentais pendentes (tique azul/reação) apenas se houver fila ou recuperação pós-boot
-        if (shouldCheckPendingWarmupActions(clientId)) {
-          await drainDuePendingWarmupActions(clientId, nowMs).catch(() => 0);
-        }
-
-        // 2.1 Reset diário idempotente (uma vez por dia civil) + Reconciliação de fase pela idade real
+        // 2.1 C4: Reset diário idempotente (uma vez por dia civil) ANTES do filtro de conexão
+        // Garante virada de dia e inicialização de lastResetDay no Dia 1 mesmo se o chip oscilou offline.
         const dailyState = await readDailyResetState(clientId);
         const nextDailyState = { ...dailyState };
         let dailyStateDirty = false;
+        let lazyMetaStateMap: Record<string, MetaChipState> | null = null;
 
-        for (const cfg of configs) {
-          // Reconciliação imediata caso o chip tenha herdado stage inflado (ex: stage 4 com 5 dias de vida)
+        for (const cfg of enabledConfigs) {
+          // Reconciliação imediata caso o chip virgin tenha herdado stage inflado (ex: stage 4 com 5 dias de vida)
           // ou tenha idade suficiente para graduar automaticamente sua carreira (contingency -> inbound -> outbound)
           if (cfg.stage_auto_progress !== false && cfg.created_at) {
             const realDays = calculateElapsedDaysFromCreatedAt(cfg.created_at, nowIso);
             if (realDays !== null) {
               const maxAllowedStage = getMaxStageForDaysActive(realDays);
-              if (cfg.stage > maxAllowedStage) {
+              const isVirginCohort = !cfg.cohort || cfg.cohort === "virgin";
+              if (isVirginCohort && cfg.stage > maxAllowedStage) {
                 const targetInfo = STAGE_DEFAULTS[maxAllowedStage];
                 cfg.stage = maxAllowedStage;
                 cfg.days_active = realDays;
@@ -575,10 +892,62 @@ export async function tickWarmupWorker(): Promise<{
             }
           }
 
-          const progress = evaluateDailyAutoProgress(
+          const quickProgress = evaluateDailyAutoProgress(
             cfg,
             nowIso,
             dailyState[cfg.instance_name] ?? null
+          );
+          if (!quickProgress.isNewDay) {
+            if (quickProgress.shouldInitializeResetDay && !dailyState[cfg.instance_name]) {
+              nextDailyState[cfg.instance_name] = quickProgress.effectiveResetDay;
+              dailyStateDirty = true;
+            }
+            continue;
+          }
+
+          if (!lazyMetaStateMap) {
+            lazyMetaStateMap = await loadMetaChipStateMap(clientId).catch(() => ({}));
+          }
+          const rawConnStatus = statusByInstance.get(cfg.instance_name) ?? null;
+          const isConnForDay = rawConnStatus ? isConnectedStatus(rawConnStatus) : true;
+          const metaChip =
+            lazyMetaStateMap[cfg.instance_name] ||
+            (await loadMetaChipState(clientId, cfg.instance_name, {
+              config: cfg,
+              connectionStatus: rawConnStatus,
+              nowMs,
+            }).catch(() => null));
+          const shadowForDay = await evaluateShadowbanRisk(clientId, cfg.instance_name, nowMs).catch(
+            () => null
+          );
+          const metaEval = metaChip
+            ? evaluateMetaFsmState({
+                state: metaChip,
+                config: cfg,
+                isConnected: isConnForDay,
+                avgAckMs: shadowForDay?.avgAckMs ?? null,
+                singleTickRatio: shadowForDay?.singleTickRatio ?? 0,
+                suspectedShadowban: Boolean(shadowForDay?.suspectedShadowban),
+                nowMs,
+              })
+            : null;
+
+          const progress = evaluateDailyAutoProgress(
+            cfg,
+            nowIso,
+            dailyState[cfg.instance_name] ?? null,
+            metaEval && metaChip
+              ? {
+                  cohort: metaChip.cohort,
+                  mti: metaEval.mti.total,
+                  fsmState: metaEval.recommendedState,
+                  anchorInteractionsToday:
+                    metaChip.externalOrAnchorPeers7d.length > 0 && Number(cfg.received_today || 0) > 0
+                      ? 1
+                      : 0,
+                  realInboundToday: Number(cfg.received_today || 0),
+                }
+              : undefined
           );
           if (!progress.isNewDay) continue;
 
@@ -605,6 +974,15 @@ export async function tickWarmupWorker(): Promise<{
             consecutive_successful_days: newConsecutiveDays,
             updated_at: nowIso,
           };
+
+          if (metaEval && metaChip) {
+            update.meta_fsm_state = metaEval.recommendedState;
+            update.meta_trust_index = metaEval.mti.total;
+            update.cohort = metaChip.cohort;
+            cfg.meta_fsm_state = metaEval.recommendedState;
+            cfg.meta_trust_index = metaEval.mti.total;
+            cfg.cohort = metaChip.cohort;
+          }
 
           // Auto-descongelamento diário do MMZap: libera "paused_safety" e "error" transitório (nunca "qr_required"/unpaired)
           const prevMmzapStatus = cfg.mmzap_browser_status;
@@ -685,6 +1063,9 @@ export async function tickWarmupWorker(): Promise<{
               mmzap_shifts_today: _ms,
               mmzap_browser_status: _mbs,
               mmzap_last_error: _mle,
+              meta_fsm_state: _mfs,
+              meta_trust_index: _mti,
+              cohort: _coh,
               ...fallbackUpd
             } = update;
             void _c;
@@ -696,6 +1077,9 @@ export async function tickWarmupWorker(): Promise<{
             void _ms;
             void _mbs;
             void _mle;
+            void _mfs;
+            void _mti;
+            void _coh;
             await supabaseAdmin
               .from("whatsapp_warmup_configs")
               .update(fallbackUpd)
@@ -703,11 +1087,47 @@ export async function tickWarmupWorker(): Promise<{
               .eq("client_id", clientId);
           }
 
+          if (metaChip && metaEval) {
+            const shouldSaveMeta =
+              metaEval.shouldTransition ||
+              metaChip.validDaysActive !== newDaysActive ||
+              metaChip.lastValidDayKey !== progress.effectiveResetDay;
+            if (shouldSaveMeta) {
+              const prevProg: MetaChipState["previousProgressionState"] =
+                metaEval.recommendedState === "D1_THROTTLED" ||
+                metaEval.recommendedState === "D2_REHAB" ||
+                metaEval.recommendedState === "D3_QUARANTINED" ||
+                metaEval.recommendedState === "D4_RETIRED_BANNED"
+                  ? metaChip.previousProgressionState
+                  : metaEval.recommendedState;
+              await saveMetaChipState(clientId, cfg.instance_name, {
+                ...metaChip,
+                fsmState: metaEval.recommendedState,
+                previousProgressionState: prevProg,
+                fsmEnteredAt: metaEval.shouldTransition ? nowIso : metaChip.fsmEnteredAt,
+                validDaysActive: Math.max(metaChip.validDaysActive, newDaysActive),
+                lastValidDayKey: progress.effectiveResetDay,
+                updatedAt: nowIso,
+              }).catch(() => null);
+            }
+            if (
+              metaEval.recommendedState === "S5_OUTBOUND_RAMP" ||
+              metaEval.recommendedState === "S6_VETERAN_STEADY"
+            ) {
+              await advanceOutboundRampIfEligible(
+                clientId,
+                cfg.instance_name,
+                metaEval.mti.total,
+                nowMs
+              ).catch(() => null);
+            }
+          }
+
           if (shouldAutoResetMmzapStatus || dailyShieldGrad.shouldTransition) {
             invalidateExternalShieldCache(clientId, cfg.instance_name);
           }
 
-          nextDailyState[cfg.instance_name] = getBrazilDayKey(nowIso);
+          nextDailyState[cfg.instance_name] = progress.effectiveResetDay;
           dailyStateDirty = true;
 
           if (shouldAutoResetMmzapStatus) {
@@ -755,24 +1175,36 @@ export async function tickWarmupWorker(): Promise<{
           await writeDailyResetState(clientId, nextDailyState);
         }
 
-        // 2.2 Hidratação preventiva de perfis e sincronização de grupos
-        for (const cfg of configs) {
-          if (!cfg.profile_hydrated && !cfg.is_quarantined) {
-            hydrateChipProfile(clientId, cfg.instance_name).catch(() => {});
-          }
+        // Chip desconectado não recebe envio. Config sem linha de conexão mantém
+        // comportamento legado (evita parar tenants antigos sem channel_connections).
+        const configs = enabledConfigs.filter((c) => {
+          const status = statusByInstance.get(c.instance_name);
+          return status ? isConnectedStatus(status) : true;
+        });
+        if (configs.length === 0) continue;
+
+        // Drena ações comportamentais pendentes (tique azul/reação) apenas se houver fila ou recuperação pós-boot
+        if (shouldCheckPendingWarmupActions(clientId)) {
+          await drainDuePendingWarmupActions(clientId, nowMs).catch(() => 0);
         }
 
-        // Validação de chips não em quarentena
-        let nonQuarantined = configs.filter((c) => !c.is_quarantined);
+        // Validação de chips não em quarentena e não aposentados (D4)
+        let nonQuarantined = configs.filter(
+          (c) => !c.is_quarantined && !c.permanently_banned && c.meta_fsm_state !== "D4_RETIRED_BANNED"
+        );
+        if (nonQuarantined.length === 0) continue;
 
-        // Loader memoizado de campanhas frias e follow-ups ativos (status = 'running') para exclusão mútua estrita
-        // ANTES do orquestrador MMZap e ANTES dos turnos internos 1x1 (incluindo __auto_pool__).
+        // Loader memoizado de campanhas frias e follow-ups ativos (`running`/`active`) para exclusão mútua estrita
+        // ANTES do orquestrador MMZap e ANTES dos turnos internos 1x1 (incluindo __auto_pool__ e C3).
         let runningCampaignsLoaded = false;
+        let runningColdInstances: string[] = [];
+        let runningFollowupInstances: string[] = [];
         let runningInstances: string[] = [];
         const loadRunningCampaignInstances = async (): Promise<string[]> => {
           if (runningCampaignsLoaded) return runningInstances;
           runningCampaignsLoaded = true;
-          const found = new Set<string>();
+          const coldFound = new Set<string>();
+          const followupFound = new Set<string>();
           try {
             const { data: runningCamps } = await supabaseAdmin
               .from("campaigns")
@@ -782,32 +1214,75 @@ export async function tickWarmupWorker(): Promise<{
             if (Array.isArray(runningCamps)) {
               for (const row of runningCamps) {
                 const name = String((row as { instance_name?: string | null })?.instance_name || "").trim();
-                if (name) found.add(name);
+                if (name) coldFound.add(name);
               }
             }
           } catch {}
           try {
-            const { data: runningFollowups } = await supabaseAdmin
+            const fq = supabaseAdmin
               .from("followup_campaigns")
               .select("instance_name")
-              .eq("client_id", clientId)
-              .eq("status", "running");
+              .eq("client_id", clientId) as unknown as {
+                in?: (col: string, vals: string[]) => Promise<{ data?: Array<{ instance_name?: string | null }> | null }>;
+                eq?: (col: string, val: string) => Promise<{ data?: Array<{ instance_name?: string | null }> | null }>;
+              };
+            const followupRes =
+              typeof fq?.in === "function"
+                ? await fq.in("status", ["running", "active"])
+                : typeof fq?.eq === "function"
+                  ? await fq.eq("status", "running")
+                  : { data: [] };
+            const runningFollowups = followupRes?.data;
             if (Array.isArray(runningFollowups)) {
               for (const row of runningFollowups) {
                 const name = String((row as { instance_name?: string | null })?.instance_name || "").trim();
-                if (name) found.add(name);
+                if (name) followupFound.add(name);
               }
             }
           } catch {}
-          runningInstances = Array.from(found);
+          runningColdInstances = Array.from(coldFound);
+          runningFollowupInstances = Array.from(followupFound);
+          runningInstances = Array.from(new Set([...runningColdInstances, ...runningFollowupInstances]));
           return runningInstances;
+        };
+
+        const applyCampaignFilter = (
+          chips: WarmupConfig[]
+        ): { eligible: WarmupConfig[]; skipped: WarmupConfig[] } => {
+          if (runningInstances.length === 0) {
+            return { eligible: [...chips], skipped: [] };
+          }
+          const eligible: WarmupConfig[] = [];
+          const skipped: WarmupConfig[] = [];
+          for (const cfg of chips) {
+            const effectiveRunning = buildEffectiveRunningInstancesForChip(
+              cfg,
+              runningColdInstances,
+              runningFollowupInstances
+            );
+            const res = filterChipsWithoutActiveCampaign([cfg], effectiveRunning);
+            if (res.skipped.length > 0) skipped.push(cfg);
+            else eligible.push(cfg);
+          }
+          return { eligible, skipped };
+        };
+
+        let _mmzapWorkerConfigured: boolean | null = null;
+        const checkMmzapConfiguredAsync = async (): Promise<boolean> => {
+          if (_mmzapWorkerConfigured === null) {
+            _mmzapWorkerConfigured = await ensureMmzapWorkerConfigured().catch(() =>
+              isMmzapWorkerConfigured()
+            );
+          }
+          return _mmzapWorkerConfigured;
         };
 
         const runMmzapWithCampaignExclusion = async (
           candidateChips: WarmupConfig[]
         ): Promise<{ excludedByCampaign: Set<string> }> => {
+          const workerConfigured = await checkMmzapConfiguredAsync();
           const hasMmzapActivity =
-            isMmzapWorkerConfigured() ||
+            workerConfigured ||
             candidateChips.some(
               (c) => Boolean(c.mmzap_browser_enabled) || c.mmzap_browser_status === "running"
             );
@@ -816,8 +1291,8 @@ export async function tickWarmupWorker(): Promise<{
             return { excludedByCampaign: new Set() };
           }
 
-          const activeCampaigns = await loadRunningCampaignInstances();
-          const campaignSplit = filterChipsWithoutActiveCampaign(candidateChips, activeCampaigns);
+          await loadRunningCampaignInstances();
+          const campaignSplit = applyCampaignFilter(candidateChips);
           const excludedByCampaign = new Set(
             campaignSplit.skipped.map((c) => c.instance_name.trim().toLowerCase())
           );
@@ -838,7 +1313,7 @@ export async function tickWarmupWorker(): Promise<{
               clientId,
               configs: campaignSplit.eligible,
               connectedInstanceNames: new Set(campaignSplit.eligible.map((c) => c.instance_name)),
-              activeCampaignInstances: new Set(activeCampaigns),
+              activeCampaignInstances: new Set(runningInstances),
               nowMs,
             }).catch(() => null);
           }
@@ -846,17 +1321,15 @@ export async function tickWarmupWorker(): Promise<{
           return { excludedByCampaign };
         };
 
-        // Se temos apenas 1 chip: aquece passivamente via grupos da colmeia, MMZap e Status (apenas dentro do horário comercial)
+        const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+
+        // Se temos apenas 1 chip: aquece via Rede de Âncoras Reais, grupos da colmeia, MMZap e Status (dentro do horário)
         if (nonQuarantined.length < 2) {
           const soleChip = nonQuarantined[0];
           if (!soleChip) continue;
 
-          if (
-            !isWithinOperatingHours(
-              soleChip.allowed_start_hour ?? 8,
-              soleChip.allowed_end_hour ?? 21
-            )
-          ) {
+          const soleWin = getEffectiveOperatingWindow(soleChip, now, isTestEnv);
+          if (!isWithinOperatingHours(soleWin.start, soleWin.end)) {
             continue;
           }
 
@@ -868,43 +1341,89 @@ export async function tickWarmupWorker(): Promise<{
           if (excludedByCampaign.has(soleChip.instance_name.trim().toLowerCase())) {
             continue;
           }
+          if (!runningCampaignsLoaded) {
+            await loadRunningCampaignInstances();
+            if (applyCampaignFilter([soleChip]).skipped.length > 0) {
+              continue;
+            }
+          }
+
+          // C5: Exclusão total Evolution quando MMZap estiver em execução neste chip
+          if (soleChip.mmzap_browser_status === "running") {
+            continue;
+          }
+
+          // A1 + C5: Hidratação e sincronização de grupos somente em horário comercial e fora de sessão MMZap
+          if (!soleChip.profile_hydrated) {
+            hydrateChipProfile(clientId, soleChip.instance_name).catch(() => {});
+          }
 
           await ensureWarmupClusterProxies(clientId, [soleChip]);
 
           scheduleGroupSync(clientId);
 
-          // Publica Status de forma isolada quando há apenas 1 chip conectado
-          if (soleChip.enable_status_posts !== false) {
+          await loadMetaChipState(clientId, soleChip.instance_name, {
+            config: soleChip,
+            connectionStatus: statusByInstance.get(soleChip.instance_name),
+            nowMs,
+          }).catch(() => null);
+          await runShadowbanCanaryProbeIfNeeded({ clientId, cfg: soleChip, nowMs });
+
+          const activeAnchors = await listAnchorContacts(clientId).catch(() => []);
+          const activeAnchorPhones = activeAnchors
+            .filter((a) => a.active && a.phone.replace(/\D/g, "").length >= 10)
+            .map((a) => a.phone.replace(/\D/g, ""));
+
+          // Publica Status apenas se houver >= 1 âncora ativo (C1: nunca passa peerPhones vazio)
+          if (soleChip.enable_status_posts !== false && activeAnchorPhones.length > 0) {
             await runIsolatedStatusPost({
               clientId,
               senderConfig: soleChip,
-              peerPhones: [],
+              peerPhones: activeAnchorPhones,
             });
           }
 
-          const lastWarn = _lastWarningLogged[clientId] || 0;
-          if (nowMs - lastWarn > 4 * 60 * 60 * 1000) {
-            _lastWarningLogged[clientId] = nowMs;
-            await logWarmupAction({
-              client_id: clientId,
-              sender_instance: soleChip.instance_name,
-              receiver_instance: "grupos_colmeia",
-              message_text:
-                "ℹ️ Chip único ativo: aquecendo passivamente via grupos da colmeia e publicação de status. Para trocas mútuas 1x1, mantenha ao menos 2 chips conectados.",
-              action_type: "system",
+          // Meta-Aware: Chip único aquece proativamente via Rede de Âncoras Reais sem starvation!
+          if (
+            activeAnchorPhones.length > 0 &&
+            (soleChip.sent_today || 0) + (soleChip.external_mmzap_sent_today || 0) <
+              effectiveTargetWithContext(soleChip, now) &&
+            isChipWithinHourlyPace(soleChip, nowMs)
+          ) {
+            const soleBudget = await getGovernorBudgetSnapshot(
+              clientId,
+              soleChip.instance_name,
+              nowMs
+            ).catch(() => null);
+            const anchorSent = await tryExecuteAnchorWarmupTurn({
+              clientId,
+              chip: soleChip,
+              nowMs,
+              consumeMaintenance: Boolean(soleBudget && soleBudget.maintenanceDue > 0),
             });
+            if (anchorSent) {
+              exchangesCount++;
+            }
+          }
+
+          if (activeAnchorPhones.length === 0) {
+            const lastWarn = _lastWarningLogged[clientId] || 0;
+            if (nowMs - lastWarn > 4 * 60 * 60 * 1000) {
+              _lastWarningLogged[clientId] = nowMs;
+              await logWarmupAction({
+                client_id: clientId,
+                sender_instance: soleChip.instance_name,
+                receiver_instance: "grupos_colmeia",
+                message_text:
+                  "ℹ️ Chip único ativo: aquecendo passivamente via grupos da colmeia. Cadastre contatos Âncora ou mantenha ao menos 2 chips para trocas 1x1.",
+                action_type: "system",
+              });
+            }
           }
           continue;
         }
 
-        // Sincroniza adesão nos grupos (com throttle anti-flood)
-        scheduleGroupSync(clientId);
-
-        // Orquestrador MMZap com exclusão mútua estrita contra campanhas ativas
-        await runMmzapWithCampaignExclusion(nonQuarantined);
-
-        // Pré-filtra pelo ritmo em RAM; se houver chips elegíveis, hidrata contadores reais do banco na 1ª passada
-        const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+        // Pré-filtra pelo ritmo em RAM ANTES de consultar campanhas/MMZap/Meta (preserva early-exit em teto atingido)
         let availableChips = nonQuarantined.filter(
           (c) =>
             c.mmzap_browser_status !== "running" &&
@@ -912,12 +1431,46 @@ export async function tickWarmupWorker(): Promise<{
               effectiveTargetWithContext(c, now) &&
             isChipWithinHourlyPace(c, nowMs)
         );
+        const hasExplicitMmzapInterest = nonQuarantined.some(
+          (c) => Boolean(c.mmzap_browser_enabled) || c.mmzap_browser_status === "running"
+        );
 
-        if (availableChips.length === 0) {
+        if (availableChips.length === 0 && !hasExplicitMmzapInterest) {
           continue;
         }
 
+        // A1: Verifica plano ativo do tenant ANTES de MMZap, hidratação de perfil ou sync de grupos
         if (!(await isClientActiveCached(clientId))) {
+          continue;
+        }
+
+        // Orquestrador MMZap com exclusão mútua estrita contra campanhas ativas (C5 async check)
+        await runMmzapWithCampaignExclusion(nonQuarantined);
+
+        // C5: Qualquer chip com MMZap rodando fica totalmente bloqueado para ações Evolution neste tick
+        const evolutionChips = nonQuarantined.filter((c) => c.mmzap_browser_status !== "running");
+
+        // A1 + C5: Hidratação de perfil e sincronização de grupos apenas em horário operacional para chips fora do MMZap
+        const chipsInOperatingHours = evolutionChips.filter((c) => {
+          const w = getEffectiveOperatingWindow(c, now, isTestEnv);
+          return isWithinOperatingHours(w.start, w.end);
+        });
+        for (const cfg of chipsInOperatingHours) {
+          if (!cfg.profile_hydrated) {
+            hydrateChipProfile(clientId, cfg.instance_name).catch(() => {});
+          }
+        }
+        if (chipsInOperatingHours.length > 0) {
+          scheduleGroupSync(clientId);
+        }
+
+        availableChips = evolutionChips.filter(
+          (c) =>
+            (c.sent_today || 0) + (c.external_mmzap_sent_today || 0) <
+              effectiveTargetWithContext(c, now) &&
+            isChipWithinHourlyPace(c, nowMs)
+        );
+        if (availableChips.length === 0) {
           continue;
         }
 
@@ -927,9 +1480,11 @@ export async function tickWarmupWorker(): Promise<{
         const softRecoverySet = new Set<string>();
         try {
           const phoneMemMap = await readPhoneMemoryMap(clientId);
-          for (const chip of nonQuarantined) {
+          for (const chip of evolutionChips) {
             const pKey = canonicalBrazilPhoneKey(chip.phone_number);
-            const memEntry = (pKey && phoneMemMap[pKey]) || Object.values(phoneMemMap).find((e) => e.lastInstanceName === chip.instance_name);
+            const memEntry =
+              (pKey && phoneMemMap[pKey]) ||
+              Object.values(phoneMemMap).find((e) => e.lastInstanceName === chip.instance_name);
             if (isChipInSoftRecovery(chip, memEntry, nowMs)) {
               softRecoverySet.add(chip.instance_name);
             }
@@ -937,10 +1492,9 @@ export async function tickWarmupWorker(): Promise<{
         } catch {}
 
         await hydrateWarmupHourlyCountsIfNeeded(clientId, nowMs);
-        availableChips = nonQuarantined.filter((c) => {
+        availableChips = evolutionChips.filter((c) => {
           const inSoft = softRecoverySet.has(c.instance_name);
           return (
-            c.mmzap_browser_status !== "running" &&
             (c.sent_today || 0) + (c.external_mmzap_sent_today || 0) <
               effectiveTargetWithContext(c, now, inSoft) &&
             isChipWithinHourlyPace(c, nowMs, inSoft)
@@ -950,13 +1504,14 @@ export async function tickWarmupWorker(): Promise<{
           continue;
         }
 
-        // Não aquece chips que estão rodando campanha fria ativa (status = 'running').
+        // C2 + C3: Não pausa aquecimento por campanha fixa presa em berçário/rehab/<S5;
+        // exclui apenas chips realmente elegíveis com campanha/followup ativo.
         await loadRunningCampaignInstances();
 
         if (runningInstances.length > 0) {
-          const availSplit = filterChipsWithoutActiveCampaign(availableChips, runningInstances);
+          const availSplit = applyCampaignFilter(availableChips);
           availableChips = availSplit.eligible;
-          nonQuarantined = filterChipsWithoutActiveCampaign(nonQuarantined, runningInstances).eligible;
+          nonQuarantined = applyCampaignFilter(evolutionChips).eligible;
           for (const skippedChip of availSplit.skipped) {
             const warnKey = `${clientId}:${skippedChip.instance_name}`;
             const prevWarnAt = _lastCampaignSkipWarnAt.get(warnKey) || 0;
@@ -974,6 +1529,47 @@ export async function tickWarmupWorker(): Promise<{
           }
           if (availableChips.length === 0) {
             continue;
+          }
+        } else {
+          nonQuarantined = evolutionChips;
+        }
+
+        // Hidratação Meta FSM + Sonda Canário + Orçamento de Diluição 4:1 + Âncoras Reais
+        const hasAvailableWithinHours = availableChips.some((c) => {
+          const w = getEffectiveOperatingWindow(c, now, isTestEnv);
+          return isWithinOperatingHours(w.start, w.end);
+        });
+        const maintenanceDueSet = new Set<string>();
+        let activeAnchorPhones: string[] = [];
+
+        if (hasAvailableWithinHours) {
+          const activeAnchors = await listAnchorContacts(clientId).catch(() => []);
+          activeAnchorPhones = activeAnchors
+            .filter((a) => a.active && a.phone.replace(/\D/g, "").length >= 10)
+            .map((a) => a.phone.replace(/\D/g, ""));
+
+          for (const cfg of availableChips) {
+            const w = getEffectiveOperatingWindow(cfg, now, isTestEnv);
+            if (!isWithinOperatingHours(w.start, w.end)) continue;
+
+            await loadMetaChipState(clientId, cfg.instance_name, {
+              config: cfg,
+              connectionStatus: statusByInstance.get(cfg.instance_name),
+              nowMs,
+            }).catch(() => null);
+
+            if (!isTestEnv) {
+              await runShadowbanCanaryProbeIfNeeded({ clientId, cfg, nowMs });
+            }
+
+            const chipBudget = await getGovernorBudgetSnapshot(
+              clientId,
+              cfg.instance_name,
+              nowMs
+            ).catch(() => null);
+            if (chipBudget && chipBudget.maintenanceDue > 0) {
+              maintenanceDueSet.add(cfg.instance_name);
+            }
           }
         }
 
@@ -1040,7 +1636,7 @@ export async function tickWarmupWorker(): Promise<{
           .limit(dynamicDueLimit);
 
         const busyChips = new Set<string>(
-          nonQuarantined
+          configs
             .filter((c) => c.mmzap_browser_status === "running")
             .map((c) => c.instance_name)
         );
@@ -1078,6 +1674,7 @@ export async function tickWarmupWorker(): Promise<{
 
             if (
               senderCfg.mmzap_browser_status === "running" ||
+              receiverCfg.mmzap_browser_status === "running" ||
               (senderCfg.sent_today || 0) + (senderCfg.external_mmzap_sent_today || 0) >=
                 effectiveTargetWithContext(senderCfg, now, inSoft)
             ) {
@@ -1128,29 +1725,74 @@ export async function tickWarmupWorker(): Promise<{
                 const microJitterMs = Math.floor(Math.random() * 4500) + idx * 350;
                 await new Promise((r) => setTimeout(r, Math.min(microJitterMs, 6500)));
               }
-              const turnRes = await executeWarmupTurn({
-                clientId,
-                senderConfig: task.senderCfg,
-                receiverConfig: task.receiverCfg,
-                conversation: task.activeConv,
-              });
-              if (turnRes.success) {
-                exchangesCount++;
-                task.senderCfg.sent_today = turnRes.senderSentToday ?? (task.senderCfg.sent_today || 0) + 1;
-                task.receiverCfg.received_today =
-                  turnRes.receiverReceivedToday ?? (task.receiverCfg.received_today || 0) + 1;
-                recordChipHourSend(task.senderCfg.instance_name, nowMs);
 
-                if ((task.activeConv.turn_count || 0) + 1 >= (task.activeConv.max_turns || 6)) {
-                  const pairKey = [task.instA.instance_name, task.instB.instance_name].sort().join("::");
-                  const cooldownSec = calculateInterConversationCooldownSec(
-                    Math.min(task.instA.stage || 1, task.instB.stage || 1)
-                  );
-                  pruneMapToLimit(_pairCooldownUntil, 3000);
-                  _pairCooldownUntil.set(pairKey, nowMs + cooldownSec * 1000);
+              const receiverDigits = task.receiverCfg.phone_number?.replace(/\D/g, "") || "";
+              const slot = await reserveOutboundSlot({
+                clientId,
+                instanceName: task.senderCfg.instance_name,
+                kind: "warmup_1x1",
+                remoteJid: receiverDigits ? `${receiverDigits}@s.whatsapp.net` : undefined,
+                nowMs,
+              }).catch(() => null);
+              if (slot && !slot.granted) return;
+
+              try {
+                const turnRes = await executeWarmupTurn({
+                  clientId,
+                  senderConfig: task.senderCfg,
+                  receiverConfig: task.receiverCfg,
+                  conversation: task.activeConv,
+                });
+                if (turnRes.success) {
+                  exchangesCount++;
+                  task.senderCfg.sent_today = turnRes.senderSentToday ?? (task.senderCfg.sent_today || 0) + 1;
+                  task.receiverCfg.received_today =
+                    turnRes.receiverReceivedToday ?? (task.receiverCfg.received_today || 0) + 1;
+                  recordChipHourSend(task.senderCfg.instance_name, nowMs);
+
+                  if (maintenanceDueSet.has(task.senderCfg.instance_name)) {
+                    await consumeMaintenanceDue(clientId, task.senderCfg.instance_name, 1, nowMs).catch(
+                      () => null
+                    );
+                    maintenanceDueSet.delete(task.senderCfg.instance_name);
+                  }
+
+                  if ((task.activeConv.turn_count || 0) + 1 >= (task.activeConv.max_turns || 6)) {
+                    const pairKey = [task.instA.instance_name, task.instB.instance_name].sort().join("::");
+                    const cooldownSec = calculateInterConversationCooldownSec(
+                      Math.min(task.instA.stage || 1, task.instB.stage || 1)
+                    );
+                    pruneMapToLimit(_pairCooldownUntil, 3000);
+                    _pairCooldownUntil.set(pairKey, nowMs + cooldownSec * 1000);
+                  }
                 }
+              } finally {
+                slot?.release();
               }
             });
+          }
+        }
+
+        // 4.5 Diluição 4:1 prioritária via Rede de Âncoras Reais para chips ociosos com maintenanceDue > 0
+        if (activeAnchorPhones.length > 0) {
+          for (const chip of availableChips) {
+            if (!maintenanceDueSet.has(chip.instance_name)) continue;
+            if (busyChips.has(chip.instance_name) || sentThisTick.has(chip.instance_name)) continue;
+            const win = getEffectiveOperatingWindow(chip, now, isTestEnv);
+            if (!isWithinOperatingHours(win.start, win.end)) continue;
+
+            const anchorOk = await tryExecuteAnchorWarmupTurn({
+              clientId,
+              chip,
+              nowMs,
+              consumeMaintenance: true,
+            });
+            if (anchorOk) {
+              exchangesCount++;
+              sentThisTick.set(chip.instance_name, 1);
+              busyChips.add(chip.instance_name);
+              maintenanceDueSet.delete(chip.instance_name);
+            }
           }
         }
 
@@ -1158,9 +1800,17 @@ export async function tickWarmupWorker(): Promise<{
         const idleChips = availableChips.filter(
           (c) => !busyChips.has(c.instance_name) && !sentThisTick.has(c.instance_name)
         );
+        const orderedIdleChips =
+          maintenanceDueSet.size > 0
+            ? [...idleChips].sort(
+                (a, b) =>
+                  (maintenanceDueSet.has(b.instance_name) ? 1 : 0) -
+                  (maintenanceDueSet.has(a.instance_name) ? 1 : 0)
+              )
+            : idleChips;
 
-        const maxNewPairs = Math.min(Math.max(1, Math.floor(idleChips.length / 2)), 20);
-        const pickedPairs = selectAsymmetricWarmupPairs(idleChips, activePairs, maxNewPairs, nowMs);
+        const maxNewPairs = Math.min(Math.max(1, Math.floor(orderedIdleChips.length / 2)), 20);
+        const pickedPairs = selectAsymmetricWarmupPairs(orderedIdleChips, activePairs, maxNewPairs, nowMs);
 
         if (pickedPairs.length > 0) {
           await mapWithConcurrency(pickedPairs, 4, async ({ initiator, partner }, idx) => {
@@ -1181,52 +1831,108 @@ export async function tickWarmupWorker(): Promise<{
               await new Promise((r) => setTimeout(r, Math.min(microJitterMs, 7000)));
             }
 
-            const effectiveTheme = pickEffectiveConversationTheme(initiator.ai_theme);
-            const maxTurns = Math.floor(Math.random() * 4) + 4; // 4 a 7 turnos
+            const partnerDigits = partner.phone_number?.replace(/\D/g, "") || "";
+            const slot = await reserveOutboundSlot({
+              clientId,
+              instanceName: initiator.instance_name,
+              kind: "warmup_1x1",
+              remoteJid: partnerDigits ? `${partnerDigits}@s.whatsapp.net` : undefined,
+              nowMs,
+            }).catch(() => null);
+            if (slot && !slot.granted) return;
 
-            const { data: newConvData, error: convErr } = await supabaseAdmin
-              .from("whatsapp_warmup_conversations")
-              .insert({
-                client_id: clientId,
-                instance_a: initiator.instance_name,
-                instance_b: partner.instance_name,
-                topic: effectiveTheme,
-                history: [],
-                turn_count: 0,
-                max_turns: maxTurns,
-                status: "active",
-                next_turn_at: nowIso,
-              })
-              .select()
-              .single();
+            try {
+              const effectiveTheme = pickEffectiveConversationTheme(initiator.ai_theme);
+              const maxTurns = Math.floor(Math.random() * 4) + 4; // 4 a 7 turnos
 
-            if (!convErr && newConvData) {
-              const turnRes = await executeWarmupTurn({
-                clientId,
-                senderConfig: initiator,
-                receiverConfig: partner,
-                conversation: newConvData as WarmupConversation,
-              });
-              if (turnRes.success) {
-                exchangesCount++;
-                initiator.sent_today = turnRes.senderSentToday ?? (initiator.sent_today || 0) + 1;
-                partner.received_today = turnRes.receiverReceivedToday ?? (partner.received_today || 0) + 1;
-                sentThisTick.set(initiator.instance_name, 1);
-                recordChipHourSend(initiator.instance_name, nowMs);
+              const { data: newConvData, error: convErr } = await supabaseAdmin
+                .from("whatsapp_warmup_conversations")
+                .insert({
+                  client_id: clientId,
+                  instance_a: initiator.instance_name,
+                  instance_b: partner.instance_name,
+                  topic: effectiveTheme,
+                  history: [],
+                  turn_count: 0,
+                  max_turns: maxTurns,
+                  status: "active",
+                  next_turn_at: nowIso,
+                })
+                .select()
+                .single();
+
+              if (!convErr && newConvData) {
+                const turnRes = await executeWarmupTurn({
+                  clientId,
+                  senderConfig: initiator,
+                  receiverConfig: partner,
+                  conversation: newConvData as WarmupConversation,
+                });
+                if (turnRes.success) {
+                  exchangesCount++;
+                  initiator.sent_today = turnRes.senderSentToday ?? (initiator.sent_today || 0) + 1;
+                  partner.received_today = turnRes.receiverReceivedToday ?? (partner.received_today || 0) + 1;
+                  sentThisTick.set(initiator.instance_name, 1);
+                  recordChipHourSend(initiator.instance_name, nowMs);
+
+                  if (maintenanceDueSet.has(initiator.instance_name)) {
+                    await consumeMaintenanceDue(clientId, initiator.instance_name, 1, nowMs).catch(
+                      () => null
+                    );
+                    maintenanceDueSet.delete(initiator.instance_name);
+                  }
+                }
               }
+            } finally {
+              slot?.release();
             }
           });
         }
 
-        // 6. Rotina isolada de Stories (Status): roda apenas em chips ociosos que NÃO dispararam neste tick
+        // 5.5 Rede de Âncoras Reais para chips excedentes/ímpares no multi-chip (diversidade de grafo externo)
+        if (activeAnchorPhones.length > 0 && !isTestEnv) {
+          const leftoverIdle = orderedIdleChips.filter(
+            (c) =>
+              !sentThisTick.has(c.instance_name) &&
+              !busyChips.has(c.instance_name) &&
+              c.mmzap_browser_status !== "running"
+          );
+          if (leftoverIdle.length > 0) {
+            const candidate = leftoverIdle[0];
+            const w = getEffectiveOperatingWindow(candidate, now, false);
+            if (isWithinOperatingHours(w.start, w.end)) {
+              const sentExtraAnchor = await tryExecuteAnchorWarmupTurn({
+                clientId,
+                chip: candidate,
+                nowMs,
+                consumeMaintenance: maintenanceDueSet.has(candidate.instance_name),
+              });
+              if (sentExtraAnchor) {
+                exchangesCount++;
+                sentThisTick.set(candidate.instance_name, 1);
+              }
+            }
+          }
+        }
+
+        // 6. Rotina isolada de Stories (Status): roda apenas em chips ociosos (fora do MMZap) com >= 1 peer/âncora
         if (!isTestEnv) {
-          const allPeerPhones = nonQuarantined
-            .map((c) => c.phone_number?.replace(/\D/g, ""))
-            .filter((p): p is string => Boolean(p && p.length >= 10));
+          const peerPhoneSet = new Set<string>(activeAnchorPhones);
+          for (const c of nonQuarantined) {
+            const digits = c.phone_number?.replace(/\D/g, "");
+            if (digits && digits.length >= 10) peerPhoneSet.add(digits);
+          }
+          const allPeerPhones = Array.from(peerPhoneSet);
 
           const statusDueChips = nonQuarantined
             .filter((c) => {
-              if (sentThisTick.has(c.instance_name) || c.enable_status_posts === false) return false;
+              if (
+                c.mmzap_browser_status === "running" ||
+                sentThisTick.has(c.instance_name) ||
+                c.enable_status_posts === false
+              ) {
+                return false;
+              }
               const win = getEffectiveOperatingWindow(c, now, false);
               if (!isWithinOperatingHours(win.start, win.end)) return false;
               return (
@@ -1240,6 +1946,7 @@ export async function tickWarmupWorker(): Promise<{
             await mapWithConcurrency(statusDueChips, 2, async (cfg) => {
               const cleanSelf = cfg.phone_number?.replace(/\D/g, "");
               const peers = allPeerPhones.filter((p) => p !== cleanSelf);
+              if (peers.length === 0) return;
               await runIsolatedStatusPost({
                 clientId,
                 senderConfig: cfg,

@@ -46,6 +46,36 @@ import {
   recordIntelligentFollowupDailySend,
   type FollowupHistoryMessage,
 } from "@/lib/intelligent-followup";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+
+async function isFollowupWorkerInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName || isAutoPoolInstance(instanceName)) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  try {
+    const { data } = await supabase
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
 
 type FollowupStep = {
   day_offset: number;
@@ -1141,10 +1171,50 @@ async function processTarget(
       }
 
       if (String((warmupCfg as any)?.mmzap_browser_status || "").toLowerCase() === "running") {
-        try {
-          const mod = await import("@/lib/warmup/mmzap-browser-orchestrator");
-          await mod.stopMmzapSessionForChip?.(camp.client_id, camp.instance_name, "campaign_active");
-        } catch {}
+        const retryAt = new Date(nowMs + 15 * 60 * 1000).toISOString();
+        await supabase
+          .from("followup_targets")
+          .update({ status: "waiting", next_send_at: retryAt, updated_at: new Date().toISOString() })
+          .eq("id", target.id)
+          .eq("client_id", camp.client_id);
+        await addFollowupLog(
+          camp.id,
+          camp.client_id,
+          `🛡️ Follow-up adiado 15 min: MMZap Browser em execução no chip "${camp.instance_name}".`,
+          "warning"
+        );
+        return { outcome: "deferred" };
+      }
+    }
+
+    // Trava dura Meta-Aware: mesmo com coldShield desligado, impede follow-up em D4/D3/D2/MMZap/S0/S1
+    if (await isFollowupWorkerInstanceGovernedByMeta(camp.client_id, sendInstanceName)) {
+      const govCheck = await canDispatchOnInstance({
+        clientId: camp.client_id,
+        instanceName: sendInstanceName,
+        kind: "followup",
+        bypassColdShield: !coldShieldEnabled,
+      }).catch(() => null);
+      if (govCheck && !govCheck.allowed) {
+        const retryAt = new Date(
+          Date.now() + (govCheck.hardBlocked ? 60 : 15) * 60 * 1000
+        ).toISOString();
+        await supabase
+          .from("followup_targets")
+          .update({
+            status: "waiting",
+            next_send_at: retryAt,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", target.id)
+          .eq("client_id", camp.client_id);
+        await addFollowupLog(
+          camp.id,
+          camp.client_id,
+          `🛡️ Follow-up adiado (${govCheck.fsmState}): ${govCheck.reason || "chip protegido pelo governador"}.`,
+          "warning"
+        );
+        return { outcome: "deferred" };
       }
     }
   } catch {
@@ -1382,7 +1452,43 @@ async function processTarget(
     ? applyFollowupTextVariation(text, new Date(), `followup:${camp.id}`)
     : syncGreetingToCurrentHour(text, new Date());
 
-  // 5. Envia via Evolution
+  // 5. Envia via Evolution com Single Outbound Mutex Meta-Aware
+  const governedFollowup = await isFollowupWorkerInstanceGovernedByMeta(
+    camp.client_id,
+    sendInstanceName
+  );
+  let followupSlot: ReserveSlotResult | null = null;
+  if (governedFollowup) {
+    followupSlot = await reserveOutboundSlot({
+      clientId: camp.client_id,
+      instanceName: sendInstanceName,
+      kind: "followup",
+      remoteJid: target.remote_jid,
+      bypassColdShield: !coldShieldEnabled,
+    }).catch(() => null);
+    if (followupSlot && !followupSlot.granted) {
+      const retryAt = new Date(
+        Date.now() + Math.max(60_000, followupSlot.retryAfterMs || 5 * 60 * 1000)
+      ).toISOString();
+      await supabase
+        .from("followup_targets")
+        .update({
+          status: "waiting",
+          next_send_at: retryAt,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", target.id)
+        .eq("client_id", camp.client_id);
+      await addFollowupLog(
+        camp.id,
+        camp.client_id,
+        `⏸️ Follow-up adiado pelo mutex/orçamento em "${sendInstanceName}": ${followupSlot.reason || "aguardando slot"}.`,
+        "warning"
+      );
+      return { outcome: "deferred" };
+    }
+  }
+
   try {
     // Picota a mensagem em chunks se humanize_messages estiver ativo
     // (mesma lógica do campaign-worker e agente de IA).
@@ -1422,6 +1528,15 @@ async function processTarget(
       // Persiste cada chunk no chat (pra IA ter contexto de todas as partes).
       const chunkMsgId = (result as any)?.messageId || (result as any)?.key?.id || (result as any)?.data?.key?.id || `followup-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
       msgId = chunkMsgId;
+      if (governedFollowup) {
+        await recordMessageAck({
+          clientId: camp.client_id,
+          instanceName: sendInstanceName,
+          messageId: chunkMsgId,
+          remoteJid: target.remote_jid,
+          ackLevel: "sent",
+        }).catch(() => null);
+      }
       import("@/lib/manual-send-registry")
         .then((m: any) => m.registerAiSend?.(chunkMsgId))
         .catch(() => {});
@@ -1710,6 +1825,8 @@ async function processTarget(
       "error"
     );
     return { outcome: "failed" };
+  } finally {
+    followupSlot?.release();
   }
 }
 

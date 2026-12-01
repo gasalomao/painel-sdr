@@ -495,4 +495,30 @@ describe("Proposal Generator, Gov.br Contract & CRM Upsell 2026", () => {
     expect(listBody.leads[0].servicos_interesse).toContain("trafego_pago");
     expect(listBody.leads[0].indicacao?.indicatedByName).toBe("Clínica Vet Vida");
   });
+
+  it("uses Salomão AI as default studio/company name in template and Gov.br contract", () => {
+    const template = createDefaultProposalTemplate();
+    expect(template.studioName).toBe("Salomão AI");
+
+    const pricing = calculateProposalPricing({ template, selectedPlan: "option_a" });
+    const contract = renderGovBrContract({
+      template,
+      clientInfo: {
+        contactName: "João",
+        companyName: "Empresa Teste",
+        document: "",
+        phone: "",
+        email: "",
+        address: "",
+        niche: "",
+      },
+      pricing,
+      selectedPlan: "option_a",
+      paymentMode: "split_50_50",
+    });
+
+    expect(contract).toContain("CONTRATADA: Salomão AI,");
+    expect(contract).toContain("(Salomão AI)");
+    expect(contract).not.toMatch(/Salom[aã]o\s*Web/i);
+  });
 });

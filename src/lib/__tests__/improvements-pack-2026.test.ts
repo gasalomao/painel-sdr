@@ -333,14 +333,18 @@ describe("Pacote de 8 melhorias (autonomia, anti-ban, proxies, A/B e áudio)", (
     expect(res.status).toBe(200);
     expect(json.success).toBe(true);
     expect(json.rehab_cleared).toBe(true);
+    expect(json.newState).toBe("D2_REHAB");
 
+    // M4: release_quarantine NUNCA pula D2_REHAB (48h, saúde <= 45%, prospecção fria travada 96h)
     const cfgAfter = dbState.tables.whatsapp_warmup_configs[0];
     expect(cfgAfter.is_quarantined).toBe(false);
     expect(cfgAfter.quarantine_reason).toBeNull();
-    expect(cfgAfter.career_mode).toBe("maturing");
-    expect(cfgAfter.rehab_until).toBeNull();
-    expect(cfgAfter.cold_outreach_locked_until).toBeNull();
-    expect(cfgAfter.health_score).toBe(65);
+    expect(cfgAfter.career_mode).toBe("rehab");
+    expect(cfgAfter.meta_fsm_state).toBe("D2_REHAB");
+    expect(cfgAfter.rehab_until).toBeTruthy();
+    expect(cfgAfter.cold_outreach_locked_until).toBeTruthy();
+    expect(Number(cfgAfter.health_score)).toBeLessThanOrEqual(45);
+    expect(Number(cfgAfter.health_score)).toBeGreaterThanOrEqual(30);
 
     const memMap = await readPhoneMemoryMap(CLIENT_ID);
     const passport = memMap["5511961607625"];

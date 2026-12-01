@@ -1,8 +1,16 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
+import * as channel from "@/lib/channel";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
-import { getBrazilDayKey, logWarmupAction } from "./warmup-engine";
-import { getRandomStatusQuote } from "./warmup-dialogues";
+import {
+  getBrazilDayKey,
+  getBrazilHour,
+  isWithinOperatingHours,
+  logWarmupAction,
+  sampleLogNormalMs,
+} from "./warmup-engine";
+import { loadMetaChipStateMap, type MetaChipState } from "./meta-trust-engine";
+import { listAnchorContacts } from "./chip-reputation-governor";
 import {
   claimAndRunPendingWarmupAction,
   enqueuePendingWarmupAction,
@@ -15,7 +23,7 @@ import {
   pruneMapToLimit,
   type WarmupPhoneMemoryEntry,
 } from "./warmup-phone-memory";
-import type { WarmupConfig, WarmupGroup } from "./warmup-types";
+import type { MetaFsmState, WarmupConfig, WarmupGroup } from "./warmup-types";
 
 // Anti-flood para grupos orgânicos passivos e de aquecimento
 const _organicGroupChipCache = new Map<
@@ -26,11 +34,90 @@ const _lastPassiveReadPerGroup = new Map<string, number>();
 const _lastWarmupGroupReadAt = new Map<string, number>();
 const _lastInternalSwarmGroupPostAt = new Map<string, number>();
 const _lastPassiveTouchPerChip = new Map<string, number>();
+const _lastGroupJoinPerChip = new Map<string, number>();
 const PASSIVE_GROUP_READ_COOLDOWN_MS = 45 * 1000;
 const WARMUP_GROUP_READ_COOLDOWN_MS = 120 * 1000;
 const INTERNAL_SWARM_GROUP_POST_COOLDOWN_MS = 4 * 60 * 60 * 1000;
 const PASSIVE_CHIP_TOUCH_COOLDOWN_MS = 3 * 60 * 1000;
+const GROUP_JOIN_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const PASSIVE_GROUP_LURKING_DAYS = 10;
 const GROUP_RECEIVE_FLUSH_MS = 12 * 1000;
+
+const BLOCKED_GROUP_META_STATES = new Set<MetaFsmState>([
+  "S0_PREFLIGHT",
+  "S1_QR_QUARANTINE",
+  "D2_REHAB",
+  "D3_QUARANTINED",
+  "D4_RETIRED_BANNED",
+]);
+
+function isBlockedMetaStateForGroups(state?: MetaFsmState | string | null): boolean {
+  if (!state) return false;
+  return BLOCKED_GROUP_META_STATES.has(state as MetaFsmState);
+}
+
+async function loadActiveCampaignInstancesForGroups(clientId: string): Promise<Set<string>> {
+  const active = new Set<string>();
+  try {
+    const { data: camps } = await supabaseAdmin
+      .from("campaigns")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("status", "running");
+    for (const row of (camps || []) as Array<{ instance_name?: string | null }>) {
+      const n = String(row?.instance_name || "").trim().toLowerCase();
+      if (n) active.add(n);
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const { data: followups } = await supabaseAdmin
+      .from("followup_campaigns")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .in("status", ["active", "running"]);
+    for (const row of (followups || []) as Array<{ instance_name?: string | null }>) {
+      const n = String(row?.instance_name || "").trim().toLowerCase();
+      if (n) active.add(n);
+    }
+  } catch {
+    /* ignore */
+  }
+  return active;
+}
+
+async function loadConnectionStatusMapForGroups(clientId: string): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    const { data } = await supabaseAdmin
+      .from("channel_connections")
+      .select("instance_name, status")
+      .eq("client_id", clientId);
+    for (const row of (data || []) as Array<{ instance_name?: string | null; status?: string | null }>) {
+      if (row?.instance_name) {
+        map.set(String(row.instance_name), String(row.status || "").trim().toLowerCase());
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return map;
+}
+
+function isConnOpenIfKnown(connMap: Map<string, string>, instanceName: string): boolean {
+  const st = connMap.get(instanceName);
+  if (!st) return true; // tabela sem linha para esta instância (ex.: testes legados)
+  return st === "open" || st === "connected" || st === "connected_open";
+}
+
+function hasActiveCampaignForChip(
+  activeCampaigns: Set<string>,
+  instanceName: string
+): boolean {
+  const lower = instanceName.trim().toLowerCase();
+  return activeCampaigns.has(lower);
+}
 
 const _groupReceivePending = new Map<string, number>();
 const _groupReceiveLastFlushAt = new Map<string, number>();
@@ -52,6 +139,7 @@ export function resetGroupReceiveBufferForTests(): void {
   _lastInternalSwarmGroupPostAt.clear();
   _lastPassiveTouchPerChip.clear();
   _lastReactionPerChipGroup.clear();
+  _lastGroupJoinPerChip.clear();
 }
 
 async function flushChipGroupReceive(clientId: string, instanceName: string): Promise<void> {
@@ -458,17 +546,54 @@ export async function processIncomingGroupMessage(params: {
 
   await recordChipGroupMessageReceived(clientId, instanceName, messageId);
 
+  // Checa estado de segurança do chip (C5: MMZap rodando, quarentena, D2/D3/D4, S0/S1 ou lurking < 10 dias)
+  let chipMmzapRunning = false;
+  let chipInPassiveLurking = false;
+  let chipHardBlocked = false;
+  try {
+    const [{ data: chipCfg }, metaMap] = await Promise.all([
+      supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("days_active, is_quarantined, career_mode, mmzap_browser_status, meta_fsm_state")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle(),
+      loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
+    ]);
+    const typedCfg = chipCfg as Partial<WarmupConfig> | null;
+    const metaState = metaMap[instanceName];
+    const effectiveFsm = metaState?.fsmState || typedCfg?.meta_fsm_state;
+    chipMmzapRunning = typedCfg?.mmzap_browser_status === "running";
+    chipHardBlocked = Boolean(
+      chipMmzapRunning ||
+      typedCfg?.is_quarantined ||
+      typedCfg?.career_mode === "rehab" ||
+      metaState?.permanentlyBanned ||
+      isBlockedMetaStateForGroups(effectiveFsm)
+    );
+    if (typeof typedCfg?.days_active === "number" && typedCfg.days_active < PASSIVE_GROUP_LURKING_DAYS) {
+      chipInPassiveLurking = true;
+    }
+  } catch {
+    /* best-effort */
+  }
+
+  // Se MMZap estiver rodando ou chip estiver em D3/D4/quarentena, não dispara nenhuma stanza na Evolution!
+  if (chipMmzapRunning) {
+    return { handled: true, action: "read_passive" };
+  }
+
   // 2. Leitura com marcação de tique azul humana (atraso orgânico + cooldown de 120s + fila persistente)
   const nowMs = Date.now();
   const readKey = `${instanceName}:${groupJid}`;
   const lastReadAt = _lastWarmupGroupReadAt.get(readKey) || 0;
-  if (nowMs - lastReadAt >= WARMUP_GROUP_READ_COOLDOWN_MS) {
+  if (!chipHardBlocked && nowMs - lastReadAt >= WARMUP_GROUP_READ_COOLDOWN_MS) {
     _lastWarmupGroupReadAt.set(readKey, nowMs);
     pruneMapToLimit(_lastWarmupGroupReadAt, 3000);
     const readDelayMs =
       process.env.VITEST === "true" || process.env.NODE_ENV === "test"
         ? 10
-        : 2000 + Math.floor(Math.random() * 6000);
+        : sampleLogNormalMs(5500, 0.5, 2000, 22_000);
     const readAction = await enqueuePendingWarmupAction(clientId, {
       type: "read",
       dueAt: nowMs + readDelayMs,
@@ -495,9 +620,9 @@ export async function processIncomingGroupMessage(params: {
     }
   }
 
-  // 3. Carência de 72h pós-entrada em grupos recém-ingressados (apenas leitura passiva nos 3 primeiros dias)
-  let inNewJoinGrace = false;
-  if (warmupCheck.groupId) {
+  // 3. Carência de 72h pós-entrada em grupos recém-ingressados + modo lurking passivo nos 10 primeiros dias
+  let inNewJoinGrace = chipInPassiveLurking || chipHardBlocked;
+  if (!inNewJoinGrace && warmupCheck.groupId) {
     try {
       const { data: memRow } = await supabaseAdmin
         .from("whatsapp_warmup_group_members")
@@ -717,10 +842,10 @@ export function classifyGroupJoinError(errMsg: string): "full" | "invalid" | "re
 }
 
 /**
- * Fila de entrada cadenciada (Slow Join Anti-Ban) de chips nos grupos cadastrados:
- * - Respeita o limite diário por estágio (Fase 1: máx. 2/dia, Fase 2: máx. 3/dia, Fase 3+: 4/dia)
- * - Prioriza chips mais novos (menor stage) e com menos grupos antes dos veteranos
- * - Respeita o teto `max_groups_per_chip` de cada chip
+ * Fila de entrada cadenciada (Slow Join Anti-Ban Meta-Aware — A1 + C5):
+ * - Bloqueia fora do horário operacional, durante MMZap, campanha ativa, desconectado ou S0/S1/D2/D3/D4
+ * - `MAX_JOINS_PER_RUN = 1` (máx. 1 grupo/dia por chip, cooldown >= 6h entre entradas)
+ * - Prioriza chips mais novos (menor stage elegível) e com menos grupos
  * - Interrompe imediatamente links revogados/inválidos/lotados sem desperdiçar tentativas
  */
 export async function syncGroupMembershipForChips(
@@ -730,19 +855,45 @@ export async function syncGroupMembershipForChips(
   const errors: string[] = [];
 
   try {
-    // 1. Busca chips ativos na colmeia com estágio e limite total de grupos
-    const { data: configs } = await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .select("instance_name, stage, group_auto_join, is_quarantined, max_groups_per_chip")
-      .eq("client_id", clientId)
-      .eq("enabled", true)
-      .eq("is_quarantined", false);
+    const now = new Date();
+    const nowMs = now.getTime();
+
+    // 1. Busca chips ativos na colmeia com dados de segurança/horário/MMZap
+    const [{ data: configs }, activeCampaigns, connStatusMap, metaMap] = await Promise.all([
+      supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("*")
+        .eq("client_id", clientId)
+        .eq("enabled", true)
+        .eq("is_quarantined", false),
+      loadActiveCampaignInstancesForGroups(clientId),
+      loadConnectionStatusMapForGroups(clientId),
+      loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
+    ]);
 
     if (!configs || configs.length === 0) {
       return { joinedCount: 0, errors: ["Nenhum chip ativo elegível para entrada em grupos."] };
     }
 
-    const eligibleConfigRows = configs.filter((c) => c.group_auto_join !== false);
+    const eligibleConfigRows = (configs as WarmupConfig[]).filter((c) => {
+      if (c.group_auto_join === false) return false;
+      if (c.mmzap_browser_status === "running") return false;
+      if (c.career_mode === "rehab") return false;
+      if (c.permanently_banned) return false;
+      if (!isConnOpenIfKnown(connStatusMap, c.instance_name)) return false;
+      if (hasActiveCampaignForChip(activeCampaigns, c.instance_name)) return false;
+
+      const metaState = metaMap[c.instance_name];
+      const fsm = metaState?.fsmState || c.meta_fsm_state;
+      if (metaState?.permanentlyBanned || isBlockedMetaStateForGroups(fsm)) return false;
+
+      const startH = c.allowed_start_hour ?? 8;
+      const endH = c.allowed_end_hour ?? 21;
+      if (!isWithinOperatingHours(startH, endH, now)) return false;
+
+      return true;
+    });
+
     if (eligibleConfigRows.length === 0) {
       return { joinedCount: 0, errors: [] };
     }
@@ -758,16 +909,17 @@ export async function syncGroupMembershipForChips(
       return { joinedCount: 0, errors: [] };
     }
 
-    // 3. Busca associações já existentes para respeitar teto total e teto diário (Slow Join)
+    // 3. Busca associações já existentes para respeitar teto total, teto diário (máx 1/dia) e cooldown >= 6h
     const { data: existingMembers } = await supabaseAdmin
       .from("whatsapp_warmup_group_members")
       .select("group_id, instance_name, status, joined_at")
       .eq("client_id", clientId);
 
-    const todayKey = getBrazilDayKey(new Date());
+    const todayKey = getBrazilDayKey(now);
     const memberSet = new Set<string>();
     const totalJoinedByChip = new Map<string, number>();
     const joinedTodayByChip = new Map<string, number>();
+    const lastJoinMsByChip = new Map<string, number>();
 
     for (const m of existingMembers || []) {
       if (!m?.group_id || !m?.instance_name) continue;
@@ -777,11 +929,18 @@ export async function syncGroupMembershipForChips(
           m.instance_name,
           (totalJoinedByChip.get(m.instance_name) || 0) + 1
         );
-        if (m.joined_at && getBrazilDayKey(String(m.joined_at)) === todayKey) {
-          joinedTodayByChip.set(
-            m.instance_name,
-            (joinedTodayByChip.get(m.instance_name) || 0) + 1
-          );
+        if (m.joined_at) {
+          const joinedMs = new Date(String(m.joined_at)).getTime();
+          if (Number.isFinite(joinedMs)) {
+            const prev = lastJoinMsByChip.get(m.instance_name) || 0;
+            if (joinedMs > prev) lastJoinMsByChip.set(m.instance_name, joinedMs);
+          }
+          if (getBrazilDayKey(String(m.joined_at)) === todayKey) {
+            joinedTodayByChip.set(
+              m.instance_name,
+              (joinedTodayByChip.get(m.instance_name) || 0) + 1
+            );
+          }
         }
       }
     }
@@ -792,7 +951,10 @@ export async function syncGroupMembershipForChips(
       return (totalJoinedByChip.get(a.instance_name) || 0) - (totalJoinedByChip.get(b.instance_name) || 0);
     });
 
-    const MAX_JOINS_PER_RUN = 6;
+    // Meta-Aware Anti-Ban: no máximo 1 entrada em grupo por execução (e máx 1/dia com cooldown >= 6h por chip)
+    const MAX_JOINS_PER_RUN = 1;
+    const DAILY_GROUP_JOIN_HARD_CAP = 1;
+
     for (const group of groups as WarmupGroup[]) {
       if (joinedCount >= MAX_JOINS_PER_RUN) break;
       for (const chipCfg of prioritizedChips) {
@@ -807,9 +969,17 @@ export async function syncGroupMembershipForChips(
           continue;
         }
 
-        const dailyCap = getDailyGroupJoinLimitForStage(chipCfg.stage);
+        const dailyCap = Math.min(DAILY_GROUP_JOIN_HARD_CAP, getDailyGroupJoinLimitForStage(chipCfg.stage));
         const joinedToday = joinedTodayByChip.get(chip) || 0;
         if (joinedToday >= dailyCap) {
+          continue;
+        }
+
+        const lastJoinAt = Math.max(
+          lastJoinMsByChip.get(chip) || 0,
+          _lastGroupJoinPerChip.get(`${clientId}:${chip}`) || 0
+        );
+        if (lastJoinAt > 0 && nowMs - lastJoinAt < GROUP_JOIN_COOLDOWN_MS) {
           continue;
         }
 
@@ -855,7 +1025,7 @@ export async function syncGroupMembershipForChips(
               client_id: clientId,
               sender_instance: chip,
               receiver_instance: group.name || group.invite_code,
-              message_text: `🤝 Chip ${chip} ingressou com sucesso no grupo de aquecimento: "${group.name || group.invite_code}"`,
+              message_text: `🤝 Chip ${chip} ingressou em modo lurking passivo (10 dias) no grupo: "${group.name || group.invite_code}"`,
               action_type: "system",
             });
 
@@ -863,13 +1033,8 @@ export async function syncGroupMembershipForChips(
             memberSet.add(key);
             totalJoinedByChip.set(chip, currentTotalGroups + 1);
             joinedTodayByChip.set(chip, joinedToday + 1);
-
-            // Intervalo humano entre entradas para não disparar rate limits
-            const joinPauseMs =
-              process.env.VITEST === "true" || process.env.NODE_ENV === "test"
-                ? 25
-                : 4500 + Math.floor(Math.random() * 7000);
-            await new Promise((r) => setTimeout(r, joinPauseMs));
+            _lastGroupJoinPerChip.set(`${clientId}:${chip}`, nowMs);
+            pruneMapToLimit(_lastGroupJoinPerChip, 2000);
           } else {
             const errMsg = joinRes.error || "Não foi possível entrar no grupo";
             const terminalStatus = classifyGroupJoinError(errMsg);
@@ -908,14 +1073,51 @@ export async function syncGroupMembershipForChips(
 }
 
 /**
- * Hidratação Automática de Perfil (Anti-Ban Nível 1):
- * Define recado comercial, confirma presença e publica Story no WhatsApp Status.
+ * Hidratação Automática de Perfil (Anti-Ban Nível 1 — A1 + C1 + C5):
+ * - Bloqueia fora do horário operacional, durante MMZap, campanha ativa ou em S0/S1/D2/D3/D4/quarentena;
+ * - Define configurações seguras (`groupsIgnore: false, alwaysOnline: false`), recado e foto de perfil;
+ * - NÃO chama `evolution.sendStatus` (removido por C1: evita HTTP 400 / flood de Stories).
  */
 export async function hydrateChipProfile(
   clientId: string,
   instanceName: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
+    const now = new Date();
+    const [{ data: chipCfgRaw }, activeCampaigns, metaMap] = await Promise.all([
+      supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("*")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle(),
+      loadActiveCampaignInstancesForGroups(clientId),
+      loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
+    ]);
+
+    const chipCfg = chipCfgRaw as Partial<WarmupConfig> | null;
+    const metaState = metaMap[instanceName];
+    const effectiveFsm = metaState?.fsmState || chipCfg?.meta_fsm_state;
+
+    if (chipCfg?.is_quarantined || chipCfg?.career_mode === "rehab" || chipCfg?.permanently_banned) {
+      return { success: false, error: "chip_blocked_quarantine_or_rehab" };
+    }
+    if (metaState?.permanentlyBanned || isBlockedMetaStateForGroups(effectiveFsm)) {
+      return { success: false, error: `chip_blocked_meta_state:${effectiveFsm || "blocked"}` };
+    }
+    if (chipCfg?.mmzap_browser_status === "running") {
+      return { success: false, error: "mmzap_running" };
+    }
+    if (hasActiveCampaignForChip(activeCampaigns, instanceName)) {
+      return { success: false, error: "active_campaign_running" };
+    }
+
+    const startH = chipCfg?.allowed_start_hour ?? 8;
+    const endH = chipCfg?.allowed_end_hour ?? 21;
+    if (!isWithinOperatingHours(startH, endH, now)) {
+      return { success: false, error: "outside_operating_hours" };
+    }
+
     const defaultStatuses = [
       "Atendimento comercial e consultoria",
       "Disponível para contato",
@@ -947,13 +1149,7 @@ export async function hydrateChipProfile(
       ) {
         let hasExistingPhoto = false;
         try {
-          const { data: chipRow } = await supabaseAdmin
-            .from("whatsapp_warmup_configs")
-            .select("phone_number")
-            .eq("client_id", clientId)
-            .eq("instance_name", instanceName)
-            .maybeSingle();
-          const cleanPhone = String(chipRow?.phone_number || "").replace(/\D/g, "");
+          const cleanPhone = String(chipCfg?.phone_number || "").replace(/\D/g, "");
           if (cleanPhone && typeof (evolution as { fetchProfilePicture?: unknown }).fetchProfilePicture === "function") {
             const pic = await evolution.fetchProfilePicture(cleanPhone, instanceName).catch(() => null);
             hasExistingPhoto = Boolean(pic);
@@ -975,16 +1171,12 @@ export async function hydrateChipProfile(
       /* fail-open */
     }
 
-    // Publica status inicial se ainda não tiver postado (e só grava timestamp se o envio confirmar)
-    const quote = getRandomStatusQuote();
-    const statusOk = await evolution.sendStatus(quote, "text", instanceName).catch(() => null);
-
+    // C1: `evolution.sendStatus` REMOVIDO de `hydrateChipProfile` (Stories só rodam via `runIsolatedStatusPost` em S3+ com peers válidos!)
     await supabaseAdmin
       .from("whatsapp_warmup_configs")
       .update({
         profile_hydrated: true,
-        ...(statusOk ? { last_status_post_at: new Date().toISOString() } : {}),
-        updated_at: new Date().toISOString(),
+        updated_at: now.toISOString(),
       })
       .eq("instance_name", instanceName)
       .eq("client_id", clientId);
@@ -993,7 +1185,7 @@ export async function hydrateChipProfile(
       client_id: clientId,
       sender_instance: instanceName,
       receiver_instance: "profile_hydration",
-      message_text: `✨ Perfil hidratado automaticamente: Recado "${pickedStatus}"${avatarUpdated ? ", foto de perfil Dia-0" : ""} e publicação no WhatsApp Status.`,
+      message_text: `✨ Perfil hidratado automaticamente: Recado "${pickedStatus}"${avatarUpdated ? " e foto de perfil" : ""} (sem Story no Dia 0).`,
       action_type: "system",
     });
 
@@ -1204,15 +1396,39 @@ const INTERNAL_GROUP_SUBJECTS = [
   "Grupo Dicas do Dia",
   "Troca de Ideias & Café",
   "Rotina & Produtividade",
+  "Café com Empreendedores",
+  "Agenda & Projetos da Semana",
+  "Resenha de Negócios",
 ];
 
-const INTERNAL_GROUP_CASUAL_LINES = [
-  "Bom dia pessoal! Tudo tranquilo por aí hoje?",
-  "Boa tarde galera, semana corrida mas produtiva!",
-  "Alguém aí acompanhou as novidades de hoje?",
-  "Ótimo dia para todos, foco total por aqui 💪",
-  "Passando só pra desejar uma excelente tarde pra turma!",
-];
+function pickTimeCoherentGroupLine(date: Date): string {
+  const hour = getBrazilHour(date);
+  if (hour >= 6 && hour < 12) {
+    const morningLines = [
+      "Bom dia pessoal! Tudo tranquilo por aí hoje?",
+      "Bom dia turma, café já tá na mão por aqui ☕",
+      "Ótima manhã pra todos! Como começou o dia por aí?",
+      "Bom dia galera, foco total nas entregas de hoje!",
+    ];
+    return morningLines[Math.floor(Math.random() * morningLines.length)];
+  }
+  if (hour >= 12 && hour < 18) {
+    const afternoonLines = [
+      "Boa tarde galera, semana corrida mas produtiva!",
+      "Passando só pra desejar uma excelente tarde pra turma!",
+      "Boa tarde pessoal! Alguém já garantiu o café da tarde? ☕",
+      "Tarde bem movimentada por aqui, tudo fluindo bem aí?",
+    ];
+    return afternoonLines[Math.floor(Math.random() * afternoonLines.length)];
+  }
+  const eveningLines = [
+    "Boa noite turma! Fechando as últimas pendências do dia por aqui.",
+    "Boa noite pessoal, dia puxado mas valeu a pena!",
+    "Alguém aí acompanhou as novidades de hoje?",
+    "Excelente noite de descanso pra todos por aqui!",
+  ];
+  return eveningLines[Math.floor(Math.random() * eveningLines.length)];
+}
 
 /**
  * Descobre grupos em que o chip já participa via Evolution `fetchAllGroups`,
@@ -1368,9 +1584,10 @@ export async function cleanupDeadWarmupGroups(
 }
 
 /**
- * Ciclo autônomo de grupos internos da Colmeia:
- * - Com >= 3 chips ativos com telefone conhecido, cria até 2 grupos internos orgânicos
- * - Posta no máximo 1 mensagem casual a cada 4h por grupo ativo interno.
+ * Ciclo autônomo de grupos internos da Colmeia (Meta-Aware — A1 + C5):
+ * - Bloqueia fora do horário operacional, durante MMZap, campanha ativa, desconectado ou S0/S1/D2/D3/D4;
+ * - Só opera se houver âncoras reais cadastradas OU chips em estágio >= S3 (e >= 10 dias de lurking passivo);
+ * - Rotaciona o remetente aleatoriamente, envia `composing` antes e usa saudação coerente com a hora BRT.
  */
 export async function runInternalSwarmGroupCycle(
   clientId: string,
@@ -1380,17 +1597,50 @@ export async function runInternalSwarmGroupCycle(
   let posted = 0;
 
   try {
-    const { data: rawConfigs } = await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .select("*")
-      .eq("client_id", clientId)
-      .eq("enabled", true)
-      .eq("is_quarantined", false);
+    const now = new Date(nowMs);
+    const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
 
-    const eligible = ((rawConfigs || []) as WarmupConfig[]).filter(
-      (c) => c.internal_groups_enabled !== false && Boolean(c.phone_number)
-    );
+    const [{ data: rawConfigs }, activeCampaigns, connStatusMap, metaMap, anchors] = await Promise.all([
+      supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("*")
+        .eq("client_id", clientId)
+        .eq("enabled", true)
+        .eq("is_quarantined", false),
+      loadActiveCampaignInstancesForGroups(clientId),
+      loadConnectionStatusMapForGroups(clientId),
+      loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
+      listAnchorContacts(clientId).catch(() => []),
+    ]);
+
+    const activeAnchors = anchors.filter((a) => a.active && a.phone && a.phone.length >= 10);
+    const hasAnchors = activeAnchors.length > 0;
+
+    const eligible = ((rawConfigs || []) as WarmupConfig[]).filter((c) => {
+      if (c.internal_groups_enabled === false || !c.phone_number) return false;
+      if (c.mmzap_browser_status === "running") return false;
+      if (c.career_mode === "rehab" || c.permanently_banned) return false;
+      if (!isConnOpenIfKnown(connStatusMap, c.instance_name)) return false;
+      if (hasActiveCampaignForChip(activeCampaigns, c.instance_name)) return false;
+
+      const metaState = metaMap[c.instance_name];
+      const fsm = metaState?.fsmState || c.meta_fsm_state;
+      if (metaState?.permanentlyBanned || isBlockedMetaStateForGroups(fsm)) return false;
+
+      const startH = c.allowed_start_hour ?? 8;
+      const endH = c.allowed_end_hour ?? 21;
+      if (!isWithinOperatingHours(startH, endH, now)) return false;
+
+      return true;
+    });
+
     if (eligible.length < 3) return { created: 0, posted: 0 };
+
+    // Regra Meta-Aware: exige âncoras reais OU ao menos um chip em estágio >= S3 (stage >= 3)
+    const stage3OrHigher = eligible.filter((c) => (c.stage || 1) >= 3);
+    if (!hasAnchors && stage3OrHigher.length === 0) {
+      return { created: 0, posted: 0 };
+    }
 
     const { data: activeGroups } = await supabaseAdmin
       .from("whatsapp_warmup_groups")
@@ -1403,7 +1653,7 @@ export async function runInternalSwarmGroupCycle(
       (g) => g.origin === "internal_swarm" || String(g.invite_code || "").startsWith("internal_")
     );
 
-    const nowIso = new Date(nowMs).toISOString();
+    const nowIso = now.toISOString();
 
     if (internalGroups.length < 2) {
       const sorted = [...eligible].sort(
@@ -1411,9 +1661,12 @@ export async function runInternalSwarmGroupCycle(
       );
       const creator = sorted[0];
       const peers = sorted.slice(1, Math.min(4, sorted.length));
-      const participantPhones = peers
-        .map((p) => String(p.phone_number || "").replace(/\D/g, ""))
-        .filter(Boolean);
+      const participantPhones = Array.from(
+        new Set([
+          ...peers.map((p) => String(p.phone_number || "").replace(/\D/g, "")),
+          ...activeAnchors.slice(0, 3).map((a) => a.phone.replace(/\D/g, "")),
+        ])
+      ).filter((p) => p.length >= 10);
 
       if (creator && participantPhones.length >= 2) {
         const subject =
@@ -1437,7 +1690,7 @@ export async function runInternalSwarmGroupCycle(
             invite_code: inviteCode,
             group_jid: createdRes.groupJid,
             name: createdRes.subject || subject,
-            member_count: 1 + peers.length,
+            member_count: 1 + participantPhones.length,
             status: "active",
             origin: "internal_swarm",
             last_activity_at: nowIso,
@@ -1450,6 +1703,7 @@ export async function runInternalSwarmGroupCycle(
             .maybeSingle();
           if (insErr && (String(insErr.code || "") === "42703" || String(insErr.code || "") === "PGRST204")) {
             const { origin: _orig, ...legacyPayload } = insertPayload;
+            void _orig;
             const retry = await supabaseAdmin
               .from("whatsapp_warmup_groups")
               .insert(legacyPayload)
@@ -1480,22 +1734,60 @@ export async function runInternalSwarmGroupCycle(
       }
     }
 
+    // Somente chips com >= 10 dias de maturação (ou estágio >= 3 com âncoras) podem postar no grupo (lurking 10d!)
+    const eligiblePosters = eligible.filter(
+      (c) =>
+        c.career_mode !== "rehab" &&
+        ((c.days_active ?? 1) >= PASSIVE_GROUP_LURKING_DAYS || (hasAnchors && (c.stage || 1) >= 3))
+    );
+    if (eligiblePosters.length === 0) {
+      return { created, posted: 0 };
+    }
+
     for (const grp of internalGroups) {
       if (!grp.group_jid) continue;
       const lastPost = _lastInternalSwarmGroupPostAt.get(grp.group_jid) || 0;
       if (nowMs - lastPost < INTERNAL_SWARM_GROUP_POST_COOLDOWN_MS) continue;
 
-      const poster = eligible.find((c) => c.career_mode !== "rehab") || eligible[0];
+      // Rotaciona remetente aleatoriamente (nunca sempre eligible[0]!)
+      const poster = eligiblePosters[Math.floor(Math.random() * eligiblePosters.length)];
       if (!poster) continue;
-      const line =
-        INTERNAL_GROUP_CASUAL_LINES[Math.floor(Math.random() * INTERNAL_GROUP_CASUAL_LINES.length)];
+
+      const line = pickTimeCoherentGroupLine(now);
       try {
-        const sentRes = (await evolution.sendTextMessage(
-          grp.group_jid,
-          line,
-          poster.instance_name
-        )) as { key?: { id?: string }; id?: string; data?: { key?: { id?: string } } } | null;
-        registerWarmupSend(sentRes?.key?.id || sentRes?.data?.key?.id || sentRes?.id);
+        // Envia presença `composing` + pausa humana antes de postar no grupo
+        if (typeof (evolution as { sendPresence?: unknown }).sendPresence === "function") {
+          await evolution.sendPresence(grp.group_jid, "composing", poster.instance_name).catch(() => null);
+          const pauseMs = isTestEnv ? 10 : sampleLogNormalMs(2800, 0.4, 1500, 6500);
+          await new Promise((r) => setTimeout(r, pauseMs));
+        }
+
+        // Suporte M3 (evolution_go via channel.sendMessage)
+        let isGo = false;
+        try {
+          const { data: connRow } = await supabaseAdmin
+            .from("channel_connections")
+            .select("provider")
+            .eq("client_id", clientId)
+            .eq("instance_name", poster.instance_name)
+            .maybeSingle();
+          isGo = String((connRow as { provider?: string } | null)?.provider || "") === "evolution_go";
+        } catch {
+          /* default evolution */
+        }
+
+        const sentRes = (isGo
+          ? await channel.sendMessage(grp.group_jid, line, poster.instance_name)
+          : await evolution.sendTextMessage(grp.group_jid, line, poster.instance_name)) as {
+          key?: { id?: string };
+          id?: string;
+          messageId?: string;
+          data?: { key?: { id?: string } };
+        } | null;
+
+        registerWarmupSend(
+          sentRes?.key?.id || sentRes?.data?.key?.id || sentRes?.messageId || sentRes?.id
+        );
         _lastInternalSwarmGroupPostAt.set(grp.group_jid, nowMs);
         pruneMapToLimit(_lastInternalSwarmGroupPostAt, 1000);
         posted += 1;
@@ -1506,7 +1798,7 @@ export async function runInternalSwarmGroupCycle(
           receiver_instance: grp.group_jid,
           message_text: line,
           action_type: "text",
-          details: { internal_swarm_group: true, group_name: grp.name },
+          details: { internal_swarm_group: true, group_name: grp.name, has_anchors: hasAnchors },
         });
       } catch { /* non-fatal */ }
       break; // Máximo 1 post interno por ciclo para naturalidade

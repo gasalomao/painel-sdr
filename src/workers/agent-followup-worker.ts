@@ -16,6 +16,48 @@ import {
   type FollowupChipHealthSnapshot,
   type FollowupHistoryMessage,
 } from "@/lib/intelligent-followup";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+
+export function computeAgentFollowupComposingMs(messageLength: number): number {
+  const safeLen = Math.max(1, Math.floor(Number(messageLength || 0)));
+  const baseMs = Math.round(safeLen * 52);
+  const jitterMs = 400 + Math.floor(Math.random() * 801);
+  return Math.max(1200, Math.min(6500, baseMs + jitterMs));
+}
+
+export function computeAgentFollowupBatchDelayMs(): number {
+  return 3500 + Math.floor(Math.random() * 5001);
+}
+
+async function isAgentFollowupInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  if (!supabaseAdmin) return false;
+  try {
+    const { data } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
 
 export interface ClaimedFollowUp {
   id: number;
@@ -580,63 +622,151 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
       return;
     }
     const message = rendered.text;
-    const attempt = randomUUID();
-    // Após tentar persistir intenção, uma resposta perdida também é ambígua.
-    hasIntent = true;
-    const prepared = await rpc("prepare_agent_followup", { ...ownership(row), p_attempt: attempt, p_content: message }) as { action?: string } | null;
-    if (prepared?.action === "cancelled" || prepared?.action === "skipped") return;
-    if (prepared?.action !== "send") throw new Error("Intenção de follow-up não confirmada.");
 
-    // Registra envio pendente para evitar auto-pausa falsa quando o echo chegar no webhook
-    try {
-      const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
-      registerPendingAutomatedSend(row.instance_name, row.remote_jid, message);
-    } catch { /* ignore */ }
-
-    let connProvider: string | null = null;
-    try {
-      const { data: conn } = await supabaseAdmin!
-        .from("channel_connections")
-        .select("provider")
-        .eq("instance_name", row.instance_name)
-        .eq("client_id", row.client_id)
-        .maybeSingle();
-      connProvider = conn?.provider || null;
-    } catch { /* fallback para Evolution HTTP */ }
-
-    let providerId: unknown = null;
-    if (connProvider === "whatsapp_cloud" || connProvider === "evolution_go") {
-      const { sendMessage } = await import("@/lib/channel");
-      const sendRes = await sendMessage(row.remote_jid, message, row.instance_name);
-      if (!sendRes.ok) {
-        reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
-        throw new Error(sendRes.error || "Resultado de follow-up não confirmado pelo provider.");
+    const deferFollowupForGovernor = async (waitMs: number, reason: string): Promise<void> => {
+      const nextIso = new Date(Date.now() + Math.max(60_000, waitMs)).toISOString();
+      try {
+        await rpc("reschedule_agent_followup", {
+          ...ownership(row),
+          p_next_send_at: nextIso,
+        });
+        return;
+      } catch {
+        // fallback caso migration 029 ainda não tenha sido aplicada
       }
-      providerId = sendRes.messageId || null;
-    } else {
-      const config = await getEvolutionConfig();
-      const endpoint = new URL(`${config.url.replace(/\/$/, "")}/message/sendText/${encodeURIComponent(row.instance_name)}`);
-      if (!["http:", "https:"].includes(endpoint.protocol) || !config.apiKey) throw new Error("Transporte de follow-up inválido.");
-      const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", apikey: config.apiKey }, body: JSON.stringify({ number: row.remote_jid, text: message }), signal: AbortSignal.timeout(30_000) });
-      if (!response.ok) {
-        reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
-        throw new Error("Resultado de follow-up não confirmado pelo provider.");
+      await rpc("release_agent_followup", {
+        ...ownership(row),
+        p_status: "pending",
+        p_error: reason,
+      });
+    };
+
+    const governedByMeta = await isAgentFollowupInstanceGovernedByMeta(row.client_id, row.instance_name);
+    let outboundSlot: ReserveSlotResult | null = null;
+    if (governedByMeta) {
+      const govDecision = await canDispatchOnInstance({
+        clientId: row.client_id,
+        instanceName: row.instance_name,
+        kind: "followup",
+      });
+      if (!govDecision.allowed) {
+        const waitMs = govDecision.hardBlocked ? 60 * 60 * 1000 : 15 * 60 * 1000;
+        await deferFollowupForGovernor(
+          waitMs,
+          govDecision.reason || `Chip ${row.instance_name} bloqueado pelo governador Anti-Ban.`
+        );
+        return;
       }
-      const result: unknown = await response.json();
-      providerId = result && typeof result === "object" && "key" in result && result.key && typeof result.key === "object" && "id" in result.key ? result.key.id : null;
+      outboundSlot = await reserveOutboundSlot({
+        clientId: row.client_id,
+        instanceName: row.instance_name,
+        kind: "followup",
+        remoteJid: row.remote_jid,
+      });
+      if (!outboundSlot.granted) {
+        await deferFollowupForGovernor(
+          outboundSlot.retryAfterMs || 5 * 60 * 1000,
+          outboundSlot.reason || `Mutex/orçamento indisponível em ${row.instance_name}.`
+        );
+        return;
+      }
     }
 
-    if (typeof providerId !== "string" || !providerId.trim() || providerId.length > 500) throw new Error("Envio de follow-up sem identificação confirmada.");
     try {
-      const { registerAiSend } = await import("@/lib/manual-send-registry");
-      registerAiSend(providerId);
-    } catch { /* ignore */ }
-    const finalized = await rpc("finish_agent_followup", { ...ownership(row), p_attempt: attempt, p_provider_id: providerId });
-    if (!finalized) throw new Error("Conclusão de follow-up não confirmada.");
-    if (rendered.intelligentFollowupUsed) {
-      recordIntelligentFollowupDailySend(row.client_id, row.instance_name).catch(() => {});
+      const attempt = randomUUID();
+      // Após tentar persistir intenção, uma resposta perdida também é ambígua.
+      hasIntent = true;
+      const prepared = await rpc("prepare_agent_followup", { ...ownership(row), p_attempt: attempt, p_content: message }) as { action?: string } | null;
+      if (prepared?.action === "cancelled" || prepared?.action === "skipped") return;
+      if (prepared?.action !== "send") throw new Error("Intenção de follow-up não confirmada.");
+
+      // Registra envio pendente para evitar auto-pausa falsa quando o echo chegar no webhook
+      try {
+        const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
+        registerPendingAutomatedSend(row.instance_name, row.remote_jid, message);
+      } catch { /* ignore */ }
+
+      let connProvider: string | null = null;
+      try {
+        const { data: conn } = await supabaseAdmin!
+          .from("channel_connections")
+          .select("provider")
+          .eq("instance_name", row.instance_name)
+          .eq("client_id", row.client_id)
+          .maybeSingle();
+        connProvider = conn?.provider || null;
+      } catch { /* fallback para Evolution HTTP */ }
+
+      // C6: Envia presença "digitando..." proporcional ao texto antes do disparo real
+      const composingMs = computeAgentFollowupComposingMs(message.length);
+      try {
+        if (connProvider === "evolution_go") {
+          const { sendPresence } = await import("@/lib/channel");
+          await sendPresence(row.remote_jid, "composing", row.instance_name, composingMs).catch(() => false);
+        } else if (connProvider !== "whatsapp_cloud") {
+          const evoMod = (await import("@/lib/evolution")) as {
+            evolution?: {
+              sendPresence?: (
+                remoteJid: string,
+                presence: "composing" | "recording" | "paused",
+                instanceName: string,
+                delayMs?: number
+              ) => Promise<unknown>;
+            };
+          };
+          if (evoMod.evolution && typeof evoMod.evolution.sendPresence === "function") {
+            await evoMod.evolution
+              .sendPresence(row.remote_jid, "composing", row.instance_name, composingMs)
+              .catch(() => false);
+          }
+        }
+      } catch { /* presença é best-effort */ }
+
+      let providerId: unknown = null;
+      if (connProvider === "whatsapp_cloud" || connProvider === "evolution_go") {
+        const { sendMessage } = await import("@/lib/channel");
+        const sendRes = await sendMessage(row.remote_jid, message, row.instance_name);
+        if (!sendRes.ok) {
+          reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
+          throw new Error(sendRes.error || "Resultado de follow-up não confirmado pelo provider.");
+        }
+        providerId = sendRes.messageId || null;
+      } else {
+        const config = await getEvolutionConfig();
+        const endpoint = new URL(`${config.url.replace(/\/$/, "")}/message/sendText/${encodeURIComponent(row.instance_name)}`);
+        if (!["http:", "https:"].includes(endpoint.protocol) || !config.apiKey) throw new Error("Transporte de follow-up inválido.");
+        const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", apikey: config.apiKey }, body: JSON.stringify({ number: row.remote_jid, text: message }), signal: AbortSignal.timeout(30_000) });
+        if (!response.ok) {
+          reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "error");
+          throw new Error("Resultado de follow-up não confirmado pelo provider.");
+        }
+        const result: unknown = await response.json();
+        providerId = result && typeof result === "object" && "key" in result && result.key && typeof result.key === "object" && "id" in result.key ? result.key.id : null;
+      }
+
+      if (typeof providerId !== "string" || !providerId.trim() || providerId.length > 500) throw new Error("Envio de follow-up sem identificação confirmada.");
+      if (governedByMeta) {
+        await recordMessageAck({
+          clientId: row.client_id,
+          instanceName: row.instance_name,
+          messageId: providerId,
+          remoteJid: row.remote_jid,
+          ackLevel: "sent",
+        }).catch(() => null);
+      }
+      try {
+        const { registerAiSend } = await import("@/lib/manual-send-registry");
+        registerAiSend(providerId);
+      } catch { /* ignore */ }
+      const finalized = await rpc("finish_agent_followup", { ...ownership(row), p_attempt: attempt, p_provider_id: providerId });
+      if (!finalized) throw new Error("Conclusão de follow-up não confirmada.");
+      if (rendered.intelligentFollowupUsed) {
+        recordIntelligentFollowupDailySend(row.client_id, row.instance_name).catch(() => {});
+      }
+      reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "delivered");
+    } finally {
+      outboundSlot?.release();
     }
-    reportFollowupDeliveryFeedback(row.client_id, row.instance_name, "delivered");
   } catch {
     try {
       await rpc("release_agent_followup", { ...ownership(row), p_status: hasIntent ? "ambiguous" : "failed", p_error: hasIntent ? "Resultado do envio não confirmado; reconciliação necessária antes de qualquer repetição." : "Preparação de follow-up falhou; nenhum envio iniciado." });
@@ -647,12 +777,18 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
 
 export async function runFollowUpWorker(): Promise<void> {
   if (process.env.AGENT_FOLLOWUP_WORKER_ENABLED !== "true") return;
+  const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+  let processedInBatch = 0;
   for (let count = 0; count < 50; count++) {
     let data: unknown;
     try { data = await rpc("claim_agent_followup", { p_claim: randomUUID(), p_lease_seconds: 120 }); }
     catch { console.error("[FOLLOWUP WORKER] Claim indisponível. Verifique a migration 021 antes de habilitar."); return; }
     const row = Array.isArray(data) ? data[0] as ClaimedFollowUp | undefined : undefined;
     if (!row) return;
+    if (processedInBatch > 0 && !isTestEnv) {
+      await new Promise((r) => setTimeout(r, computeAgentFollowupBatchDelayMs()));
+    }
     await processClaim(row);
+    processedInBatch++;
   }
 }

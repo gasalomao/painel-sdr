@@ -1,4 +1,5 @@
 import { chromium } from "playwright";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -42,9 +43,144 @@ const WATCHDOG_RECOVERY_COOLDOWN_MS = 15 * 60 * 1000;
 export const MMZAP_DESKTOP_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-export const MMZAP_DESKTOP_VIEWPORT = Object.freeze({ width: 1280, height: 720 });
+export const MMZAP_DESKTOP_VIEWPORT = Object.freeze({ width: 1366, height: 768 });
 
 export const MMZAP_STEALTH_LANGUAGES = Object.freeze(["pt-BR", "pt", "en-US", "en"]);
+
+export const MMZAP_VIEWPORT_POOL = Object.freeze([
+  Object.freeze({ width: 1366, height: 768 }),
+  Object.freeze({ width: 1440, height: 900 }),
+  Object.freeze({ width: 1536, height: 864 }),
+  Object.freeze({ width: 1920, height: 1080 }),
+]);
+
+export const MMZAP_FINGERPRINT_PROFILES = Object.freeze([
+  Object.freeze({
+    os: "windows",
+    platform: "Win32",
+    chromeMajor: 131,
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    hardwareConcurrency: 4,
+    deviceMemory: 8,
+    webglVendor: "Google Inc. (Intel)",
+    webglRenderer: "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  }),
+  Object.freeze({
+    os: "windows",
+    platform: "Win32",
+    chromeMajor: 132,
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    webglVendor: "Google Inc. (Intel)",
+    webglRenderer: "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  }),
+  Object.freeze({
+    os: "windows",
+    platform: "Win32",
+    chromeMajor: 133,
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    hardwareConcurrency: 6,
+    deviceMemory: 8,
+    webglVendor: "Google Inc. (AMD)",
+    webglRenderer: "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  }),
+  Object.freeze({
+    os: "windows",
+    platform: "Win32",
+    chromeMajor: 134,
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    hardwareConcurrency: 8,
+    deviceMemory: 16,
+    webglVendor: "Google Inc. (NVIDIA)",
+    webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  }),
+  Object.freeze({
+    os: "windows",
+    platform: "Win32",
+    chromeMajor: 135,
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    hardwareConcurrency: 12,
+    deviceMemory: 16,
+    webglVendor: "Google Inc. (NVIDIA)",
+    webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3050 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  }),
+  Object.freeze({
+    os: "macos",
+    platform: "MacIntel",
+    chromeMajor: 132,
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    webglVendor: "Google Inc. (Apple)",
+    webglRenderer: "ANGLE (Apple, Apple M1, OpenGL 4.1)",
+  }),
+  Object.freeze({
+    os: "macos",
+    platform: "MacIntel",
+    chromeMajor: 134,
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    hardwareConcurrency: 8,
+    deviceMemory: 16,
+    webglVendor: "Google Inc. (Apple)",
+    webglRenderer: "ANGLE (Apple, Apple M2, OpenGL 4.1)",
+  }),
+  Object.freeze({
+    os: "macos",
+    platform: "MacIntel",
+    chromeMajor: 135,
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    hardwareConcurrency: 10,
+    deviceMemory: 16,
+    webglVendor: "Google Inc. (Apple)",
+    webglRenderer: "ANGLE (Apple, Apple M3, OpenGL 4.1)",
+  }),
+]);
+
+/**
+ * Calcula atraso com cadência reduzida (2x maior) quando `slowMode` está ativo (C5).
+ */
+export function computeSlowModeDelayMs(baseMs, slowMode = true) {
+  const safeBase = Math.max(0, Number(baseMs) || 0);
+  return Math.round(safeBase * (slowMode ? 2 : 1));
+}
+
+/**
+ * Gera fingerprint determinístico e coerente 1:1 por `profileId`/`instanceName` (C5):
+ * varia User-Agent realista (Chrome 131-135), viewport desktop realista (1366x768..1920x1080)
+ * e hardware/WebGL coerentes sem quebrar identidade entre restarts do mesmo chip.
+ */
+export function buildChipBrowserFingerprint(profileId, opts = {}) {
+  const seed = String(profileId || "default").trim().toLowerCase() || "default";
+  const digest = crypto.createHash("sha256").update(`mmzap-fp-v2:${seed}`).digest();
+  const profileIdx = digest.readUInt32BE(0) % MMZAP_FINGERPRINT_PROFILES.length;
+  const viewportIdx = digest.readUInt32BE(4) % MMZAP_VIEWPORT_POOL.length;
+  const base = MMZAP_FINGERPRINT_PROFILES[profileIdx];
+  const viewport = MMZAP_VIEWPORT_POOL[viewportIdx];
+
+  return {
+    profileId: seed,
+    os: base.os,
+    platform: base.platform,
+    chromeMajor: base.chromeMajor,
+    userAgent: base.userAgent,
+    viewport: { width: viewport.width, height: viewport.height },
+    hardwareConcurrency: base.hardwareConcurrency,
+    deviceMemory: base.deviceMemory,
+    webglVendor: base.webglVendor,
+    webglRenderer: base.webglRenderer,
+    languages: [...MMZAP_STEALTH_LANGUAGES],
+    slowMode: opts.slowMode !== false,
+  };
+}
 
 export function buildBrowserLaunchArgs(extStatus) {
   const launchArgs = [
@@ -74,7 +210,16 @@ export function buildBrowserLaunchArgs(extStatus) {
   return launchArgs;
 }
 
-export function applyStealthFingerprintInPage() {
+/**
+ * Hardening anti-detecção in-page por chip (C5):
+ * - Mascara `navigator.webdriver`;
+ * - Expõe `window.chrome.runtime` e `navigator.languages`;
+ * - Aplica `hardwareConcurrency`, `deviceMemory`, `platform` e WebGL vendor/renderer coerentes;
+ * - NÃO falsifica `navigator.plugins` como Array simples (mantém PluginArray nativo do Chromium).
+ */
+export function applyStealthFingerprintInPage(fp) {
+  const profile = fp && typeof fp === "object" ? fp : null;
+
   try {
     Object.defineProperty(navigator, "webdriver", {
       get: () => undefined,
@@ -95,23 +240,66 @@ export function applyStealthFingerprintInPage() {
   } catch {}
 
   try {
+    const langs =
+      Array.isArray(profile?.languages) && profile.languages.length > 0
+        ? profile.languages
+        : ["pt-BR", "pt", "en-US", "en"];
     Object.defineProperty(navigator, "languages", {
-      get: () => ["pt-BR", "pt", "en-US", "en"],
+      get: () => langs,
       configurable: true,
     });
   } catch {}
 
-  try {
-    const fakePlugins = [
-      { name: "Chrome PDF Plugin", filename: "internal-pdf-viewer", description: "Portable Document Format" },
-      { name: "Chrome PDF Viewer", filename: "mhjfbmdgcfjbbpaeojofohoefgiehjai", description: "" },
-      { name: "Native Client", filename: "internal-nacl-plugin", description: "" },
-    ];
-    Object.defineProperty(navigator, "plugins", {
-      get: () => fakePlugins,
-      configurable: true,
-    });
-  } catch {}
+  if (profile) {
+    try {
+      if (typeof profile.hardwareConcurrency === "number" && profile.hardwareConcurrency > 0) {
+        Object.defineProperty(navigator, "hardwareConcurrency", {
+          get: () => profile.hardwareConcurrency,
+          configurable: true,
+        });
+      }
+    } catch {}
+
+    try {
+      if (typeof profile.deviceMemory === "number" && profile.deviceMemory > 0) {
+        Object.defineProperty(navigator, "deviceMemory", {
+          get: () => profile.deviceMemory,
+          configurable: true,
+        });
+      }
+    } catch {}
+
+    try {
+      if (typeof profile.platform === "string" && profile.platform) {
+        Object.defineProperty(navigator, "platform", {
+          get: () => profile.platform,
+          configurable: true,
+        });
+      }
+    } catch {}
+
+    try {
+      const vendor = typeof profile.webglVendor === "string" ? profile.webglVendor : "";
+      const renderer = typeof profile.webglRenderer === "string" ? profile.webglRenderer : "";
+      if (vendor || renderer) {
+        const patchWebGl = (Ctor) => {
+          if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getParameter !== "function") return;
+          const origGetParameter = Ctor.prototype.getParameter;
+          Ctor.prototype.getParameter = function patchedGetParameter(param) {
+            if (param === 37445 && vendor) return vendor;
+            if (param === 37446 && renderer) return renderer;
+            return origGetParameter.call(this, param);
+          };
+        };
+        patchWebGl(typeof WebGLRenderingContext !== "undefined" ? WebGLRenderingContext : null);
+        patchWebGl(typeof WebGL2RenderingContext !== "undefined" ? WebGL2RenderingContext : null);
+      }
+    } catch {}
+
+    try {
+      window.__MMZAP_SLOW_MODE__ = Boolean(profile.slowMode);
+    } catch {}
+  }
 }
 
 const sessions = new Map();
@@ -493,6 +681,7 @@ function serializeSessionStatus(sess, rssMb = null) {
     proxyLatencyMs: tunnel.proxyLatencyMs,
     proxyErrorCount: tunnel.proxyErrorCount,
     proxyHealthy: tunnel.proxyHealthy,
+    slowMode: Boolean(sess.slowMode),
     rssMb,
     lastError: sess.lastError ?? null,
     uptimeSeconds: Math.round((Date.now() - sess.startedAtMs) / 1000),
@@ -643,7 +832,7 @@ async function runSessionWatchdogTick(session) {
       const visible = await chipLoc.isVisible().catch(() => false);
       if (visible) {
         await chipLoc.click({ timeout: 5_000 }).catch(() => {});
-        await new Promise((r) => setTimeout(r, 3_000));
+        await new Promise((r) => setTimeout(r, computeSlowModeDelayMs(3_000, session.slowMode)));
       }
 
       const afterClick = await inspectMmzapDom(session.page);
@@ -660,12 +849,13 @@ async function runSessionWatchdogTick(session) {
       return;
     }
 
-    // !mmzapUiDetected ou is-error: recarrega WhatsApp Web uma vez e aguarda até 15s por #mmzap-chip
+    // !mmzapUiDetected ou is-error: recarrega WhatsApp Web uma vez e aguarda por #mmzap-chip
     await session.page
       .reload({ waitUntil: "domcontentloaded", timeout: 35_000 })
       .catch(() => {});
 
     let recovered = await inspectMmzapDom(session.page);
+    const pollStepMs = computeSlowModeDelayMs(1_000, session.slowMode);
     for (let i = 0; i < 15; i++) {
       if (
         session.closing ||
@@ -677,7 +867,7 @@ async function runSessionWatchdogTick(session) {
       if (recovered.mmzapUiDetected && !isChipStateError(recovered.mmzapChipState)) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 1_000));
+      await new Promise((r) => setTimeout(r, pollStepMs));
       recovered = await inspectMmzapDom(session.page);
     }
 
@@ -704,9 +894,10 @@ async function runSessionWatchdogTick(session) {
 function startSessionWatchdog(session) {
   if (!session || session.closing) return;
   clearSessionWatchdog(session);
+  const intervalMs = computeSlowModeDelayMs(WATCHDOG_INTERVAL_MS, session.slowMode);
   session.watchdogTimer = setInterval(() => {
     void runSessionWatchdogTick(session);
-  }, WATCHDOG_INTERVAL_MS);
+  }, intervalMs);
   if (typeof session.watchdogTimer.unref === "function") {
     session.watchdogTimer.unref();
   }
@@ -730,9 +921,10 @@ async function ensureMmzapInjected(session) {
       .reload({ waitUntil: "domcontentloaded", timeout: 35_000 })
       .catch(() => {});
 
+    const injectPollMs = computeSlowModeDelayMs(1_000, session.slowMode);
     for (let i = 0; i < 15; i++) {
       if (session.closing || sessions.get(session.instanceName) !== session) break;
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, injectPollMs));
       info = await inspectMmzapDom(session.page);
       if (info.mmzapUiDetected) {
         break;
@@ -769,7 +961,7 @@ async function captureQrDataUrl(page) {
   }
 }
 
-async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDurationMinutes }) {
+async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDurationMinutes, slowMode = true }) {
   const profilesDir = getProfilesDir();
   await fs.mkdir(profilesDir, { recursive: true });
   const profileDir = path.join(profilesDir, safeName);
@@ -794,6 +986,8 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     tunnel = await createAuthenticatedProxyTunnel(proxy);
   }
 
+  const effectiveSlowMode = slowMode !== false;
+  const fingerprint = buildChipBrowserFingerprint(safeName, { slowMode: effectiveSlowMode });
   const launchArgs = buildBrowserLaunchArgs(extStatus);
 
   let context;
@@ -801,8 +995,8 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     context = await chromium.launchPersistentContext(profileDir, {
       headless: false,
       args: launchArgs,
-      userAgent: MMZAP_DESKTOP_USER_AGENT,
-      viewport: { ...MMZAP_DESKTOP_VIEWPORT },
+      userAgent: fingerprint.userAgent,
+      viewport: { ...fingerprint.viewport },
       locale: "pt-BR",
       timezoneId: "America/Sao_Paulo",
       proxy: tunnel ? { server: tunnel.localUrl } : undefined,
@@ -813,21 +1007,19 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     throw err;
   }
 
-  // Hardening anti-detecção: mascara webdriver, expõe window.chrome, idiomas pt-BR e plugins realistas
+  // Hardening anti-detecção 1:1 por chip: webdriver, window.chrome, idiomas, hardware/WebGL coerentes
+  // (sem falsificação detectável de navigator.plugins como Array simples)
   if (typeof context.addInitScript === "function") {
-    await context.addInitScript(applyStealthFingerprintInPage);
+    await context.addInitScript(applyStealthFingerprintInPage, fingerprint);
   }
 
-  // Economia agressiva de RAM (VPS 4 GB): bloqueia vídeo/áudio pesado mantendo DOM 100% íntegro
-  await context.route("**/*", async (route) => {
-    const req = route.request();
-    const url = req.url();
-    const type = req.resourceType();
-    if (type === "media" || /\.(mp4|webm|mov|avi|mkv)(\?|$)/i.test(url)) {
-      return route.abort().catch(() => {});
-    }
-    return route.continue().catch(() => {});
-  });
+  // Preserva integralmente os sinais/mídias normais do WhatsApp Web e da extensão (C5):
+  // NÃO aborta rotas de mídia do WhatsApp Web para evitar anomalia de telemetria/cliente.
+  if (typeof context.route === "function") {
+    await context.route("**/*", async (route) => {
+      return route.continue().catch(() => {});
+    });
+  }
 
   const existingPages = context.pages();
   const page = existingPages[0] || (await context.newPage());
@@ -862,6 +1054,8 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     qrCodeBase64: null,
     needsExtensionSetup: requiresManualSetup,
     shiftDurationMinutes: Math.max(5, Number(shiftDurationMinutes || 40)),
+    slowMode: effectiveSlowMode,
+    fingerprint,
     mmzapUiDetected: false,
     mmzapChipState: null,
     mmzapStatusLabel: null,
@@ -945,6 +1139,7 @@ export async function startPairingSession({
   proxy,
   shiftDurationMinutes,
   resetProfile = false,
+  slowMode = true,
 }) {
   const safeName = sanitizeInstanceName(instanceName);
   const profileDir = path.join(getProfilesDir(), safeName);
@@ -993,6 +1188,7 @@ export async function startPairingSession({
     mode: "pair",
     proxy,
     shiftDurationMinutes: Number(shiftDurationMinutes || 40),
+    slowMode,
   });
 
   if (!launched.ok) {
@@ -1018,6 +1214,7 @@ export async function startPairingSession({
           mode: "pair",
           proxy,
           shiftDurationMinutes: Number(shiftDurationMinutes || 40),
+          slowMode,
         });
         if (!cleanLaunched.ok) {
           return { statusCode: 400, body: cleanLaunched };
@@ -1255,21 +1452,29 @@ export async function sendSessionInput(instanceName, input) {
   if (input?.type === "click" && typeof input.x === "number" && typeof input.y === "number") {
     await session.page.mouse.click(input.x, input.y).catch(() => {});
   } else if (input?.type === "text" && typeof input.text === "string") {
-    await session.page.keyboard.type(input.text, { delay: 25 }).catch(() => {});
+    await session.page.keyboard.type(input.text, { delay: computeSlowModeDelayMs(25, session.slowMode) }).catch(() => {});
   } else if (input?.type === "key" && typeof input.key === "string") {
     await session.page.keyboard.press(input.key).catch(() => {});
   } else if (input?.type === "goto" && typeof input.url === "string") {
     await session.page.goto(input.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
   }
 
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, computeSlowModeDelayMs(350, session.slowMode)));
   return getSessionScreenshot(safeName);
 }
 
-export async function startShiftSession({ instanceName, clientId, proxy, shiftDurationMinutes }) {
+export async function startShiftSession({
+  instanceName,
+  clientId,
+  proxy,
+  shiftDurationMinutes,
+  slowMode = true,
+}) {
   const safeName = sanitizeInstanceName(instanceName);
+  const effectiveSlowMode = slowMode !== false;
   const existing = sessions.get(safeName);
   if (existing && existing.status === "running" && !existing.sessionLoggedOut) {
+    existing.slowMode = effectiveSlowMode;
     startSessionWatchdog(existing);
     return {
       statusCode: 200,
@@ -1296,6 +1501,7 @@ export async function startShiftSession({ instanceName, clientId, proxy, shiftDu
     mode: "start",
     proxy,
     shiftDurationMinutes: Number(shiftDurationMinutes || 45),
+    slowMode: effectiveSlowMode,
   });
 
   if (!launched.ok) {
@@ -1307,10 +1513,11 @@ export async function startShiftSession({ instanceName, clientId, proxy, shiftDu
 
   const session = launched.session;
 
-  // Poll de hidratação (até 20s) para distinguir proxy lento de sessão deslogada ou aba morta (chrome-error://)
+  // Poll de hidratação para distinguir proxy lento de sessão deslogada ou aba morta (chrome-error://)
   let loggedIn = false;
   let qrVisible = false;
   let navigationFailed = Boolean(session.gotoError);
+  const hydrationStepMs = computeSlowModeDelayMs(1_000, session.slowMode);
 
   if (!navigationFailed) {
     for (let attempt = 0; attempt < 20; attempt++) {
@@ -1337,7 +1544,7 @@ export async function startShiftSession({ instanceName, clientId, proxy, shiftDu
       qrVisible = await detectWhatsAppLoggedOut(session.page);
       if (qrVisible) break;
 
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, hydrationStepMs));
     }
   }
 

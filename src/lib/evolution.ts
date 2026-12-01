@@ -10,6 +10,7 @@
  */
 
 import axios from "axios";
+import crypto from "crypto";
 import http from "http";
 import https from "https";
 import { createClient } from "@supabase/supabase-js";
@@ -252,6 +253,278 @@ function resolveEvolutionTargetJid(raw: string): string {
   return digits ? `${digits}@s.whatsapp.net` : cleanNum;
 }
 
+// ================= PERFIL DETERMINÍSTICO DE BROWSER 1:1 POR INSTÂNCIA (A5) =================
+export interface EvolutionBrowserProfile {
+  os: "Windows" | "macOS";
+  browser: "Chrome" | "Edge" | "Safari";
+  version: string;
+  tuple: [string, string, string];
+}
+
+const EVOLUTION_BROWSER_POOL: ReadonlyArray<Omit<EvolutionBrowserProfile, "tuple">> = [
+  { os: "Windows", browser: "Chrome", version: "131.0.6778.204" },
+  { os: "Windows", browser: "Chrome", version: "132.0.6834.110" },
+  { os: "Windows", browser: "Chrome", version: "133.0.6943.98" },
+  { os: "Windows", browser: "Chrome", version: "134.0.6998.88" },
+  { os: "Windows", browser: "Chrome", version: "135.0.7049.52" },
+  { os: "Windows", browser: "Edge", version: "132.0.2957.127" },
+  { os: "Windows", browser: "Edge", version: "133.0.3065.69" },
+  { os: "Windows", browser: "Edge", version: "134.0.3124.51" },
+  { os: "macOS", browser: "Chrome", version: "132.0.6834.159" },
+  { os: "macOS", browser: "Chrome", version: "134.0.6998.45" },
+  { os: "macOS", browser: "Safari", version: "18.2" },
+  { os: "macOS", browser: "Safari", version: "18.3" },
+  { os: "macOS", browser: "Edge", version: "133.0.3065.82" },
+];
+
+/**
+ * Gera um perfil de browser determinístico e consistente 1:1 por `instanceName`
+ * (evita clonar o fingerprint default idêntico do Baileys em todas as instâncias).
+ */
+export function deriveInstanceBrowserProfile(instanceName: string): EvolutionBrowserProfile {
+  const clean = String(instanceName || "default").trim().toLowerCase() || "default";
+  const digest = crypto.createHash("sha256").update(`evo-browser-v1:${clean}`).digest();
+  const idx = digest.readUInt32BE(0) % EVOLUTION_BROWSER_POOL.length;
+  const picked = EVOLUTION_BROWSER_POOL[idx];
+  return {
+    os: picked.os,
+    browser: picked.browser,
+    version: picked.version,
+    tuple: [picked.os, picked.browser, picked.version],
+  };
+}
+
+/**
+ * Normaliza `statusJidList` para `<digits>@s.whatsapp.net`, removendo inválidos e duplicados.
+ */
+export function normalizeStatusJidList(statusJidList: string[] = []): string[] {
+  const seen = new Set<string>();
+  const cleanList: string[] = [];
+  for (const rawEntry of statusJidList) {
+    const raw = String(rawEntry || "").trim();
+    if (!raw) continue;
+    const digits = raw.replace(/@.*$/, "").replace(/\D/g, "");
+    if (digits.length < 10 || digits.length > 15) continue;
+    const jid = `${digits}@s.whatsapp.net`;
+    if (!seen.has(jid)) {
+      seen.add(jid);
+      cleanList.push(jid);
+    }
+  }
+  return cleanList;
+}
+
+const _emptyStatusWarnedAt = new Map<string, number>();
+const EMPTY_STATUS_WARN_COOLDOWN_MS = 5 * 60_000;
+
+// ================= CACHE PERSISTENTE & THROTTLING PARA onWhatsApp =================
+export const WA_VAL_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
+export const WA_VAL_CACHE_MAX_ENTRIES = 5000; // LRU máximo por escopo
+export const WA_VAL_THROTTLE_MS = 2500; // >= 2,5s entre chamadas em lote (anti-scraping)
+const WA_VAL_BATCH_SIZE = 10;
+const WA_VAL_MEM_SYNC_TTL_MS = 5 * 60_000;
+
+export interface WaValidationCacheEntry {
+  exists: boolean;
+  jid: string | null;
+  checkedAt: number;
+  lastAccessAt: number;
+}
+
+export interface CheckWhatsAppNumbersOptions {
+  scope?: string;
+  clientId?: string;
+  bypassCache?: boolean;
+  throttleMs?: number;
+}
+
+interface ScopeCacheBucket {
+  loadedAt: number;
+  entries: Map<string, WaValidationCacheEntry>;
+}
+
+const _waValCacheByScope = new Map<string, ScopeCacheBucket>();
+const _instanceScopeCache = new Map<string, { scope: string; loadedAt: number }>();
+const _lastWaValCallAtByInstance = new Map<string, number>();
+const _waValQueueByInstance = new Map<string, Promise<void>>();
+
+export function resetWaValidationCacheForTests(): void {
+  _waValCacheByScope.clear();
+  _instanceScopeCache.clear();
+  _lastWaValCallAtByInstance.clear();
+  _waValQueueByInstance.clear();
+  _emptyStatusWarnedAt.clear();
+}
+
+function getEvolutionServiceSupabase() {
+  const SUPA_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const SUPA_SR = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!SUPA_URL || !SUPA_SR) return null;
+  try {
+    return createClient(SUPA_URL, SUPA_SR, { auth: { persistSession: false } });
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWaValidationScope(
+  instance: string,
+  options?: CheckWhatsAppNumbersOptions
+): Promise<string> {
+  const explicit = (options?.scope || options?.clientId || "").trim();
+  if (explicit) return explicit;
+
+  const cached = _instanceScopeCache.get(instance);
+  const now = Date.now();
+  if (cached && now - cached.loadedAt < WA_VAL_MEM_SYNC_TTL_MS) {
+    return cached.scope;
+  }
+
+  let resolved = `inst_${instance.trim().replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+  const supa = getEvolutionServiceSupabase();
+  if (supa) {
+    try {
+      const q = supa.from("channel_connections").select("client_id");
+      if (q && typeof q.eq === "function") {
+        const res = await q.eq("instance_name", instance).maybeSingle();
+        const cid = (res?.data as { client_id?: string | null } | null)?.client_id;
+        if (cid && String(cid).trim()) {
+          resolved = String(cid).trim();
+        }
+      }
+    } catch {
+      /* fallback seguro para escopo da instância */
+    }
+  }
+
+  _instanceScopeCache.set(instance, { scope: resolved, loadedAt: now });
+  return resolved;
+}
+
+function pruneWaValidationEntries(
+  entries: Map<string, WaValidationCacheEntry>,
+  nowMs: number
+): void {
+  for (const [key, entry] of entries.entries()) {
+    if (!entry || nowMs - entry.checkedAt > WA_VAL_CACHE_TTL_MS) {
+      entries.delete(key);
+    }
+  }
+  if (entries.size <= WA_VAL_CACHE_MAX_ENTRIES) return;
+  const sorted = Array.from(entries.entries()).sort(
+    (a, b) => (b[1].lastAccessAt || b[1].checkedAt) - (a[1].lastAccessAt || a[1].checkedAt)
+  );
+  entries.clear();
+  for (const [k, v] of sorted.slice(0, WA_VAL_CACHE_MAX_ENTRIES)) {
+    entries.set(k, v);
+  }
+}
+
+async function loadWaValidationScopeCache(scope: string, nowMs: number): Promise<Map<string, WaValidationCacheEntry>> {
+  const existing = _waValCacheByScope.get(scope);
+  if (existing && nowMs - existing.loadedAt < WA_VAL_MEM_SYNC_TTL_MS) {
+    pruneWaValidationEntries(existing.entries, nowMs);
+    return existing.entries;
+  }
+
+  const entries = existing ? existing.entries : new Map<string, WaValidationCacheEntry>();
+  const cacheKey = `wa_val_cache:${scope}`;
+  const supa = getEvolutionServiceSupabase();
+  if (supa) {
+    try {
+      const q = supa.from("app_settings").select("value");
+      if (q && typeof q.eq === "function") {
+        const res = await q.eq("key", cacheKey).maybeSingle();
+        const raw = (res?.data as { value?: string | null } | null)?.value;
+        if (typeof raw === "string" && raw.trim().startsWith("{")) {
+          const parsed = JSON.parse(raw) as {
+            entries?: Record<string, Partial<WaValidationCacheEntry>>;
+          };
+          const record = parsed?.entries && typeof parsed.entries === "object" ? parsed.entries : {};
+          for (const [phone, item] of Object.entries(record)) {
+            if (!phone || !item || typeof item.exists !== "boolean") continue;
+            const checkedAt = Number(item.checkedAt || 0);
+            if (!Number.isFinite(checkedAt) || nowMs - checkedAt > WA_VAL_CACHE_TTL_MS) continue;
+            const prev = entries.get(phone);
+            if (!prev || checkedAt >= prev.checkedAt) {
+              entries.set(phone, {
+                exists: item.exists,
+                jid: typeof item.jid === "string" ? item.jid : null,
+                checkedAt,
+                lastAccessAt: Number(item.lastAccessAt || checkedAt),
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      /* mantém cache em memória se app_settings não estiver acessível */
+    }
+  }
+
+  pruneWaValidationEntries(entries, nowMs);
+  _waValCacheByScope.set(scope, { loadedAt: nowMs, entries });
+  return entries;
+}
+
+async function persistWaValidationScopeCache(
+  scope: string,
+  entries: Map<string, WaValidationCacheEntry>,
+  nowMs: number
+): Promise<void> {
+  pruneWaValidationEntries(entries, nowMs);
+  const supa = getEvolutionServiceSupabase();
+  if (!supa) return;
+
+  const cacheKey = `wa_val_cache:${scope}`;
+  const serialized: Record<string, WaValidationCacheEntry> = {};
+  for (const [phone, entry] of entries.entries()) {
+    serialized[phone] = entry;
+  }
+  try {
+    const tbl = supa.from("app_settings");
+    if (tbl && typeof tbl.upsert === "function") {
+      await tbl.upsert(
+        {
+          key: cacheKey,
+          value: JSON.stringify({ entries: serialized, updatedAt: nowMs }),
+          updated_at: new Date(nowMs).toISOString(),
+        },
+        { onConflict: "key" }
+      );
+    }
+  } catch {
+    /* persistência best-effort */
+  }
+}
+
+async function runThrottledWaValidationCall<T>(
+  instance: string,
+  throttleMs: number,
+  fn: () => Promise<T>
+): Promise<T> {
+  const prev = _waValQueueByInstance.get(instance) || Promise.resolve();
+  let releaseCurrent!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  _waValQueueByInstance.set(instance, prev.then(() => current));
+
+  await prev;
+  try {
+    const minGap = Math.max(0, throttleMs);
+    const lastAt = _lastWaValCallAtByInstance.get(instance) || 0;
+    const waitMs = lastAt > 0 ? lastAt + minGap - Date.now() : 0;
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    _lastWaValCallAtByInstance.set(instance, Date.now());
+    return await fn();
+  } finally {
+    releaseCurrent();
+  }
+}
+
 export const evolution = {
   /**
    * Snapshot SÍNCRONO da instância atual (pode estar vazio se ainda não foi
@@ -313,6 +586,7 @@ export const evolution = {
     if (!instance || !instance.trim()) {
       throw new Error("createInstance: nome da instância é obrigatório.");
     }
+    const browserProfile = deriveInstanceBrowserProfile(instance);
     // Evolution v2 espera camelCase. `reject_call` (snake) é silenciosamente
     // ignorado e a config fica `rejectCall:false` — daí ligações tocam mesmo
     // com a intenção contrária. Aplicamos settings inline no /instance/create
@@ -323,6 +597,7 @@ export const evolution = {
       token: EVO_KEY,
       qrcode: true,
       integration: "WHATSAPP-BAILEYS",
+      browser: browserProfile.tuple,
       rejectCall: true,
       msgCall: "No momento não atendemos por chamadas. Envie uma mensagem.",
       groupsIgnore: false,
@@ -533,7 +808,7 @@ export const evolution = {
     number: string,
     text: string,
     instance?: string,
-    options?: { delay?: number; linkPreview?: boolean }
+    options?: { delay?: number; linkPreview?: boolean; skipPresence?: boolean }
   ) {
     if (!text) return null;
     instance = await resolveInstance(instance);
@@ -543,12 +818,14 @@ export const evolution = {
     const rawDelay = options?.delay && Number.isFinite(options.delay) && options.delay > 0 ? options.delay : 1200;
     const delay = Math.max(1, Math.round(rawDelay));
 
-    // Simular digitação
-    try {
-      await this.sendPresence(target, "composing", instance);
-    } catch {}
+    // Simular digitação (evitando duplicação quando o caller já disparou sendPresence)
+    if (!options?.skipPresence) {
+      try {
+        await this.sendPresence(target, "composing", instance, delay);
+      } catch {}
+    }
 
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       number: target,
       text,
       linkPreview: options?.linkPreview ?? true,
@@ -563,19 +840,54 @@ export const evolution = {
     return evoFetch(`/message/sendText/${instance}`, "POST", payload, requestTimeoutMs);
   },
 
+  /**
+   * Envia áudio PTT nativo (gravado na hora, Opus) via Evolution API v2.
+   * Aceita `skipPresence: true` para evitar duplo `sendPresence("recording")` quando o caller já simulou gravação.
+   */
+  async sendWhatsAppAudio(
+    number: string,
+    audioSource: string,
+    instance?: string,
+    options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
+  ) {
+    instance = await resolveInstance(instance);
+    const targetJid = resolveEvolutionTargetJid(number);
+
+    if (!options?.skipPresence) {
+      await this.sendPresence(targetJid, "recording", instance, options?.presenceDelayMs);
+    }
+
+    const cleanAudio =
+      audioSource && audioSource.length > 20 && /^data:[^;]+;base64,/i.test(audioSource)
+        ? audioSource.replace(/^data:[^;]+;base64,/i, "")
+        : audioSource;
+
+    const rawMediaDelay =
+      options?.delay && Number.isFinite(options.delay) && options.delay > 0 ? options.delay : 2000;
+    const mediaDelay = Math.max(1, Math.round(rawMediaDelay));
+
+    return evoFetch(
+      `/message/sendWhatsAppAudio/${instance}`,
+      "POST",
+      {
+        number: targetJid,
+        audio: cleanAudio || "",
+        delay: mediaDelay,
+        encoding: options?.encoding !== undefined ? options.encoding : true,
+      },
+      120000
+    );
+  },
+
   async sendMedia(
     number: string,
     caption: string,
     mediaData: { type: "image" | "video" | "audio" | "document"; base64?: string; url?: string; mediaUrl?: string; fileName?: string; mimetype?: string },
     instance?: string,
-    options?: { delay?: number; encoding?: boolean }
+    options?: { delay?: number; encoding?: boolean; skipPresence?: boolean; presenceDelayMs?: number }
   ) {
     instance = await resolveInstance(instance);
     const targetJid = resolveEvolutionTargetJid(number);
-
-    // Simular digitação ou gravação de áudio
-    const presenceType = mediaData.type === "audio" ? "recording" : "composing";
-    await this.sendPresence(targetJid, presenceType, instance);
 
     // PREFERÊNCIA DE FONTE DA MÍDIA:
     //   1. base64 (se vier) — sempre funciona. Independente de URL pública,
@@ -591,20 +903,20 @@ export const evolution = {
       : null;
     const mediaSource = cleanBase64 || mediaData.mediaUrl || mediaData.url || mediaData.base64 || "";
 
-    const rawMediaDelay = options?.delay && Number.isFinite(options.delay) && options.delay > 0 ? options.delay : (mediaData.type === "audio" ? 2000 : 1500);
-    const mediaDelay = Math.max(1, Math.round(rawMediaDelay));
-
     if (mediaData.type === "audio") {
-      // Áudio always via sendWhatsAppAudio (PTT com player nativo no WhatsApp).
+      // Áudio sempre via sendWhatsAppAudio (PTT com player nativo no WhatsApp).
       // encoding: true faz a Evolution API transcodificar via ffmpeg para Opus PTT nativo do WhatsApp,
       // garantindo que saia como áudio gravado na hora (waveform, microfone verde, sem rótulo de encaminhado).
-      return evoFetch(`/message/sendWhatsAppAudio/${instance}`, "POST", {
-        number: targetJid,
-        audio: cleanBase64 || mediaData.mediaUrl || mediaData.url || "",
-        delay: mediaDelay,
-        encoding: options?.encoding !== undefined ? options.encoding : true,
-      }, 120000);
+      return this.sendWhatsAppAudio(targetJid, cleanBase64 || mediaData.mediaUrl || mediaData.url || "", instance, options);
     }
+
+    // Simular digitação (somente se caller ainda não enviou presença)
+    if (!options?.skipPresence) {
+      await this.sendPresence(targetJid, "composing", instance, options?.presenceDelayMs);
+    }
+
+    const rawMediaDelay = options?.delay && Number.isFinite(options.delay) && options.delay > 0 ? options.delay : 1500;
+    const mediaDelay = Math.max(1, Math.round(rawMediaDelay));
 
     // Para imagem/vídeo/documento: se temos base64, usa SEMPRE ele (mais robusto
     // que URL — Evolution API mostrava link em vez de imagem quando URL falhava).
@@ -619,17 +931,27 @@ export const evolution = {
     }, 120000);
   },
 
-  async sendPresence(number: string, presence: "composing" | "recording" | "paused", instance?: string) {
+  async sendPresence(
+    number: string,
+    presence: "composing" | "recording" | "paused",
+    instance?: string,
+    delayMs?: number
+  ) {
     instance = await resolveInstance(instance).catch(() => "");
     if (!instance) return null;
-    // Timeout curto: o "digitando" é cosmético. Se a instância estiver lenta/caída,
-    // não pode segurar o envio real por 30s — falha rápido (6s) e segue.
-    // Evolution API v2 endpoint: /chat/sendPresence/:instance com number, presence e delay.
+    const targetJid = resolveEvolutionTargetJid(number);
+    // Delay variável (nunca fixo em 1200ms) para evitar assinatura temporal mecânica (A3)
+    const resolvedDelay =
+      delayMs !== undefined && Number.isFinite(delayMs) && delayMs > 0
+        ? Math.max(400, Math.min(30_000, Math.round(delayMs)))
+        : 900 + Math.floor(Math.random() * 1600);
+    // Timeout curto e seguro: presença é cosmética e não pode travar o envio real.
+    const timeoutMs = Math.max(6000, Math.min(20_000, resolvedDelay + 4000));
     return evoFetch(`/chat/sendPresence/${instance}`, "POST", {
-      number,
+      number: targetJid,
       presence,
-      delay: 1200,
-    }, 6000).catch(() => null); // Ignora erros de presença para não travar o envio
+      delay: resolvedDelay,
+    }, timeoutMs).catch(() => null); // Ignora erros de presença para não travar o envio
   },
 
   /**
@@ -705,7 +1027,8 @@ export const evolution = {
 
   /**
    * Envia publicação de Status (Stories do WhatsApp) na Evolution API v2.
-   * Varia cor de fundo e fonte naturalmente para não gerar assinatura fixa.
+   * Normaliza `statusJidList` para `<digits>@s.whatsapp.net` (sem duplicados/inválidos).
+   * Se `cleanJidList` ficar vazio, aborta SEM fazer POST (evita 100% dos erros HTTP 400).
    * POST /message/sendStatus/:instance
    */
   async sendStatus(
@@ -713,10 +1036,24 @@ export const evolution = {
     type: "text" | "image" = "text",
     instance?: string,
     statusJidList: string[] = [],
-    options?: { backgroundColor?: string; font?: number }
+    options?: { backgroundColor?: string; font?: number; timeoutMs?: number }
   ) {
     instance = await resolveInstance(instance).catch(() => "");
     if (!instance || !content) return null;
+
+    const cleanJidList = normalizeStatusJidList(statusJidList);
+    if (cleanJidList.length === 0) {
+      const now = Date.now();
+      const lastWarned = _emptyStatusWarnedAt.get(instance) || 0;
+      if (now - lastWarned >= EMPTY_STATUS_WARN_COOLDOWN_MS) {
+        _emptyStatusWarnedAt.set(instance, now);
+        console.warn(
+          `[evolution] sendStatus ignorado para "${instance}": statusJidList vazio/inválido (POST abortado para evitar HTTP 400).`
+        );
+      }
+      return null;
+    }
+
     const palette = [
       "#075e54",
       "#128c7e",
@@ -731,12 +1068,12 @@ export const evolution = {
       options?.backgroundColor || palette[Math.floor(Math.random() * palette.length)];
     const pickedFont =
       options?.font !== undefined ? options.font : Math.floor(Math.random() * 5);
+    const safeTimeoutMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(5_000, Math.min(60_000, Math.round(options.timeoutMs)))
+        : 20_000;
 
     try {
-      const cleanJidList = statusJidList
-        .map((j) => j.replace(/\D/g, ""))
-        .filter((j) => j.length >= 10);
-
       return await evoFetch(
         `/message/sendStatus/${instance}`,
         "POST",
@@ -747,7 +1084,7 @@ export const evolution = {
           backgroundColor: pickedColor,
           font: pickedFont,
         },
-        20000
+        safeTimeoutMs
       );
     } catch {
       return null;
@@ -881,28 +1218,20 @@ export const evolution = {
 
   /**
    * Verifica se uma lista de números existe no WhatsApp.
-   * Retorna objeto { [number]: exists:boolean }.
-   * Usado no disparo pra pular números inválidos ANTES de gastar a tentativa de envio.
+   * Protegido com cache persistente (`app_settings` `wa_val_cache:<scope>`, TTL 30d, LRU 5000)
+   * e throttling de >= 2,5s entre lotes para evitar ban silencioso por contact scraping.
    */
-  async checkWhatsAppNumbers(numbers: string[], instance?: string): Promise<Record<string, boolean>> {
-    if (numbers.length === 0) return {};
-    instance = await resolveInstance(instance).catch(() => "");
-    if (!instance) return {};
-    const clean = numbers.map(n => n.replace(/\D/g, "")).filter(Boolean);
-    try {
-      const res = await evoFetch(`/chat/whatsappNumbers/${instance}`, "POST", { numbers: clean });
-      // Resposta Evolution v2: [{ jid, exists, number }]
-      const map: Record<string, boolean> = {};
-      const list = Array.isArray(res) ? res : (res?.numbers || []);
-      for (const item of list) {
-        const key = (item.number || item.jid || "").replace(/\D/g, "");
-        if (key) map[key] = !!item.exists;
-      }
-      return map;
-    } catch {
-      // Se o endpoint falhar (instância offline etc), retorna vazio — deixa o envio tentar
-      return {};
+  async checkWhatsAppNumbers(
+    numbers: string[],
+    instance?: string,
+    options?: CheckWhatsAppNumbersOptions
+  ): Promise<Record<string, boolean>> {
+    const detailed = await this.checkWhatsAppNumbersDetailed(numbers, instance, options);
+    const map: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(detailed)) {
+      map[k] = v.exists;
     }
+    return map;
   },
 
   /**
@@ -912,27 +1241,90 @@ export const evolution = {
    * WhatsApp ser sem ele (5571999999999 → 557199999999). Disparar/salvar
    * com o JID canônico mantém a conversa do disparo e a resposta do cliente
    * NO MESMO chat.
+   *
+   * Protegido com cache persistente (`wa_val_cache:<scope>`, TTL 30d, LRU 5000)
+   * e throttling >= 2,5s entre chamadas em lote por instância.
    */
   async checkWhatsAppNumbersDetailed(
     numbers: string[],
-    instance?: string
+    instance?: string,
+    options?: CheckWhatsAppNumbersOptions
   ): Promise<Record<string, { exists: boolean; jid: string | null }>> {
     if (numbers.length === 0) return {};
     instance = await resolveInstance(instance).catch(() => "");
     if (!instance) return {};
-    const clean = numbers.map(n => n.replace(/\D/g, "")).filter(Boolean);
-    try {
-      const res = await evoFetch(`/chat/whatsappNumbers/${instance}`, "POST", { numbers: clean });
-      const map: Record<string, { exists: boolean; jid: string | null }> = {};
-      const list = Array.isArray(res) ? res : (res?.numbers || []);
-      for (const item of list) {
-        const key = (item.number || item.jid || "").replace(/\D/g, "");
-        if (key) map[key] = { exists: !!item.exists, jid: item.jid || null };
+
+    const clean = Array.from(
+      new Set(
+        numbers
+          .map((n) => String(n || "").replace(/@.*$/, "").replace(/\D/g, ""))
+          .filter((d) => d.length >= 8)
+      )
+    );
+    if (clean.length === 0) return {};
+
+    const nowMs = Date.now();
+    const scope = await resolveWaValidationScope(instance, options);
+    const cacheEntries = await loadWaValidationScopeCache(scope, nowMs);
+
+    const map: Record<string, { exists: boolean; jid: string | null }> = {};
+    const uncached: string[] = [];
+
+    for (const num of clean) {
+      const hit = !options?.bypassCache ? cacheEntries.get(num) : undefined;
+      if (hit && nowMs - hit.checkedAt <= WA_VAL_CACHE_TTL_MS) {
+        hit.lastAccessAt = nowMs;
+        map[num] = { exists: hit.exists, jid: hit.jid };
+      } else {
+        uncached.push(num);
       }
-      return map;
-    } catch {
-      return {};
     }
+
+    if (uncached.length === 0) {
+      return map;
+    }
+
+    const throttleMs =
+      options?.throttleMs !== undefined && Number.isFinite(options.throttleMs)
+        ? Math.max(0, options.throttleMs)
+        : WA_VAL_THROTTLE_MS;
+
+    let cacheMutated = false;
+
+    for (let i = 0; i < uncached.length; i += WA_VAL_BATCH_SIZE) {
+      const chunk = uncached.slice(i, i + WA_VAL_BATCH_SIZE);
+      try {
+        const res = await runThrottledWaValidationCall(instance, throttleMs, () =>
+          evoFetch(`/chat/whatsappNumbers/${instance}`, "POST", { numbers: chunk })
+        );
+        const list = Array.isArray(res) ? res : (res?.numbers || []);
+        const checkedNow = Date.now();
+        for (const item of list as Array<{ number?: string; jid?: string; exists?: boolean }>) {
+          const key = String(item?.number || item?.jid || "")
+            .replace(/@.*$/, "")
+            .replace(/\D/g, "");
+          if (!key) continue;
+          const entry: WaValidationCacheEntry = {
+            exists: Boolean(item?.exists),
+            jid: typeof item?.jid === "string" && item.jid.trim() ? item.jid.trim() : null,
+            checkedAt: checkedNow,
+            lastAccessAt: checkedNow,
+          };
+          map[key] = { exists: entry.exists, jid: entry.jid };
+          cacheEntries.set(key, entry);
+          cacheMutated = true;
+        }
+      } catch {
+        // Se o endpoint falhar (instância offline etc), devolve o que já havia no cache
+        break;
+      }
+    }
+
+    if (cacheMutated) {
+      await persistWaValidationScopeCache(scope, cacheEntries, Date.now());
+    }
+
+    return map;
   },
 
   /**

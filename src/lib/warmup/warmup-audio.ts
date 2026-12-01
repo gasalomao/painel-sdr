@@ -174,74 +174,115 @@ function encodeOggPage(page: ParsedOggPage): Buffer {
 }
 
 /**
- * Varia naturalmente a duração do Ogg Opus (`short`, `normal` ou `extended`) preservando
- * páginas `OpusHead`/`OpusTags` intactas, `granule_position` monotônico, `seqNum`,
- * bit EOS somente na última página e CRC-32 RFC 3533 válido em todas as páginas.
+ * Mede a duração real em milissegundos de um áudio Ogg Opus lendo o
+ * `granule_position` da última página de áudio (sempre a 48kHz na RFC 7845),
+ * descontando o `pre_skip` declarado em `OpusHead`.
+ */
+export function measureOggOpusDurationMs(buffer: Buffer): number {
+  if (!buffer || buffer.length < 28) return 2500;
+
+  const pages = parseOggPages(buffer);
+  if (!pages || pages.length === 0) return 2500;
+
+  let preSkip = 0;
+  const head = pages[0];
+  if (
+    head &&
+    head.payload.length >= 12 &&
+    head.payload.subarray(0, 8).toString("ascii") === "OpusHead"
+  ) {
+    preSkip = head.payload.readUInt16LE(10);
+  }
+
+  const INVALID_GRANULE = BigInt("18446744073709551615"); // 0xffffffffffffffff (-1)
+  let maxGranule = BigInt(0);
+  for (let i = pages.length - 1; i >= 0; i--) {
+    const g = pages[i].granulePos;
+    if (g > BigInt(0) && g !== INVALID_GRANULE) {
+      if (g > maxGranule) maxGranule = g;
+      break;
+    }
+  }
+
+  if (maxGranule <= BigInt(0)) return 2500;
+  const effectiveSamples = Math.max(0, Number(maxGranule) - preSkip);
+  const durationMs = Math.round((effectiveSamples / 48000) * 1000);
+  return Math.max(500, Math.min(180_000, durationMs));
+}
+
+/**
+ * Reatribui de forma limpa o `bitstream_serial_number` de todas as páginas Ogg
+ * e recalcula cada CRC-32 RFC 3533 sem duplicar nem distorcer pacotes de áudio.
+ */
+function reserialOggPages(buf: Buffer, newSerial: number): Buffer {
+  const pages = parseOggPages(buf);
+  if (!pages || pages.length < 3) return buf;
+  const rebuilt = pages.map((p) => ({ ...p, serial: newSerial >>> 0 }));
+  const outBuf = Buffer.concat(rebuilt.map(encodeOggPage));
+
+  let pos = 0;
+  while (pos < outBuf.length) {
+    if (!verifyOggPageCrc(outBuf, pos)) return buf;
+    const segs = outBuf[pos + 26];
+    let dLen = 0;
+    for (let i = 0; i < segs; i++) dLen += outBuf[pos + 27 + i];
+    pos += 27 + segs + dLen;
+  }
+  return pos === outBuf.length ? outBuf : buf;
+}
+
+/**
+ * Gera variação limpa do Ogg Opus com mutação de hash/metadados (`OpusTags` +
+ * serial de bitstream RFC 3533) preservando o áudio natural sem NUNCA duplicar
+ * páginas (evita eco artificial). O modo `short` pode aparar limpo no fim;
+ * `normal` e `extended` preservam a duração natural original.
  */
 export function varyOggOpusDuration(
   source: Buffer,
   opts?: { mode?: OggOpusDurationMode; seed?: string }
 ): Buffer {
   const uniquified = uniquifyOggOpusBuffer(source, opts?.seed);
+  const randomSerial = crypto.randomBytes(4).readUInt32LE(0);
+  const reserialized = reserialOggPages(uniquified, randomSerial);
   const mode = opts?.mode || "normal";
-  if (mode === "normal") return uniquified;
 
-  const pages = parseOggPages(uniquified);
-  if (!pages || pages.length < 3) return uniquified;
+  // Nunca duplica páginas de áudio para "estender" (evita eco/loop artificial)
+  if (mode !== "short") return reserialized;
+
+  const pages = parseOggPages(reserialized);
+  if (!pages || pages.length < 3) return reserialized;
 
   try {
     const head = pages[0];
     const tags = pages[1];
     const audioPages = pages.slice(2);
-    if (audioPages.length === 0) return uniquified;
+    if (audioPages.length === 0) return reserialized;
 
     let selectedAudio: ParsedOggPage[];
-    if (mode === "short") {
-      if (audioPages.length >= 2) {
-        const keepCount = Math.max(1, Math.ceil(audioPages.length * 0.55));
-        selectedAudio = audioPages.slice(0, keepCount);
-      } else {
-        // Caso o arquivo tenha apenas 1 página de áudio, corta metade dos pacotes Opus da tabela de segmentos
-        const single = audioPages[0];
-        const segCount = single.segmentTable.length;
-        if (segCount >= 4) {
-          const halfSegs = Math.max(2, Math.floor(segCount * 0.55));
-          let cutBytes = 0;
-          for (let i = 0; i < halfSegs; i++) cutBytes += single.segmentTable[i];
-          const trimmedGranule =
-            single.granulePos > BigInt(0)
-              ? BigInt(Math.max(960, Math.round(Number(single.granulePos) * (halfSegs / segCount))))
-              : single.granulePos;
-          selectedAudio = [
-            {
-              ...single,
-              segmentTable: single.segmentTable.subarray(0, halfSegs),
-              payload: single.payload.subarray(0, cutBytes),
-              granulePos: trimmedGranule,
-            },
-          ];
-        } else {
-          selectedAudio = audioPages;
-        }
-      }
+    if (audioPages.length >= 2) {
+      const keepCount = Math.max(1, Math.ceil(audioPages.length * 0.65));
+      selectedAudio = audioPages.slice(0, keepCount);
     } else {
-      // extended: duplica segmentos finais de áudio de forma contígua para estender a duração
-      selectedAudio = audioPages.map((p) => ({ ...p }));
-      if (audioPages.length >= 2) {
-        const extra = audioPages.slice(0, Math.min(2, audioPages.length)).map((p) => ({ ...p }));
-        selectedAudio.push(...extra);
-      } else {
-        const single = audioPages[0];
-        const secondHalfStart = Math.floor(single.segmentTable.length / 2);
-        let prefixBytes = 0;
-        for (let i = 0; i < secondHalfStart; i++) prefixBytes += single.segmentTable[i];
-        if (secondHalfStart >= 1 && single.segmentTable.length + (single.segmentTable.length - secondHalfStart) <= 255) {
-          selectedAudio.push({
+      const single = audioPages[0];
+      const segCount = single.segmentTable.length;
+      if (segCount >= 4) {
+        const keepSegs = Math.max(2, Math.floor(segCount * 0.7));
+        let cutBytes = 0;
+        for (let i = 0; i < keepSegs; i++) cutBytes += single.segmentTable[i];
+        const trimmedGranule =
+          single.granulePos > BigInt(0)
+            ? BigInt(Math.max(960, Math.round(Number(single.granulePos) * (keepSegs / segCount))))
+            : single.granulePos;
+        selectedAudio = [
+          {
             ...single,
-            segmentTable: single.segmentTable.subarray(secondHalfStart),
-            payload: single.payload.subarray(prefixBytes),
-          });
-        }
+            segmentTable: single.segmentTable.subarray(0, keepSegs),
+            payload: single.payload.subarray(0, cutBytes),
+            granulePos: trimmedGranule,
+          },
+        ];
+      } else {
+        selectedAudio = audioPages;
       }
     }
 
@@ -278,30 +319,38 @@ export function varyOggOpusDuration(
     // Validação estrita RFC 3533 de todas as páginas geradas antes de retornar
     let pos = 0;
     while (pos < outBuf.length) {
-      if (!verifyOggPageCrc(outBuf, pos)) return uniquified;
+      if (!verifyOggPageCrc(outBuf, pos)) return reserialized;
       const segs = outBuf[pos + 26];
       let dLen = 0;
       for (let i = 0; i < segs; i++) dLen += outBuf[pos + 27 + i];
       pos += 27 + segs + dLen;
     }
-    return pos === outBuf.length ? outBuf : uniquified;
+    return pos === outBuf.length ? outBuf : reserialized;
   } catch {
-    return uniquified;
+    return reserialized;
   }
+}
+
+export interface WarmupVoiceSampleResult {
+  base64: string;
+  durationMs: number;
+  mimetype: string;
+  sha256: string;
 }
 
 export function getWarmupVoiceSampleCount(): number {
   if (_cachedSamples.length === 0) {
-    getRandomWarmupVoiceBase64();
+    getRandomWarmupVoice();
   }
   return _cachedSamples.length;
 }
 
 /**
- * Retorna uma nota de voz Opus real (base64) com áudio e waveform autênticos para WhatsApp PTT,
- * alternando samples, variando duração natural (`short` | `normal` | `extended`) e garantindo SHA-256 único.
+ * Retorna nota de voz Opus real com duração real medida do granule position Ogg (48kHz),
+ * hash SHA-256 único por mutação limpa de metadados/serial (sem eco/duplicação de páginas)
+ * e mimetype oficial para PTT WhatsApp.
  */
-export function getRandomWarmupVoiceBase64(uniqueSeed?: string): string {
+export function getRandomWarmupVoice(uniqueSeed?: string): WarmupVoiceSampleResult {
   if (_cachedSamples.length === 0) {
     const files = [
       path.join(process.cwd(), "public", "warmup_voice_sample.ogg"),
@@ -327,15 +376,31 @@ export function getRandomWarmupVoiceBase64(uniqueSeed?: string): string {
       idx = (idx + 1 + Math.floor(Math.random() * (_cachedSamples.length - 1))) % _cachedSamples.length;
     }
     _lastSampleIndex = idx;
-    const modes: OggOpusDurationMode[] = ["short", "normal", "extended"];
-    const pickedMode = modes[Math.floor(Math.random() * modes.length)];
+    // Apenas "normal" (80%) ou "short" (20%): nunca "extended" que duplicava páginas gerando eco
+    const pickedMode: OggOpusDurationMode = Math.random() < 0.2 ? "short" : "normal";
     const uniqueBuf = varyOggOpusDuration(_cachedSamples[idx], {
       mode: pickedMode,
       seed: uniqueSeed,
     });
-    return uniqueBuf.toString("base64");
+    return {
+      base64: uniqueBuf.toString("base64"),
+      durationMs: measureOggOpusDurationMs(uniqueBuf),
+      mimetype: "audio/ogg; codecs=opus",
+      sha256: crypto.createHash("sha256").update(uniqueBuf).digest("hex"),
+    };
   }
 
-  // Fallback seguro caso os arquivos não sejam encontrados
-  return "";
+  return {
+    base64: "",
+    durationMs: 2500,
+    mimetype: "audio/ogg; codecs=opus",
+    sha256: "",
+  };
+}
+
+/**
+ * Wrapper retrocompatível que retorna apenas a string base64 da nota de voz Opus.
+ */
+export function getRandomWarmupVoiceBase64(uniqueSeed?: string): string {
+  return getRandomWarmupVoice(uniqueSeed).base64;
 }

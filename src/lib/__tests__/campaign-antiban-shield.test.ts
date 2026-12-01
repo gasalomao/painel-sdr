@@ -295,7 +295,9 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "00000_DD_11",
         phone_number: "5511961607625",
         enabled: true,
-        stage: 2,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 100,
         is_quarantined: false,
         purpose: "inbound",
@@ -305,7 +307,9 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "00000_numero2",
         phone_number: "557391810230",
         enabled: true,
-        stage: 2,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 90,
         is_quarantined: false,
         purpose: "inbound",
@@ -320,7 +324,7 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     expect(fixedDdd.instanceName).toBe("00000_DD_11");
     expect(fixedDdd.rotated).toBe(false);
 
-    // 2. Chip fixo NÃO troca por balanceamento após 2 ou 3 envios na hora (teto Fase 2 = 4/h)
+    // 2. Chip fixo NÃO troca por balanceamento após envios na hora (teto Fase 3 = 6/h)
     const baseNow = Date.parse("2026-11-26T22:00:00Z"); // 19:00 BRT
     for (let sends = 1; sends <= 3; sends++) {
       recordColdOutreachSend("00000_DD_11", baseNow - (4 - sends) * 1000, clientId);
@@ -342,19 +346,26 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     expect(poolDdd73.rotated).toBe(true);
     expect(poolDdd73.reason).toBe("ddd_affinity");
 
-    // 4. Hidrata histórico de app_settings e ao atingir teto horário Fase 2 (4/h):
+    // 4. Hidrata histórico de app_settings e ao atingir teto horário Fase 3 (6/h):
     //    - chip fixo aguarda no próprio chip (ok: false, hourly_cold_cap, rotated: false)
     //    - Pool Automático rotaciona para o irmão saudável
     __resetCampaignAntiBanStateForTests();
     tables.app_settings.push({
       key: `cold_sends_${clientId}`,
       value: JSON.stringify({
-        "00000_DD_11": [baseNow - 1000, baseNow - 2000, baseNow - 3000, baseNow - 4000],
+        "00000_DD_11": [
+          baseNow - 1000,
+          baseNow - 2000,
+          baseNow - 3000,
+          baseNow - 4000,
+          baseNow - 5000,
+          baseNow - 6000,
+        ],
       }),
     });
 
     const fixedCapped = await resolveHealthyCampaignChip(clientId, "00000_DD_11", baseNow);
-    expect(getColdSendCounts("00000_DD_11", baseNow).hourlyCount).toBe(4);
+    expect(getColdSendCounts("00000_DD_11", baseNow).hourlyCount).toBe(6);
     expect(fixedCapped.ok).toBe(false);
     expect(fixedCapped.instanceName).toBe("00000_DD_11");
     expect(fixedCapped.rotated).toBe(false);
@@ -368,16 +379,24 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     expect(poolFailover.instanceName).toBe("00000_numero2");
     expect(poolFailover.rotated).toBe(true);
 
-    // 5. Chip fixo em Berçário (Fase 1) bloqueia no próprio chip mesmo com irmão em Fase 2 saudável
+    // 5. Chip fixo em Berçário (Fase 1) ou abaixo de S5 (Fase 2) bloqueia no próprio chip mesmo com irmão em Fase 3/S5 saudável
     __resetCampaignAntiBanStateForTests();
+    tables.whatsapp_warmup_configs[0].stage = 2;
+    tables.whatsapp_warmup_configs[0].days_active = 8;
+    const fixedBelowS5 = await resolveHealthyCampaignChip(clientId, "00000_DD_11", baseNow);
+    expect(fixedBelowS5.ok).toBe(false);
+    expect(fixedBelowS5.instanceName).toBe("00000_DD_11");
+    expect(fixedBelowS5.rotated).toBe(false);
+
     tables.whatsapp_warmup_configs[0].stage = 1;
+    tables.whatsapp_warmup_configs[0].days_active = 2;
     const fixedNursery = await resolveHealthyCampaignChip(clientId, "00000_DD_11", baseNow);
     expect(fixedNursery.ok).toBe(false);
     expect(fixedNursery.instanceName).toBe("00000_DD_11");
     expect(fixedNursery.rotated).toBe(false);
     expect(fixedNursery.reason).toBe("nursery_stage_1");
 
-    // E no Pool Automático pula o Berçário e escolhe o irmão em Fase 2
+    // E no Pool Automático pula o Berçário e escolhe o irmão em S5
     const poolSkipsNursery = await resolveHealthyCampaignChip(clientId, AUTO_POOL_INSTANCE, {
       targetRemoteJid: "5511988887777@s.whatsapp.net",
       nowMs: baseNow,
@@ -398,7 +417,9 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "00000_DD_11",
         phone_number: "5511961607625",
         enabled: true,
-        stage: 2,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 100,
         is_quarantined: false,
       },
@@ -407,7 +428,9 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "00000_numero2",
         phone_number: "557391810230",
         enabled: true,
-        stage: 2,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 90,
         is_quarantined: false,
       }
@@ -505,24 +528,26 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "chip-aquecido-hoje",
         phone_number: "5511961607625",
         enabled: true,
-        stage: 2,
-        days_active: 8,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 100,
-        sent_today: 29, // Teto combinado Fase 2 = 35 -> restam 6 envios frios hoje
+        sent_today: 59, // Teto combinado Fase 3 = 65 -> restam 6 envios frios hoje
       },
       {
         client_id: clientId,
         instance_name: "chip-reserva",
         phone_number: "5511977776666",
         enabled: true,
-        stage: 2,
-        days_active: 8,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 95,
         sent_today: 0,
       }
     );
 
-    // Simula 6 envios frios hoje em horas distintas do mesmo dia BRT (não atinge teto horário 4)
+    // Simula 6 envios frios hoje em horas distintas do mesmo dia BRT (não atinge teto horário 6)
     for (let i = 0; i < 6; i++) {
       recordColdOutreachSend("chip-aquecido-hoje", baseNow - (i + 2) * 65 * 60 * 1000, clientId);
     }
@@ -676,7 +701,7 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     ).toBeNull();
   });
 
-  it("bypassColdShield libera chip no teto combinado e em quarentena (switch desligado na campanha)", async () => {
+  it("bypassColdShield libera apenas teto de volume em chip >= S5, mantendo travas duras A7 (quarentena e < S5)", async () => {
     const clientId = "00000000-0000-0000-0000-00000000b001";
     const baseNow = Date.parse("2026-11-26T22:00:00Z"); // 19:00 BRT
     tables.whatsapp_warmup_configs.push(
@@ -685,10 +710,11 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         instance_name: "chip-no-teto",
         phone_number: "5511961607626",
         enabled: true,
-        stage: 2,
-        days_active: 8,
+        stage: 3,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 100,
-        sent_today: 29, // Teto combinado Fase 2 = 35 -> restam 6
+        sent_today: 59, // Teto combinado Fase 3 = 65 -> restam 6
       },
       {
         client_id: clientId,
@@ -696,10 +722,21 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
         phone_number: "5511961607627",
         enabled: true,
         stage: 3,
-        days_active: 12,
+        days_active: 14,
+        outbound_ramp_step: 3,
         health_score: 100,
         is_quarantined: true,
         quarantine_until: new Date(baseNow + 60 * 60 * 1000).toISOString(),
+      },
+      {
+        client_id: clientId,
+        instance_name: "chip-abaixo-s5",
+        phone_number: "5511961607628",
+        enabled: true,
+        stage: 2,
+        days_active: 8,
+        health_score: 100,
+        is_quarantined: false,
       }
     );
 
@@ -718,6 +755,7 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     expect(bypassed.ok).toBe(true);
     expect(bypassed.instanceName).toBe("chip-no-teto");
 
+    // A7: quarentena NUNCA pode ser contornada por bypassColdShield (cold_shield = false)
     const quarantineBlocked = await resolveHealthyCampaignChip(clientId, "chip-quarentena", { nowMs: baseNow });
     expect(quarantineBlocked.ok).toBe(false);
     expect(quarantineBlocked.reason).toBe("quarantined");
@@ -726,8 +764,17 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
       nowMs: baseNow,
       bypassColdShield: true,
     });
-    expect(quarantineBypassed.ok).toBe(true);
-    expect(quarantineBypassed.instanceName).toBe("chip-quarentena");
+    expect(quarantineBypassed.ok).toBe(false);
+    expect(quarantineBypassed.hardBlocked).toBe(true);
+    expect(quarantineBypassed.reason).toBe("quarantined");
+
+    // A7: chip abaixo de S5_OUTBOUND_RAMP também permanece bloqueado para prospecção fria mesmo com bypassColdShield: true
+    const belowS5Bypassed = await resolveHealthyCampaignChip(clientId, "chip-abaixo-s5", {
+      nowMs: baseNow,
+      bypassColdShield: true,
+    });
+    expect(belowS5Bypassed.ok).toBe(false);
+    expect(belowS5Bypassed.hardBlocked).toBe(true);
   });
 
   it("computeCampaignNextDelayMs com bypassBatchBreak nunca aciona Coffee-Break", () => {
@@ -756,7 +803,7 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
     expect(await resolveCampaignColdShield({ id: "camp-on" })).toBe(true);
   });
 
-  it("MMZap Handover Guard encerra turno running antes do disparo e evita duplo-bot simultâneo", async () => {
+  it("Exclusão mútua MMZap bloqueia campanha enquanto turno running está ativo (sem derrubar sessão mid-flight)", async () => {
     const clientId = "tenant-mmzap-guard";
     tables.channel_connections.push(
       { client_id: clientId, instance_name: "chip-mmzap", status: "open" },
@@ -772,16 +819,18 @@ describe("Campaign Anti-Ban Shield (Meta Integrity Protection)", () => {
       mmzap_browser_status: "running",
     });
 
-    // dryRun não dispara parada prematura
+    // Tanto dryRun quanto disparo real respeitam exclusão mútua estrita (hardBlocked)
     const dryRes = await resolveHealthyCampaignChip(clientId, "chip-mmzap", { dryRun: true });
-    expect(dryRes.ok).toBe(true);
+    expect(dryRes.ok).toBe(false);
+    expect(dryRes.hardBlocked).toBe(true);
+    expect(dryRes.reason).toBe("mmzap_running");
     expect(mmzapMocks.stopMmzapSessionForChip).not.toHaveBeenCalled();
 
-    // Envio real encerra MMZap com motivo "campaign_active"
-    const liveRes = await resolveHealthyCampaignChip(clientId, "chip-mmzap");
-    expect(liveRes.ok).toBe(true);
-    expect(liveRes.mmzapHandoverStopped).toBe(true);
-    expect(mmzapMocks.stopMmzapSessionForChip).toHaveBeenCalledWith(clientId, "chip-mmzap", "campaign_active");
+    const liveRes = await resolveHealthyCampaignChip(clientId, "chip-mmzap", { bypassColdShield: true });
+    expect(liveRes.ok).toBe(false);
+    expect(liveRes.hardBlocked).toBe(true);
+    expect(liveRes.reason).toBe("mmzap_running");
+    expect(mmzapMocks.stopMmzapSessionForChip).not.toHaveBeenCalled();
   });
 
   it("preValidateCampaignNumbers usa maxBatch=6, jitter 1.5–3.5s, prefere chip standby em __auto_pool__ e incrementa skipped_count", async () => {

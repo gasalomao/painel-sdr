@@ -336,7 +336,7 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
     expect(repeatImport.keptAssignedCount).toBe(2);
     expect(repeatImport.keptBlacklistedCount).toBe(1);
 
-    // Chip novo entra sem proxy livre -> cai com segurança no fallback IP padrão da VPS sem quebrar!
+    // Chip novo entra sem proxy livre -> com allowVpsFallback=false (padrão anti-dominó), NÃO cai na VPS e marca proxy_pending_rotation
     mocks.connRows.push({
       id: "c4",
       instance_name: "warm-chip-4",
@@ -351,10 +351,11 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
       reason: "warmup",
       forWarmup: true,
     });
-    expect(fallbackRes.mode).toBe("vps_fallback");
-    expect(fallbackRes.usedVpsFallback).toBe(true);
+    expect(fallbackRes.ok).toBe(false);
+    expect(fallbackRes.mode).toBe("direct");
+    expect(fallbackRes.usedVpsFallback).toBe(false);
     expect(mocks.connRows.find((c) => c.instance_name === "warm-chip-4")?.provider_config).toMatchObject({
-      proxy_mode: "vps_fallback",
+      auto_proxy: true,
       proxy_pending_rotation: true,
     });
 
@@ -555,7 +556,8 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
     expect(importRes.nonBrCount).toBe(1);
     expect(importRes.geoWarnings?.length).toBeGreaterThan(0);
 
-    const assignedGeo = await ensureProxyForInstance({
+    // Regra A4: chip +55 rejeita proxy estrangeiro (US) antes de aplicar na Evolution e gera geoWarning honesto em datacenter BR
+    const assignedForeign = await ensureProxyForInstance({
       instanceName: "chip-geo",
       clientId: "t1",
       reason: "connect",
@@ -567,9 +569,37 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
         checkedAt: Date.now(),
       }),
     });
+    expect(assignedForeign.ok).toBe(false);
+    expect(assignedForeign.mode).toBe("direct");
+    expect(mocks.proxyRows[0]?.status).toBe("blacklisted");
+
+    await importProxyPoolBatch({
+      rawText: "203.0.113.201:6000:u:p",
+      applyToInstances: false,
+      geoProbeFn: async () => ({
+        countryCode: "BR",
+        country: "Brazil",
+        hosting: true,
+        proxy: true,
+        isp: "Webshare BR",
+        checkedAt: Date.now(),
+      }),
+    });
+    const assignedGeo = await ensureProxyForInstance({
+      instanceName: "chip-geo",
+      clientId: "t1",
+      reason: "connect",
+      geoProbeFn: async () => ({
+        countryCode: "BR",
+        country: "Brazil",
+        hosting: true,
+        isp: "Webshare BR",
+        checkedAt: Date.now(),
+      }),
+    });
     expect(assignedGeo.mode).toBe("pool_assigned");
     expect(assignedGeo.isDatacenter).toBe(true);
-    expect(assignedGeo.countryCode).toBe("US");
+    expect(assignedGeo.countryCode).toBe("BR");
     expect(assignedGeo.geoWarning).toMatch(/Datacenter\/ASN|fora do Brasil/i);
 
     // 3. Fallback VPS reporta vpsSharedCount com precisão (chip-vps-a + chip-vps-b = 2)
@@ -669,7 +699,7 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
     expect(json1.qrCode).toBe("data:image/png;base64,QR_OK");
     expect(events).toEqual(["setProxy:t1_chip_qr", "connect:t1_chip_qr"]);
 
-    // Sem proxy livre -> t1_chip_2 NÃO quebra e gera QR pelo fallback padrão VPS!
+    // Sem proxy livre com padrão anti-dominó (allowVpsFallback=false): marca pending sem remover proxy para VPS
     const res2 = await whatsappPost(
       new NextRequest("http://localhost/api/whatsapp", {
         method: "POST",
@@ -680,8 +710,27 @@ describe("Proxy Pool BR + Lista Negra + Fail-Open VPS", () => {
     const json2 = await res2.json();
     expect(res2.status).toBe(200);
     expect(json2.qrCode).toBe("data:image/png;base64,QR_OK");
-    expect(mocks.evoRemoveProxy).toHaveBeenCalledWith("t1_chip_2");
+    expect(json2.proxyMode).toBe("direct");
+    expect(mocks.evoRemoveProxy).not.toHaveBeenCalledWith("t1_chip_2");
     expect(mocks.connRows.find((c) => c.instance_name === "t1_chip_2")?.provider_config).toMatchObject({
+      auto_proxy: true,
+      proxy_pending_rotation: true,
+    });
+
+    // Com opt-in explícito allowVpsFallback=true e blockSharedVpsDomino=false -> realiza fallback VPS controlado
+    await saveProxyPoolSettings({ allowVpsFallback: true, blockSharedVpsDomino: false });
+    const res3 = await whatsappPost(
+      new NextRequest("http://localhost/api/whatsapp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "connect", instanceName: "t1_chip_3", autoProxy: true }),
+      }),
+    );
+    const json3 = await res3.json();
+    expect(res3.status).toBe(200);
+    expect(json3.proxyMode).toBe("vps_fallback");
+    expect(mocks.evoRemoveProxy).toHaveBeenCalledWith("t1_chip_3");
+    expect(mocks.connRows.find((c) => c.instance_name === "t1_chip_3")?.provider_config).toMatchObject({
       auto_proxy: true,
       proxy_mode: "vps_fallback",
       proxy_pending_rotation: true,

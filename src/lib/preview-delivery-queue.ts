@@ -4,6 +4,40 @@ import { registerAiSend, registerPendingAutomatedSend } from "@/lib/manual-send-
 import { findOrCreateContactSession, persistOutgoingMessage } from "@/lib/campaign-worker";
 import { createTrackedPreviewUrl } from "@/lib/preview-tracking";
 import { getPostPreviewFollowupSteps, POST_PREVIEW_FOLLOWUP_PRESET } from "@/lib/mentor-presets";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+
+export function computePreviewBatchPacingDelayMs(): number {
+  return 4000 + Math.floor(Math.random() * 3501);
+}
+
+async function isPreviewInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  try {
+    const { data } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
 
 export type NaturalDeliverySlot =
   | "now"
@@ -489,7 +523,32 @@ async function autoEnrollPostPreviewFollowup(params: {
 }
 
 export async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, nowIso: string): Promise<boolean> {
+  let outboundSlot: ReserveSlotResult | null = null;
   try {
+    const governedByMeta = await isPreviewInstanceGovernedByMeta(item.client_id, item.instance_name);
+    if (governedByMeta) {
+      const govDecision = await canDispatchOnInstance({
+        clientId: item.client_id,
+        instanceName: item.instance_name,
+        kind: "followup",
+      });
+      if (!govDecision.allowed) {
+        const prefix = govDecision.hardBlocked ? "" : "DEFER:";
+        item.last_error = `${prefix}${govDecision.reason || "Chip bloqueado pelo governador Anti-Ban"}`;
+        return false;
+      }
+      outboundSlot = await reserveOutboundSlot({
+        clientId: item.client_id,
+        instanceName: item.instance_name,
+        kind: "followup",
+        remoteJid: item.remote_jid,
+      });
+      if (!outboundSlot.granted) {
+        item.last_error = `DEFER:${outboundSlot.reason || "Mutex/orçamento indisponível"}`;
+        return false;
+      }
+    }
+
     const tracked = await createTrackedPreviewUrl({
       clientId: item.client_id,
       targetUrl: item.preview_url,
@@ -512,6 +571,15 @@ export async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, n
       throw new Error(sendRes?.error || "Falha no envio da prévia via WhatsApp");
     }
     const sentId = sendRes.messageId || `prev-${Date.now()}`;
+    if (governedByMeta) {
+      await recordMessageAck({
+        clientId: item.client_id,
+        instanceName: item.instance_name,
+        messageId: sentId,
+        remoteJid: item.remote_jid,
+        ackLevel: "sent",
+      }).catch(() => null);
+    }
     if (typeof registerAiSend === "function") {
       registerAiSend(sentId);
     }
@@ -577,6 +645,8 @@ export async function deliverSinglePreviewItem(item: ScheduledPreviewDelivery, n
   } catch (err: unknown) {
     item.last_error = err instanceof Error ? err.message : String(err);
     return false;
+  } finally {
+    outboundSlot?.release();
   }
 }
 
@@ -590,9 +660,11 @@ export async function tickScheduledPreviewDeliveries(nowMs = Date.now()): Promis
   failed: number;
 }> {
   const nowIso = new Date(nowMs).toISOString();
+  const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
   let processed = 0;
   let sent = 0;
   let failed = 0;
+  let sentInBatch = 0;
 
   try {
     const { data: dueRows, error } = await supabaseAdmin
@@ -615,13 +687,29 @@ export async function tickScheduledPreviewDeliveries(nowMs = Date.now()): Promis
           .maybeSingle();
         if (!claimed) continue;
 
+        if (sentInBatch > 0 && !isTestEnv) {
+          await new Promise((r) => setTimeout(r, computePreviewBatchPacingDelayMs()));
+        }
+
         processed += 1;
         const ok = await deliverSinglePreviewItem(item, nowIso);
         if (ok) {
           sent += 1;
+          sentInBatch += 1;
           await supabaseAdmin
             .from("scheduled_preview_deliveries")
             .update({ status: "sent", sent_at: nowIso, updated_at: nowIso })
+            .eq("id", item.id);
+        } else if (item.last_error && item.last_error.startsWith("DEFER:")) {
+          const retryIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
+          await supabaseAdmin
+            .from("scheduled_preview_deliveries")
+            .update({
+              status: "pending",
+              scheduled_for: retryIso,
+              last_error: item.last_error.slice(6),
+              updated_at: nowIso,
+            })
             .eq("id", item.id);
         } else {
           failed += 1;
@@ -648,13 +736,21 @@ export async function tickScheduledPreviewDeliveries(nowMs = Date.now()): Promis
       for (const item of list) {
         if (item.status !== "pending") continue;
         if (new Date(item.scheduled_for).getTime() > nowMs) continue;
+        if (sentInBatch > 0 && !isTestEnv) {
+          await new Promise((r) => setTimeout(r, computePreviewBatchPacingDelayMs()));
+        }
         processed += 1;
         dirty = true;
         const ok = await deliverSinglePreviewItem(item, nowIso);
         if (ok) {
           sent += 1;
+          sentInBatch += 1;
           item.status = "sent";
           item.sent_at = nowIso;
+        } else if (item.last_error && item.last_error.startsWith("DEFER:")) {
+          item.status = "pending";
+          item.scheduled_for = new Date(nowMs + 10 * 60 * 1000).toISOString();
+          item.last_error = item.last_error.slice(6);
         } else {
           failed += 1;
           item.status = "failed";

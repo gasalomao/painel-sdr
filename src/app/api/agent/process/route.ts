@@ -49,8 +49,59 @@ import {
   mergeCrossSellInterests,
   persistScheduledFollowupCallback,
 } from "@/lib/intelligent-followup";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+  type GovernorDispatchKind,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
 
 export const dynamic = 'force-dynamic';
+
+async function isAgentProcessInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {}
+  try {
+    const { data } = await supabase
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
+
+function resolveAgentReplyDispatchKind(
+  isTestMode: boolean,
+  historico: Array<Record<string, unknown>>
+): GovernorDispatchKind {
+  if (isTestMode || !Array.isArray(historico) || historico.length === 0) {
+    return "inbound_reply";
+  }
+  const latestCustomer = historico.find(
+    (m) => String(m?.sender_type || m?.sender || "").toLowerCase() === "customer"
+  );
+  const createdAt = latestCustomer?.created_at;
+  if (typeof createdAt === "string" && createdAt) {
+    const ageMs = Date.now() - new Date(createdAt).getTime();
+    if (Number.isFinite(ageMs) && ageMs > 30 * 60 * 1000) {
+      return "followup";
+    }
+  }
+  return "inbound_reply";
+}
 
 const CHAT_BUFFER_CLEANUP_INTERVAL_MS = 10 * 60_000;
 const CHAT_BUFFER_STALE_AGE_MS = 5 * 60_000;
@@ -475,40 +526,84 @@ export async function POST(req: NextRequest) {
       });
 
       try {
+        const governedAway = await isAgentProcessInstanceGovernedByMeta(clientId, instanceName);
+        let awaySlot: ReserveSlotResult | null = null;
+        if (governedAway) {
+          const govDecision = await canDispatchOnInstance({
+            clientId,
+            instanceName,
+            kind: "inbound_reply",
+          });
+          if (!govDecision.allowed) {
+            return NextResponse.json({
+              success: true,
+              status: "out_of_office",
+              away_sent: false,
+              blocked_by_governor: govDecision.reason || govDecision.fsmState,
+            });
+          }
+          awaySlot = await reserveOutboundSlot({
+            clientId,
+            instanceName,
+            kind: "inbound_reply",
+            remoteJid,
+          });
+          if (!awaySlot.granted) {
+            return NextResponse.json({
+              success: true,
+              status: "out_of_office",
+              away_sent: false,
+              blocked_by_governor: awaySlot.reason || "mutex_busy",
+            });
+          }
+        }
         try {
-          const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
-          registerPendingAutomatedSend(instanceName, remoteJid, awayMsg);
-        } catch { /* ignore */ }
-        const channelMod = await import("@/lib/channel");
-        const awayRes: any = await channelMod.sendMessage(remoteJid, awayMsg, instanceName);
-        const awayMsgId = awayRes?.key?.id || awayRes?.data?.key?.id || awayRes?.messageId || `away-${Date.now()}`;
-        try {
-          const { registerAiSend } = await import("@/lib/manual-send-registry");
-          registerAiSend(awayMsgId);
-        } catch { /* ignore */ }
-        const awayIso = new Date().toISOString();
-        await supabase.from("chats_dashboard").insert({
-          message_id: awayMsgId,
-          remote_jid: remoteJid,
-          sender_type: "ai",
-          content: awayMsg,
-          status_envio: awayRes?.ok === false ? "error" : "sent",
-          instance_name: instanceName,
-          client_id: clientId,
-          created_at: awayIso,
-        }).then(() => { }, () => { });
-        if (sessionId) {
-          await supabase.from("messages").insert({
-            client_id: clientId,
-            session_id: sessionId,
-            remote_jid: remoteJid,
-            instance_name: instanceName,
+          try {
+            const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
+            registerPendingAutomatedSend(instanceName, remoteJid, awayMsg);
+          } catch { /* ignore */ }
+          const channelMod = await import("@/lib/channel");
+          const awayRes: any = await channelMod.sendMessage(remoteJid, awayMsg, instanceName);
+          const awayMsgId = awayRes?.key?.id || awayRes?.data?.key?.id || awayRes?.messageId || `away-${Date.now()}`;
+          if (governedAway && awayRes?.ok !== false) {
+            await recordMessageAck({
+              clientId,
+              instanceName,
+              messageId: String(awayMsgId),
+              remoteJid,
+              ackLevel: "sent",
+            }).catch(() => null);
+          }
+          try {
+            const { registerAiSend } = await import("@/lib/manual-send-registry");
+            registerAiSend(awayMsgId);
+          } catch { /* ignore */ }
+          const awayIso = new Date().toISOString();
+          await supabase.from("chats_dashboard").insert({
             message_id: awayMsgId,
-            sender: "ai",
+            remote_jid: remoteJid,
+            sender_type: "ai",
             content: awayMsg,
-            delivery_status: awayRes?.ok === false ? "error" : "sent",
+            status_envio: awayRes?.ok === false ? "error" : "sent",
+            instance_name: instanceName,
+            client_id: clientId,
             created_at: awayIso,
           }).then(() => { }, () => { });
+          if (sessionId) {
+            await supabase.from("messages").insert({
+              client_id: clientId,
+              session_id: sessionId,
+              remote_jid: remoteJid,
+              instance_name: instanceName,
+              message_id: awayMsgId,
+              sender: "ai",
+              content: awayMsg,
+              delivery_status: awayRes?.ok === false ? "error" : "sent",
+              created_at: awayIso,
+            }).then(() => { }, () => { });
+          }
+        } finally {
+          awaySlot?.release();
         }
       } catch (awayErr: any) {
         console.warn("[AGENT] Falha ao enviar mensagem de ausência:", awayErr?.message);
@@ -1537,21 +1632,59 @@ export async function POST(req: NextRequest) {
               if (adminPhone) {
                 const adminJid = `${String(adminPhone).replace(/\D/g, "")}@s.whatsapp.net`;
                 const notifyMsg = `🎉 *REUNIÃO AGENDADA PELA SARAH!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || "Lead"}\n📱 WhatsApp: ${remoteJid.replace(/@.*$/, "")}\n⏰ Horário: ${horario}\n🔗 Prévia: ${leadRow?.link_previa || "Ver no painel"}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
-                try {
-                  const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
-                  registerPendingAutomatedSend(instanceName, adminJid, notifyMsg);
-                } catch { /* ignore */ }
-                const { sendMessage } = await import("@/lib/channel");
-                const notifyRes: any = await sendMessage(adminJid, notifyMsg, instanceName).catch((e: any) => {
-                  console.warn("[Agent/NotifyAdmin] falhou:", e?.message);
-                  return null;
-                });
-                const notifyMsgId = notifyRes?.messageId || notifyRes?.key?.id || notifyRes?.data?.key?.id;
-                if (notifyMsgId) {
+                const governedAdmin = !isTestMode
+                  ? await isAgentProcessInstanceGovernedByMeta(clientId, instanceName)
+                  : false;
+                let adminSlot: ReserveSlotResult | null = null;
+                let allowAdminNotify = true;
+                if (governedAdmin) {
+                  const govAdmin = await canDispatchOnInstance({
+                    clientId,
+                    instanceName,
+                    kind: "followup",
+                  });
+                  if (!govAdmin.allowed) {
+                    allowAdminNotify = false;
+                  } else {
+                    adminSlot = await reserveOutboundSlot({
+                      clientId,
+                      instanceName,
+                      kind: "followup",
+                      remoteJid: adminJid,
+                    });
+                    if (!adminSlot.granted) allowAdminNotify = false;
+                  }
+                }
+                if (allowAdminNotify) {
                   try {
-                    const { registerAiSend } = await import("@/lib/manual-send-registry");
-                    registerAiSend(notifyMsgId);
-                  } catch { /* ignore */ }
+                    try {
+                      const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
+                      registerPendingAutomatedSend(instanceName, adminJid, notifyMsg);
+                    } catch { /* ignore */ }
+                    const { sendMessage } = await import("@/lib/channel");
+                    const notifyRes: any = await sendMessage(adminJid, notifyMsg, instanceName).catch((e: any) => {
+                      console.warn("[Agent/NotifyAdmin] falhou:", e?.message);
+                      return null;
+                    });
+                    const notifyMsgId = notifyRes?.messageId || notifyRes?.key?.id || notifyRes?.data?.key?.id;
+                    if (governedAdmin && notifyMsgId) {
+                      await recordMessageAck({
+                        clientId,
+                        instanceName,
+                        messageId: String(notifyMsgId),
+                        remoteJid: adminJid,
+                        ackLevel: "sent",
+                      }).catch(() => null);
+                    }
+                    if (notifyMsgId) {
+                      try {
+                        const { registerAiSend } = await import("@/lib/manual-send-registry");
+                        registerAiSend(notifyMsgId);
+                      } catch { /* ignore */ }
+                    }
+                  } finally {
+                    adminSlot?.release();
+                  }
                 }
               }
 
@@ -2440,110 +2573,188 @@ export async function POST(req: NextRequest) {
       sentMediaRecently,
     });
 
-    let sentAsAudioPtt = false;
-    const answerHasAnyImages = messageChunks.some((chunk) => splitChunkSegmentsWithCaptions(chunk).hasImages);
-    // REGRA ESTRITA DE ÁUDIO: por padrão em todo o sistema, áudios são SOMENTE transcritos e
-    // respondidos em texto. Espelhamento TTS só ativa se `options.mirror_audio_ptt === true` explicitamente.
-    const explicitMirrorAudioPtt = agentConfig?.options?.mirror_audio_ptt === true;
-    if (!isTestMode && !answerHasAnyImages && explicitMirrorAudioPtt) {
-      try {
-        const mirrorPttCfg = await resolveMirrorAudioPttConfig(
-          clientId,
-          (agentConfig?.options || null) as Record<string, unknown> | null,
-        );
-        const inboundWasAudio = wasLastInboundMessageAudio({
-          inboundMessageType: typeof inboundMessageType === "string" ? inboundMessageType : null,
-          inboundText: effectiveCustomerText,
-          historico: Array.isArray(historico)
-            ? (historico as Array<{ sender_type?: string | null; content?: string | null }>)
-            : [],
+    const governedDelivery =
+      !isTestMode && Boolean(instanceName)
+        ? await isAgentProcessInstanceGovernedByMeta(clientId, instanceName)
+        : false;
+    let deliverySlot: ReserveSlotResult | null = null;
+    if (governedDelivery) {
+      const replyKind = resolveAgentReplyDispatchKind(
+        isTestMode,
+        Array.isArray(historico) ? (historico as Array<Record<string, unknown>>) : []
+      );
+      const govDecision = await canDispatchOnInstance({
+        clientId,
+        instanceName,
+        kind: replyKind,
+      });
+      if (!govDecision.allowed) {
+        await supabase.from("webhook_logs").insert({
+          instance_name: instanceName,
+          client_id: clientId,
+          event: "AGENT_GOVERNOR_BLOCKED",
+          payload: {
+            remote_jid: maskJid(remoteJid),
+            kind: replyKind,
+            fsm_state: govDecision.fsmState,
+            reason: govDecision.reason,
+          },
+          created_at: new Date().toISOString(),
+        }).then(() => {}, () => {});
+        return NextResponse.json({
+          success: true,
+          ai_responded: false,
+          blocked_by_governor: govDecision.reason || govDecision.fsmState,
         });
+      }
+      deliverySlot = await reserveOutboundSlot({
+        clientId,
+        instanceName,
+        kind: replyKind,
+        remoteJid,
+      });
+      if (!deliverySlot.granted) {
+        await supabase.from("webhook_logs").insert({
+          instance_name: instanceName,
+          client_id: clientId,
+          event: "AGENT_GOVERNOR_SLOT_BUSY",
+          payload: {
+            remote_jid: maskJid(remoteJid),
+            kind: replyKind,
+            reason: deliverySlot.reason,
+          },
+          created_at: new Date().toISOString(),
+        }).then(() => {}, () => {});
+        return NextResponse.json({
+          success: true,
+          ai_responded: false,
+          blocked_by_governor: deliverySlot.reason || "mutex_busy",
+        });
+      }
+    }
 
-        if (mirrorPttCfg.enabled && inboundWasAudio) {
-          const tts = await synthesizePttAudioOggOpus({
+    try {
+      let sentAsAudioPtt = false;
+      const answerHasAnyImages = messageChunks.some((chunk) => splitChunkSegmentsWithCaptions(chunk).hasImages);
+      // REGRA ESTRITA DE ÁUDIO: por padrão em todo o sistema, áudios são SOMENTE transcritos e
+      // respondidos em texto. Espelhamento TTS só ativa se `options.mirror_audio_ptt === true` explicitamente.
+      const explicitMirrorAudioPtt = agentConfig?.options?.mirror_audio_ptt === true;
+      if (!isTestMode && !answerHasAnyImages && explicitMirrorAudioPtt) {
+        try {
+          const mirrorPttCfg = await resolveMirrorAudioPttConfig(
             clientId,
-            text: finalAnswer,
-            maxChars: mirrorPttCfg.maxChars,
-            dailyCap: mirrorPttCfg.dailyCap,
-            voice: mirrorPttCfg.voice,
-            model: mirrorPttCfg.model,
+            (agentConfig?.options || null) as Record<string, unknown> | null,
+          );
+          const inboundWasAudio = wasLastInboundMessageAudio({
+            inboundMessageType: typeof inboundMessageType === "string" ? inboundMessageType : null,
+            inboundText: effectiveCustomerText,
+            historico: Array.isArray(historico)
+              ? (historico as Array<{ sender_type?: string | null; content?: string | null }>)
+              : [],
           });
-          if (tts.ok) {
-            const pttMsgId = await delivery.sendAndPersistAudioPtt({
-              base64: tts.base64,
-              mimetype: tts.mimetype,
-              fileName: tts.fileName,
-              transcriptText: finalAnswer,
-              customDelayMs: Math.max(1, Math.round(typingDelaySeconds * 1000)),
+
+          if (mirrorPttCfg.enabled && inboundWasAudio) {
+            const tts = await synthesizePttAudioOggOpus({
+              clientId,
+              text: finalAnswer,
+              maxChars: mirrorPttCfg.maxChars,
+              dailyCap: mirrorPttCfg.dailyCap,
+              voice: mirrorPttCfg.voice,
+              model: mirrorPttCfg.model,
             });
-            if (pttMsgId) {
-              sentAsAudioPtt = true;
-              console.log(`[AGENT] Resposta espelhada em áudio PTT (${tts.chars} chars, uso diário ${tts.dailyCount}/${tts.dailyCap}) para ${maskJid(remoteJid)}.`);
-            }
-          } else {
-            console.log(`[AGENT] Espelhamento PTT ignorado (${tts.reason}) — enviando resposta em texto.`);
-          }
-        }
-      } catch (pttErr: unknown) {
-        console.warn("[AGENT] Falha inesperada no espelhamento PTT (fallback para texto):", pttErr instanceof Error ? pttErr.message : String(pttErr));
-      }
-    }
-
-    if (!sentAsAudioPtt) {
-      for (let i = 0; i < messageChunks.length; i++) {
-        const chunkText = messageChunks[i];
-        const { segments, hasImages } = splitChunkSegmentsWithCaptions(chunkText);
-
-        if (!hasImages) {
-          if (i > 0) {
-            const chunkDelayMs = calculateChunkTypingMs(chunkText.length);
-            await new Promise((r) => setTimeout(r, chunkDelayMs));
-            await delivery.sendAndPersistText(chunkText, 1000);
-          } else {
-            await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
-          }
-          continue;
-        }
-
-        let photosSent = 0;
-        const MAX_PHOTOS_PER_TURN = 10;
-        for (const s of segments) {
-          if (s.kind === "text") {
-            if (s.consumed || !s.content.trim()) continue;
-            const chunkDelayMs = calculateChunkTypingMs(s.content.length);
-            await new Promise((r) => setTimeout(r, chunkDelayMs));
-            await delivery.sendAndPersistText(s.content, 1000);
-          } else {
-            if (photosSent >= MAX_PHOTOS_PER_TURN) {
-              console.warn(`[AGENT] Limite de ${MAX_PHOTOS_PER_TURN} fotos/turno atingido — pulando FOTO; textos restantes ainda são enviados.`);
-              continue;
-            }
-            const lastSentTs = sentMediaRecently.get(s.url);
-            const recent = lastSentTs && (Date.now() - lastSentTs < dedupWindowMs);
-            if (dedupProductMedia && recent) {
-              console.log(`[AGENT] Mídia ${s.url} enviada há ${Math.round((Date.now() - (lastSentTs || 0)) / 1000)}s - suprimindo duplicação imediata.`);
-              continue;
-            }
-            if (photosSent > 0) {
-              await new Promise((r) => setTimeout(r, 2000));
-            }
-            console.log(`[AGENT] Enviando foto ${photosSent + 1}: ${s.url}${s.caption ? ` (caption: "${s.caption.slice(0, 50)}...")` : ""}`);
-            const sentOk = await delivery.sendProductPhoto(s.url, s.caption);
-            if (sentOk) {
-              photosSent++;
-            } else if (s.caption) {
-              console.warn("[AGENT] Foto falhou — enviando caption como texto.");
-              await delivery.sendAndPersistText(s.caption);
+            if (tts.ok) {
+              const pttMsgId = await delivery.sendAndPersistAudioPtt({
+                base64: tts.base64,
+                mimetype: tts.mimetype,
+                fileName: tts.fileName,
+                transcriptText: finalAnswer,
+                customDelayMs: Math.max(1, Math.round(typingDelaySeconds * 1000)),
+              });
+              if (pttMsgId) {
+                sentAsAudioPtt = true;
+                console.log(`[AGENT] Resposta espelhada em áudio PTT (${tts.chars} chars, uso diário ${tts.dailyCount}/${tts.dailyCap}) para ${maskJid(remoteJid)}.`);
+              }
+            } else {
+              console.log(`[AGENT] Espelhamento PTT ignorado (${tts.reason}) — enviando resposta em texto.`);
             }
           }
+        } catch (pttErr: unknown) {
+          console.warn("[AGENT] Falha inesperada no espelhamento PTT (fallback para texto):", pttErr instanceof Error ? pttErr.message : String(pttErr));
         }
       }
-    }
 
-    const finalDeliveryState = delivery.getState();
-    instanceName = finalDeliveryState.instanceName;
-    lastSendResult = finalDeliveryState.lastSendResult;
-    anySendError = finalDeliveryState.anySendError;
+      if (!sentAsAudioPtt) {
+        for (let i = 0; i < messageChunks.length; i++) {
+          const chunkText = messageChunks[i];
+          const { segments, hasImages } = splitChunkSegmentsWithCaptions(chunkText);
+
+          if (!hasImages) {
+            if (i > 0) {
+              const chunkDelayMs = calculateChunkTypingMs(chunkText.length);
+              await new Promise((r) => setTimeout(r, chunkDelayMs));
+              await delivery.sendAndPersistText(chunkText, 1000);
+            } else {
+              await delivery.sendAndPersistText(chunkText, Math.max(1, Math.round(typingDelaySeconds * 1000)));
+            }
+            continue;
+          }
+
+          let photosSent = 0;
+          const MAX_PHOTOS_PER_TURN = 10;
+          for (const s of segments) {
+            if (s.kind === "text") {
+              if (s.consumed || !s.content.trim()) continue;
+              const chunkDelayMs = calculateChunkTypingMs(s.content.length);
+              await new Promise((r) => setTimeout(r, chunkDelayMs));
+              await delivery.sendAndPersistText(s.content, 1000);
+            } else {
+              if (photosSent >= MAX_PHOTOS_PER_TURN) {
+                console.warn(`[AGENT] Limite de ${MAX_PHOTOS_PER_TURN} fotos/turno atingido — pulando FOTO; textos restantes ainda são enviados.`);
+                continue;
+              }
+              const lastSentTs = sentMediaRecently.get(s.url);
+              const recent = lastSentTs && (Date.now() - lastSentTs < dedupWindowMs);
+              if (dedupProductMedia && recent) {
+                console.log(`[AGENT] Mídia ${s.url} enviada há ${Math.round((Date.now() - (lastSentTs || 0)) / 1000)}s - suprimindo duplicação imediata.`);
+                continue;
+              }
+              if (photosSent > 0) {
+                await new Promise((r) => setTimeout(r, 2000));
+              }
+              console.log(`[AGENT] Enviando foto ${photosSent + 1}: ${s.url}${s.caption ? ` (caption: "${s.caption.slice(0, 50)}...")` : ""}`);
+              const sentOk = await delivery.sendProductPhoto(s.url, s.caption);
+              if (sentOk) {
+                photosSent++;
+              } else if (s.caption) {
+                console.warn("[AGENT] Foto falhou — enviando caption como texto.");
+                await delivery.sendAndPersistText(s.caption);
+              }
+            }
+          }
+        }
+      }
+
+      const finalDeliveryState = delivery.getState();
+      instanceName = finalDeliveryState.instanceName;
+      lastSendResult = finalDeliveryState.lastSendResult;
+      anySendError = finalDeliveryState.anySendError;
+
+      if (governedDelivery && !anySendError) {
+        const sentObj = lastSendResult as { messageId?: string; key?: { id?: string } } | null;
+        const ackMsgId = sentObj?.messageId || sentObj?.key?.id || null;
+        if (ackMsgId) {
+          await recordMessageAck({
+            clientId,
+            instanceName,
+            messageId: String(ackMsgId),
+            remoteJid,
+            ackLevel: "sent",
+          }).catch(() => null);
+        }
+      }
+    } finally {
+      deliverySlot?.release();
+    }
 
     if (!isTestMode && !anySendError) {
       try {

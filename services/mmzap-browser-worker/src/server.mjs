@@ -130,6 +130,7 @@ const server = http.createServer(async (req, res) => {
         proxy: body.proxy || null,
         shiftDurationMinutes: body.shiftDurationMinutes,
         resetProfile: Boolean(body.resetProfile),
+        slowMode: body.slowMode !== undefined ? Boolean(body.slowMode) : true,
       });
       return sendJson(res, out.statusCode, out.body);
     }
@@ -179,6 +180,7 @@ const server = http.createServer(async (req, res) => {
         clientId: body.clientId,
         proxy: body.proxy || null,
         shiftDurationMinutes: body.shiftDurationMinutes,
+        slowMode: body.slowMode !== undefined ? Boolean(body.slowMode) : true,
       });
       return sendJson(res, out.statusCode, out.body);
     }

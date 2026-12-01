@@ -30,6 +30,7 @@ import {
   Smile,
   Sparkles,
   Trash2,
+  Unlock,
   Users,
   Volume2,
   Wrench,
@@ -42,7 +43,9 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { AnchorContactsManager } from "@/components/warmup/anchor-contacts-manager";
 import { ChipAutopilotRow } from "@/components/warmup/chip-autopilot-row";
+import { MetaAwarePanel } from "@/components/warmup/meta-aware-panel";
 import { MmzapLiveMonitor } from "@/components/warmup/mmzap-live-monitor";
 import { MmzapPairModal } from "@/components/warmup/mmzap-pair-modal";
 import type { MmzapWorkerHealth } from "@/lib/warmup/mmzap-browser-client";
@@ -52,10 +55,13 @@ import {
   isChipMmzapNeedsPairing,
   isChipMmzapQrRequired,
   toMmzapSessionView,
+  type AnchorContact,
+  type ChipCohort,
   type ExternalDiagnostic,
   type GlobalSettings,
   type InstanceItem,
   type MmzapWorkerSessionView,
+  type PreflightChecklist,
   type SelfHealingActionRecord,
   type WarmupStats,
 } from "@/components/warmup/types";
@@ -183,6 +189,8 @@ export default function AquecerChipsPage() {
   const [logs, setLogs] = useState<WarmupLog[]>([]);
   const [diagnostics, setDiagnostics] = useState<ExternalDiagnostic[]>([]);
   const [selfHealingLog, setSelfHealingLog] = useState<SelfHealingActionRecord[]>([]);
+  const [anchors, setAnchors] = useState<AnchorContact[]>([]);
+  const [taintedProxiesCount, setTaintedProxiesCount] = useState(0);
   const [stats, setStats] = useState<WarmupStats>({
     totalChips: 0,
     activeWarmup: 0,
@@ -206,7 +214,8 @@ export default function AquecerChipsPage() {
   const [aiModels, setAiModels] = useState<GroupableModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
 
-  const [activeTab, setActiveTab] = useState<"chips" | "autonomy" | "groups" | "logs">("chips");
+  const [activeTab, setActiveTab] = useState<"chips" | "meta" | "autonomy" | "groups" | "logs">("chips");
+  const [selectedPreflightChip, setSelectedPreflightChip] = useState<string | null>(null);
   const [groups, setGroups] = useState<WarmupGroupRow[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [importLinksInput, setImportLinksInput] = useState("");
@@ -245,6 +254,12 @@ export default function AquecerChipsPage() {
   const [hotswapOldChip, setHotswapOldChip] = useState("");
   const [hotswapNewChip, setHotswapNewChip] = useState("");
   const [hotswapBusy, setHotswapBusy] = useState(false);
+
+  const [releaseModalOpen, setReleaseModalOpen] = useState(false);
+  const [releaseModalTarget, setReleaseModalTarget] = useState("");
+  const [releaseRequiresBanConfirm, setReleaseRequiresBanConfirm] = useState(false);
+  const [releaseConfirmUnbanned, setReleaseConfirmUnbanned] = useState(false);
+  const [releaseBusy, setReleaseBusy] = useState(false);
 
   const loadMmzapWorkerState = useCallback(async () => {
     try {
@@ -301,6 +316,12 @@ export default function AquecerChipsPage() {
         setLogs(data.data.logs || []);
         if (Array.isArray(data.data.self_healing_log)) {
           setSelfHealingLog(data.data.self_healing_log);
+        }
+        if (Array.isArray(data.data.anchors)) {
+          setAnchors(data.data.anchors);
+        }
+        if (typeof data.data.taintedProxiesCount === "number") {
+          setTaintedProxiesCount(data.data.taintedProxiesCount);
         }
         if (data.data.global_settings) {
           const nextGlobal: GlobalSettings = {
@@ -417,22 +438,161 @@ export default function AquecerChipsPage() {
     await handleRefreshAll();
   };
 
-  const handleReleaseQuarantine = async (instanceName: string) => {
-    const res = await fetch("/api/warmup/mmzap-browser", {
+  const handleReleaseQuarantine = (instanceName: string, requiresBanConfirmHint = false) => {
+    const targetChip = instances.find((i) => i.instance_name === instanceName);
+    const isD4OrBanHistory = Boolean(
+      requiresBanConfirmHint ||
+        targetChip?.metaState?.fsmState === "D4_RETIRED_BANNED" ||
+        targetChip?.metaState?.permanentlyBanned ||
+        targetChip?.config?.permanently_banned ||
+        (targetChip?.passport?.ban_count || 0) >= 1
+    );
+    setReleaseModalTarget(instanceName);
+    setReleaseRequiresBanConfirm(isD4OrBanHistory);
+    setReleaseConfirmUnbanned(false);
+    setReleaseModalOpen(true);
+  };
+
+  const handleConfirmReleaseQuarantine = async () => {
+    if (!releaseModalTarget) return;
+    if (releaseRequiresBanConfirm && !releaseConfirmUnbanned) {
+      toast.warning("Marque a confirmação explícita de desbanimento na Meta antes de prosseguir.");
+      return;
+    }
+    setReleaseBusy(true);
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "release_quarantine",
+          instance_name: releaseModalTarget,
+          confirmUnbanned: releaseConfirmUnbanned,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        requiresConfirmUnbanned?: boolean;
+        message?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        if (json?.requiresConfirmUnbanned) {
+          setReleaseRequiresBanConfirm(true);
+          toast.warning(json.error || "Confirme que o número foi desbanido na Meta.");
+          return;
+        }
+        toast.error(json?.error || "Falha ao liberar quarentena.");
+        return;
+      }
+      toast.success(
+        json.message ||
+          `${releaseModalTarget} liberado em D2_REHAB controlado por 48h (somente inbound e âncoras).`
+      );
+      setReleaseModalOpen(false);
+      await handleRefreshAll();
+    } finally {
+      setReleaseBusy(false);
+    }
+  };
+
+  const handleChangeCohort = async (instanceName: string, cohort: ChipCohort) => {
+    const res = await fetch("/api/warmup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "release_quarantine", instance_name: instanceName }),
+      body: JSON.stringify({
+        action: "set_cohort",
+        instance_name: instanceName,
+        cohort,
+      }),
     });
     const json = (await res.json().catch(() => null)) as {
       success?: boolean;
       error?: string;
     } | null;
     if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Falha ao liberar quarentena.");
+      toast.error(json?.error || "Falha ao alterar perfil do chip.");
       return;
     }
-    toast.success(`Quarentena liberada para ${instanceName}.`);
-    await handleRefreshAll();
+    toast.success(`Perfil de ${instanceName} atualizado.`);
+    await loadData(true);
+  };
+
+  const handleUpdatePreflight = async (
+    instanceName: string,
+    patch: Partial<PreflightChecklist>
+  ) => {
+    const res = await fetch("/api/warmup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "update_preflight",
+        instance_name: instanceName,
+        preflight: patch,
+      }),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok || !json?.success) {
+      toast.error(json?.error || "Falha ao salvar item do checklist pré-voo.");
+      return;
+    }
+    await loadData(true);
+  };
+
+  const handleConfirmPhoneCheckin = async (instanceName: string) => {
+    const res = await fetch("/api/warmup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "confirm_phone_checkin",
+        instance_name: instanceName,
+      }),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      error?: string;
+    } | null;
+    if (!res.ok || !json?.success) {
+      toast.error(json?.error || "Falha ao registrar check-in do celular.");
+      return;
+    }
+    toast.success(`Check-in físico registrado para ${instanceName}. Janela de 14 dias renovada.`);
+    await loadData(true);
+  };
+
+  const handleRunCanaryProbe = async (instanceName: string) => {
+    const res = await fetch("/api/warmup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "run_canary_probe",
+        instance_name: instanceName,
+      }),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      probeOk?: boolean;
+      anchor?: { name: string; phone: string };
+      error?: string;
+    } | null;
+    if (!res.ok || !json?.success) {
+      toast.error(json?.error || "Não foi possível disparar a Sonda Canário.");
+      return;
+    }
+    if (json.probeOk === false) {
+      toast.warning(
+        json.error ||
+          `Sonda Canário falhou em ${instanceName}; freio preventivo D1 ativado.`
+      );
+    } else {
+      toast.success(
+        `Sonda Canário enviada para âncora ${json.anchor?.name || ""} (+${json.anchor?.phone || ""}).`
+      );
+    }
+    await loadData(true);
   };
 
   const handleRunSelfHealing = async () => {
@@ -749,7 +909,9 @@ export default function AquecerChipsPage() {
         !i.orphan &&
         i.instance_name !== oldInst &&
         (i.connection_status === "open" || i.connection_status === "connected") &&
-        !i.config?.is_quarantined
+        !i.config?.is_quarantined &&
+        !i.metaState?.permanentlyBanned &&
+        i.metaState?.fsmState !== "D4_RETIRED_BANNED"
     );
     setHotswapNewChip(cand?.instance_name || "");
     setHotswapModalOpen(true);
@@ -1284,15 +1446,24 @@ export default function AquecerChipsPage() {
                       <strong>
                         {datacenterWarningChips.length} chip(s) em proxy de Datacenter/ASN
                       </strong>{" "}
-                      ({datacenterWarningChips.map((c) => c.instance_name).join(", ")}). Prefira proxy BR Residencial/ISP ou 4G dedicado antes de escalar acima de 40 envios/dia por chip.
+                      ({datacenterWarningChips.map((c) => c.instance_name).join(", ")}). Prefira proxy 4G/Mobile Sticky BR ou Residencial dedicado antes de escalar prospecção fria.
                     </p>
                   </div>
-                  <a
-                    href="/whatsapp"
-                    className="inline-flex items-center justify-center rounded-md border border-amber-400/40 bg-[#1a1811] px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 shrink-0"
-                  >
-                    Revisar proxies
-                  </a>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("meta")}
+                      className="inline-flex items-center justify-center rounded-md border border-amber-400/40 bg-[#1a1811] px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                    >
+                      Ver checklist e infra
+                    </button>
+                    <a
+                      href="/whatsapp"
+                      className="inline-flex items-center justify-center rounded-md border border-amber-400/40 bg-[#1a1811] px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                    >
+                      Revisar proxies
+                    </a>
+                  </div>
                 </div>
               )}
             </section>
@@ -1346,7 +1517,7 @@ export default function AquecerChipsPage() {
             </div>
           </div>
 
-          {/* Navegação em 4 abas */}
+          {/* Navegação em 5 abas */}
           <div className={styles.tabsBar} role="tablist" aria-label="Visões do aquecedor">
             <button
               type="button"
@@ -1359,6 +1530,20 @@ export default function AquecerChipsPage() {
               <span>Chips ADM</span>
               <span className={cn(styles.tabBadge, activeTab === "chips" && styles.tabBadgeActive)}>
                 {instances.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "meta"}
+              onClick={() => setActiveTab("meta")}
+              className={cn(styles.tabButton, activeTab === "meta" && styles.tabButtonActive)}
+            >
+              <ShieldAlert className="w-4 h-4" />
+              <span>Pré-Voo &amp; Âncoras</span>
+              <span className={cn(styles.tabBadge, activeTab === "meta" && styles.tabBadgeActive)}>
+                {anchors.filter((a) => a.active).length}
               </span>
             </button>
 
@@ -1420,9 +1605,26 @@ export default function AquecerChipsPage() {
                 <div>
                   <h2 className={styles.panelTitle}>Chips Administradores em operação</h2>
                   <p className={styles.panelDescription}>
-                    Conecte um chip ADM em WhatsApp e escaneie o QR Code. Proxy, webhook, escudo MMZap &quot;Só receber&quot; e progressão de fase são gerenciados sozinhos.
+                    Conecte um chip ADM em WhatsApp e escaneie o QR Code. Proxy, webhook, escudo MMZap &quot;Só receber&quot;, MTI e rampa Meta-Aware são gerenciados em conjunto.
                   </p>
                 </div>
+                {(anchors.filter((a) => a.active).length === 0 ||
+                  instances.some((i) => !i.orphan && i.metaState?.fsmState === "S0_PREFLIGHT")) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const preflightChip = instances.find(
+                        (i) => !i.orphan && i.metaState?.fsmState === "S0_PREFLIGHT"
+                      );
+                      if (preflightChip) setSelectedPreflightChip(preflightChip.instance_name);
+                      setActiveTab("meta");
+                    }}
+                    className={styles.secondaryAction}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    Configurar Pré-Voo e Âncoras
+                  </button>
+                )}
               </div>
 
               {loading ? (
@@ -1472,6 +1674,13 @@ export default function AquecerChipsPage() {
                         onOpenMmzapPairModal={handleOpenMmzapPairModal}
                         onMmzapBrowserAction={handleMmzapBrowserAction}
                         onReleaseQuarantine={handleReleaseQuarantine}
+                        onChangeCohort={handleChangeCohort}
+                        onConfirmPhoneCheckin={handleConfirmPhoneCheckin}
+                        onRunCanaryProbe={handleRunCanaryProbe}
+                        onOpenPreflight={(name) => {
+                          setSelectedPreflightChip(name);
+                          setActiveTab("meta");
+                        }}
                         onOpenHotswap={openHotswapModal}
                         onReauditDay0={(name) => void handleReauditDay0(name)}
                         onOpenPairModal={openPairModal}
@@ -1481,6 +1690,28 @@ export default function AquecerChipsPage() {
                   })}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* ABA 2: PRÉ-VOO, REDE DE ÂNCORAS E LIMITES INFRA */}
+          {activeTab === "meta" && (
+            <div className={styles.metaTabStack}>
+              <MetaAwarePanel
+                chips={instances}
+                selectedInstance={selectedPreflightChip}
+                taintedProxiesCount={taintedProxiesCount}
+                styles={styles}
+                onSelectInstance={setSelectedPreflightChip}
+                onUpdatePreflight={handleUpdatePreflight}
+                onChangeCohort={handleChangeCohort}
+                onConfirmPhoneCheckin={handleConfirmPhoneCheckin}
+              />
+
+              <AnchorContactsManager
+                anchors={anchors}
+                styles={styles}
+                onChanged={() => loadData(true)}
+              />
             </div>
           )}
 
@@ -2242,7 +2473,9 @@ export default function AquecerChipsPage() {
                           !i.orphan &&
                           i.instance_name !== hotswapOldChip &&
                           (i.connection_status === "open" || i.connection_status === "connected") &&
-                          !i.config?.is_quarantined
+                          !i.config?.is_quarantined &&
+                          !i.metaState?.permanentlyBanned &&
+                          i.metaState?.fsmState !== "D4_RETIRED_BANNED"
                       )
                       .map((i) => (
                         <option key={i.instance_name} value={i.instance_name}>
@@ -2267,6 +2500,98 @@ export default function AquecerChipsPage() {
                     className={styles.primaryAction}
                   >
                     {hotswapBusy ? "Migrando..." : "Confirmar Hotswap"}
+                  </button>
+                </div>
+              </div>
+            </DialogContent>
+          </Dialog>
+
+          {/* DIALOG: Liberar Quarentena / Reabilitar Chip (exige confirmação extra se D4 / 403) */}
+          <Dialog
+            open={releaseModalOpen}
+            onOpenChange={(o) => !releaseBusy && setReleaseModalOpen(o)}
+          >
+            <DialogContent className={styles.dialog}>
+              <div className={styles.dialogHeader}>
+                {releaseRequiresBanConfirm ? (
+                  <ShieldAlert className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                ) : (
+                  <Unlock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <DialogTitle className="text-base font-semibold text-[#edf2ee]">
+                    {releaseRequiresBanConfirm
+                      ? `Reabilitar chip com histórico 403 · ${releaseModalTarget}`
+                      : `Liberar quarentena · ${releaseModalTarget}`}
+                  </DialogTitle>
+                  <DialogDescription className="text-xs text-[#a5b1a8] mt-1">
+                    {releaseRequiresBanConfirm
+                      ? "Este chip possui registro de banimento permanente (D4_RETIRED_BANNED / 403 Forbidden)."
+                      : "Liberação segura controlada pela máquina de estados Meta-Aware."}
+                  </DialogDescription>
+                </div>
+              </div>
+
+              <div className={styles.dialogBody}>
+                {releaseRequiresBanConfirm && (
+                  <div role="alert" className={styles.dangerCallout}>
+                    <p className="font-semibold text-red-100">
+                      Atenção: risco crítico de banimento permanente em 403
+                    </p>
+                    <p className="mt-1">
+                      Se este número ainda estiver banido na Meta (erro 403 Forbidden), reconectar ou enviar mensagens pode gerar bloqueio imediato definitivo e contaminar o proxy e chips vizinhos. Só prossiga se você confirmou o desbanimento oficial no suporte do WhatsApp, ou prefira substituir por um chip reserva via Hotswap.
+                    </p>
+                  </div>
+                )}
+
+                <div className="rounded-lg border border-[#303a32] bg-[#131914] p-3.5 text-xs text-[#cedbd1] space-y-1.5 leading-relaxed">
+                  <p className="font-semibold text-[#edf2ee]">
+                    Retorno obrigatório em D2_REHAB (48h controlado)
+                  </p>
+                  <p>
+                    O chip nunca volta sem proteção: saúde máxima limitada a 45%, disparo frio travado por 96h e operação restrita a responder inbound real e contatos âncora.
+                  </p>
+                </div>
+
+                {releaseRequiresBanConfirm && (
+                  <label className="flex items-start gap-2.5 rounded-lg border border-red-500/35 bg-[#1b1416] px-3.5 py-3 text-xs text-red-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={releaseConfirmUnbanned}
+                      onChange={(e) => setReleaseConfirmUnbanned(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-red-400/50 bg-[#111a14] accent-[#6ee7b7]"
+                    />
+                    <span>
+                      Confirmo que verifiquei na Meta/WhatsApp que o número de{" "}
+                      <strong>{releaseModalTarget}</strong> foi oficialmente desbanido e aceito reabilitá-lo em D2_REHAB por 48h.
+                    </span>
+                  </label>
+                )}
+
+                <div className={styles.dialogActions}>
+                  <button
+                    type="button"
+                    disabled={releaseBusy}
+                    onClick={() => setReleaseModalOpen(false)}
+                    className={styles.secondaryAction}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      releaseBusy ||
+                      (releaseRequiresBanConfirm && !releaseConfirmUnbanned)
+                    }
+                    onClick={() => void handleConfirmReleaseQuarantine()}
+                    className={styles.primaryAction}
+                  >
+                    <Unlock className="w-4 h-4" />
+                    {releaseBusy
+                      ? "Reabilitando..."
+                      : releaseRequiresBanConfirm
+                        ? "Confirmar desbanimento e ir para D2"
+                        : "Confirmar retorno em D2_REHAB"}
                   </button>
                 </div>
               </div>

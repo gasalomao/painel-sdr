@@ -72,9 +72,15 @@ const ORGANIC_IMAGE_DIMENSIONS: ReadonlyArray<{ width: number; height: number }>
 ];
 
 /**
- * Gera uma imagem PNG real (RGBA com dimensões orgânicas variadas entre retrato, quadrado e paisagem)
- * com composição multi-banda suave e micro-ruído criptográfico para garantir dimensões e hash SHA-256
- * únicos a cada envio (evitando fingerprint de imagem estática 192x192).
+ * Flag explícita: geração de PNG geométrico sintético está DESABILITADA no motor
+ * Meta-Aware para não emitir mídia sem EXIF/câmera em conversas 1x1 de aquecimento.
+ */
+export const WARMUP_SYNTHETIC_IMAGES_DISABLED = true;
+
+/**
+ * @deprecated Desabilitado no aquecedor Meta-Aware (PNG geométrico sintético sem EXIF
+ * cria assinatura artificial no WhatsApp). Mantido apenas para retrocompatibilidade
+ * de contratos legados; o motor de aquecimento não envia mais imagens sintéticas.
  */
 export function createDynamicWarmupImage(seed?: string): {
   base64: string;
@@ -83,6 +89,7 @@ export function createDynamicWarmupImage(seed?: string): {
   sha256: string;
   width: number;
   height: number;
+  deprecated: true;
 } {
   const entropy = crypto
     .createHash("sha256")
@@ -203,17 +210,32 @@ export function createDynamicWarmupImage(seed?: string): {
     sha256: crypto.createHash("sha256").update(pngBuffer).digest("hex"),
     width,
     height,
+    deprecated: true,
   };
 }
 
 // ============================================================================
-// GERADOR DE FIGURINHA WebP LOSSLESS (RIFF/WEBP VP8L) ÚNICA POR HASH
+// GERADOR DE FIGURINHA WebP LOSSLESS 512x512 (RIFF/WEBP VP8L) ÚNICA POR HASH
 // ============================================================================
 
+export const WHATSAPP_STICKER_SIZE = 512;
+
 class LsbBitWriter {
-  private bytes: number[] = [];
+  private buf: Uint8Array;
+  private byteIdx = 0;
   private cur = 0;
   private bitPos = 0;
+
+  constructor(initialCapacity = 104_000) {
+    this.buf = new Uint8Array(initialCapacity);
+  }
+
+  private ensureCapacity(extraBytes: number): void {
+    if (this.byteIdx + extraBytes <= this.buf.length) return;
+    const next = new Uint8Array(Math.max(this.buf.length * 2, this.byteIdx + extraBytes));
+    next.set(this.buf.subarray(0, this.byteIdx));
+    this.buf = next;
+  }
 
   writeBits(val: number, count: number): void {
     let v = val >>> 0;
@@ -222,7 +244,8 @@ class LsbBitWriter {
       this.bitPos++;
       v >>>= 1;
       if (this.bitPos === 8) {
-        this.bytes.push(this.cur);
+        this.ensureCapacity(1);
+        this.buf[this.byteIdx++] = this.cur;
         this.cur = 0;
         this.bitPos = 0;
       }
@@ -231,11 +254,12 @@ class LsbBitWriter {
 
   toBuffer(): Buffer {
     if (this.bitPos > 0) {
-      this.bytes.push(this.cur);
+      this.ensureCapacity(1);
+      this.buf[this.byteIdx++] = this.cur;
       this.cur = 0;
       this.bitPos = 0;
     }
-    return Buffer.from(this.bytes);
+    return Buffer.from(this.buf.subarray(0, this.byteIdx));
   }
 }
 
@@ -255,22 +279,26 @@ function writeSimpleOneSymbolCode(bw: LsbBitWriter, sym0: number): void {
 }
 
 /**
- * Gera uma figurinha WebP Lossless (VP8L 128x128 RGBA com fundo transparente)
- * 100% aderente à especificação RFC RIFF/VP8L e com assinatura binária única por envio.
+ * Gera uma figurinha WebP Lossless 512x512 (padrão oficial WhatsApp, < 100 KB,
+ * VP8L RGBA com fundo transparente) 100% aderente à especificação RFC RIFF/VP8L
+ * e com assinatura binária SHA-256 única por envio.
  */
 export function createDynamicWarmupSticker(seed?: string): {
   base64: string;
   sha256: string;
+  width: number;
+  height: number;
+  mimetype: string;
 } {
   const entropy = crypto
     .createHash("sha256")
     .update(`${seed || "stk"}:${Date.now()}:${crypto.randomBytes(16).toString("hex")}`)
     .digest();
 
-  const size = 128;
-  const bw = new LsbBitWriter();
+  const size = WHATSAPP_STICKER_SIZE;
+  const bw = new LsbBitWriter(102_400);
 
-  // VP8L signature byte (0x2f) + header 28+3+1 bits: width-1 (14b), height-1 (14b), alpha=1 (1b), version=0 (3b)
+  // VP8L signature byte (0x2f) + header: width-1 (14b), height-1 (14b), alpha=1 (1b), version=0 (3b)
   bw.writeBits(0x2f, 8);
   bw.writeBits(size - 1, 14);
   bw.writeBits(size - 1, 14);
@@ -282,56 +310,57 @@ export function createDynamicWarmupSticker(seed?: string): {
   bw.writeBits(0, 1); // color_cache = 0
   bw.writeBits(0, 1); // meta_huffman = 0
 
-  // Paleta de 2 símbolos por canal -> 16 combinações com geometria arredondada e alpha transparente
-  const g0 = 70 + (entropy[0] % 80);
-  const g1 = 180 + (entropy[1] % 70);
-  const r0 = 35 + (entropy[2] % 90);
-  const r1 = 190 + (entropy[3] % 65);
-  const b0 = 60 + (entropy[4] % 90);
-  const b1 = 195 + (entropy[5] % 60);
+  // 3 bits/pixel (Green 1b + Red 1b + Alpha 1b; Blue 1-symbol 0b) => 512x512 = ~96 KB (< 100 KB oficial WhatsApp)
+  const g0 = 65 + (entropy[0] % 85);
+  const g1 = 175 + (entropy[1] % 75);
+  const r0 = 35 + (entropy[2] % 95);
+  const r1 = 185 + (entropy[3] % 68);
+  const bConst = 85 + (entropy[4] % 130);
 
-  writeSimpleTwoSymbolCode(bw, g0, g1); // Green + length (simbolos < 256)
+  writeSimpleTwoSymbolCode(bw, g0, g1); // Green + length (símbolos < 256)
   writeSimpleTwoSymbolCode(bw, r0, r1); // Red
-  writeSimpleTwoSymbolCode(bw, b0, b1); // Blue
+  writeSimpleOneSymbolCode(bw, bConst); // Blue constante por envio (0 bits/pixel)
   writeSimpleTwoSymbolCode(bw, 0, 255); // Alpha (0 transparente, 255 opaco)
   writeSimpleOneSymbolCode(bw, 0);      // Distance (não usado, 0 bits no stream)
 
   const shapeVariant = entropy[6] % 3;
-  const centerX = 64 + ((entropy[7] % 9) - 4);
-  const centerY = 64 + ((entropy[8] % 9) - 4);
-  const jitterByte = entropy[9];
-  const radiusSq = 54 * 54;
-  const innerSq = (26 + (entropy[10] % 10)) ** 2;
+  const centerX = 256 + ((entropy[7] % 33) - 16);
+  const centerY = 256 + ((entropy[8] % 33) - 16);
+  const jitterX = (entropy[9] % 256) + 128;
+  const jitterY = (entropy[11] % 256) + 128;
+  const radiusSq = 216 * 216;
+  const innerSq = (104 + (entropy[10] % 40)) ** 2;
 
   for (let y = 0; y < size; y++) {
+    const dy = y - centerY;
+    const dySq = dy * dy;
+    const upperHalf = y < centerY;
+
     for (let x = 0; x < size; x++) {
       const dx = x - centerX;
-      const dy = y - centerY;
-      const distSq = dx * dx + dy * dy;
+      const distSq = dx * dx + dySq;
 
       const insideSticker = distSq <= radiusSq;
       let isHighlight = false;
       if (insideSticker) {
         if (shapeVariant === 0) {
-          isHighlight = distSq <= innerSq || (Math.abs(dx) < 10 && Math.abs(dy) < 42);
+          isHighlight = distSq <= innerSq || (Math.abs(dx) < 36 && Math.abs(dy) < 164);
         } else if (shapeVariant === 1) {
-          isHighlight = Math.abs(dx + dy) < 16 || Math.abs(dx - dy) < 16;
+          isHighlight = Math.abs(dx + dy) < 60 || Math.abs(dx - dy) < 60;
         } else {
-          isHighlight = distSq <= innerSq && ((x + y) % 8 < 4);
+          isHighlight = distSq <= innerSq && ((x + y) % 32 < 16);
         }
       }
 
-      // Micro-entropia determinística no interior da figurinha garante SHA-256 diferente mesmo no mesmo shape
-      const microFlip = insideSticker && x === (jitterByte % 64) + 32 && y === (entropy[11] % 64) + 32 ? 1 : 0;
+      // Micro-entropia determinística no interior garante SHA-256 diferente mesmo no mesmo shape
+      const microFlip = insideSticker && x === jitterX && y === jitterY ? 1 : 0;
       const gBit = (isHighlight ? 1 : 0) ^ microFlip;
-      const rBit = (shapeVariant === 1 ? (isHighlight ? 1 : 0) : (insideSticker && y < centerY ? 1 : 0));
-      const bBit = insideSticker && !isHighlight ? 1 : 0;
+      const rBit = shapeVariant === 1 ? (isHighlight ? 1 : 0) : (insideSticker && upperHalf ? 1 : 0);
       const aBit = insideSticker ? 1 : 0;
 
-      // Ordem do padrão VP8L com código de 2 símbolos: 0 -> sym0, 1 -> sym1
+      // Ordem do padrão VP8L: Green (1b), Red (1b), Blue (0b), Alpha (1b)
       bw.writeBits(gBit, 1);
       bw.writeBits(rBit, 1);
-      bw.writeBits(bBit, 1);
       bw.writeBits(aBit, 1);
     }
   }
@@ -355,6 +384,9 @@ export function createDynamicWarmupSticker(seed?: string): {
   return {
     base64: webpBuffer.toString("base64"),
     sha256: crypto.createHash("sha256").update(webpBuffer).digest("hex"),
+    width: size,
+    height: size,
+    mimetype: "image/webp",
   };
 }
 

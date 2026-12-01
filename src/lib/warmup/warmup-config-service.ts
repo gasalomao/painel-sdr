@@ -14,6 +14,7 @@ import {
   DEFAULT_MMZAP_GOVERNOR_SETTINGS,
   PURPOSE_METADATA,
   STAGE_DEFAULTS,
+  type ChipCohort,
   type ExternalWarmupMode,
   type MmzapGovernorSettings,
   type WarmupCareerMode,
@@ -31,6 +32,10 @@ import {
 } from "./warmup-phone-memory";
 import { ensureProxyForInstance, getProxyPoolOverviewCache } from "@/lib/proxy-pool";
 import { isTenantWarmupAdmin, listAdminClientIds } from "./warmup-admin-guard";
+import {
+  createDefaultPreflightChecklist,
+  saveMetaChipState,
+} from "./meta-trust-engine";
 
 async function ensureWarmupProxyBestEffort(clientId: string, instanceName: string): Promise<void> {
   try {
@@ -138,6 +143,7 @@ export const WARMUP_EDITABLE_FIELDS = [
   "internal_groups_enabled",
   "mmzap_browser_enabled",
   "mmzap_max_sends_override",
+  "cohort",
 ] as const;
 
 type WarmupEditableField = (typeof WARMUP_EDITABLE_FIELDS)[number];
@@ -177,6 +183,13 @@ export function sanitizeWarmupPatch(input: Record<string, unknown>): WarmupConfi
         patch.purpose = (
           ["contingency", "inbound", "outbound"].includes(value) ? value : "contingency"
         ) as WarmupPurpose;
+        break;
+      }
+      case "cohort": {
+        const value = String(raw ?? "");
+        if (["virgin", "warm_existing", "veteran"].includes(value)) {
+          patch.cohort = value as ChipCohort;
+        }
         break;
       }
       case "career_mode": {
@@ -296,10 +309,32 @@ const MIGRATION_031_WARMUP_COLS = new Set([
   "internal_groups_enabled",
 ]);
 
+const MIGRATION_036_WARMUP_COLS = new Set([
+  "cohort",
+  "meta_fsm_state",
+  "meta_trust_index",
+  "qr_paired_at",
+  "last_phone_checkin_at",
+  "outbound_ramp_step",
+  "outbound_ramp_step_since",
+  "status_cooldown_until",
+  "permanently_banned",
+  "banned_at",
+  "banned_reason",
+]);
+
+function stripMigration036Cols<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!MIGRATION_036_WARMUP_COLS.has(k)) out[k] = v;
+  }
+  return out;
+}
+
 function stripMigration031Cols<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (!MIGRATION_031_WARMUP_COLS.has(k)) out[k] = v;
+    if (!MIGRATION_031_WARMUP_COLS.has(k) && !MIGRATION_036_WARMUP_COLS.has(k)) out[k] = v;
   }
   return out;
 }
@@ -394,9 +429,11 @@ export async function readTenantConnections(clientId: string): Promise<TenantCon
       await mapWithConcurrency(staleConnections, 4, async (conn) => {
         _lastConnectingProbeAt.set(conn.instance_name, Date.now());
         try {
-          const { evolution } = await import("@/lib/evolution");
-          if (typeof (evolution as { getStatus?: unknown })?.getStatus !== "function") return;
-          const live = await evolution.getStatus(conn.instance_name);
+          const channelMod = await import("@/lib/channel");
+          const live =
+            typeof channelMod?.getStatus === "function"
+              ? await channelMod.getStatus(conn.instance_name)
+              : await (await import("@/lib/evolution")).evolution.getStatus(conn.instance_name);
           if (live?.state && isConnectedStatus(live.state)) {
             conn.status = "open";
             const liveOwner =
@@ -566,6 +603,21 @@ export async function saveWarmupConfig(
       );
 
     if (error && isMissingColumnError(error)) {
+      const retry036 = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .upsert(
+          {
+            ...stripMigration036Cols(patch as Record<string, unknown>),
+            client_id: clientId,
+            instance_name: name,
+            updated_at: nowIso,
+          },
+          { onConflict: "client_id,instance_name" }
+        );
+      error = retry036.error;
+    }
+
+    if (error && isMissingColumnError(error)) {
       const retryRes = await supabaseAdmin
         .from("whatsapp_warmup_configs")
         .upsert(
@@ -680,9 +732,13 @@ export async function setWarmupEnabledForAll(
 function buildNewWarmupConfig(
   clientId: string,
   connection: TenantConnection,
-  global: GlobalWarmupSettings
+  global: GlobalWarmupSettings,
+  nowIso: string = new Date().toISOString()
 ): WarmupConfig {
   const stageDefaults = STAGE_DEFAULTS[1];
+  // A2 — Quarentena Dia-0 Pós-QR: novos chips iniciam em S1_QR_QUARANTINE conservador
+  // (sem Status, sem entrada em grupos, sem vCard, meta diária reduzida para 5)
+  // até completar 48h (virgem) ou 24h (usado/veterano).
   return {
     client_id: clientId,
     instance_name: connection.instance_name,
@@ -698,10 +754,10 @@ function buildNewWarmupConfig(
     quarantine_until: null,
     purpose: "contingency",
     profile_hydrated: false,
-    group_auto_join: true,
+    group_auto_join: false,
     swarm_active: true,
     max_groups_per_chip: 10,
-    daily_target: stageDefaults.dailyTarget,
+    daily_target: 5,
     sent_today: 0,
     received_today: 0,
     error_count_today: 0,
@@ -720,12 +776,16 @@ function buildNewWarmupConfig(
     enable_blue_ticks: global.enable_blue_ticks,
     enable_reactions: global.enable_reactions,
     enable_audio: global.enable_audio,
-    enable_vcard: global.enable_vcard,
-    enable_status_posts: global.enable_status_posts,
+    enable_vcard: false,
+    enable_status_posts: false,
     continuous_warmup: global.continuous_warmup,
     external_warmup_mode: "receive_only",
     internal_groups_enabled: true,
     custom_prompt: global.custom_prompt || null,
+    cohort: "virgin",
+    meta_fsm_state: "S1_QR_QUARANTINE",
+    qr_paired_at: nowIso,
+    last_phone_checkin_at: nowIso,
   };
 }
 
@@ -772,7 +832,7 @@ export async function ensureWarmupConfigsForTenant(
     const existing = configs[connection.instance_name];
 
     if (!existing) {
-      let row = buildNewWarmupConfig(clientId, connection, global);
+      let row = buildNewWarmupConfig(clientId, connection, global, nowIso);
       let restoredMeta: { previousInstance?: string | null; stage: WarmupStage; daysActive: number; softRecovery: boolean } | null = null;
 
       if (connection.phone_number) {
@@ -790,11 +850,94 @@ export async function ensureWarmupConfigsForTenant(
       }
 
       try {
-        const { error } = await supabaseAdmin
+        let { error } = await supabaseAdmin
           .from("whatsapp_warmup_configs")
           .upsert(row, { onConflict: "client_id,instance_name", ignoreDuplicates: true });
+
+        if (error && isMissingColumnError(error)) {
+          const retry036 = await supabaseAdmin
+            .from("whatsapp_warmup_configs")
+            .upsert(stripMigration036Cols(row as unknown as Record<string, unknown>), {
+              onConflict: "client_id,instance_name",
+              ignoreDuplicates: true,
+            });
+          error = retry036.error;
+        }
+        if (error && isMissingColumnError(error)) {
+          const retry031 = await supabaseAdmin
+            .from("whatsapp_warmup_configs")
+            .upsert(stripMigration031Cols(row as unknown as Record<string, unknown>), {
+              onConflict: "client_id,instance_name",
+              ignoreDuplicates: true,
+            });
+          error = retry031.error;
+        }
+
         if (!error) {
           created.push(connection.instance_name);
+          // A2: Inicializa estado Meta-Aware S1_QR_QUARANTINE para chips novos (sem histórico restaurado)
+          if (!restoredMeta) {
+            await saveMetaChipState(clientId, connection.instance_name, {
+              instanceName: connection.instance_name,
+              cohort: "virgin",
+              fsmState: "S1_QR_QUARANTINE",
+              previousProgressionState: "S1_QR_QUARANTINE",
+              fsmEnteredAt: nowIso,
+              qrPairedAt: nowIso,
+              lastPhoneCheckinAt: nowIso,
+              preflight: createDefaultPreflightChecklist(false, nowIso),
+              defenseUntil: null,
+              defenseReason: null,
+              permanentlyBanned: false,
+              bannedAt: null,
+              bannedReason: null,
+              outboundRampStep: 0,
+              outboundRampStepSince: null,
+              coldHistory3d: [],
+              coldSent7d: 0,
+              coldReplies7d: 0,
+              unansweredCold7d: 0,
+              hostileOptOuts7d: 0,
+              uniquePeers7d: [],
+              externalOrAnchorPeers7d: [],
+              savedAnchorPeers7d: [],
+              totalInteractions7d: 0,
+              inbound7d: 0,
+              outbound7d: 0,
+              avgConversationDepth7d: 4,
+              intervalSamplesMs: [],
+              formatCounts7d: {},
+              duplicateTextRatio7d: 0,
+              validDaysActive: 1,
+              lastValidDayKey: null,
+              lastIncidentAt: null,
+              severeAlerts72h: 0,
+              lastSocketEventAt: nowIso,
+              lastAckAt: null,
+              statusCooldownUntil: null,
+              lastStatusConfirmedAt: null,
+              recentTextHashes: [],
+              updatedAt: nowIso,
+            }).catch(() => null);
+          }
+
+          // C4: Inicializa explicitamente `lastResetDay` no Dia 1 para eliminar deadlock de virada de dia
+          try {
+            const dailyState = await readDailyResetState(clientId);
+            if (!dailyState[connection.instance_name]) {
+              const todayBr = new Intl.DateTimeFormat("en-CA", {
+                timeZone: "America/Sao_Paulo",
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+              }).format(new Date(nowIso));
+              dailyState[connection.instance_name] = todayBr;
+              await writeDailyResetState(clientId, dailyState);
+            }
+          } catch {
+            /* best-effort */
+          }
+
           if (row.enabled) {
             enabledNew.push(connection.instance_name);
             await ensureWarmupProxyBestEffort(clientId, connection.instance_name);
@@ -917,56 +1060,93 @@ export function getEffectiveDailyTarget(config: WarmupConfig): number {
 const DAILY_STATE_PREFIX = "warmup_daily_state_";
 const MMZAP_GOVERNOR_PREFIX = "mmzap_governor_settings_";
 const TICK_LOCK_PREFIX = "warmup_tick_lock_";
-const TICK_LOCK_STALE_MS = 2 * 60 * 1000;
+const TICK_LOCK_STALE_MS = 5 * 60 * 1000;
 
 /**
- * Lock distribuído por tenant para impedir que dois processos (dev + produção,
- * ou duas réplicas serverless) enviem mensagens duplicadas no mesmo minuto.
- * Usa o PRIMARY KEY de app_settings como mutex atômico (insert falha se existir).
+ * Lock distribuído por tenant (A6 — Hardened):
+ * - `TICK_LOCK_STALE_MS = 5 min` (evita expiração durante ticks com self-healing + typing)
+ * - Compare-And-Swap (CAS) no takeover via `.eq("updated_at", staleUpdatedAt)` + verificação de posse
+ * - Fail-closed (`return false`) em qualquer erro de banco diferente de unique conflict (`23505`).
  */
 export async function acquireWarmupTickLock(
   clientId: string,
   owner: string
 ): Promise<boolean> {
   const key = `${TICK_LOCK_PREFIX}${clientId}`;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   try {
     const { error } = await supabaseAdmin
       .from("app_settings")
-      .insert({ key, value: JSON.stringify({ owner, at: Date.now() }) });
+      .insert({
+        key,
+        value: JSON.stringify({ owner, at: nowMs }),
+        updated_at: nowIso,
+      });
 
     if (!error) return true;
 
     // 23505 = unique_violation: outro processo está com o lock.
-    if ((error as { code?: string }).code !== "23505") return true;
+    // Qualquer outro erro de banco falha FECHADO (nunca permite execução dupla cega!).
+    if ((error as { code?: string }).code !== "23505") return false;
 
-    const { data } = await supabaseAdmin
+    const { data, error: readErr } = await supabaseAdmin
       .from("app_settings")
-      .select("value")
+      .select("value, updated_at")
       .eq("key", key)
       .maybeSingle();
 
+    if (readErr || !data) return false;
+
+    const staleUpdatedAt = (data as { updated_at?: string | null }).updated_at ?? null;
+    const staleRawValue = data.value ?? null;
+
     let parsed: { owner?: string; at?: number } = {};
     try {
-      parsed = data?.value ? JSON.parse(data.value) : {};
+      parsed = staleRawValue ? JSON.parse(String(staleRawValue)) : {};
     } catch {
       parsed = {};
     }
 
     if (parsed.owner === owner) return true;
-    const age = Date.now() - Number(parsed.at || 0);
+    const age = nowMs - Number(parsed.at || 0);
     if (!Number.isFinite(age) || age > TICK_LOCK_STALE_MS) {
-      // Lock órfão (processo caiu): assume o controle.
-      await supabaseAdmin
+      // Takeover com Compare-And-Swap (CAS): só atualiza se ninguém tomou antes
+      const nextPayload = JSON.stringify({ owner, at: nowMs });
+      let casQuery = supabaseAdmin
         .from("app_settings")
-        .update({ value: JSON.stringify({ owner, at: Date.now() }) })
+        .update({ value: nextPayload, updated_at: nowIso })
         .eq("key", key);
-      return true;
+
+      if (staleUpdatedAt) {
+        casQuery = casQuery.eq("updated_at", staleUpdatedAt);
+      } else if (staleRawValue !== null) {
+        casQuery = casQuery.eq("value", staleRawValue);
+      }
+
+      const { error: updErr } = await casQuery;
+      if (updErr) return false;
+
+      // Confirma posse efetiva após CAS (impede duas réplicas assumirem simultaneamente)
+      const { data: verify } = await supabaseAdmin
+        .from("app_settings")
+        .select("value")
+        .eq("key", key)
+        .maybeSingle();
+
+      let verified: { owner?: string } = {};
+      try {
+        verified = verify?.value ? JSON.parse(String(verify.value)) : {};
+      } catch {
+        verified = {};
+      }
+      return verified.owner === owner;
     }
 
     return false;
   } catch {
-    // Sem app_settings não há como travar; não bloqueia o aquecimento.
-    return true;
+    // Fail-closed: erro inesperado de conexão não libera execução paralela
+    return false;
   }
 }
 
@@ -1038,8 +1218,11 @@ export function sanitizeMmzapGovernorPatch(
   const rawEndHour = clampInt(raw.allowed_end_hour, 1, 24, base.allowed_end_hour);
   const endHour = rawEndHour >= startHour ? rawEndHour : startHour;
   const rawAutoStage = Number(raw.auto_disable_stage);
+  const clampedBaseAutoStage: 3 | 4 =
+    Number(base.auto_disable_stage) === 3 ? 3 : 3;
+  // C5: auto-desligamento obrigatório no máximo em estágio 3 (S4+)
   const autoDisableStage: 3 | 4 =
-    rawAutoStage === 3 || rawAutoStage === 4 ? rawAutoStage : base.auto_disable_stage;
+    Number.isFinite(rawAutoStage) && rawAutoStage >= 3 ? 3 : clampedBaseAutoStage;
 
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : base.enabled,
@@ -1056,8 +1239,8 @@ export function sanitizeMmzapGovernorPatch(
     unanswered_brake_threshold: clampInt(
       raw.unanswered_brake_threshold,
       1,
-      20,
-      base.unanswered_brake_threshold
+      2,
+      Math.min(2, Math.max(1, Number(base.unanswered_brake_threshold || 2)))
     ),
     daily_inbound_target: clampInt(raw.daily_inbound_target, 5, 200, base.daily_inbound_target),
     auto_disable_stage: autoDisableStage,

@@ -112,11 +112,11 @@ describe("syncGroupMembershipForChips — Prioridade Berçário & Links Mortos",
     }
   });
 
-  it("prioriza chips Berçário (stage 1) antes de veteranos e marca convite revogado como invalid sem insistir", async () => {
+  it("prioriza chips Berçário (stage 1) antes de veteranos com slow-join (1/rodada) e marca convite revogado como invalid sem insistir", async () => {
     const clientId = "tenant-groups";
     tables.whatsapp_warmup_configs.push(
-      { client_id: clientId, instance_name: "veterano-1", stage: 3, enabled: true, is_quarantined: false },
-      { client_id: clientId, instance_name: "bercario-1", stage: 1, enabled: true, is_quarantined: false }
+      { client_id: clientId, instance_name: "veterano-1", stage: 3, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 },
+      { client_id: clientId, instance_name: "bercario-1", stage: 1, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 }
     );
     tables.whatsapp_warmup_groups.push(
       { id: "g-ok", client_id: clientId, invite_code: "VALID123", name: "Grupo Bom", status: "pending" },
@@ -128,16 +128,40 @@ describe("syncGroupMembershipForChips — Prioridade Berçário & Links Mortos",
       return { success: false, error: "Invite link revoked (404)" };
     });
 
-    const res = await syncGroupMembershipForChips(clientId);
-
-    // Grupo válido aceita ambos os chips (berçário primeiro!), e grupo morto falha uma única vez e para no break
-    expect(res.joinedCount).toBe(2);
+    // 1ª rodada (MAX_JOINS_PER_RUN = 1): entra exclusivamente o berçário em VALID123
+    const res1 = await syncGroupMembershipForChips(clientId);
+    expect(res1.joinedCount).toBe(1);
     expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(1, "VALID123", "bercario-1");
-    expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(2, "VALID123", "veterano-1");
-    expect(mocks.acceptGroupInvite).toHaveBeenCalledTimes(3);
-    expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(3, "DEAD404", "bercario-1");
+    expect(mocks.acceptGroupInvite).toHaveBeenCalledTimes(1);
 
-    const deadGroup = tables.whatsapp_warmup_groups.find((g) => g.id === "g-dead");
+    // 2ª rodada: berçário respeita cooldown (>= 6h), então veterano-1 entra em VALID123 (1 adesão)
+    const res2 = await syncGroupMembershipForChips(clientId);
+    expect(res2.joinedCount).toBe(1);
+    expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(2, "VALID123", "veterano-1");
+    expect(mocks.acceptGroupInvite).toHaveBeenCalledTimes(2);
+
+    // 3ª rodada (novo grupo morto após expirar cooldown em novo tenant): link revogado falha 1 vez e vira invalid sem insistir
+    tables.whatsapp_warmup_groups[0].status = "archived";
+    tables.whatsapp_warmup_configs[0].allowed_start_hour = 0;
+    tables.whatsapp_warmup_configs.unshift({
+      client_id: "tenant-dead-link",
+      instance_name: "chip-dead-check",
+      stage: 2,
+      enabled: true,
+      is_quarantined: false,
+      allowed_start_hour: 0,
+      allowed_end_hour: 24,
+    });
+    tables.whatsapp_warmup_groups.push({
+      id: "g-dead-2",
+      client_id: "tenant-dead-link",
+      invite_code: "DEAD404",
+      name: "Grupo Morto",
+      status: "pending",
+    });
+    const res3 = await syncGroupMembershipForChips("tenant-dead-link");
+    expect(res3.joinedCount).toBe(0);
+    const deadGroup = tables.whatsapp_warmup_groups.find((g) => g.id === "g-dead-2");
     expect(deadGroup?.status).toBe("invalid");
   });
 

@@ -574,7 +574,10 @@ describe("MMZap Browser Governor & Orchestrator", () => {
     expect(relRes.status).toBe(200);
     const chipRow = state.whatsapp_warmup_configs[0];
     expect(chipRow.is_quarantined).toBe(false);
-    expect(chipRow.health_score).toBe(65);
+    // M4 Meta-Aware: liberação de quarentena força reabilitação controlada D2_REHAB (saúde 30..45%)
+    expect(chipRow.career_mode).toBe("rehab");
+    expect(Number(chipRow.health_score)).toBeGreaterThanOrEqual(30);
+    expect(Number(chipRow.health_score)).toBeLessThanOrEqual(45);
 
     globalThis.fetch = vi.fn(async () =>
       new Response(

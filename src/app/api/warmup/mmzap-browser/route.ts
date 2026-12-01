@@ -3,11 +3,11 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
 import { requireWarmupAdminAccess } from "@/lib/warmup/warmup-admin-guard";
 import {
+  ensureMmzapWorkerConfigured,
   getMmzapWorkerHealth,
   getMmzapWorkerPairingQr,
   getMmzapWorkerScreenshot,
   getMmzapWorkerSessionStatus,
-  isMmzapWorkerConfigured,
   logoutMmzapWorkerSession,
   markMmzapWorkerSetupDone,
   openMmzapWorkerSetupWindow,
@@ -17,48 +17,263 @@ import {
   uploadMmzapExtensionZip,
 } from "@/lib/warmup/mmzap-browser-client";
 import {
-  resolveMmzapProxyForInstance,
+  evaluateMmzapMetaAwarePolicy,
+  MMZAP_AUTO_DISABLE_MIN_STAGE,
+  resolveAlignedMmzapProxyForInstance,
   stopMmzapSessionForChip,
   updateMmzapConfigFields,
 } from "@/lib/warmup/mmzap-browser-orchestrator";
 import {
+  getEffectiveDailyTarget,
   getMmzapGovernorSettings,
   saveMmzapGovernorSettings,
 } from "@/lib/warmup/warmup-config-service";
-import { invalidateExternalShieldCache } from "@/lib/warmup/warmup-external-shield";
-import { clearPhonePostBanRehab } from "@/lib/warmup/warmup-phone-memory";
-import { logWarmupAction } from "@/lib/warmup/warmup-engine";
-import type { MmzapBrowserStatus } from "@/lib/warmup/warmup-types";
+import {
+  evaluateMmzapShiftGovernor,
+  invalidateExternalShieldCache,
+  loadMmzapShieldRuntimeState,
+  resetMmzapShieldConsecutiveStreak,
+} from "@/lib/warmup/warmup-external-shield";
+import { loadMetaChipState } from "@/lib/warmup/meta-trust-engine";
+import {
+  canonicalBrazilPhoneKey,
+  clearPhonePostBanRehab,
+  readPhoneMemoryMap,
+  type WarmupPhoneMemoryEntry,
+} from "@/lib/warmup/warmup-phone-memory";
+import {
+  getBrazilHour,
+  logWarmupAction,
+  releaseQuarantineManually,
+} from "@/lib/warmup/warmup-engine";
+import type {
+  MmzapBrowserStatus,
+  MmzapGovernorSettings,
+  WarmupConfig,
+  WarmupPurpose,
+  WarmupStage,
+} from "@/lib/warmup/warmup-types";
 
 export const dynamic = "force-dynamic";
 
 const QR_REQUIRED_ERROR_MSG =
   "Sessão do WhatsApp Web no MMZap foi deslogada. Escaneie o QR Code novamente para reconectar.";
 
+interface WarmupRowSnapshot {
+  stage?: number;
+  enabled?: boolean;
+  days_active?: number;
+  daily_target?: number;
+  purpose?: WarmupPurpose;
+  phone_number?: string | null;
+  sent_today?: number;
+  received_today?: number;
+  health_score?: number;
+  is_quarantined?: boolean;
+  quarantine_reason?: string | null;
+  career_mode?: string | null;
+  rehab_until?: string | null;
+  cold_outreach_locked_until?: string | null;
+  meta_fsm_state?: WarmupConfig["meta_fsm_state"] | null;
+  cohort?: WarmupConfig["cohort"] | null;
+  permanently_banned?: boolean | null;
+  banned_reason?: string | null;
+  allowed_start_hour?: number;
+  allowed_end_hour?: number;
+  external_warmup_mode?: string;
+  external_mmzap_sent_today?: number;
+  external_warmup_inbound_today?: number;
+  mmzap_shifts_today?: number;
+  mmzap_browser_status?: string;
+  mmzap_browser_enabled?: boolean;
+  mmzap_last_error?: string | null;
+  mmzap_max_sends_override?: number | null;
+  mmzap_shift_started_at?: string | null;
+  mmzap_last_shift_ended_at?: string | null;
+}
+
 async function readInstanceWarmupRow(
   clientId: string,
   instanceName: string
-): Promise<{
-  external_warmup_mode?: string;
-  mmzap_shifts_today?: number;
-  mmzap_browser_status?: string;
-  mmzap_last_error?: string | null;
-} | null> {
+): Promise<WarmupRowSnapshot | null> {
   try {
-    const { data } = await supabaseAdmin
+    const fullCols =
+      "stage, enabled, days_active, daily_target, purpose, phone_number, sent_today, received_today, health_score, is_quarantined, quarantine_reason, career_mode, rehab_until, cold_outreach_locked_until, meta_fsm_state, cohort, permanently_banned, banned_reason, allowed_start_hour, allowed_end_hour, external_warmup_mode, external_mmzap_sent_today, external_warmup_inbound_today, mmzap_shifts_today, mmzap_browser_status, mmzap_browser_enabled, mmzap_last_error, mmzap_max_sends_override, mmzap_shift_started_at, mmzap_last_shift_ended_at";
+    const { data, error } = await supabaseAdmin
       .from("whatsapp_warmup_configs")
-      .select("external_warmup_mode, mmzap_shifts_today, mmzap_browser_status, mmzap_last_error")
+      .select(fullCols)
       .eq("client_id", clientId)
       .eq("instance_name", instanceName)
       .maybeSingle();
-    return (data as {
-      external_warmup_mode?: string;
-      mmzap_shifts_today?: number;
-      mmzap_browser_status?: string;
-      mmzap_last_error?: string | null;
-    } | null) ?? null;
+
+    if (error) {
+      const fallbackRes = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select(
+          "stage, enabled, days_active, daily_target, phone_number, sent_today, received_today, health_score, is_quarantined, quarantine_reason, allowed_start_hour, allowed_end_hour, external_warmup_mode, mmzap_shifts_today, mmzap_browser_status, mmzap_last_error"
+        )
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      return (fallbackRes.data as WarmupRowSnapshot | null) ?? null;
+    }
+
+    return (data as WarmupRowSnapshot | null) ?? null;
   } catch {
     return null;
+  }
+}
+
+async function hasBan403MarkerForInstance(
+  clientId: string,
+  instanceName: string,
+  row: WarmupRowSnapshot | null
+): Promise<string | null> {
+  const banRx = /\b403\b|forbidden|banid|banned|d4_retired_banned|permanently.?banned/i;
+  if (row?.quarantine_reason && banRx.test(String(row.quarantine_reason))) {
+    return String(row.quarantine_reason);
+  }
+  if (row?.mmzap_last_error && banRx.test(String(row.mmzap_last_error))) {
+    return String(row.mmzap_last_error);
+  }
+
+  try {
+    const { data: conn } = await supabaseAdmin
+      .from("channel_connections")
+      .select("status, provider_config")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const typedConn = conn as { status?: string | null; provider_config?: Record<string, unknown> | null } | null;
+    if (typedConn?.status && banRx.test(String(typedConn.status))) {
+      return `status da conexão: ${typedConn.status}`;
+    }
+    const cfg = typedConn?.provider_config || {};
+    const discCode = cfg.disconnection_reason_code ?? cfg.last_disconnect_code ?? cfg.disconnect_reason;
+    if (String(discCode || "") === "403" || (typeof discCode === "string" && banRx.test(discCode))) {
+      return `código de desconexão ${String(discCode)}`;
+    }
+  } catch {
+    /* ignore */
+  }
+
+  // Checa também estado Meta-Aware persistido em app_settings (`meta_warmup_state:<clientId>`)
+  try {
+    const { data: metaRow } = await supabaseAdmin
+      .from("app_settings")
+      .select("value")
+      .eq("key", `meta_warmup_state:${clientId}`)
+      .maybeSingle();
+    const raw = (metaRow as { value?: string | null } | null)?.value;
+    if (typeof raw === "string" && raw.trim().startsWith("{")) {
+      const parsed = JSON.parse(raw) as Record<string, { fsmState?: string; state?: string; bannedAt?: string | null }>;
+      const chipState = parsed?.[instanceName];
+      const fsm = String(chipState?.fsmState || chipState?.state || "");
+      if (fsm === "D4_RETIRED_BANNED" || Boolean(chipState?.bannedAt)) {
+        return "estado Meta-Aware D4_RETIRED_BANNED (403)";
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  return null;
+}
+
+async function findActiveCampaignConflictForChip(
+  clientId: string,
+  instanceName: string,
+  row: WarmupRowSnapshot | null
+): Promise<string | null> {
+  const targetLower = instanceName.trim().toLowerCase();
+  const stage = Number(row?.stage || 1);
+  const daysActive = Number(row?.days_active || 1);
+  const eligibleForAutoPool =
+    stage >= 2 && daysActive >= 7 && row?.career_mode !== "rehab" && !row?.is_quarantined;
+
+  const matchesCampaignRow = (c: {
+    name?: string | null;
+    instance_name?: string | null;
+    instance_names?: unknown;
+  }): boolean => {
+    const inst = String(c.instance_name || "").trim().toLowerCase();
+    if (inst === targetLower) return true;
+    if (inst === "__auto_pool__" && eligibleForAutoPool) return true;
+    if (Array.isArray(c.instance_names)) {
+      for (const item of c.instance_names) {
+        const clean = String(item || "").trim().toLowerCase();
+        if (clean === targetLower || (clean === "__auto_pool__" && eligibleForAutoPool)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  try {
+    const { data: coldCampaigns } = await supabaseAdmin
+      .from("campaigns")
+      .select("id, name, instance_name, instance_names")
+      .eq("client_id", clientId)
+      .in("status", ["running", "active"]);
+    for (const c of (coldCampaigns || []) as Array<{
+      name?: string | null;
+      instance_name?: string | null;
+      instance_names?: unknown;
+    }>) {
+      if (matchesCampaignRow(c)) {
+        return `campanha de disparo frio ativa${c.name ? ` ("${c.name}")` : ""}`;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    const { data: fuCampaigns } = await supabaseAdmin
+      .from("followup_campaigns")
+      .select("id, name, instance_name")
+      .eq("client_id", clientId)
+      .in("status", ["running", "active"]);
+    for (const c of (fuCampaigns || []) as Array<{
+      name?: string | null;
+      instance_name?: string | null;
+    }>) {
+      if (matchesCampaignRow(c)) {
+        return `campanha de follow-up ativa${c.name ? ` ("${c.name}")` : ""}`;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  return null;
+}
+
+function getMaxShiftsAllowedForStage(stage: number, governor: MmzapGovernorSettings): number {
+  if (stage <= 1) return governor.max_shifts_stage1;
+  if (stage === 2) return governor.max_shifts_stage2;
+  return governor.max_shifts_stage3;
+}
+
+function describeGovernorBlockReason(reason?: string): string {
+  switch (reason) {
+    case "auto_disabled_stage":
+      return "Política Meta-Aware desabilita automaticamente o MMZap em estágios avançados (Fase 3+).";
+    case "outside_window":
+      return "Fora do horário operacional permitido para turnos do MMZap.";
+    case "daily_budget_reached":
+      return "Orçamento diário total de envios deste chip já foi atingido hoje.";
+    case "inbound_target_reached":
+      return "Meta diária de mensagens recebidas via MMZap já foi atingida hoje.";
+    case "max_sends_reached":
+      return "Teto diário de envios pelo MMZap para o estágio atual já foi atingido.";
+    case "unanswered_brake":
+      return "Freio de segurança acionado: 2 ou mais envios consecutivos do MMZap ficaram sem resposta.";
+    case "mmzap_share_cap_reached":
+      return "Teto anti-contágio GNN atingido: máximo de 20% das interações diárias podem vir do MMZap.";
+    default:
+      return "Turno bloqueado pelo governador de segurança do MMZap.";
   }
 }
 
@@ -185,7 +400,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: true, data: res.data });
   }
 
-  const [worker, governor] = await Promise.all([
+  const [configured, worker, governor] = await Promise.all([
+    ensureMmzapWorkerConfigured(),
     getMmzapWorkerHealth(),
     getMmzapGovernorSettings(clientId),
   ]);
@@ -193,7 +409,7 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     success: true,
     data: {
-      configured: isMmzapWorkerConfigured(),
+      configured,
       worker,
       governor,
     },
@@ -245,11 +461,24 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "pair") {
-    const [governor, row, proxy] = await Promise.all([
+    const [governor, row, proxyAlignment] = await Promise.all([
       getMmzapGovernorSettings(clientId),
       readInstanceWarmupRow(clientId, instanceName),
-      resolveMmzapProxyForInstance(clientId, instanceName),
+      resolveAlignedMmzapProxyForInstance(clientId, instanceName),
     ]);
+    if (!proxyAlignment.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "proxy_mismatch",
+          error:
+            proxyAlignment.reason ||
+            "Pareamento MMZap bloqueado: proxy divergente da instância na Evolution API.",
+        },
+        { status: 409 }
+      );
+    }
+    const proxy = proxyAlignment.proxy;
     const shouldResetProfile = Boolean(
       body.resetProfile === true ||
         row?.mmzap_browser_status === "error" ||
@@ -262,6 +491,7 @@ export async function POST(req: NextRequest) {
       proxy,
       shiftDurationMinutes: governor.shift_duration_minutes,
       resetProfile: shouldResetProfile,
+      slowMode: true,
     });
     if (!res.ok) {
       return NextResponse.json(
@@ -292,7 +522,20 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "setup") {
-    const proxy = await resolveMmzapProxyForInstance(clientId, instanceName);
+    const proxyAlignment = await resolveAlignedMmzapProxyForInstance(clientId, instanceName);
+    if (!proxyAlignment.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "proxy_mismatch",
+          error:
+            proxyAlignment.reason ||
+            "Janela de configuração bloqueada: proxy divergente da Evolution API.",
+        },
+        { status: 409 }
+      );
+    }
+    const proxy = proxyAlignment.proxy;
     const setupUrl = typeof body.setupUrl === "string" ? body.setupUrl : undefined;
     const res = await openMmzapWorkerSetupWindow({
       instanceName,
@@ -345,20 +588,228 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "start_shift") {
-    const [governor, row, proxy] = await Promise.all([
+    const nowMs = Date.now();
+    const [governor, row] = await Promise.all([
       getMmzapGovernorSettings(clientId),
       readInstanceWarmupRow(clientId, instanceName),
-      resolveMmzapProxyForInstance(clientId, instanceName),
     ]);
 
-    // Garante Escudo Receive-Only ativo antes de abrir turno MMZap
-    await ensureReceiveOnlyIfOff(clientId, instanceName, row?.external_warmup_mode);
+    if (!row) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "instance_not_found",
+          error: "Instância não encontrada na configuração do aquecedor desta conta.",
+        },
+        { status: 404 }
+      );
+    }
 
-    // Reseta limpo estados travados de pausa preventiva ou erro anterior ao iniciar turno
+    // (a) Validação de saúde: proibido iniciar se chip estiver em quarentena, rehab ou banido (403)
+    const banReason = await hasBan403MarkerForInstance(clientId, instanceName, row);
+    if (banReason) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "chip_banned_403",
+          error: `Turno MMZap bloqueado: este chip possui registro de banimento 403 (${banReason}) e não pode operar no MMZap.`,
+        },
+        { status: 409 }
+      );
+    }
+    if (row.is_quarantined === true) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "chip_quarantined",
+          error: `Turno MMZap bloqueado: este chip está em quarentena preventiva${row.quarantine_reason ? ` (${row.quarantine_reason})` : ""}. Libere ou aguarde a recuperação antes de abrir turno.`,
+        },
+        { status: 409 }
+      );
+    }
+    if (row.career_mode === "rehab") {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "chip_in_rehab",
+          error: "Turno MMZap bloqueado: este chip está em modo de reabilitação pós-incidente (rehab).",
+        },
+        { status: 409 }
+      );
+    }
+
+    const metaState = await loadMetaChipState(clientId, instanceName, {
+      config: row as Partial<WarmupConfig>,
+      nowMs,
+    });
     if (
-      row?.mmzap_browser_status === "paused_safety" ||
-      row?.mmzap_browser_status === "error"
+      metaState.permanentlyBanned ||
+      metaState.fsmState === "D4_RETIRED_BANNED" ||
+      metaState.fsmState === "D3_QUARANTINED" ||
+      metaState.fsmState === "D2_REHAB"
     ) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: `meta_${metaState.fsmState.toLowerCase()}`,
+          error: `Turno MMZap bloqueado: estado Meta-Aware atual do chip é ${metaState.fsmState}${metaState.defenseReason ? ` (${metaState.defenseReason})` : ""}.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // (b) Exclusão mútua estrita: nenhuma campanha fria ou follow-up ativa usando este chip
+    const campaignConflict = await findActiveCampaignConflictForChip(clientId, instanceName, row);
+    if (campaignConflict) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "active_campaign_conflict",
+          error: `Turno MMZap bloqueado: existe ${campaignConflict} utilizando este chip. Pause a campanha antes de iniciar o MMZap para evitar dupla sessão simultânea.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // (c) Janela operacional (horário BRT do governador e do chip)
+    const currentHour = getBrazilHour(new Date(nowMs));
+    const effectiveStartHour = Math.max(
+      governor.allowed_start_hour,
+      Number(row.allowed_start_hour ?? governor.allowed_start_hour)
+    );
+    const effectiveEndHour = Math.min(
+      governor.allowed_end_hour,
+      Number(row.allowed_end_hour ?? governor.allowed_end_hour)
+    );
+    if (currentHour < effectiveStartHour || currentHour >= effectiveEndHour) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "outside_operating_hours",
+          error: `Turno MMZap bloqueado: fora do horário operacional permitido (${effectiveStartHour}h às ${effectiveEndHour}h BRT; horário atual: ${currentHour}h BRT).`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // (d) Estágio, teto diário/turno, cota <= 20% anti-contágio GNN e freio de não-respondidas
+    const stage = Math.max(1, Math.min(4, Number(row.stage || 1))) as WarmupStage;
+    const effectiveAutoDisableStage = Math.min(
+      MMZAP_AUTO_DISABLE_MIN_STAGE,
+      Math.max(1, Number(governor.auto_disable_stage || MMZAP_AUTO_DISABLE_MIN_STAGE))
+    );
+    if (
+      stage >= effectiveAutoDisableStage &&
+      (row.mmzap_max_sends_override === null || row.mmzap_max_sends_override === undefined)
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "stage_not_allowed",
+          error: `Turno MMZap bloqueado: a política Meta-Aware permite MMZap apenas nos estágios iniciais (Fases 1 e 2). Este chip já está na Fase ${stage}.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const maxShifts = getMaxShiftsAllowedForStage(stage, governor);
+    const shiftsToday = Number(row.mmzap_shifts_today || 0);
+    if (row.mmzap_browser_status !== "running" && shiftsToday >= maxShifts) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "max_shifts_reached",
+          error: `Turno MMZap bloqueado: limite diário de turnos atingido (${shiftsToday}/${maxShifts} turnos hoje para Fase ${stage}).`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const shieldRuntime = await loadMmzapShieldRuntimeState(clientId, instanceName, nowMs);
+    const effectiveMmzapSentToday = Math.max(
+      Number(row.external_mmzap_sent_today || 0),
+      shieldRuntime.mmzapSentToday || 0
+    );
+    const effectiveMmzapInboundToday = Math.max(
+      Number(row.external_warmup_inbound_today || 0),
+      shieldRuntime.mmzapInboundToday || 0
+    );
+
+    const metaPolicy = evaluateMmzapMetaAwarePolicy(
+      {
+        stage,
+        daily_target: Number(row.daily_target || 20),
+        purpose: row.purpose,
+        sent_today: Number(row.sent_today || 0),
+        received_today: Number(row.received_today || 0),
+        external_mmzap_sent_today: effectiveMmzapSentToday,
+        external_warmup_inbound_today: effectiveMmzapInboundToday,
+        mmzap_max_sends_override: row.mmzap_max_sends_override ?? null,
+      },
+      governor
+    );
+    if (!metaPolicy.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: metaPolicy.reason || "mmzap_policy_blocked",
+          error: `Turno MMZap bloqueado: ${describeGovernorBlockReason(metaPolicy.reason)} (${metaPolicy.mmzapInteractions}/${metaPolicy.maxAllowedMmzapInteractions} interações MMZap permitidas hoje).`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const govDecision = evaluateMmzapShiftGovernor({
+      stage,
+      mmzapSentToday: effectiveMmzapSentToday,
+      mmzapInboundToday: effectiveMmzapInboundToday,
+      internalSentToday: Number(row.sent_today || 0),
+      receivedToday: Number(row.received_today || 0),
+      dailyTarget: getEffectiveDailyTarget({
+        stage,
+        daily_target: Number(row.daily_target || 20),
+        purpose: row.purpose,
+      } as WarmupConfig),
+      mmzapMaxSendsOverride: row.mmzap_max_sends_override ?? null,
+      mmzapShiftStartedAt: null,
+      mmzapBrowserStatus: row.mmzap_browser_status || "idle",
+      consecutiveUnansweredSends:
+        row.mmzap_browser_status === "paused_safety" ? shieldRuntime.consecutiveUnansweredSends : 0,
+      governorSettings: governor,
+      nowMs,
+    });
+    if (govDecision.shouldStop) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: govDecision.reason || "governor_blocked",
+          error: `Turno MMZap bloqueado: ${describeGovernorBlockReason(govDecision.reason)}`,
+        },
+        { status: 409 }
+      );
+    }
+
+    // (e) Consistência de proxy entre Chromium MMZap e Evolution API
+    const proxyAlignment = await resolveAlignedMmzapProxyForInstance(clientId, instanceName);
+    if (!proxyAlignment.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "proxy_mismatch",
+          error:
+            proxyAlignment.reason ||
+            "Turno MMZap bloqueado: proxy divergente entre Chromium MMZap e Evolution API.",
+        },
+        { status: 409 }
+      );
+    }
+    const proxy = proxyAlignment.proxy;
+
+    // Garante Escudo Receive-Only ativo antes de abrir turno MMZap
+    await ensureReceiveOnlyIfOff(clientId, instanceName, row.external_warmup_mode);
+
+    // Reseta limpo estados travados de erro anterior ao iniciar turno válido
+    if (row.mmzap_browser_status === "error") {
       await updateMmzapConfigFields(clientId, instanceName, {
         mmzap_browser_status: "idle",
         mmzap_last_error: null,
@@ -463,6 +914,8 @@ export async function POST(req: NextRequest) {
         ? Number(row?.mmzap_shifts_today || 0)
         : Number(row?.mmzap_shifts_today || 0) + 1;
 
+    await resetMmzapShieldConsecutiveStreak(clientId, instanceName, nowMs).catch(() => {});
+
     await updateMmzapConfigFields(clientId, instanceName, {
       mmzap_browser_status: "running",
       mmzap_browser_enabled: true,
@@ -555,77 +1008,105 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === "release_quarantine") {
-    const nowIso = new Date().toISOString();
-    let existingHealth = 0;
-    let existingPhone: string | null = null;
+    const row = await readInstanceWarmupRow(clientId, instanceName);
+    if (!row) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "instance_not_found",
+          error: "Instância não encontrada na configuração do aquecedor desta conta.",
+        },
+        { status: 404 }
+      );
+    }
+
+    const confirmUnbanned = Boolean(body.confirmUnbanned);
+
+    let connectionStatus: string | null = null;
     try {
-      const { data: row } = await supabaseAdmin
-        .from("whatsapp_warmup_configs")
-        .select("health_score, phone_number")
+      const { data: conn } = await supabaseAdmin
+        .from("channel_connections")
+        .select("status")
         .eq("client_id", clientId)
         .eq("instance_name", instanceName)
         .maybeSingle();
-      existingHealth = Number((row as { health_score?: number } | null)?.health_score || 0);
-      existingPhone = (row as { phone_number?: string | null } | null)?.phone_number || null;
+      connectionStatus = (conn as { status?: string | null } | null)?.status || null;
     } catch {
       /* ignore */
     }
-    const nextHealth = Math.max(65, existingHealth);
-    const fullUpdate = {
-      is_quarantined: false,
-      quarantine_reason: null,
-      quarantine_until: null,
-      health_score: nextHealth,
-      error_count_today: 0,
-      career_mode: "maturing",
-      rehab_until: null,
-      cold_outreach_locked_until: null,
-      updated_at: nowIso,
-    };
 
-    const updRes = await supabaseAdmin
-      .from("whatsapp_warmup_configs")
-      .update(fullUpdate)
-      .eq("client_id", clientId)
-      .eq("instance_name", instanceName);
+    const phoneMemoryMap = await readPhoneMemoryMap(clientId).catch(
+      () => ({}) as Record<string, WarmupPhoneMemoryEntry>
+    );
+    const memKey = canonicalBrazilPhoneKey(row.phone_number);
+    const passportEntry =
+      (memKey && phoneMemoryMap[memKey]) ||
+      Object.values(phoneMemoryMap).find((e) => e.lastInstanceName === instanceName) ||
+      null;
 
-    const updCode = String((updRes?.error as { code?: string } | null)?.code || "");
-    const updMsg = String((updRes?.error as { message?: string } | null)?.message || "");
+    const preloadedMeta = await loadMetaChipState(clientId, instanceName, {
+      config: row as Partial<WarmupConfig>,
+      connectionStatus,
+      banCount: passportEntry?.banCount || 0,
+      lastBanReason: passportEntry?.lastBanReason || null,
+    });
+    const banReason = await hasBan403MarkerForInstance(clientId, instanceName, row);
+
     if (
-      updRes?.error &&
-      (updCode === "42703" || updCode === "PGRST204" || /career_mode|rehab_until|cold_outreach_locked_until/i.test(updMsg))
+      (preloadedMeta.permanentlyBanned ||
+        preloadedMeta.fsmState === "D4_RETIRED_BANNED" ||
+        Boolean(banReason)) &&
+      !confirmUnbanned
     ) {
-      await supabaseAdmin
-        .from("whatsapp_warmup_configs")
-        .update({
-          is_quarantined: false,
-          quarantine_reason: null,
-          quarantine_until: null,
-          health_score: nextHealth,
-          error_count_today: 0,
-          updated_at: nowIso,
-        })
-        .eq("client_id", clientId)
-        .eq("instance_name", instanceName);
+      return NextResponse.json(
+        {
+          success: false,
+          blockedByD4: true,
+          requiresConfirmUnbanned: true,
+          error:
+            "Chip marcado como BANIDO PERMANENTE (D4_RETIRED_BANNED / 403). Confirme explicitamente o desbanimento na Meta (confirmUnbanned: true); o retorno ocorrerá sempre em D2_REHAB controlado (48h).",
+        },
+        { status: 409 }
+      );
+    }
+
+    const result = await releaseQuarantineManually({
+      clientId,
+      instanceName,
+      confirmUnbanned,
+      actor: "admin",
+    });
+
+    if (!result.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          blockedByD4: true,
+          requiresConfirmUnbanned: true,
+          error: result.error || "Não foi possível liberar quarentena.",
+        },
+        { status: 409 }
+      );
     }
 
     await clearPhonePostBanRehab({
       clientId,
       instanceName,
-      phone: existingPhone,
+      phone: row.phone_number || null,
     }).catch(() => null);
 
     invalidateExternalShieldCache(clientId, instanceName);
 
-    await logWarmupAction({
-      client_id: clientId,
-      sender_instance: instanceName,
-      receiver_instance: "admin_override",
-      message_text: `🔓 Quarentena e reabilitação liberadas manualmente pelo Admin para ${instanceName} (saúde ajustada para ${nextHealth}%).`,
-      action_type: "system",
-    }).catch(() => {});
-
-    return NextResponse.json({ success: true, health_score: nextHealth, rehab_cleared: true });
+    return NextResponse.json({
+      success: true,
+      newState: result.newState,
+      health_score: result.healthScore,
+      healthScore: result.healthScore,
+      rehabUntil: result.rehabUntil,
+      rehab_cleared: true,
+      message:
+        "Chip liberado em reabilitação controlada D2_REHAB por 48h (somente inbound real e âncoras; disparo frio travado).",
+    });
   }
 
   return NextResponse.json(

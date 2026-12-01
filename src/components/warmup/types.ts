@@ -1,8 +1,15 @@
 import type { MmzapWorkerSessionStatus } from "@/lib/warmup/mmzap-browser-client";
 import type {
+  AnchorContact,
+  ChipCohort,
   ExternalWarmupMode,
+  GovernorBudgetSnapshot,
+  MetaFsmState,
+  MetaTrustBreakdown,
   MmzapBrowserStatus,
   MmzapGovernorSettings,
+  PreflightChecklist,
+  ShadowbanMetrics,
   WarmupConfig,
   WarmupLog,
   WarmupPurpose,
@@ -21,6 +28,147 @@ export function toMmzapSessionView(
   if (!session) return null;
   return session as MmzapWorkerSessionView;
 }
+
+export interface PhoneCheckinStatus {
+  lastCheckinAt: string | null;
+  daysSinceCheckin: number | null;
+  daysRemaining: number | null;
+  level: "ok" | "warning" | "critical" | "unknown";
+  message: string;
+}
+
+export interface SafeColdCapEvaluation {
+  safeDailyColdCap: number;
+  currentStep: number;
+  nextStep: number | null;
+  canAdvanceStep: boolean;
+  stepBlockers: string[];
+  maxAccelCap: number;
+  coldReplyRate: number;
+  unansweredColdRate: number;
+  optOutRate: number;
+}
+
+export interface ChipMetaStateView {
+  cohort: ChipCohort;
+  fsmState: MetaFsmState;
+  recommendedState?: MetaFsmState;
+  shouldTransition?: boolean;
+  transitionReason?: string | null;
+  policyLabel?: string;
+  policyDescription?: string;
+  allowColdOutreach?: boolean;
+  allowInboundCommercial?: boolean;
+  mti: MetaTrustBreakdown;
+  coldCap: SafeColdCapEvaluation;
+  phoneCheckin: PhoneCheckinStatus;
+  preflight: PreflightChecklist;
+  shadowban: ShadowbanMetrics;
+  budget: GovernorBudgetSnapshot;
+  validDaysActive?: number;
+  uniquePeers7dCount?: number;
+  externalOrAnchorPeers7dCount?: number;
+  savedAnchorPeers7dCount?: number;
+  defenseUntil?: string | null;
+  defenseReason?: string | null;
+  permanentlyBanned?: boolean;
+  bannedAt?: string | null;
+  bannedReason?: string | null;
+  outboundRampStep?: number;
+  qrPairedAt?: string | null;
+  proxyHosting?: boolean;
+  proxyForeign?: boolean;
+}
+
+export const META_FSM_UI: Record<
+  MetaFsmState,
+  {
+    shortLabel: string;
+    description: string;
+    tone: "neutral" | "info" | "success" | "warning" | "danger";
+  }
+> = {
+  S0_PREFLIGHT: {
+    shortLabel: "S0 Pré-Voo",
+    description: "Aguardando checklist físico (aparelho limpo, 2FA, perfil e proxy BR).",
+    tone: "neutral",
+  },
+  S1_QR_QUARANTINE: {
+    shortLabel: "S1 Quarentena QR",
+    description: "Modo passivo pós-pareamento (24–48h): zero envio ativo, grupo ou Status.",
+    tone: "danger",
+  },
+  S2_SEEDING: {
+    shortLabel: "S2 Berçário",
+    description: "Recebimento de âncoras/veteranos e lurking passivo em grupos.",
+    tone: "info",
+  },
+  S3_EXPANSION: {
+    shortLabel: "S3 Expansão",
+    description: "Conversas leves com âncoras, áudios únicos, reações e Status restrito.",
+    tone: "info",
+  },
+  S4_INBOUND_ACTIVE: {
+    shortLabel: "S4 Inbound",
+    description: "Pronto para receber leads orgânicos e tráfego pago sem disparo frio.",
+    tone: "success",
+  },
+  S5_OUTBOUND_RAMP: {
+    shortLabel: "S5 Rampa Fria",
+    description: "Prospecção fria escalonada (5→10→18→28→40→60/dia) com diluição 4:1.",
+    tone: "success",
+  },
+  S6_VETERAN_STEADY: {
+    shortLabel: "S6 Veterano",
+    description: "Operação plena com manutenção contínua e monitoramento de entrega.",
+    tone: "success",
+  },
+  D1_THROTTLED: {
+    shortLabel: "D1 Freio",
+    description: "Alerta amarelo: cota reduzida pela metade e disparo frio pausado.",
+    tone: "warning",
+  },
+  D2_REHAB: {
+    shortLabel: "D2 Reabilitação",
+    description: "48h controlado: responde apenas inbound real e âncoras (frio travado).",
+    tone: "danger",
+  },
+  D3_QUARANTINED: {
+    shortLabel: "D3 Quarentena",
+    description: "Parada total preventiva após desconexão severa ou surto de erros.",
+    tone: "danger",
+  },
+  D4_RETIRED_BANNED: {
+    shortLabel: "D4 Banido (403)",
+    description: "Banimento confirmado (403). Nunca auto-libera; exige revisão ou hotswap.",
+    tone: "danger",
+  },
+};
+
+export const COHORT_UI: Record<
+  ChipCohort,
+  {
+    shortLabel: string;
+    label: string;
+    hint: string;
+  }
+> = {
+  virgin: {
+    shortLabel: "Virgem",
+    label: "Virgem (SIM novo)",
+    hint: "48h pós-QR passivo e maturação completa de 14–21 dias.",
+  },
+  warm_existing: {
+    shortLabel: "Usado",
+    label: "Usado (1–6 meses)",
+    hint: "24h pós-QR passivo e rampa intermediária (7–14 dias).",
+  },
+  veteran: {
+    shortLabel: "Veterano",
+    label: "Veterano (6+ meses)",
+    hint: "24h estável pós-QR para liberar inbound e rampa em 3–7 dias.",
+  },
+};
 
 export type ColdReadinessTier =
   | "offline"
@@ -67,8 +215,16 @@ export function isInstanceConnected(status?: string | null): boolean {
 }
 
 export function hasChipDatacenterWarning(item: InstanceItem): boolean {
+  if (item.metaState?.proxyHosting) return true;
   return [...(item.day0_warnings || []), ...(item.network_warnings || [])].some((warn) =>
     /datacenter|hosting|asn|hospedagem/i.test(warn)
+  );
+}
+
+export function hasChipForeignProxyWarning(item: InstanceItem): boolean {
+  if (item.metaState?.proxyForeign) return true;
+  return [...(item.day0_warnings || []), ...(item.network_warnings || [])].some((warn) =>
+    /estrangeir|fora do brasil|country/i.test(warn)
   );
 }
 
@@ -106,6 +262,133 @@ export function computeChipColdReadiness(
     typeof cfg?.health_score === "number" && Number.isFinite(cfg.health_score)
       ? Math.round(cfg.health_score)
       : 100;
+  const meta = item.metaState;
+
+  // Se o backend retornou estado Meta-Aware completo, respeita a FSM e a Rampa Segura
+  if (meta) {
+    if (meta.fsmState === "D4_RETIRED_BANNED" || meta.permanentlyBanned) {
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "low_health",
+        isConnected,
+        isEligibleForCold: false,
+        isMaturing: false,
+        pillLabel: "Banido D4 · 0 frios/dia",
+        detailLabel: meta.bannedReason || "Chip aposentado por banimento 403.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (!isConnected) {
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "offline",
+        isConnected: false,
+        isEligibleForCold: false,
+        isMaturing: false,
+        pillLabel: "Offline · 0 frios/dia",
+        detailLabel: "Reconecte o chip no WhatsApp para liberar a cota de prospecção.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (meta.fsmState === "D3_QUARANTINED" || cfg?.is_quarantined) {
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "quarantined",
+        isConnected: true,
+        isEligibleForCold: false,
+        isMaturing: false,
+        pillLabel: "Quarentena D3 · 0 frios/dia",
+        detailLabel: meta.defenseReason || "Chip em quarentena preventiva; prospecção pausada.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (meta.fsmState === "D2_REHAB" || cfg?.career_mode === "rehab") {
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "rehab",
+        isConnected: true,
+        isEligibleForCold: false,
+        isMaturing: false,
+        pillLabel: "Reabilitação D2 · 0 frios/dia",
+        detailLabel: "48h operando apenas com inbound real e âncoras; frio bloqueado.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (meta.fsmState === "D1_THROTTLED") {
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "cold_locked",
+        isConnected: true,
+        isEligibleForCold: false,
+        isMaturing: false,
+        pillLabel: "Freio D1 · 0 frios/dia",
+        detailLabel: meta.defenseReason || "Alerta amarelo ativo; disparos frios pausados.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (meta.fsmState !== "S5_OUTBOUND_RAMP" && meta.fsmState !== "S6_VETERAN_STEADY") {
+      const fsmLabel = META_FSM_UI[meta.fsmState]?.shortLabel || meta.fsmState;
+      return {
+        safeDailyCold: 0,
+        baseDailyCold: 0,
+        tier: "nursery",
+        isConnected: true,
+        isEligibleForCold: false,
+        isMaturing: true,
+        pillLabel: `${fsmLabel} · 0 frios/dia`,
+        detailLabel:
+          meta.mti.gateBlockers[0] ||
+          `Aguardando progressão para S5 Rampa Fria (MTI ${meta.mti.total}/100).`,
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    const safeCap = Math.max(0, meta.coldCap.safeDailyColdCap);
+    const isVet = meta.fsmState === "S6_VETERAN_STEADY";
+    return {
+      safeDailyCold: safeCap,
+      baseDailyCold: safeCap,
+      tier: safeCap === 0 ? "cold_locked" : isVet ? "veteran" : "ready",
+      isConnected: true,
+      isEligibleForCold: safeCap > 0,
+      isMaturing: false,
+      pillLabel:
+        safeCap === 0
+          ? "Trava fria · 0 frios/dia"
+          : isVet
+            ? `Veterano: ${safeCap} frios/dia`
+            : `Rampa S5: ${safeCap} frios/dia`,
+      detailLabel:
+        meta.coldCap.stepBlockers[0] ||
+        `MTI ${meta.mti.total}/100 · Degrau ${meta.coldCap.currentStep + 1} da rampa segura.`,
+      daysActive,
+      stage,
+      healthScore,
+    };
+  }
+
   const isQuarantined = Boolean(cfg?.is_quarantined);
   const isRehab = cfg?.career_mode === "rehab";
   const coldLockMs = cfg?.cold_outreach_locked_until
@@ -341,6 +624,9 @@ export interface InstanceItem {
   metrics?: ChipDeliveryMetrics | null;
   passport?: {
     ban_count?: number;
+    last_ban_at?: string | null;
+    last_ban_reason?: string | null;
+    previous_instances?: string[];
   } | null;
   proxy: {
     enabled: boolean;
@@ -348,6 +634,7 @@ export interface InstanceItem {
     port: string | null;
     protocol: string;
   };
+  metaState?: ChipMetaStateView | null;
 }
 
 export interface ExternalDiagnostic {
@@ -419,9 +706,16 @@ export type GlobalSettings = {
 };
 
 export type {
+  AnchorContact,
+  ChipCohort,
   ExternalWarmupMode,
+  GovernorBudgetSnapshot,
+  MetaFsmState,
+  MetaTrustBreakdown,
   MmzapBrowserStatus,
   MmzapGovernorSettings,
+  PreflightChecklist,
+  ShadowbanMetrics,
   WarmupConfig,
   WarmupLog,
   WarmupPurpose,
