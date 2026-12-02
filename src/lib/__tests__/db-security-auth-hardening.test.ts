@@ -248,7 +248,7 @@ describe("db-security-auth hardening", () => {
     expect(unauthModels.status).toBe(401);
 
     // Com x-internal-secret válido -> 200 e registra logTokenUsage
-    const secret = process.env.AUTH_SECRET!;
+    const secret = process.env.INTERNAL_SECRET || process.env.AUTH_SECRET!;
     const okModels = await modelsGet(
       new NextRequest("http://localhost/api/deepseek-chat/v1/models", {
         headers: { "x-internal-secret": secret },

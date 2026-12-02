@@ -12,6 +12,7 @@ function fakeReq(headerVal: string | null) {
 describe("getInternalSecret", () => {
   const ENV = { ...process.env };
   beforeEach(() => {
+    delete process.env.INTERNAL_SECRET;
     delete process.env.AUTH_SECRET;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
   });
@@ -45,6 +46,7 @@ describe("getInternalSecret", () => {
 describe("hasInternalSecret", () => {
   const ENV = { ...process.env };
   beforeEach(() => {
+    delete process.env.INTERNAL_SECRET;
     process.env.AUTH_SECRET = "topsecret";
   });
   afterEach(() => {
@@ -64,6 +66,7 @@ describe("hasInternalSecret", () => {
   });
 
   it("retorna false quando secret vazio (mesmo com header presente)", () => {
+    delete process.env.INTERNAL_SECRET;
     delete process.env.AUTH_SECRET;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     expect(hasInternalSecret(fakeReq(""))).toBe(false);
