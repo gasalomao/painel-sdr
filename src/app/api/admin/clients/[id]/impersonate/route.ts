@@ -32,12 +32,17 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   if (!claims || !(await isSessionLiveStrict(claims.sessionId, token))) {
     return NextResponse.json({ ok: false, error: "Sessão inválida" }, { status: 401 });
   }
-  if (!claims.isAdmin) return NextResponse.json({ ok: false, error: "Apenas admin" }, { status: 403 });
+  if (!claims.isAdmin || claims.impersonating) {
+    return NextResponse.json({ ok: false, error: "Apenas admin" }, { status: 403 });
+  }
 
   const { id: targetId } = await params;
   const target = await findClientById(targetId);
   if (!target) return NextResponse.json({ ok: false, error: "Cliente não encontrado" }, { status: 404 });
   if (!target.is_active) return NextResponse.json({ ok: false, error: "Cliente desativado" }, { status: 403 });
+  if (target.is_admin) {
+    return NextResponse.json({ ok: false, error: "Não é permitido personificar outro administrador" }, { status: 403 });
+  }
 
   // Cria nova sessão impersonando com ID já definido
   const newSessionId = randomUUID();
@@ -47,7 +52,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     actorId: claims.actorId,
     email: target.email,
     name: target.name,
-    isAdmin: target.is_admin,
+    isAdmin: false,
     impersonating: true,
     features: target.features || {},
   });

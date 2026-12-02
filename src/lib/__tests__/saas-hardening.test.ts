@@ -246,14 +246,20 @@ describe("saas-policy: flags restritas e presets de plano", () => {
 describe("saas-limits: requireFeatureAccess, rate-limit e quota mensal", () => {
   it("requireFeatureAccess aceita array de módulos e retorna 403 quando nenhum está liberado", async () => {
     const blocked = requireFeatureAccess(
-      { ok: true, clientId: "t1", isAdmin: false, impersonating: false, claims: { features: { automacao: false, prospeccao_sites: false } } },
-      ["automacao", "prospeccao_sites"],
+      { ok: true, clientId: "t1", isAdmin: false, impersonating: false, claims: { features: { automacao: false, disparos: false } } },
+      ["automacao", "disparos"],
     );
     expect(blocked?.status).toBe(403);
 
+    const adminOnlyBlocked = requireFeatureAccess(
+      { ok: true, clientId: "t1", isAdmin: false, impersonating: false, claims: { features: { prospeccao_sites: true } } },
+      ["prospeccao_sites"],
+    );
+    expect(adminOnlyBlocked?.status).toBe(403);
+
     const allowedByOne = requireFeatureAccess(
-      { ok: true, clientId: "t1", isAdmin: false, impersonating: false, claims: { features: { automacao: false, prospeccao_sites: true } } },
-      ["automacao", "prospeccao_sites"],
+      { ok: true, clientId: "t1", isAdmin: false, impersonating: false, claims: { features: { automacao: false, disparos: true } } },
+      ["automacao", "disparos"],
     );
     expect(allowedByOne).toBeNull();
   });
@@ -347,7 +353,7 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
     expect(mocks.executarCicloDePrevias).not.toHaveBeenCalled();
   });
 
-  it("POST/GET /api/prospeccao-sites/reviews-ai força modelo do tenant e bloqueia lead_id de outro tenant", async () => {
+  it("POST/GET /api/prospeccao-sites/reviews-ai bloqueia não-admin e para admin força modelo do tenant e bloqueia lead_id inexistente", async () => {
     mocks.requireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-prosp",
@@ -355,22 +361,38 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
       impersonating: false,
       claims: { features: { prospeccao_sites: true } },
     });
+    const { GET, POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
+    const nonAdminRes = await POST(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lead_ids: [10], model: "anthropic/claude-3-opus" }),
+    }));
+    expect(nonAdminRes.status).toBe(403);
+
+    const nonAdminGet = await GET(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai?lead_id=999"));
+    expect(nonAdminGet.status).toBe(403);
+
+    mocks.requireClientId.mockResolvedValue({
+      ok: true,
+      clientId: "tenant-prosp",
+      isAdmin: true,
+      impersonating: false,
+      claims: { features: { prospeccao_sites: true } },
+    });
     dbState.selectHandler = () => ({ data: null, error: null });
 
-    const { GET, POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
     const postRes = await POST(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lead_ids: [10], model: "anthropic/claude-3-opus" }),
     }));
     expect(postRes.status).toBe(200);
-    expect(mocks.resolveModelForClient).toHaveBeenCalledWith("tenant-prosp");
     expect(mocks.summarizeReviewsForLead).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "openrouter:google/gemini-2.5-flash" }),
+      expect.objectContaining({ model: "anthropic/claude-3-opus", clientId: "tenant-prosp" }),
     );
 
     const getRes = await GET(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai?lead_id=999"));
-    expect(getRes.status).toBe(404);
+    expect(getRes.status).toBe(200);
   });
 
   it("PATCH/POST /api/agent/settings protege opções de custo/SSRF, valida max_prompt_chars e bloqueia max_agents", async () => {

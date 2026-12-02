@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { verifySession, SESSION_COOKIE, timingSafeEqualEdge } from "@/lib/auth-edge";
+import { verifySession, SESSION_COOKIE, timingSafeEqualEdge, getInternalSecretEdge } from "@/lib/auth-edge";
 import { PATH_TO_FEATURE, isFeatureEnabledForSession } from "@/lib/saas-policy";
 
 // Mesma constante do lib/internal-auth.ts (não importamos diretamente porque
@@ -44,7 +44,6 @@ export async function proxy(req: NextRequest) {
     // userscript capturava mas o painel rejeitava a import).
     pathname.startsWith("/api/deepseek-chat/import-bookmarklet") ||
     pathname.startsWith("/api/deepseek-chat/userscript.user.js") ||
-    pathname.startsWith("/api/deepseek-chat/v1/") ||
     // Site Studio: endpoint público de formulários dos sites publicados —
     // validação real (origem, schema, rate limit, idempotência) é do handler.
     pathname.startsWith("/api/sites/forms/") ||
@@ -56,7 +55,7 @@ export async function proxy(req: NextRequest) {
     pathname === "/api/prospeccao-sites/preview-track" ||
     pathname === "/login" ||
     pathname === "/favicon.ico" ||
-    pathname.match(/\.(png|jpg|svg|ico|webp)$/i)
+    (!pathname.startsWith("/api/") && !pathname.startsWith("/admin") && /\.(png|jpg|jpeg|gif|svg|ico|webp)$/i.test(pathname))
   ) {
     return NextResponse.next();
   }
@@ -67,10 +66,7 @@ export async function proxy(req: NextRequest) {
   // valor abria bypass total em rotas que não revalidam o secret no handler
   // (ex: /api/admin/*, devolvendo dados sem sessão). Rotas /api/admin nunca
   // são chamadas server-to-server: exigem admin JWT sempre.
-  // (Edge runtime: env de build. Se o secret não estiver disponível aqui, o
-  // header cai no fluxo normal de cookie — scheduler loga 401 e o env pode
-  // ser corrigido no build.)
-  const internalSecret = process.env.AUTH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const internalSecret = await getInternalSecretEdge();
   const internalHeader = req.headers.get(INTERNAL_SECRET_HEADER);
   if (
     pathname.startsWith("/api/") &&
@@ -96,11 +92,12 @@ export async function proxy(req: NextRequest) {
     return NextResponse.redirect(url);
   }
 
-  // Rotas admin-only — não-admin é bloqueado (exceto stop-impersonate).
+  // Rotas admin-only — não-admin (ou admin impersonando) é bloqueado (exceto stop-impersonate).
+  const isRealAdmin = !!claims.isAdmin && !claims.impersonating;
   if (pathname.startsWith("/admin") || pathname.startsWith("/api/admin")) {
     const isStopImpersonate = pathname === "/api/admin/stop-impersonate";
-    
-    if (!claims.isAdmin && !isStopImpersonate) {
+
+    if (!isRealAdmin && !isStopImpersonate) {
       if (pathname.startsWith("/api/")) {
         return NextResponse.json({ ok: false, error: "Apenas admin" }, { status: 403 });
       }
@@ -114,8 +111,7 @@ export async function proxy(req: NextRequest) {
   if (pathname.startsWith("/api/")) return NextResponse.next();
 
   // Admin vê tudo (exceto cliente impersonado — abaixo cai no fluxo de feature).
-  const isAdmin = !!claims.isAdmin && !claims.impersonating;
-  if (isAdmin) return NextResponse.next();
+  if (isRealAdmin) return NextResponse.next();
 
   // Cliente comum (ou admin impersonando): aplica feature gate.
   const feature = getFeatureForPath(pathname);
@@ -133,6 +129,6 @@ export async function proxy(req: NextRequest) {
 }
 
 export const config = {
-  // Aplica em tudo exceto arquivos estáticos e imagens comuns por performance
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
+  // Aplica em tudo exceto arquivos estáticos e imagens comuns fora de /api e /admin
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|(?!api/|admin/).*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
 };

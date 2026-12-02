@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
+import { DEFAULT_ORGANIZER_BASE_PROMPT } from "@/lib/organizer-prompt";
 import styles from "./clientes.module.css";
 
 type Client = {
@@ -62,20 +63,6 @@ const FEATURE_LIST = [
 // preenche com o primeiro da lista vinda da Google (que é o mais novo).
 // NÃO reintroduzir constante DEFAULT_AI_MODEL aqui — o usuário pediu
 // explicitamente "nada hardcoded, tudo via API".
-
-const DEFAULT_ORGANIZER_PROMPT = `Você é um SDR experiente analisando conversas WhatsApp de leads.
-
-Sua função: ler o histórico recente de cada conversa e decidir o próximo status do lead.
-
-Status possíveis:
-- novo: ainda não houve interação
-- primeiro_contato: foi enviada mensagem mas cliente não respondeu
-- follow-up: cliente respondeu mas precisa de follow-up
-- qualificado: lead demonstrou interesse real
-- fechado: venda concluída
-- perdido: cliente desistiu ou não tem interesse
-
-Para cada conversa, retorne JSON: { status_novo, razao_curta, resumo }.`;
 
 const DEFAULT_FEATURES = Object.fromEntries(FEATURE_LIST.map((f) => [f.key, true]));
 const NO_FEATURES = Object.fromEntries(FEATURE_LIST.map((f) => [f.key, false]));
@@ -494,14 +481,13 @@ function ClientEditor({
     return () => { cancelled = true; };
   }, []);
 
-  // Quando os modelos chegam da API e o cliente ainda não tem um escolhido,
-  // pré-seleciona o primeiro da lista (geralmente o mais recente). Evita
-  // hardcoded e garante que admin nunca salve string vazia por engano.
+  // Ao CRIAR um cliente novo, pré-seleciona o primeiro modelo da API quando disponível.
+  // Na edição de cliente existente, preserva null ("Padrão global") sem sobrescrever.
   useEffect(() => {
-    if (!model && models.length > 0) {
+    if (isNew && !model && models.length > 0) {
       setModel(models[0].id);
     }
-  }, [models, model]);
+  }, [isNew, models, model]);
 
   const toggleFeature = (key: string) => setFeatures((f) => ({ ...f, [key]: !f[key] }));
 
@@ -516,7 +502,7 @@ function ClientEditor({
         name: name.trim(),
         email: email.trim().toLowerCase(),
         is_admin: isAdmin,
-        default_ai_model: model,
+        default_ai_model: model || null,
         features,
         limits: isAdmin ? { ...SAAS_PLAN_PRESETS.unlimited, plan: "unlimited" } : limits,
         organizer_enabled: organizerEnabled,
@@ -584,8 +570,8 @@ function ClientEditor({
               <div className={styles.field}>
                 <label htmlFor="client-model">Modelo de IA padrão</label>
                 <select id="client-model" value={model} onChange={(e) => setModel(e.target.value)} className={styles.input} aria-describedby="client-model-hint">
+                  <option value="" className="bg-neutral-900">{modelsLoading && isNew ? "Carregando modelos..." : "Padrão global"}</option>
                   {model && !models.some((m) => m.id === model) && <option value={model} className="bg-neutral-900">{model} (salvo)</option>}
-                  {!model && !models.length && <option value="" className="bg-neutral-900">{modelsLoading ? "Carregando modelos..." : "Padrão global"}</option>}
                   <ModelOptions models={models} />
                 </select>
                 <p id="client-model-hint" className={cn(styles.hint, modelsError && styles.warning)}>{modelsLoading ? "Buscando modelos disponíveis..." : modelsError || `${models.length} modelo(s) disponíveis`}</p>
@@ -595,7 +581,7 @@ function ClientEditor({
                 <input type="checkbox" role="switch" aria-label="Organizador IA" checked={organizerEnabled} onChange={(e) => setOrganizerEnabled(e.target.checked)} className={styles.switch} />
               </label>
               {organizerEnabled && <div className={styles.field}>
-                <div className={styles.fieldHeading}><label htmlFor="client-prompt">Prompt personalizado</label><button type="button" className={styles.inlineAction} onClick={() => setOrganizerPrompt(organizerPrompt ? "" : DEFAULT_ORGANIZER_PROMPT)}>{organizerPrompt ? "Usar padrão global" : "Carregar modelo padrão"}</button></div>
+                <div className={styles.fieldHeading}><label htmlFor="client-prompt">Prompt personalizado</label><button type="button" className={styles.inlineAction} onClick={() => setOrganizerPrompt(organizerPrompt ? "" : DEFAULT_ORGANIZER_BASE_PROMPT)}>{organizerPrompt ? "Usar padrão global" : "Carregar modelo padrão"}</button></div>
                 <Textarea id="client-prompt" value={organizerPrompt} onChange={(e) => setOrganizerPrompt(e.target.value)} placeholder="Descreva o negócio, os status e as regras de classificação..." className={cn(styles.input, styles.prompt)} aria-describedby="client-prompt-hint" />
                 <p id="client-prompt-hint" className={styles.hint}>Em branco, usa o prompt global. Personalize para o negócio deste cliente.</p>
               </div>}

@@ -19,8 +19,20 @@
  */
 
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+
+function safeJsonFileName(raw: string): string | null {
+  const s = String(raw || "");
+  if (!s) return null;
+  const base = path.basename(s);
+  if (!base || base !== s || base.includes("..") || base.includes("/") || base.includes("\\")) return null;
+  if (!/^[\w.@+\-]+\.json$/i.test(base)) return null;
+  return base;
+}
+
+const ALLOWED_DEEPSEEK_FILES = new Set(["tokens.json", "subscriptions.json"]);
 
 // ============================================================================
 // GATEWAY (conector OAuth — CLIProxyAPI)
@@ -35,6 +47,7 @@ function gatewayBaseDir(): string {
   const candidates = [
     process.env.GATEWAY_PROXY_DIR,
     path.join(process.cwd(), ".gateway-proxy"),
+    path.join(os.tmpdir(), "painel-gateway-proxy"),
   ].filter(Boolean) as string[];
   for (const c of candidates) {
     try { fs.mkdirSync(c, { recursive: true }); fs.accessSync(c, fs.constants.W_OK); return c; } catch {}
@@ -60,9 +73,15 @@ export async function backupGatewayAuthFiles(): Promise<number> {
       try {
         const raw = fs.readFileSync(path.join(dir, name), "utf8");
         const content = JSON.parse(raw);
-        // Lê o apelido do sidecar de metadado (se existir).
+        // Lê o apelido do sidecar de metadado (tenta formato canônico e fallback legado .json.json).
         let label: string | null = null;
-        try { const m = JSON.parse(fs.readFileSync(path.join(GW_DIRS.meta(), `${name}`), "utf8")); label = m?.label || null; } catch {}
+        for (const metaCandidate of [`${name}`, `${name}.json`]) {
+          try {
+            const m = JSON.parse(fs.readFileSync(path.join(GW_DIRS.meta(), metaCandidate), "utf8"));
+            label = m?.label || null;
+            break;
+          } catch {}
+        }
         rows.push({ id: `gw:${name}`, content, paused, label });
       } catch { /* arquivo corrompido — pula */ }
     }
@@ -101,8 +120,9 @@ export async function restoreGatewayAuthFiles(): Promise<number> {
   if (!data.length) return 0;
 
   for (const row of data) {
-    // O id é "gw:<filename>" — extrai o nome do arquivo.
-    const name = String(row.id).replace(/^gw:/, "");
+    // O id é "gw:<filename>" — valida filename seguro (sem traversal).
+    const rawName = String(row.id).replace(/^gw:/, "");
+    const name = safeJsonFileName(rawName);
     if (!name) continue;
     const targetDir = row.paused ? GW_DIRS.paused() : GW_DIRS.auths();
     const targetPath = path.join(targetDir, name);
@@ -111,7 +131,7 @@ export async function restoreGatewayAuthFiles(): Promise<number> {
     try {
       fs.mkdirSync(targetDir, { recursive: true });
       fs.writeFileSync(targetPath, JSON.stringify(row.content, null, 2), "utf8");
-      // Restaura o metadado (apelido) se tiver label.
+      // Restaura o metadado (apelido) se tiver label (mesmo nome canônico que gateway-proxy-manager).
       if (row.label) {
         fs.mkdirSync(GW_DIRS.meta(), { recursive: true });
         fs.writeFileSync(path.join(GW_DIRS.meta(), name), JSON.stringify({ label: row.label, createdAt: row.created_at }), "utf8");
@@ -124,7 +144,9 @@ export async function restoreGatewayAuthFiles(): Promise<number> {
 
 /** Remove um auth-file do backup (quando a conta é deletada localmente). */
 export async function deleteGatewayAuthFromBackup(name: string): Promise<void> {
-  try { await supabaseAdmin.from("provider_credentials").delete().eq("id", `gw:${name}`); } catch {}
+  const safeName = safeJsonFileName(name);
+  if (!safeName) return;
+  try { await supabaseAdmin.from("provider_credentials").delete().eq("id", `gw:${safeName}`); } catch {}
 }
 
 // ============================================================================
@@ -135,6 +157,7 @@ function deepseekBaseDir(): string {
   const candidates = [
     process.env.DEEPSEEK_CHAT_DIR,
     path.join(process.cwd(), ".deepseek-chat"),
+    path.join(os.tmpdir(), "painel-deepseek-chat"),
   ].filter(Boolean) as string[];
   for (const c of candidates) {
     try { fs.mkdirSync(c, { recursive: true }); fs.accessSync(c, fs.constants.W_OK); return c; } catch {}
@@ -172,8 +195,9 @@ export async function restoreDeepSeekData(): Promise<number> {
   const dir = deepseekBaseDir();
   fs.mkdirSync(dir, { recursive: true });
   for (const row of data) {
-    const file = String(row.id).replace(/^ds:/, "");
-    if (!file) continue;
+    const rawFile = String(row.id).replace(/^ds:/, "");
+    const file = safeJsonFileName(rawFile);
+    if (!file || !ALLOWED_DEEPSEEK_FILES.has(file)) continue;
     const targetPath = path.join(/*turbopackIgnore: true*/ dir, file);
     // Só restaura se não existe localmente.
     if (fs.existsSync(/*turbopackIgnore: true*/ targetPath)) { count++; continue; }

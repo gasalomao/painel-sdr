@@ -14,32 +14,58 @@
 import { NextRequest, NextResponse } from "next/server";
 import { pickToken, getFullToken } from "@/lib/deepseek-chat-manager";
 import { chatComplete, DsUpstreamError, messagesToPrompt, DEEPSEEK_CHAT_MODELS } from "@/lib/deepseek-chat-client";
-import { verifySession, SESSION_COOKIE } from "@/lib/auth-edge";
+import { isAdminRequest, verifySession } from "@/lib/auth";
 import { hasInternalSecret } from "@/lib/internal-auth";
-import { safeSecretEqual } from "@/lib/webhook-security";
+import { checkTenantRateLimit } from "@/lib/saas-limits";
+import { logTokenUsage } from "@/lib/token-usage";
 
 // Streaming pode demorar — afrouxa o timeout.
 export const maxDuration = 120;
 
-/**
- * Auth: aceita sessão válida (browser do painel — fetch same-origin manda o
- * cookie) OU X-Internal-Secret (chamadas server-to-server). Bloqueia
- * consumidores externos anônimos — antes era público e qualquer um na
- * internet gastava as contas DeepSeek logadas do painel.
- */
-async function authorized(req: NextRequest): Promise<boolean> {
-  if (hasInternalSecret(req)) return true;
-  const token = req.cookies.get(SESSION_COOKIE)?.value;
-  if (token && (await verifySession(token))) return true;
-  // Bearer com o AUTH_SECRET — permite ferramentas externas apontarem aqui
-  const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-  const secret = process.env.AUTH_SECRET || "";
-  return !!(bearer && secret && safeSecretEqual(bearer, secret));
+interface AuthResult {
+  ok: boolean;
+  status: 401 | 403;
+  clientId?: string;
+}
+
+async function authorizeAdminOrInternal(req: NextRequest): Promise<AuthResult> {
+  if (hasInternalSecret(req)) {
+    return { ok: true, status: 401 };
+  }
+  const claims = await verifySession(req).catch(() => null);
+  if (!claims) {
+    return { ok: false, status: 401 };
+  }
+  const adminOk = await isAdminRequest(req);
+  if (!adminOk) {
+    return { ok: false, status: 403, clientId: claims.clientId };
+  }
+  return { ok: true, status: 401, clientId: claims.clientId };
 }
 
 export async function POST(req: NextRequest) {
-  if (!(await authorized(req))) {
-    return NextResponse.json({ error: { message: "Não autorizado." } }, { status: 401 });
+  const auth = await authorizeAdminOrInternal(req);
+  if (!auth.ok) {
+    return NextResponse.json(
+      { error: { message: auth.status === 403 ? "Acesso restrito ao administrador." : "Não autorizado." } },
+      { status: auth.status }
+    );
+  }
+
+  const ip =
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("x-real-ip")?.trim() ||
+    "unknown";
+  const rl = await checkTenantRateLimit(
+    auth.clientId ? `ds_v1_chat:${auth.clientId}` : `ds_v1_chat:internal:${ip}`,
+    60,
+    60_000
+  );
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: { message: "Limite de requisições excedido." } },
+      { status: 429 }
+    );
   }
   let body: any;
   try { body = await req.json(); } catch {
@@ -107,6 +133,18 @@ export async function POST(req: NextRequest) {
 
   const id = `chatcmpl-ds-${Date.now().toString(36)}`;
   const created = Math.floor(Date.now() / 1000);
+
+  await logTokenUsage({
+    source: "other",
+    sourceLabel: "deepseek-chat-v1",
+    clientId: auth.clientId,
+    model,
+    provider: "DeepSeek",
+    promptTokens: result.usage.promptTokens,
+    completionTokens: result.usage.completionTokens,
+    totalTokens: result.usage.promptTokens + result.usage.completionTokens,
+    metadata: { estimated: result.usage.estimated === true },
+  }).catch(() => {});
 
   if (stream) {
     // Devolve UM chunk com o conteúdo inteiro + DONE. Não é "true streaming"

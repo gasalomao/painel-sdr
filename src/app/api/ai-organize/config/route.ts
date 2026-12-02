@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 
 type RawEndpoint = { id: string; label: string; base_url: string; api_key: string | null };
 type RawNvidiaAccount = { id: string; label: string; apiKey: string };
@@ -82,6 +83,8 @@ export async function GET(req: NextRequest) {
   try {
     const ctx = await requireClientId(req);
     if (!ctx.ok) return ctx.response;
+    const denied = requireFeatureAccess(ctx, "organizador");
+    if (denied) return denied;
     // Lê em 3 camadas pra retrocompat: (1) com gateway_endpoints; se a coluna
     // não existir, (2) com as colunas single do gateway; se nem essas, (3) só o
     // básico. Assim bancos em qualquer estágio de migração funcionam.

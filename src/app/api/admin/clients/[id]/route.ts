@@ -1,9 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { hashPassword, isAdminRequest, revokeAllClientSessions } from "@/lib/auth";
-import { getTenantSaasLimits, invalidateClientStatusCache, logAdminAudit, saveTenantSaasLimits } from "@/lib/saas-limits";
+import { hashPassword, isAdminRequest, revokeAllClientSessions, verifySession } from "@/lib/auth";
+import {
+  getTenantSaasLimits,
+  invalidateClientStatusCache,
+  invalidateTenantLimitsCache,
+  logAdminAudit,
+  saasLimitsKey,
+  saveTenantSaasLimits,
+} from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
+
+function canonicalFeaturesJson(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "{}";
+  const obj = raw as Record<string, unknown>;
+  const sorted: Record<string, boolean> = {};
+  for (const key of Object.keys(obj).sort()) {
+    sorted[key] = Boolean(obj[key]);
+  }
+  return JSON.stringify(sorted);
+}
 
 /**
  * GET    /api/admin/clients/[id]        → detalhes do cliente
@@ -36,6 +53,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const { id } = await params;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
   const body = await req.json().catch(() => ({}));
+  const { data: prevClient } = await supabaseAdmin
+    .from("clients")
+    .select("id, is_admin, is_active, features")
+    .eq("id", id)
+    .maybeSingle();
+  const prevLimits = await getTenantSaasLimits(id, Boolean(prevClient?.is_admin));
+
   const patch: Record<string, any> = { updated_at: new Date().toISOString() };
 
   // Campos editáveis. Strings vazias viram null em campos opcionais pra UI poder limpar.
@@ -55,11 +79,19 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (body.password.length < 8) {
       return NextResponse.json({ ok: false, error: "Nova senha precisa ter no mínimo 8 caracteres" }, { status: 400 });
     }
-    patch.password_hash = hashPassword(body.password);
+    patch.password_hash = await hashPassword(body.password);
     revokeAfter = true;
   }
-  // Desativar conta também revoga sessões (a conta não pode mais entrar)
-  if (patch.is_active === false) revokeAfter = true;
+
+  const isAdminChanged = typeof patch.is_admin === "boolean" && Boolean(prevClient?.is_admin) !== patch.is_admin;
+  const isActiveChanged = typeof patch.is_active === "boolean" && (prevClient ? prevClient.is_active !== false : true) !== patch.is_active;
+  const featuresChanged =
+    typeof patch.features !== "undefined" &&
+    canonicalFeaturesJson(patch.features) !== canonicalFeaturesJson(prevClient?.features);
+
+  if (patch.is_active === false || isAdminChanged || isActiveChanged || featuresChanged) {
+    revokeAfter = true;
+  }
 
   const { data, error } = await supabaseAdmin
     .from("clients")
@@ -72,22 +104,32 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
 
-  if (revokeAfter) await revokeAllClientSessions(id).catch(() => {});
   if ("is_active" in patch || "is_admin" in patch) {
     invalidateClientStatusCache(id);
+  }
+  if (isAdminChanged) {
+    invalidateTenantLimitsCache(id);
   }
   let limits = await getTenantSaasLimits(id, data.is_admin);
   if (body.limits && typeof body.limits === "object") {
     limits = await saveTenantSaasLimits(id, body.limits);
+    if (limits.plan !== prevLimits.plan) {
+      revokeAfter = true;
+    }
   }
+  if (revokeAfter) await revokeAllClientSessions(id).catch(() => {});
+
+  const actorClaims = await verifySession(req).catch(() => null);
+  const actorId = actorClaims?.actorId || actorClaims?.clientId || id;
   await logAdminAudit({
-    actorId: id,
+    actorId,
     targetClientId: id,
     action: "client_updated",
     details: {
       changed_keys: Object.keys(patch).filter((k) => k !== "password_hash" && k !== "updated_at"),
       limits_updated: Boolean(body.limits),
       plan: limits.plan,
+      sessions_revoked: revokeAfter,
     },
   });
   return NextResponse.json({ ok: true, client: { ...data, limits } });
@@ -103,11 +145,48 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   if (id === "00000000-0000-0000-0000-000000000001") {
     return NextResponse.json({ ok: false, error: "Cliente Default não pode ser apagado" }, { status: 400 });
   }
-  // Bloqueia delete de si mesmo — admin não pode apagar a própria conta enquanto logado.
-  // (Vamos validar isso na UI também; aqui é só guarda extra.)
+
+  const actorClaims = await verifySession(req).catch(() => null);
+  const actorId = actorClaims?.actorId || actorClaims?.clientId || null;
+  if (actorId && actorId === id) {
+    return NextResponse.json({ ok: false, error: "Não é permitido excluir a própria conta enquanto está logado" }, { status: 400 });
+  }
+
+  const { data: targetClient } = await supabaseAdmin
+    .from("clients")
+    .select("id, is_admin, is_active")
+    .eq("id", id)
+    .maybeSingle();
+  if (!targetClient) {
+    return NextResponse.json({ ok: false, error: "Cliente não encontrado" }, { status: 404 });
+  }
+
+  if (targetClient.is_admin && targetClient.is_active) {
+    const { count: otherAdmins } = await supabaseAdmin
+      .from("clients")
+      .select("id", { count: "exact", head: true })
+      .eq("is_admin", true)
+      .eq("is_active", true)
+      .neq("id", id);
+    if ((otherAdmins ?? 0) === 0) {
+      return NextResponse.json(
+        { ok: false, error: "Não é possível excluir o último administrador ativo do sistema" },
+        { status: 400 },
+      );
+    }
+  }
+
+  // Auditoria gravada ANTES da exclusão para preservar a referência enquanto o registro existe
+  await logAdminAudit({ actorId: actorId || id, targetClientId: id, action: "client_deleted" });
+  await revokeAllClientSessions(id).catch(() => {});
+
   const { error } = await supabaseAdmin.from("clients").delete().eq("id", id);
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+
+  try {
+    await supabaseAdmin.from("app_settings").delete().eq("key", saasLimitsKey(id));
+  } catch { /* não-fatal */ }
+  invalidateTenantLimitsCache(id);
   invalidateClientStatusCache(id);
-  await logAdminAudit({ actorId: id, targetClientId: id, action: "client_deleted" });
   return NextResponse.json({ ok: true });
 }

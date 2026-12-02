@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySession, isSessionLiveStrict } from "@/lib/auth";
 import { resolveModelForClient } from "@/lib/ai-default-model";
+import { getTenantUsageSummary } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +21,11 @@ export async function GET(req: NextRequest) {
   ]);
   if (!live) return NextResponse.json({ authenticated: false, reason: "revoked_or_expired" });
 
+  const includeSummary = req.nextUrl?.searchParams?.get("summary") === "1";
+  const usageSummary = includeSummary
+    ? await getTenantUsageSummary(claims.clientId, Boolean(claims.isAdmin && !claims.impersonating))
+    : undefined;
+
   return NextResponse.json({
     authenticated: true,
     clientId: claims.clientId,
@@ -30,5 +36,6 @@ export async function GET(req: NextRequest) {
     impersonating: claims.impersonating,
     features: claims.features || {},
     defaultAiModel,
+    ...(usageSummary ? { usageSummary } : {}),
   });
 }

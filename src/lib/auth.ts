@@ -12,8 +12,11 @@
  *     (admin original) e `clientId` (cliente personificado)
  */
 
-import { createHash, pbkdf2Sync, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, pbkdf2 as pbkdf2Cb, randomBytes, timingSafeEqual } from "crypto";
+import { promisify } from "util";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+
+const pbkdf2Async = promisify(pbkdf2Cb);
 
 import { SESSION_COOKIE, SESSION_TTL, verifySession as verifySessionEdge, type SessionClaims } from "@/lib/auth-edge";
 import { NextRequest } from "next/server";
@@ -42,21 +45,23 @@ const PBKDF2_DIGEST = "sha256";
  * Gera hash de senha no formato `pbkdf2$iterations$saltHex$hashHex`.
  * Inclui as iterações no string pra permitir rotação sem invalidar usuários.
  */
-export function hashPassword(plain: string): string {
+export async function hashPassword(plain: string): Promise<string> {
   if (!plain) throw new Error("Senha vazia");
   const salt = randomBytes(PBKDF2_SALT_BYTES);
-  const hash = pbkdf2Sync(plain, salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, PBKDF2_DIGEST);
+  const hash = await pbkdf2Async(plain, salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, PBKDF2_DIGEST);
   return `pbkdf2$${PBKDF2_ITERATIONS}$${salt.toString("hex")}$${hash.toString("hex")}`;
 }
 
-export function verifyPassword(plain: string, stored: string): boolean {
+export async function verifyPassword(plain: string, stored: string): Promise<boolean> {
   if (!plain || !stored) return false;
   const parts = stored.split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
   const iterations = parseInt(parts[1], 10);
+  if (!Number.isFinite(iterations) || iterations <= 0) return false;
   const salt = Buffer.from(parts[2], "hex");
   const expected = Buffer.from(parts[3], "hex");
-  const got = pbkdf2Sync(plain, salt, iterations, expected.length, PBKDF2_DIGEST);
+  if (salt.length === 0 || expected.length === 0) return false;
+  const got = await pbkdf2Async(plain, salt, iterations, expected.length, PBKDF2_DIGEST);
   // timingSafeEqual evita timing attack — tempo constante mesmo com hash errado.
   try { return timingSafeEqual(expected, got); } catch { return false; }
 }
@@ -212,7 +217,7 @@ export async function isAdminRequest(req: NextRequest): Promise<boolean> {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return false;
   const claims = await verifySession(token);
-  return !!claims?.isAdmin && await isSessionLiveStrict(claims.sessionId, token);
+  return !!claims?.isAdmin && !claims?.impersonating && await isSessionLiveStrict(claims.sessionId, token);
 }
 
 export async function revokeSession(sessionId: string): Promise<void> {
@@ -220,7 +225,19 @@ export async function revokeSession(sessionId: string): Promise<void> {
   await supabase.from("auth_sessions").update({ revoked_at: new Date().toISOString() }).eq("id", sessionId);
 }
 
-export async function revokeAllClientSessions(clientId: string): Promise<void> {
+export async function revokeAllClientSessions(
+  clientId: string,
+  opts?: { exceptJti?: string; exceptSessionId?: string },
+): Promise<void> {
   if (!supabase) return;
-  await supabase.from("auth_sessions").update({ revoked_at: new Date().toISOString() }).eq("client_id", clientId).is("revoked_at", null);
+  let query = supabase
+    .from("auth_sessions")
+    .update({ revoked_at: new Date().toISOString() })
+    .eq("client_id", clientId)
+    .is("revoked_at", null);
+  const excludeId = opts?.exceptJti || opts?.exceptSessionId;
+  if (excludeId) {
+    query = query.neq("id", excludeId);
+  }
+  await query;
 }

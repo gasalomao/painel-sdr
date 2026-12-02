@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { hashPassword, isAdminRequest } from "@/lib/auth";
+import { hashPassword, isAdminRequest, verifySession } from "@/lib/auth";
 import { ALL_ADMIN_FEATURES, DEFAULT_SAAS_CLIENT_FEATURES, SAAS_PLAN_PRESETS, normalizeSaasLimits } from "@/lib/saas-policy";
 import { getAllTenantSaasLimits, getAllTenantsMonthlyUsage, logAdminAudit, saveTenantSaasLimits } from "@/lib/saas-limits";
 import { DEFAULT_KANBAN_COLUMNS } from "@/app/api/kanban-columns/route";
@@ -66,7 +66,7 @@ export async function POST(req: NextRequest) {
     .insert({
       name: String(name).trim(),
       email: String(email).trim().toLowerCase(),
-      password_hash: hashPassword(password),
+      password_hash: await hashPassword(String(password)),
       is_admin: isAdminFlag,
       is_active: true,
       default_ai_model: default_ai_model || null,
@@ -111,8 +111,10 @@ export async function POST(req: NextRequest) {
         : SAAS_PLAN_PRESETS.starter
   ).catch(() => (isAdminFlag ? SAAS_PLAN_PRESETS.unlimited : SAAS_PLAN_PRESETS.starter));
 
+  const actorClaims = await verifySession(req).catch(() => null);
+  const actorId = actorClaims?.actorId || actorClaims?.clientId || data.id;
   await logAdminAudit({
-    actorId: data.id,
+    actorId,
     targetClientId: data.id,
     action: "client_created",
     details: { plan: savedLimits.plan, is_admin: isAdminFlag },

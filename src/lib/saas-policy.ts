@@ -17,6 +17,13 @@ export const SAAS_CORE_FEATURES = [
   "followup",
 ] as const;
 
+export const SAAS_ADMIN_ONLY_FEATURES = [
+  "sites",
+  "prospeccao_sites",
+  "aquecer_chips",
+  "configuracoes",
+] as const;
+
 export const SAAS_RESTRICTED_FEATURES = [
   "captador",
   "automacao",
@@ -38,6 +45,7 @@ export const ALL_SAAS_FEATURES = [
 export type SaasFeatureKey = (typeof ALL_SAAS_FEATURES)[number];
 
 const RESTRICTED_FEATURE_SET = new Set<string>(SAAS_RESTRICTED_FEATURES);
+const ADMIN_ONLY_FEATURE_SET = new Set<string>(SAAS_ADMIN_ONLY_FEATURES);
 
 export const DEFAULT_SAAS_CLIENT_FEATURES: Record<string, boolean> = Object.fromEntries([
   ...SAAS_CORE_FEATURES.map((k) => [k, true]),
@@ -76,6 +84,10 @@ export function isRestrictedFeature(feature: string): boolean {
   return RESTRICTED_FEATURE_SET.has(feature);
 }
 
+export function isAdminOnlyFeature(feature: string): boolean {
+  return ADMIN_ONLY_FEATURE_SET.has(feature);
+}
+
 export function isFeatureEnabledForSession(
   feature: string,
   session:
@@ -90,6 +102,7 @@ export function isFeatureEnabledForSession(
   if (!session) return false;
   const isRealAdmin = Boolean(session.isAdmin) && !session.impersonating;
   if (isRealAdmin) return true;
+  if (isAdminOnlyFeature(feature)) return false;
 
   const features = session.features || {};
   if (isRestrictedFeature(feature)) {

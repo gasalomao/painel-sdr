@@ -11,12 +11,20 @@
  */
 
 import type { NextRequest } from "next/server";
-import { timingSafeEqual } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 
 export const INTERNAL_SECRET_HEADER = "x-internal-secret";
 
 export function getInternalSecret(): string {
-  return process.env.AUTH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const explicit = process.env.INTERNAL_SECRET || process.env.AUTH_SECRET || "";
+  if (explicit) return explicit;
+
+  const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  if (!serviceRole) return "";
+
+  return createHash("sha256")
+    .update(`painel-sdr:internal-auth:v1:${serviceRole}`)
+    .digest("hex");
 }
 
 /** Confere header X-Internal-Secret. Use server-to-server. */

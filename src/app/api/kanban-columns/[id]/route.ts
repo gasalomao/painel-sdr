@@ -18,11 +18,27 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const { id } = await params;
   const body = await req.json().catch(() => ({}));
 
+  const { data: existing, error: fetchErr } = await supabaseAdmin
+    .from("kanban_columns")
+    .select("id, is_system, status_key")
+    .eq("id", id)
+    .eq("client_id", ctx.clientId)
+    .maybeSingle();
+  if (fetchErr) return NextResponse.json({ ok: false, error: fetchErr.message }, { status: 500 });
+  if (!existing) return NextResponse.json({ ok: false, error: "Coluna não encontrada" }, { status: 404 });
+
   const patch: Record<string, any> = { updated_at: new Date().toISOString() };
   if (typeof body.label === "string") patch.label = body.label.trim();
   if (typeof body.color === "string") patch.color = body.color.trim();
   if (typeof body.status_key === "string") {
-    patch.status_key = body.status_key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    const nextKey = body.status_key.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    if ((existing.is_system || existing.status_key === "novo") && nextKey !== existing.status_key) {
+      return NextResponse.json(
+        { ok: false, error: "status_key da coluna de sistema 'novo' não pode ser alterado" },
+        { status: 400 }
+      );
+    }
+    patch.status_key = nextKey;
   }
   if (typeof body.order_index === "number") patch.order_index = body.order_index;
   if (typeof body.is_terminal === "boolean") patch.is_terminal = body.is_terminal;
