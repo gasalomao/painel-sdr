@@ -360,8 +360,8 @@ export function getRandomWarmupVoice(uniqueSeed?: string): WarmupVoiceSampleResu
 
     for (const file of files) {
       try {
-        if (fs.existsSync(file)) {
-          const buf = fs.readFileSync(file);
+        if (fs.existsSync(/*turbopackIgnore: true*/ file)) {
+          const buf = fs.readFileSync(/*turbopackIgnore: true*/ file);
           if (buf.length > 500) {
             _cachedSamples.push(buf);
           }

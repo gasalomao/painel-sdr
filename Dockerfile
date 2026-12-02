@@ -6,6 +6,8 @@
 # ===== STAGE 1: Dependencies =============================================
 FROM node:22-bookworm-slim AS deps
 WORKDIR /app
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+    NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --no-audit --no-fund
@@ -21,6 +23,8 @@ ARG NEXT_PUBLIC_SUPABASE_ANON_KEY=
 ARG NEXT_PUBLIC_APP_URL=
 ARG NEXT_PUBLIC_APP_NAME=
 ARG NEXT_PUBLIC_APP_LOGO_URL=
+ARG NEXT_SKIP_TYPECHECK=true
+ARG NEXT_LOW_MEMORY_BUILD=true
 
 ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
     NEXT_PUBLIC_SUPABASE_ANON_KEY=$NEXT_PUBLIC_SUPABASE_ANON_KEY \
@@ -28,10 +32,13 @@ ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
     NEXT_PUBLIC_APP_NAME=$NEXT_PUBLIC_APP_NAME \
     NEXT_PUBLIC_APP_LOGO_URL=$NEXT_PUBLIC_APP_LOGO_URL \
     NEXT_TELEMETRY_DISABLED=1 \
+    NEXT_SKIP_TYPECHECK=$NEXT_SKIP_TYPECHECK \
+    NEXT_LOW_MEMORY_BUILD=$NEXT_LOW_MEMORY_BUILD \
+    RAYON_NUM_THREADS=1 \
     NODE_ENV=production \
-    NODE_OPTIONS=--max-old-space-size=4096
+    NODE_OPTIONS=--max-old-space-size=1536
 
-RUN npm run build
+RUN npm run build && rm -rf .next/cache
 RUN npm prune --omit=dev
 
 # ===== STAGE 3: Runner ===================================================
@@ -89,6 +96,7 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=nextjs:nodejs /app/public           ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static     ./.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/sandbox          ./sandbox
 # Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules/typescript ./node_modules/typescript
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules/puppeteer-core ./node_modules/puppeteer-core

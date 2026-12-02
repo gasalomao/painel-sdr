@@ -391,7 +391,7 @@ export async function capturePreviewMedia(
       };
     }
 
-    const buffer = await fsp.readFile(encoded.filePath);
+    const buffer = await fsp.readFile(/*turbopackIgnore: true*/ encoded.filePath);
     return {
       ok: true,
       mode: "video",

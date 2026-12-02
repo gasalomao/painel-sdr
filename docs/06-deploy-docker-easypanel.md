@@ -8,8 +8,8 @@ Este guia cobre o empacotamento em produção com o [`Dockerfile`](../Dockerfile
 
 O [`Dockerfile`](../Dockerfile) utiliza multi-stage build em **Debian Bookworm (`node:22-bookworm-slim`)**:
 
-1. **`deps`:** instala dependências com `npm ci`.
-2. **`builder`:** recebe os `ARG`s públicos (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_LOGO_URL`), executa `npm run build` (que roda `sql:build` + `next build` em modo `standalone`) e faz `npm prune --omit=dev`.
+1. **`deps`:** instala dependências com `npm ci` (`PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true` para não baixar Chromium extra).
+2. **`builder`:** recebe os `ARG`s públicos (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_APP_NAME`, `NEXT_PUBLIC_APP_LOGO_URL`), executa `npm run build` em modo otimizado para VPS com pouca RAM (`NEXT_LOW_MEMORY_BUILD=true`, `NEXT_SKIP_TYPECHECK=true`, `RAYON_NUM_THREADS=1`, `NODE_OPTIONS=--max-old-space-size=1536` — o typecheck completo roda antes no CI em `.github/workflows/ci.yml`), limpa `.next/cache` e faz `npm prune --omit=dev`.
 3. **`runner`:** imagem final enxuta rodando como usuário não-root `nextjs` (`UID 1001`) com:
    - `chromium` + fontes + `ffmpeg` (scraping, preview media e conversão de áudio)
    - `postgresql-client-17` via repositório oficial PGDG (`pg_dump`, `pg_dumpall`, `pg_restore`, `psql`)
@@ -17,7 +17,7 @@ O [`Dockerfile`](../Dockerfile) utiliza multi-stage build em **Debian Bookworm (
    - `INSTALL_OPENCODE=false` por padrão (passe `--build-arg INSTALL_OPENCODE=true` apenas se o container web rodar o worker autônomo com `.opencode/` montado em volume)
    - `HEALTHCHECK` nativo chamando `http://127.0.0.1:3000/api/health`
 
-> **Atenção no Build:** variáveis `NEXT_PUBLIC_*` são embutidas no bundle client durante o `next build`. No EasyPanel ou Docker Build, configure-as também como **Build Arguments** (além de Runtime Environment Variables).
+> **Atenção no Build:** variáveis `NEXT_PUBLIC_*` são embutidas no bundle client durante o `next build`. No EasyPanel ou Docker Build, configure-as também como **Build Arguments** (além de Runtime Environment Variables). Cada push em `main` valida automaticamente o build completo deste `Dockerfile` no job `docker` do CI (`.github/workflows/ci.yml`).
 
 ---
 

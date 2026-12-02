@@ -425,7 +425,7 @@ export async function runOpenCodeHeadless(
   return new Promise((resolve) => {
     let resolved = false;
 
-    const child = spawn(command, [...prefixArgs, ...args], {
+    const child = spawn(/*turbopackIgnore: true*/ command, [...prefixArgs, ...args], {
       cwd: workspaceDir,
       env: buildOpenCodeSpawnEnv(),
       shell: false,

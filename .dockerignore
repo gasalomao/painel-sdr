@@ -28,10 +28,15 @@ build
 # Agent / Workspace / Legacy artifacts
 .opencode/
 .autopilot/
+.whisper/
+.deepseek-chat/
+.gateway-proxy/
+.impeccable/
 maturador-de-chips-main/
 temp_wacrm/
 storage/
 scratch/
+test-results/
 *.bak
 
 # Misc

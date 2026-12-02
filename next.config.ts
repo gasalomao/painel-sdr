@@ -1,10 +1,14 @@
 import type { NextConfig } from "next";
 
+const isLowMemoryBuild = process.env.NEXT_LOW_MEMORY_BUILD === "true";
+
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
   compress: true,
   reactStrictMode: true,
+  productionBrowserSourceMaps: false,
+  enablePrerenderSourceMaps: false,
   // next/image precisa do hostname autorizado pra carregar imagens externas.
   images: {
     remotePatterns: [
@@ -15,11 +19,37 @@ const nextConfig: NextConfig = {
       { protocol: "https", hostname: "lh3.googleusercontent.com" },
     ],
   },
-  // Type-check no build REATIVADO (2026-08-28): `npx tsc --noEmit` está limpo
-  // e o `ignoreBuildErrors: true` de antes mascarava regressões silenciosas.
-  // Se a VPS modesta voltar a estourar OOM no build, use
-  // NODE_OPTIONS=--max-old-space-size=4096 npm run build em vez de re-desligar.
-  typescript: { ignoreBuildErrors: false },
+  // Type-check no build local/CI permanece ativo por padrão.
+  // No Dockerfile (VPS modesta), passamos NEXT_SKIP_TYPECHECK=true porque o CI já
+  // executa `npx tsc --noEmit` antes do build/imagem, evitando OOM em VPS com pouca RAM.
+  typescript: {
+    ignoreBuildErrors: process.env.NEXT_SKIP_TYPECHECK === "true",
+  },
+  // Evita que o tracer standalone varra diretórios auxiliares/pesados do repositório
+  // que não pertencem ao servidor Next (migrations ficam embutidas em setup-sql.ts,
+  // docs/scripts/services/.whisper são fora do runtime traced). sandbox/ é mantido.
+  outputFileTracingExcludes: {
+    "**": [
+      "./.git/**",
+      "./.next/cache/**",
+      "./coverage/**",
+      "./docs/**",
+      "./migrations/**",
+      "./scripts/**",
+      "./services/**",
+      "./storage/**",
+      "./scratch/**",
+      "./src/**",
+      "./AGENTS.md",
+      "./test-results/**",
+      "./maturador-de-chips-main/**",
+      "./.opencode/**",
+      "./.whisper/**",
+      "./.deepseek-chat/**",
+      "./.gateway-proxy/**",
+      "./.impeccable/**",
+    ],
+  },
   async headers() {
     return [
       {
@@ -38,9 +68,7 @@ const nextConfig: NextConfig = {
     "puppeteer-extra",
     "puppeteer-extra-plugin-stealth",
   ],
-  // Otimização de bundle: instrui o Next a tree-shake melhor e agrupar
-  // imports de pacotes grandes em chunks separados (menos JS baixado em
-  // cada página que não usa esses pacotes).
+  // Otimização de bundle e redução de pico de memória no build (especialmente em VPS Docker).
   experimental: {
     optimizePackageImports: [
       "lucide-react",
@@ -51,6 +79,17 @@ const nextConfig: NextConfig = {
       "@dnd-kit/sortable",
       "@dnd-kit/utilities",
     ],
+    serverSourceMaps: false,
+    memoryBasedWorkersCount: true,
+    webpackMemoryOptimizations: true,
+    webpackBuildWorker: true,
+    ...(isLowMemoryBuild
+      ? {
+          cpus: 1,
+          staticGenerationMaxConcurrency: 2,
+          staticGenerationMinPagesPerWorker: 50,
+        }
+      : {}),
   },
 };
 

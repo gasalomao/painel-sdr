@@ -252,7 +252,7 @@ export async function ensureWorkspaceOpencode(workspaceDir: string): Promise<voi
     let sourceDir: string | null = null;
     for (const c of candidates) {
       try {
-        const s = await fs.stat(c);
+        const s = await fs.stat(/*turbopackIgnore: true*/ c);
         if (s.isDirectory()) {
           sourceDir = c;
           break;

@@ -36,7 +36,7 @@ export function resolveImpeccableBinary(): string | null {
 
   for (const c of candidates) {
     try {
-      if (statSync(c).isFile()) return c;
+      if (statSync(/*turbopackIgnore: true*/ c).isFile()) return c;
     } catch {}
   }
 
@@ -111,7 +111,7 @@ export async function detectImpeccableAntiPatterns(
   }
 
   try {
-    const stdout = execFileSync(bin, ["detect", htmlPath], {
+    const stdout = execFileSync(/*turbopackIgnore: true*/ bin, ["detect", htmlPath], {
       encoding: "utf-8",
       shell: process.platform === "win32",
       timeout: 15_000,

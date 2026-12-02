@@ -125,16 +125,16 @@ export async function restoreGatewayAuthFiles(): Promise<number> {
     const name = safeJsonFileName(rawName);
     if (!name) continue;
     const targetDir = row.paused ? GW_DIRS.paused() : GW_DIRS.auths();
-    const targetPath = path.join(targetDir, name);
+    const targetPath = path.join(/*turbopackIgnore: true*/ targetDir, name);
     // Só restaura se NÃO existe localmente (preserva estado vivo atual).
-    if (fs.existsSync(targetPath)) { count++; continue; }
+    if (fs.existsSync(/*turbopackIgnore: true*/ targetPath)) { count++; continue; }
     try {
       fs.mkdirSync(targetDir, { recursive: true });
-      fs.writeFileSync(targetPath, JSON.stringify(row.content, null, 2), "utf8");
+      fs.writeFileSync(/*turbopackIgnore: true*/ targetPath, JSON.stringify(row.content, null, 2), "utf8");
       // Restaura o metadado (apelido) se tiver label (mesmo nome canônico que gateway-proxy-manager).
       if (row.label) {
         fs.mkdirSync(GW_DIRS.meta(), { recursive: true });
-        fs.writeFileSync(path.join(GW_DIRS.meta(), name), JSON.stringify({ label: row.label, createdAt: row.created_at }), "utf8");
+        fs.writeFileSync(/*turbopackIgnore: true*/ path.join(/*turbopackIgnore: true*/ GW_DIRS.meta(), name), JSON.stringify({ label: row.label, createdAt: row.created_at }), "utf8");
       }
       count++;
     } catch { /* não-fatal */ }

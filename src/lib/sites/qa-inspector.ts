@@ -86,7 +86,7 @@ function findChromeExecutable(): string | undefined {
       "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
     ];
     for (const p of winPaths) {
-      if (p && fs.existsSync(p)) return p;
+      if (p && fs.existsSync(/*turbopackIgnore: true*/ p)) return p;
     }
   } else {
     const linuxPaths = [
@@ -96,7 +96,7 @@ function findChromeExecutable(): string | undefined {
       "/usr/bin/google-chrome",
     ];
     for (const p of linuxPaths) {
-      if (p && fs.existsSync(p)) return p;
+      if (p && fs.existsSync(/*turbopackIgnore: true*/ p)) return p;
     }
   }
   return undefined;
