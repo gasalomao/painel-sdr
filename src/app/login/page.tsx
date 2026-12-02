@@ -9,10 +9,19 @@ import { Loader2, Lock, Mail, AlertCircle, ArrowRight, ShieldCheck, Zap, Bot, Ey
 import { BRAND } from "@/lib/brand";
 import styles from "./login.module.css";
 
+function sanitizeRedirectPath(raw: string | null): string {
+  const candidate = (raw || "").trim();
+  if (!candidate || !/^\/(?!\/)/.test(candidate)) return "/";
+  if (candidate.startsWith("/\\") || candidate === "/login" || candidate.startsWith("/login?") || candidate.startsWith("/login/")) {
+    return "/";
+  }
+  return candidate;
+}
+
 function LoginForm(): JSX.Element {
   const router = useRouter();
   const params = useSearchParams();
-  const fromPath = params.get("from") || "/";
+  const fromPath = sanitizeRedirectPath(params.get("from"));
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -35,7 +44,7 @@ function LoginForm(): JSX.Element {
         setError(data.error || "Falha ao entrar");
         return;
       }
-      const target = fromPath && fromPath !== "/login" && !fromPath.startsWith("/login") ? fromPath : "/";
+      const target = sanitizeRedirectPath(fromPath);
       // Avisa consumidores de sessão cacheada (header/sidebar/páginas) que o
       // estado mudou — login é SPA, sem reload o cache de módulo ficava velho.
       window.dispatchEvent(new Event("session-changed"));
@@ -157,7 +166,11 @@ export default function LoginPage(): JSX.Element {
       <div className={styles.layout}>
         <div className={styles.brand}>
           <div className={styles.logoFrame}>
-            <Image src={BRAND.logoUrl} alt={BRAND.name} width={200} height={200} priority unoptimized className={styles.logo} />
+            {BRAND.logoUrl ? (
+              <Image src={BRAND.logoUrl} alt={BRAND.name} width={200} height={200} priority unoptimized className={styles.logo} />
+            ) : (
+              <Bot aria-hidden="true" className={styles.logo} />
+            )}
           </div>
           <p>Sua equipe de IA no WhatsApp</p>
         </div>

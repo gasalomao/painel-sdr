@@ -33,18 +33,42 @@ export type SessionClaims = {
   sessionId: string;
 };
 
-function getSecret(): Uint8Array {
-  const s = process.env.AUTH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-  if (!s) throw new Error("AUTH_SECRET ou SUPABASE_SERVICE_ROLE_KEY ausente — não posso assinar/verificar JWTs.");
-  return new TextEncoder().encode(s);
+async function deriveDomainSecret(raw: string, domain: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`painel-sdr:${domain}:v1:${raw}`),
+  );
+  return new Uint8Array(digest);
+}
+
+async function getSecret(): Promise<Uint8Array> {
+  const authSecret = process.env.AUTH_SECRET;
+  if (authSecret) return new TextEncoder().encode(authSecret);
+
+  const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (serviceRole) return deriveDomainSecret(serviceRole, "jwt-session");
+
+  throw new Error("AUTH_SECRET ou SUPABASE_SERVICE_ROLE_KEY ausente — não posso assinar/verificar JWTs.");
+}
+
+export async function getInternalSecretEdge(): Promise<string> {
+  const explicit = process.env.INTERNAL_SECRET || process.env.AUTH_SECRET || "";
+  if (explicit) return explicit;
+
+  const serviceRole = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  if (!serviceRole) return "";
+
+  const bytes = await deriveDomainSecret(serviceRole, "internal-auth");
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export async function signSession(claims: SessionClaims): Promise<string> {
+  const secret = await getSecret();
   return new SignJWT(claims as any)
     .setProtectedHeader({ alg: JWT_ALG })
     .setIssuedAt()
     .setExpirationTime(`${SESSION_TTL}s`)
-    .sign(getSecret());
+    .sign(secret);
 }
 
 export function timingSafeEqualEdge(a: string, b: string): boolean {
@@ -61,7 +85,8 @@ export function timingSafeEqualEdge(a: string, b: string): boolean {
 
 export async function verifySession(token: string): Promise<SessionClaims | null> {
   try {
-    const { payload } = await jwtVerify(token, getSecret(), { algorithms: [JWT_ALG] });
+    const secret = await getSecret();
+    const { payload } = await jwtVerify(token, secret, { algorithms: [JWT_ALG] });
     return payload as unknown as SessionClaims;
   } catch {
     return null;

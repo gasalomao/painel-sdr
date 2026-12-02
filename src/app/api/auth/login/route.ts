@@ -53,9 +53,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: "Email e senha obrigatórios." }, { status: 400 });
     }
 
-    // Rate limit anti-brute-force (por IP+email): 10 tentativas / 15 min.
+    // Rate limit anti-brute-force (por IP+email normalizado): 10 tentativas / 15 min.
     // In-memory — suficiente pra painel single-instance; reseta no redeploy.
-    const rlKey = `${req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local"}|${String(email).toLowerCase()}`;
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const clientIp =
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      req.headers.get("x-real-ip")?.trim() ||
+      (req as { ip?: string }).ip ||
+      "local";
+    const rlKey = `${clientIp}|${normalizedEmail}`;
     const now = Date.now();
     pruneLoginAttempts(now);
     const entry = LOGIN_ATTEMPTS.get(rlKey);
@@ -72,9 +78,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: "Muitas tentativas. Tente novamente em alguns minutos." }, { status: 429 });
     }
 
-    const client = await findClientByEmail(String(email));
+    const client = await findClientByEmail(normalizedEmail);
     // Mensagem genérica de propósito — evita enumeração de emails.
-    if (!client || !client.password_hash || !verifyPassword(String(password), client.password_hash)) {
+    if (!client || !client.password_hash || !(await verifyPassword(String(password), client.password_hash))) {
       return NextResponse.json({ ok: false, error: "Credenciais inválidas." }, { status: 401 });
     }
     // Sucesso limpa o contador deste par

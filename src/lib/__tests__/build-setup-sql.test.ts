@@ -6,27 +6,29 @@ import { spawnSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
 
 const scriptPath = resolve(process.cwd(), "scripts/build-setup-sql.mjs");
-const websiteSql = readFileSync(resolve(process.cwd(), "migrations/016_website_studio.sql"), "utf8");
-const completionGuardSql = readFileSync(resolve(process.cwd(), "migrations/017_website_studio_completion_guard.sql"), "utf8");
-const dashboardTasksSql = readFileSync(resolve(process.cwd(), "migrations/017_dashboard_tasks.sql"), "utf8");
-const followupsTableSql = readFileSync(resolve(process.cwd(), "migrations/018_agent_followups_FINAL.sql"), "utf8");
-const impeccableSql = readFileSync(resolve(process.cwd(), "migrations/018_enable_impeccable_skill.sql"), "utf8");
-const backupConfigSql = readFileSync(resolve(process.cwd(), "migrations/019_backup_config.sql"), "utf8");
-const backupSecurityRunsSql = readFileSync(resolve(process.cwd(), "migrations/020_backup_security_runs.sql"), "utf8");
-const followupClaimsSql = readFileSync(resolve(process.cwd(), "migrations/021_agent_followup_claims.sql"), "utf8");
-const backupDiagnosticsSql = readFileSync(resolve(process.cwd(), "migrations/022_backup_diagnostics.sql"), "utf8");
-const performanceLeadsSql = readFileSync(resolve(process.cwd(), "migrations/023_performance_leads_indexes.sql"), "utf8");
-const enterpriseSecuritySql = readFileSync(resolve(process.cwd(), "migrations/024_enterprise_security_hardening.sql"), "utf8");
-const previaSql = readFileSync(resolve(process.cwd(), "migrations/025_prospeccao_autonoma_previa.sql"), "utf8");
-const warmupSql = readFileSync(resolve(process.cwd(), "migrations/026_whatsapp_warmup.sql"), "utf8");
-const warmupFixSql = readFileSync(resolve(process.cwd(), "migrations/027_whatsapp_warmup_schema_fix.sql"), "utf8");
-const warmupSwarmSql = readFileSync(resolve(process.cwd(), "migrations/028_whatsapp_warmup_swarm_groups.sql"), "utf8");
-const followupRescheduleSql = readFileSync(resolve(process.cwd(), "migrations/029_followup_reschedule.sql"), "utf8");
-const proxyPoolSql = readFileSync(resolve(process.cwd(), "migrations/030_proxy_pool.sql"), "utf8");
-const warmupPassportSql = readFileSync(resolve(process.cwd(), "migrations/031_warmup_passport_and_mentor.sql"), "utf8");
-const mmzapGovernorSql = readFileSync(resolve(process.cwd(), "migrations/032_mmzap_browser_governor.sql"), "utf8");
-const instagramChannelSql = readFileSync(resolve(process.cwd(), "migrations/037_instagram_channel.sql"), "utf8");
-const enterpriseHardeningScaleSql = readFileSync(resolve(process.cwd(), "migrations/038_agent_enterprise_hardening_scale.sql"), "utf8");
+const readSql = (relPath: string) => readFileSync(resolve(process.cwd(), relPath), "utf8").replace(/\r\n/g, "\n");
+const websiteSql = readSql("migrations/016_website_studio.sql");
+const completionGuardSql = readSql("migrations/017_website_studio_completion_guard.sql");
+const dashboardTasksSql = readSql("migrations/017_dashboard_tasks.sql");
+const followupsTableSql = readSql("migrations/018_agent_followups_FINAL.sql");
+const impeccableSql = readSql("migrations/018_enable_impeccable_skill.sql");
+const backupConfigSql = readSql("migrations/019_backup_config.sql");
+const backupSecurityRunsSql = readSql("migrations/020_backup_security_runs.sql");
+const followupClaimsSql = readSql("migrations/021_agent_followup_claims.sql");
+const backupDiagnosticsSql = readSql("migrations/022_backup_diagnostics.sql");
+const performanceLeadsSql = readSql("migrations/023_performance_leads_indexes.sql");
+const enterpriseSecuritySql = readSql("migrations/024_enterprise_security_hardening.sql");
+const previaSql = readSql("migrations/025_prospeccao_autonoma_previa.sql");
+const warmupSql = readSql("migrations/026_whatsapp_warmup.sql");
+const warmupFixSql = readSql("migrations/027_whatsapp_warmup_schema_fix.sql");
+const warmupSwarmSql = readSql("migrations/028_whatsapp_warmup_swarm_groups.sql");
+const followupRescheduleSql = readSql("migrations/029_followup_reschedule.sql");
+const proxyPoolSql = readSql("migrations/030_proxy_pool.sql");
+const warmupPassportSql = readSql("migrations/031_warmup_passport_and_mentor.sql");
+const mmzapGovernorSql = readSql("migrations/032_mmzap_browser_governor.sql");
+const instagramChannelSql = readSql("migrations/037_instagram_channel.sql");
+const enterpriseHardeningScaleSql = readSql("migrations/038_agent_enterprise_hardening_scale.sql");
+const saasSecurityAndBugfixesSql = readSql("migrations/039_saas_security_and_bugfixes.sql");
 const tempDirs: string[] = [];
 
 function writeAllAppendedMigrations(cwd: string): void {
@@ -51,6 +53,7 @@ function writeAllAppendedMigrations(cwd: string): void {
   writeFileSync(join(cwd, "migrations", "032_mmzap_browser_governor.sql"), mmzapGovernorSql, "utf8");
   writeFileSync(join(cwd, "migrations", "037_instagram_channel.sql"), instagramChannelSql, "utf8");
   writeFileSync(join(cwd, "migrations", "038_agent_enterprise_hardening_scale.sql"), enterpriseHardeningScaleSql, "utf8");
+  writeFileSync(join(cwd, "migrations", "039_saas_security_and_bugfixes.sql"), saasSecurityAndBugfixesSql, "utf8");
 }
 
 function makeTempProject(): string {
@@ -80,7 +83,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(generated).toContain("migrations/SETUP_COMPLETO.sql");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `SELECT 'CANONICA';\n\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n`,
+      `SELECT 'CANONICA';\n\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n`,
     );
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.website_complete_run");
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.reschedule_agent_followup");
@@ -94,7 +97,7 @@ describe("scripts/build-setup-sql.mjs", () => {
 
   it("preserva as fontes SQL reais no round-trip e gera saída determinística", () => {
     const cwd = makeTempProject();
-    const canonical = readFileSync(resolve("migrations/SETUP_COMPLETO.sql"), "utf8");
+    const canonical = readSql("migrations/SETUP_COMPLETO.sql");
     mkdirSync(join(cwd, "migrations"));
     writeFileSync(join(cwd, "migrations", "SETUP_COMPLETO.sql"), canonical);
     writeAllAppendedMigrations(cwd);
@@ -104,7 +107,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     const generated = readFileSync(output, "utf8");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `${canonical}\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n`,
+      `${canonical}\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n`,
     );
     expect(spawnSync(process.execPath, [scriptPath], { cwd, encoding: "utf8" }).status).toBe(0);
     expect(readFileSync(output, "utf8")).toBe(generated);

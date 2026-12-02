@@ -24,9 +24,11 @@ describe("getInternalSecret", () => {
     expect(getInternalSecret()).toBe("abc");
   });
 
-  it("usa SUPABASE_SERVICE_ROLE_KEY como fallback", () => {
+  it("deriva segredo separado por domínio a partir de SUPABASE_SERVICE_ROLE_KEY (nunca chave crua)", () => {
     process.env.SUPABASE_SERVICE_ROLE_KEY = "srv";
-    expect(getInternalSecret()).toBe("srv");
+    const derived = getInternalSecret();
+    expect(derived).not.toBe("srv");
+    expect(derived).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it("retorna string vazia se nenhum env definido", () => {

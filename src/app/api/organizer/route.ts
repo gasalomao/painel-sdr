@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { analyzeKanbanAgentSync } from "@/lib/organizer-prompt";
 
 export const dynamic = "force-dynamic";
@@ -26,6 +27,8 @@ Use só os status disponíveis no Kanban deste cliente (passados como contexto).
 export async function GET(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  const denied = requireFeatureAccess(ctx, "organizador");
+  if (denied) return denied;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
 
   const [{ data: client }, { data: cfg }, { data: agents }, { data: kanbanCols }] = await Promise.all([
@@ -99,6 +102,8 @@ export async function GET(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  const denied = requireFeatureAccess(ctx, "organizador");
+  if (denied) return denied;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
 
   const body = await req.json().catch(() => ({}));
@@ -119,16 +124,6 @@ export async function PATCH(req: NextRequest) {
 
   const { error } = await supabaseAdmin.from("clients").update(patch).eq("id", ctx.clientId);
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-
-  // Se admin ativou o organizador, garante que o flag global em ai_organizer_config também fique ativo
-  if (ctx.isAdmin && typeof body.enabled === "boolean" && body.enabled) {
-    await supabaseAdmin
-      .from("ai_organizer_config")
-      .update({ enabled: true, updated_at: new Date().toISOString() })
-      .eq("id", 1);
-    const { invalidateOrganizerConfigCache } = await import("@/lib/organizer-config-cache");
-    invalidateOrganizerConfigCache();
-  }
 
   return NextResponse.json({ ok: true });
 }

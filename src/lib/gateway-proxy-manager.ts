@@ -21,6 +21,7 @@ import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { spawn, execFile } from "child_process";
+import { isPrivateOrLocalUrl } from "@/lib/url-guard";
 
 const PROXY_PORT = 8317;
 export const PROXY_BASE_URL = `http://127.0.0.1:${PROXY_PORT}`;
@@ -62,6 +63,7 @@ const DIR = resolveBaseDir();
 const BIN_DIR = path.join(DIR, "bin");
 const CONFIG_PATH = path.join(DIR, "config.yaml");
 const KEY_PATH = path.join(DIR, "management.key");
+const API_KEY_PATH = path.join(DIR, "api.key");
 const PID_PATH = path.join(DIR, "proxy.pid");
 const BINPATH_PATH = path.join(DIR, "bin-path.txt");
 const LOG_PATH = path.join(DIR, "proxy.log");
@@ -245,30 +247,44 @@ function safeAuthName(raw: string): string | null {
   const s = String(raw || "");
   if (!s) return null;
   const base = path.basename(s);
-  if (!base || base.includes("..") || base.includes("/") || base.includes("\\")) return null;
+  if (!base || base !== s || base.includes("..") || base.includes("/") || base.includes("\\")) return null;
   if (!/^[\w.@+\-]+$/.test(base)) return null;
   return base;
+}
+
+function metaFileName(safeName: string): string {
+  return safeName.toLowerCase().endsWith(".json") ? safeName : `${safeName}.json`;
 }
 
 function metaPath(name: string): string | null {
   const safe = safeAuthName(name);
   if (!safe) return null;
+  return path.join(AUTH_META_DIR, metaFileName(safe));
+}
+
+function legacyMetaPath(name: string): string | null {
+  const safe = safeAuthName(name);
+  if (!safe || !safe.toLowerCase().endsWith(".json")) return null;
   return path.join(AUTH_META_DIR, `${safe}.json`);
 }
 
 function readAccountMeta(name: string): AccountMeta | null {
   const p = metaPath(name);
   if (!p) return null;
-  try {
-    const raw = fs.readFileSync(p, "utf8");
-    const j = JSON.parse(raw);
-    return {
-      label: typeof j?.label === "string" ? j.label : undefined,
-      createdAt: typeof j?.createdAt === "string" ? j.createdAt : undefined,
-    };
-  } catch {
-    return null;
+  const candidates = [p, legacyMetaPath(name)].filter(Boolean) as string[];
+  for (const candidate of candidates) {
+    try {
+      const raw = fs.readFileSync(candidate, "utf8");
+      const j = JSON.parse(raw);
+      return {
+        label: typeof j?.label === "string" ? j.label : undefined,
+        createdAt: typeof j?.createdAt === "string" ? j.createdAt : undefined,
+      };
+    } catch {
+      // tenta fallback legado
+    }
   }
+  return null;
 }
 
 function writeAccountMeta(name: string, patch: AccountMeta): void {
@@ -284,9 +300,10 @@ function writeAccountMeta(name: string, patch: AccountMeta): void {
 }
 
 function deleteAccountMeta(name: string): void {
-  const p = metaPath(name);
-  if (!p) return;
-  try { fs.unlinkSync(p); } catch { /* não-fatal */ }
+  const candidates = [metaPath(name), legacyMetaPath(name)].filter(Boolean) as string[];
+  for (const p of candidates) {
+    try { fs.unlinkSync(p); } catch { /* não-fatal */ }
+  }
 }
 
 /**
@@ -445,14 +462,35 @@ function findBinary(dir: string): string | null {
   return candidates[0]?.p || null;
 }
 
-function writeConfig(managementKey: string) {
+export function getProxyApiKey(): string | null {
+  const envKey = process.env.GATEWAY_PROXY_API_KEY?.trim();
+  if (envKey) return envKey;
+  try {
+    const k = fs.readFileSync(API_KEY_PATH, "utf8").trim();
+    return k || null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureProxyApiKey(): string {
+  const existing = getProxyApiKey();
+  if (existing) return existing;
+  const generated = crypto.randomBytes(24).toString("hex");
+  fs.mkdirSync(DIR, { recursive: true });
+  fs.writeFileSync(API_KEY_PATH, generated, { encoding: "utf8", mode: 0o600 });
+  return generated;
+}
+
+function writeConfig(managementKey: string, apiKey?: string) {
   // Caminho com barras normais — em YAML, backslash dentro de aspas é escape.
   const authDir = AUTH_DIR.replace(/\\/g, "/");
+  const resolvedApiKey = apiKey || ensureProxyApiKey();
   const yaml = [
     `port: ${PROXY_PORT}`,
     `auth-dir: "${authDir}"`,
-    // Sem api-keys: o endpoint /v1 local fica aberto (uso na própria máquina).
-    `api-keys: []`,
+    `api-keys:`,
+    `  - "${resolvedApiKey}"`,
     `remote-management:`,
     `  allow-remote: false`,
     `  secret-key: "${managementKey}"`,
@@ -470,7 +508,20 @@ export async function installProxy(): Promise<{ version: string; binPath: string
   fs.mkdirSync(AUTH_DIR, { recursive: true });
 
   const asset = await fetchLatestAsset();
-  const archivePath = path.join(/*turbopackIgnore: true*/ DIR, asset.name);
+  const safeAssetName = path.basename(asset.name);
+  if (!safeAssetName || safeAssetName !== asset.name || safeAssetName.includes("..")) {
+    throw new Error("Nome de asset do conector inválido.");
+  }
+  let assetUrl: URL;
+  try {
+    assetUrl = new URL(asset.url);
+  } catch {
+    throw new Error("URL de download do conector inválida.");
+  }
+  if (assetUrl.protocol !== "https:" || isPrivateOrLocalUrl(asset.url)) {
+    throw new Error("URL de download do conector bloqueada por segurança (SSRF).");
+  }
+  const archivePath = path.join(/*turbopackIgnore: true*/ DIR, safeAssetName);
   const res = await fetch(asset.url, {
     headers: { "User-Agent": "painel-sdr" },
     signal: AbortSignal.timeout(180000),
@@ -494,9 +545,10 @@ export async function installProxy(): Promise<{ version: string; binPath: string
   let key = getManagementKey();
   if (!key) {
     key = crypto.randomBytes(24).toString("hex");
-    fs.writeFileSync(KEY_PATH, key, "utf8");
+    fs.writeFileSync(KEY_PATH, key, { encoding: "utf8", mode: 0o600 });
   }
-  writeConfig(key);
+  const apiKey = ensureProxyApiKey();
+  writeConfig(key, apiKey);
   return { version: asset.version, binPath };
 }
 
@@ -680,6 +732,13 @@ export async function getLoginStatus(state: string): Promise<{ status: string; e
  * porta do OAuth, que expira rápido. Fallback (proxy antigo sem esse endpoint):
  * reproduz a URL direto no 127.0.0.1:PORTA.
  */
+const OAUTH_CALLBACK_PORT_PROVIDER: Record<number, ProxyProvider> = {
+  8085: "gemini",
+  54545: "claude",
+  1455: "openai",
+  51121: "antigravity",
+};
+
 export async function completeLoginCallback(redirectUrl: string, provider?: ProxyProvider): Promise<void> {
   const url = String(redirectUrl).trim();
   let u: URL;
@@ -689,16 +748,18 @@ export async function completeLoginCallback(redirectUrl: string, provider?: Prox
     throw new Error('URL inválida. Cole a URL INTEIRA da aba do login (começa com "http://localhost:...").');
   }
   const isLocalHost = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(u.hostname.toLowerCase());
-  const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
+  const port = Number(u.port || 0);
   const looksLikeOauthCallback = u.pathname.toLowerCase().includes("callback") && u.searchParams.has("code");
-  if (!isLocalHost || !looksLikeOauthCallback || !Number.isFinite(port) || port < 1024 || port > 65535) {
+  const inferredProvider = OAUTH_CALLBACK_PORT_PROVIDER[port];
+  if (u.protocol !== "http:" || !isLocalHost || !looksLikeOauthCallback || !inferredProvider) {
     throw new Error(
       "Essa não parece a URL de callback do login (esperado algo como http://localhost:8085/oauth2callback?state=...&code=...)."
     );
   }
 
-  // 1) Caminho robusto: POST /oauth-callback na management API (estável).
-  const cbProvider = provider ? CALLBACK_PROVIDER[provider] : undefined;
+  // 1) Caminho robusto: POST /oauth-callback na management API (estável, sem SSRF em portas arbitrárias).
+  const effectiveProvider = provider || inferredProvider;
+  const cbProvider = CALLBACK_PROVIDER[effectiveProvider];
   let postErr: string | null = null;
   if (cbProvider) {
     try {
@@ -716,7 +777,7 @@ export async function completeLoginCallback(redirectUrl: string, provider?: Prox
     }
   }
 
-  // 2) Fallback: reproduz a URL no ouvinte efêmero do servidor (127.0.0.1:PORTA).
+  // 2) Fallback: somente na porta OAuth permitida em 127.0.0.1.
   const target = `http://127.0.0.1:${port}${u.pathname}${u.search}`;
   try {
     const res = await fetch(target, { signal: AbortSignal.timeout(20000), redirect: "manual" });

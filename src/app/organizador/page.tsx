@@ -394,11 +394,23 @@ export default function OrganizadorPage() {
   };
 
   const updateColumn = async (id: string, patch: Partial<KanbanColumn>) => {
-    await fetch(`/api/kanban-columns/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
+    const previous = columns;
+    setColumns((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    try {
+      const r = await fetch(`/api/kanban-columns/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const d = await r.json().catch(() => ({ ok: r.ok }));
+      if (!r.ok || !d?.ok) {
+        setColumns(previous);
+        setError(d?.error || "Falha ao atualizar coluna");
+      }
+    } catch {
+      setColumns(previous);
+      setError("Falha de rede ao atualizar coluna");
+    }
   };
 
   const deleteColumn = async (col: KanbanColumn) => {

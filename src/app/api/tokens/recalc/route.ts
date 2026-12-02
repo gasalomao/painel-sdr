@@ -19,7 +19,9 @@ const adminClient = supabaseAdmin;
 export async function POST(req: NextRequest) {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
-  if (!auth.isAdmin) return NextResponse.json({ success: false, error: "Apenas admin" }, { status: 403 });
+  if (!auth.isAdmin || auth.impersonating) {
+    return NextResponse.json({ success: false, error: "Apenas admin" }, { status: 403 });
+  }
   await ensurePricing(true); // sempre busca os preços mais recentes antes
   let updated = 0;
   let scanned = 0;
@@ -49,7 +51,7 @@ export async function POST(req: NextRequest) {
     if (!data || data.length === 0) break;
     scanned += data.length;
 
-    const updates: Array<PromiseLike<any>> = [];
+    const idsByCost = new Map<number, Array<string | number>>();
     for (const row of data as any[]) {
       const meta = (row.metadata && typeof row.metadata === "object" ? row.metadata : {}) as Record<string, unknown>;
       const atual = row.cost_usd !== null && row.cost_usd !== undefined ? Number(row.cost_usd) : NaN;
@@ -68,15 +70,24 @@ export async function POST(req: NextRequest) {
       const atualNum = Number.isFinite(atual) ? atual : 0;
       // Só atualiza se a diferença for relevante (> 1e-9 USD)
       if (row.cost_usd === null || row.cost_usd === undefined || Math.abs(novoCost - atualNum) > 1e-9) {
-        updates.push(
-          adminClient.from("ai_token_usage").update({ cost_usd: novoCost }).eq("id", row.id)
-        );
+        const list = idsByCost.get(novoCost);
+        if (list) list.push(row.id);
+        else idsByCost.set(novoCost, [row.id]);
         updated++;
       }
     }
-    // Aplica em paralelo (Supabase aguenta tranquilo até 50)
-    for (let i = 0; i < updates.length; i += 50) {
-      await Promise.all(updates.slice(i, i + 50));
+    // Aplica updates em lote agrupados por cost_usd (.in("id", chunk))
+    const batchUpdates: Array<PromiseLike<any>> = [];
+    for (const [costUsd, ids] of idsByCost.entries()) {
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        batchUpdates.push(
+          adminClient.from("ai_token_usage").update({ cost_usd: costUsd }).in("id", chunk)
+        );
+      }
+    }
+    for (let i = 0; i < batchUpdates.length; i += 25) {
+      await Promise.all(batchUpdates.slice(i, i + 25));
     }
 
     if (data.length < PAGE) break;

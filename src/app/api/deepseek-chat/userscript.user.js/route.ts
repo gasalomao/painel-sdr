@@ -128,7 +128,7 @@ ${connectLines}
       badge.style.background = 'rgba(16, 185, 129, 0.9)';
       badge.style.color = '#ffffff';
       badge.style.border = '1px solid rgba(52, 211, 153, 0.4)';
-      badge.innerHTML = '🟢 SDR: ' + text;
+      badge.textContent = '🟢 SDR: ' + text;
       setTimeout(() => {
         badge.style.opacity = '0';
         badge.style.transform = 'translateY(10px)';
@@ -137,12 +137,12 @@ ${connectLines}
       badge.style.background = 'rgba(245, 158, 11, 0.9)';
       badge.style.color = '#ffffff';
       badge.style.border = '1px solid rgba(251, 191, 36, 0.4)';
-      badge.innerHTML = '🟡 SDR: ' + text;
+      badge.textContent = '🟡 SDR: ' + text;
     } else if (type === 'error') {
       badge.style.background = 'rgba(239, 68, 68, 0.9)';
       badge.style.color = '#ffffff';
       badge.style.border = '1px solid rgba(248, 113, 113, 0.4)';
-      badge.innerHTML = '🔴 SDR: ' + text;
+      badge.textContent = '🔴 SDR: ' + text;
     }
   }
 

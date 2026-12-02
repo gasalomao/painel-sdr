@@ -11,9 +11,26 @@ export async function requireBackupAdmin(req: NextRequest): Promise<TenantContex
     return { ok: false, response: NextResponse.json({ success: false, error: "Backup completo disponível somente para administradores." }, { status: 403 }) };
   }
   if (!["GET", "HEAD"].includes(req.method)) {
-    const origin = req.headers.get("origin");
-    const allowed = process.env.NEXT_PUBLIC_APP_URL || req.nextUrl.origin;
-    if (!origin || origin !== new URL(allowed).origin) {
+    const origin = req.headers.get("origin")?.trim();
+    const secFetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
+    if (secFetchSite === "cross-site") {
+      return { ok: false, response: NextResponse.json({ success: false, error: "Origem da solicitação inválida." }, { status: 403 }) };
+    }
+    const allowedOrigins = new Set<string>([req.nextUrl.origin]);
+    const forwardedHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || req.headers.get("host")?.trim();
+    const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || req.nextUrl.protocol.replace(/:$/, "") || "https";
+    if (forwardedHost) {
+      try {
+        allowedOrigins.add(new URL(`${forwardedProto}://${forwardedHost}`).origin);
+      } catch {}
+    }
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
+    if (appUrl) {
+      try {
+        allowedOrigins.add(new URL(appUrl).origin);
+      } catch {}
+    }
+    if (!origin || !allowedOrigins.has(origin)) {
       return { ok: false, response: NextResponse.json({ success: false, error: "Origem da solicitação inválida." }, { status: 403 }) };
     }
   }

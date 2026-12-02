@@ -44,3 +44,5 @@ export async function POST(req: NextRequest) {
   invalidateOrganizerConfigCache();
   return NextResponse.json({ ok: true, model, provider });
 }
+
+export const PATCH = POST;

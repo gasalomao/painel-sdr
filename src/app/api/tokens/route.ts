@@ -42,7 +42,16 @@ export async function GET(req: NextRequest) {
     const toIso = req.nextUrl.searchParams.get("to");
     const brlOverride = req.nextUrl.searchParams.get("brl");
 
-    const cacheKey = `${ctx.isAdmin ? "admin" : ctx.clientId}|${fromIso || ""}|${toIso || ""}|${brlOverride || ""}`;
+    const bucketMinute = (iso: string | null): string => {
+      if (!iso) return "";
+      const ms = Date.parse(iso);
+      return Number.isFinite(ms) ? String(Math.floor(ms / 60_000)) : iso;
+    };
+
+    const parsedBrl = brlOverride ? Number(brlOverride) : NaN;
+    const hasValidBrl = Number.isFinite(parsedBrl) && parsedBrl > 0 && parsedBrl <= 1000;
+
+    const cacheKey = `${ctx.isAdmin ? "admin" : ctx.clientId}|${bucketMinute(fromIso)}|${bucketMinute(toIso)}|${hasValidBrl ? String(parsedBrl) : ""}`;
     const cached = tokensSummaryCache.get(cacheKey);
     const now = Date.now();
     if (cached && now - cached.at < TOKENS_CACHE_TTL_MS) {
@@ -52,7 +61,7 @@ export async function GET(req: NextRequest) {
     await Promise.all([ensurePricing(), ensureFxRate()]);
 
     const fxState = await getFxState();
-    const brlRate = brlOverride ? Number(brlOverride) : fxState.rate;
+    const brlRate = hasValidBrl ? parsedBrl : fxState.rate;
 
     if (!adminClient) {
       return NextResponse.json({ success: false, error: "DB indisponível" }, { status: 500 });
@@ -243,7 +252,7 @@ export async function GET(req: NextRequest) {
         calls: rows.length,
         brlRate,
       },
-      fx: { ...fxState, override: !!brlOverride },
+      fx: { ...fxState, override: hasValidBrl },
       bySource,
       bySourceLabel,
       byModel,

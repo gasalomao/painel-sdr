@@ -203,35 +203,44 @@ export async function getAiKeys(force = false): Promise<AiKeys> {
     let d: Record<string, unknown>;
     const full = await adminClient
       .from("ai_organizer_config")
-      .select("api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints, ai_combos, nvidia_api_key, nvidia_accounts")
+      .select("model, api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints, ai_combos, nvidia_api_key, nvidia_accounts")
       .eq("id", 1)
       .maybeSingle();
     if (full.error) {
       // Pode faltar nvidia_api_key / nvidia_accounts / ai_combos: tenta sem eles
       const withCombos = await adminClient
         .from("ai_organizer_config")
-        .select("api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints, ai_combos")
+        .select("model, api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints, ai_combos")
         .eq("id", 1)
         .maybeSingle();
       if (withCombos.error) {
         const mid2 = await adminClient
           .from("ai_organizer_config")
-          .select("api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints")
+          .select("model, api_key, openrouter_api_key, openrouter_keys, gateway_base_url, gateway_api_key, gateway_fallback_model, gateway_endpoints")
           .eq("id", 1)
           .maybeSingle();
         if (mid2.error) {
           const mid = await adminClient
             .from("ai_organizer_config")
-            .select("api_key, openrouter_api_key, gateway_base_url, gateway_api_key, gateway_fallback_model")
+            .select("model, api_key, openrouter_api_key, gateway_base_url, gateway_api_key, gateway_fallback_model")
             .eq("id", 1)
             .maybeSingle();
           if (mid.error) {
             const base = await adminClient
               .from("ai_organizer_config")
-              .select("api_key, openrouter_api_key")
+              .select("model, api_key, openrouter_api_key")
               .eq("id", 1)
               .maybeSingle();
-            d = (base.data || {}) as Record<string, unknown>;
+            if (base.error) {
+              const legacy = await adminClient
+                .from("ai_organizer_config")
+                .select("api_key, openrouter_api_key")
+                .eq("id", 1)
+                .maybeSingle();
+              d = (legacy.data || {}) as Record<string, unknown>;
+            } else {
+              d = (base.data || {}) as Record<string, unknown>;
+            }
           } else {
             d = (mid.data || {}) as Record<string, unknown>;
           }
@@ -269,6 +278,7 @@ export async function getAiKeys(force = false): Promise<AiKeys> {
       aiCombos: sanitizeCombos(d.ai_combos),
       nvidia: nvidiaKey,
       nvidiaAccounts,
+      defaultAiModel: txt(d.model),
     };
     CACHE = { keys, at: Date.now() };
     return keys;
