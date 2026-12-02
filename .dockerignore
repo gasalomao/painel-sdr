@@ -21,10 +21,22 @@ out
 dist
 build
 
+# Environment & Secrets
+.env
+.env.*
+
+# Agent / Workspace / Legacy artifacts
+.opencode/
+.autopilot/
+maturador-de-chips-main/
+temp_wacrm/
+storage/
+scratch/
+*.bak
+
 # Misc
 .DS_Store
 *.pem
-.env*.local
 .vscode
 .idea
 *.swp
@@ -41,14 +53,10 @@ logs
 .gitattributes
 
 # Documentation
-docs
+docs/
 README.md
 *.md
 !PRODUCTION.md
-!.opencode/**
-.opencode/node_modules
-.opencode/package.json
-.opencode/package-lock.json
 
 # Temporary files
 .claude

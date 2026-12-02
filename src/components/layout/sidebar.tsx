@@ -21,7 +21,7 @@ import {
   BookOpen,
   ShieldAlert,
   UserCheck,
-  Trophy,
+  UserCircle,
   LogOut,
   CalendarDays,
   Globe,
@@ -32,6 +32,7 @@ import { useState, useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { BRAND } from "@/lib/brand";
 import { isFeatureEnabledForSession } from "@/lib/saas-policy";
+import { useClientSession, type SessionInfo } from "@/lib/use-session";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import type { LucideIcon } from "lucide-react";
@@ -42,9 +43,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
-// Cada item tem `feature` — chave que bate com client.features no DB. Quando
-// o cliente não tem aquela feature true, o item some do menu. Items SEM
-// feature key (admin) são sempre visíveis pra quem tem acesso.
+// Cada item pode declarar `feature` (chave em client.features) e/ou `adminOnly`.
+// Itens sem `feature` nem `adminOnly` (ex.: Minha Conta) ficam visíveis para todo usuário autenticado.
 type NavItem = {
   href: string;
   label: string;
@@ -54,15 +54,12 @@ type NavItem = {
   adminOnly?: boolean;
 };
 
-// Items admin-only — aparecem no topo do menu, com destaque visual.
-// "Clientes" é EXCLUSIVO de admin (cliente nunca vê, mesmo com feature marcada).
+// Itens admin-only — aparecem no topo do menu, com destaque visual.
 const adminItems: NavItem[] = [
   { href: "/admin/clientes", label: "Clientes", icon: UserCheck, adminOnly: true },
 ];
 
-// Items normais do painel — filtrados pelas features do cliente atual.
-// "Configurações" voltou pra cá: cliente só vê se admin marcar features.configuracoes.
-// Admin (não-impersonando) sempre vê tudo.
+// Itens principais do painel — filtrados por adminOnly e features da conta.
 const navItems: NavItem[] = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard, feature: "dashboard" },
   { href: "/leads", label: "Clientes (CRM)", icon: Users, feature: "leads" },
@@ -71,87 +68,96 @@ const navItems: NavItem[] = [
   { href: "/agente", label: "Agente IA", icon: Bot, feature: "agente" },
   { href: "/automacao", label: "Automação", icon: Cpu, feature: "automacao" },
   { href: "/disparo", label: "Disparo em Massa", icon: Zap, feature: "disparo" },
-  { href: "/prospeccao-sites", label: "Prospecção Sites", icon: Globe, feature: "prospeccao_sites" },
-  { href: "/sites", label: "Sites IA", icon: LayoutTemplate, feature: "sites" },
+  { href: "/prospeccao-sites", label: "Prospecção Sites", icon: Globe, feature: "prospeccao_sites", adminOnly: true },
+  { href: "/sites", label: "Sites IA", icon: LayoutTemplate, feature: "sites", adminOnly: true },
   { href: "/follow-up", label: "Follow-up", icon: Repeat, feature: "followup" },
   { href: "/captador", label: "Captador Maps", icon: MapPin, feature: "captador" },
   { href: "/whatsapp", label: "Conexões", sublabel: "WhatsApp · Instagram", icon: Smartphone, feature: "whatsapp" },
   { href: "/aquecer-chips", label: "Aquecer Chips", icon: Flame, feature: "aquecer_chips", adminOnly: true },
   { href: "/tokens", label: "Tokens IA", icon: Coins, feature: "tokens" },
   { href: "/organizador", label: "Organizador IA", icon: BookOpen, feature: "organizador" },
-  { href: "/configuracoes", label: "Configurações", icon: Settings2, feature: "configuracoes" },
+  { href: "/conta", label: "Minha Conta", icon: UserCircle },
+  { href: "/configuracoes", label: "Configurações", icon: Settings2, feature: "configuracoes", adminOnly: true },
 ];
 
-type SessionData = {
-  authenticated: boolean;
-  isAdmin?: boolean;
-  impersonating?: boolean;
-  features?: Record<string, boolean>;
-  name?: string;
-};
+// Primary tabs shown in bottom nav bar on mobile (filtered by session permissions)
+const bottomNavItems: NavItem[] = [
+  { href: "/", label: "Home", icon: LayoutDashboard, feature: "dashboard" },
+  { href: "/chat", label: "Chat", icon: MessageSquare, feature: "chat" },
+  { href: "/leads", label: "Clientes", icon: Users, feature: "leads" },
+  { href: "/agente", label: "Agente", icon: Bot, feature: "agente" },
+];
 
-// Hook leve que pega a sessão atual. Cacheia em window pra não bater no
-// endpoint a cada render. Atualiza quando usuário troca de cliente
-// (impersonate / logout) via evento `session-changed`.
 function isPublicStandalonePath(pathname: string | null | undefined): boolean {
   if (!pathname) return false;
   return pathname === "/login" || pathname.startsWith("/proposta/");
 }
 
-function useSession(): SessionData | null {
-  const [session, setSession] = useState<SessionData | null>(null);
+function useSidebarSession(): SessionInfo | null {
+  const pathname = usePathname();
+  const { session, loading } = useClientSession();
+
   useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const r = await fetch("/api/auth/session", { cache: "no-store" });
-        const d = await r.json();
-        if (!cancelled) {
-          setSession(d);
-          if (!d.authenticated && !isPublicStandalonePath(window.location.pathname)) {
-            window.location.href = "/login";
-          }
-        }
-      } catch {
-        if (!cancelled) {
-          setSession({ authenticated: false });
-          if (!isPublicStandalonePath(window.location.pathname)) {
-            window.location.href = "/login";
-          }
-        }
-      }
-    };
-    load();
-    const handler = () => load();
-    window.addEventListener("session-changed", handler);
-    return () => { cancelled = true; window.removeEventListener("session-changed", handler); };
-  }, []);
+    if (!loading && session && !session.authenticated && !isPublicStandalonePath(pathname)) {
+      window.location.href = "/login";
+    }
+  }, [loading, session, pathname]);
+
   return session;
 }
 
 // Filtra items baseado em sessão. Admin (não-impersonando) vê tudo.
-function filterNav(items: NavItem[], session: SessionData | null) {
+function filterNav(items: NavItem[], session: SessionInfo | null) {
   if (!session?.authenticated) return [];
   const isAdmin = !!session.isAdmin && !session.impersonating;
   return items.filter((item) => {
     if (item.adminOnly) return isAdmin;
-    if (isAdmin) return true; // admin vê tudo
+    if (isAdmin) return true;
     if (!item.feature) return true;
     return isFeatureEnabledForSession(item.feature, session);
   });
 }
 
-// Primary tabs shown in bottom nav bar (most used on mobile)
-const bottomNavItems = [
-  { href: "/", label: "Home", icon: LayoutDashboard },
-  { href: "/chat", label: "Chat", icon: MessageSquare },
-  { href: "/leads", label: "Clientes", icon: Users },
-  { href: "/agente", label: "Agente", icon: Bot },
-];
+async function stopImpersonateSession(): Promise<void> {
+  try {
+    const r = await fetch("/api/admin/stop-impersonate", { method: "POST" });
+    const data = await r.json();
+    if (data.redirectedToLogin) {
+      window.location.href = "/login";
+    } else {
+      window.location.href = "/admin/clientes";
+    }
+  } catch {
+    alert("Erro ao restaurar sessão.");
+  }
+}
+
+async function logoutSession(): Promise<void> {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {}
+  window.location.href = "/login";
+}
+
+function BrandMark({ size }: { size: number }) {
+  if (BRAND.logoUrl) {
+    return (
+      <Image
+        src={BRAND.logoUrl}
+        alt={BRAND.name}
+        width={size}
+        height={size}
+        className="object-contain"
+        unoptimized
+      />
+    );
+  }
+  return <Bot className="w-5 h-5 text-primary" aria-hidden="true" />;
+}
 
 function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolean; onToggle: () => void; onNavigate?: () => void }) {
   const pathname = usePathname();
-  const session = useSession();
+  const session = useSidebarSession();
   const visibleNav = filterNav(navItems, session);
   const visibleAdmin = filterNav(adminItems, session);
 
@@ -159,11 +165,11 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
     <div className={styles.content}>
       <div className={styles.brand}>
         <div className={styles.logo}>
-          <Image src={BRAND.logoUrl} alt={BRAND.name} width={40} height={40} className="object-contain" unoptimized />
+          <BrandMark size={40} />
         </div>
         {!collapsed && (
           <div className={styles.brandName}>
-            <span>Salomão AI</span>
+            <span>{BRAND.name}</span>
             <p>Plataforma</p>
           </div>
         )}
@@ -261,19 +267,7 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
         {/* Se impersonando: botão de voltar pra conta do admin */}
         {session?.impersonating && (
           <button
-            onClick={async () => {
-              try {
-                const r = await fetch("/api/admin/stop-impersonate", { method: "POST" });
-                const data = await r.json();
-                if (data.redirectedToLogin) {
-                  window.location.href = "/login";
-                } else {
-                  window.location.href = "/admin/clientes";
-                }
-              } catch {
-                alert("Erro ao restaurar sessão.");
-              }
-            }}
+            onClick={stopImpersonateSession}
             aria-label="Voltar para Admin"
             title={collapsed ? "Voltar para Admin" : undefined}
             className={cn(styles.navLink, styles.adminLink)}
@@ -285,10 +279,7 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
 
         {/* Deslogar real — volta pra tela de login */}
         <button
-          onClick={async () => {
-            await fetch("/api/auth/logout", { method: "POST" });
-            window.location.href = "/login";
-          }}
+          onClick={logoutSession}
           aria-label="Deslogar"
           title={collapsed ? "Deslogar" : undefined}
           className={cn(styles.navLink, styles.logout)}
@@ -309,7 +300,8 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
 function MobileBottomNav() {
   const pathname = usePathname();
   const [moreOpen, setMoreOpen] = useState(false);
-  const session = useSession();
+  const session = useSidebarSession();
+  const visibleBottomNav = filterNav(bottomNavItems, session);
   const visibleNav = filterNav(navItems, session);
   const visibleAdmin = filterNav(adminItems, session);
   // No "Mais" do mobile, admin items vêm no topo seguidos da nav normal.
@@ -325,6 +317,7 @@ function MobileBottomNav() {
     <>
       {/* Bottom Navigation Bar */}
       <nav
+        aria-label="Navegação mobile"
         className={cn(
           "lg:hidden fixed bottom-0 left-0 right-0 z-50",
           styles.bottomNav,
@@ -334,7 +327,7 @@ function MobileBottomNav() {
           "mobile-bottom-nav"
         )}
       >
-        {bottomNavItems.map((item) => {
+        {visibleBottomNav.map((item) => {
           const isActive = pathname === item.href;
           const ItemIcon = item.icon;
           return (
@@ -381,7 +374,7 @@ function MobileBottomNav() {
           <div className="p-4 pb-2 flex items-center justify-between border-b border-white/5">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 rounded-lg bg-primary/20 flex items-center justify-center shrink-0">
-                <Image src={BRAND.logoUrl} alt={BRAND.name} width={32} height={32} unoptimized className="object-contain" />
+                <BrandMark size={32} />
               </div>
               <SheetTitle className="text-sm font-semibold text-white">Menu completo</SheetTitle>
             </div>
@@ -435,12 +428,21 @@ function MobileBottomNav() {
               );
             })}
 
+            {session?.impersonating && (
+              <button
+                onClick={stopImpersonateSession}
+                className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all min-h-[48px] active:bg-white/5 text-amber-300 mt-3"
+              >
+                <div className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-amber-500/15">
+                  <LogOut className="w-4 h-4 text-amber-300" />
+                </div>
+                <span>Voltar para Admin</span>
+              </button>
+            )}
+
             <button
-              onClick={async () => {
-                await fetch("/api/auth/logout", { method: "POST" });
-                window.location.href = "/login";
-              }}
-              className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all min-h-[48px] active:bg-white/5 text-red-400/80 mt-4"
+              onClick={logoutSession}
+              className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all min-h-[48px] active:bg-white/5 text-red-400/80 mt-2"
             >
               <div className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 bg-red-500/10">
                 <LogOut className="w-4 h-4 text-red-400" />

@@ -19,10 +19,14 @@ COPY . .
 ARG NEXT_PUBLIC_SUPABASE_URL=
 ARG NEXT_PUBLIC_SUPABASE_ANON_KEY=
 ARG NEXT_PUBLIC_APP_URL=
+ARG NEXT_PUBLIC_APP_NAME=
+ARG NEXT_PUBLIC_APP_LOGO_URL=
 
 ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
     NEXT_PUBLIC_SUPABASE_ANON_KEY=$NEXT_PUBLIC_SUPABASE_ANON_KEY \
     NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL \
+    NEXT_PUBLIC_APP_NAME=$NEXT_PUBLIC_APP_NAME \
+    NEXT_PUBLIC_APP_LOGO_URL=$NEXT_PUBLIC_APP_LOGO_URL \
     NEXT_TELEMETRY_DISABLED=1 \
     NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=4096
@@ -35,9 +39,19 @@ FROM node:22-bookworm-slim AS runner
 WORKDIR /app
 
 ARG WHISPER_MODEL=ggml-small.bin
+ARG INSTALL_OPENCODE=false
 
-# Instala Chromium + dependências de fonte/render + ffmpeg + curl + tar no Debian
+# Instala Chromium + dependências de fonte/render + ffmpeg + curl + tar + PostgreSQL 17 client (PGDG)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    && install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+      https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     chromium-sandbox \
     libnss3 \
@@ -53,10 +67,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm1 \
     libasound2 \
     ffmpeg \
-    curl \
     tar \
-    postgresql-client \
-    ca-certificates \
+    postgresql-client-17 \
     fonts-freefont-otf \
     fonts-noto-color-emoji \
     procps \
@@ -72,16 +84,17 @@ ENV NODE_ENV=production \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     ROUTER_BASE_URL=http://9router:20128/v1 \
-    ROUTER_API_KEY=sk-9router \
     WHISPER_MODEL=${WHISPER_MODEL}
 
 COPY --from=builder --chown=nextjs:nodejs /app/public           ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static     ./.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules     ./node_modules
+# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/typescript ./node_modules/typescript
+COPY --from=builder --chown=nextjs:nodejs /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
 
-RUN mkdir -p /app/.gateway-proxy && chown -R nextjs:nodejs /app/.gateway-proxy
-RUN mkdir -p /app/.deepseek-chat && chown -R nextjs:nodejs /app/.deepseek-chat
+RUN mkdir -p /app/.gateway-proxy /app/.deepseek-chat \
+    && chown -R nextjs:nodejs /app/.gateway-proxy /app/.deepseek-chat
 
 # Whisper.cpp (transcrição de áudio GRATUITA, sem API):
 # Baixa o binário oficial do Ubuntu/Debian (glibc nativo, roda direto no Debian slim)
@@ -98,46 +111,23 @@ RUN mkdir -p /app/.whisper/bin && \
       "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL}" && \
     chown -R nextjs:nodejs /app/.whisper
 
-# OpenCode CLI + Impeccable (geração autônoma de sites com todas as 253 skills):
-# Instala diretamente o binário Linux x64 de @opencode/cli@2.4.1 em /usr/local/bin/opencode
-# (evita bug do postinstall.mjs do pacote global @opencode/cli@2.4.2 com npm_config_global).
-RUN rm -rf /tmp/oc && mkdir -p /tmp/oc && \
-    (curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.1.tgz" \
-      | tar -xz -C /tmp/oc && \
-      install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
-      /usr/local/bin/opencode --version || \
-     (rm -rf /tmp/oc/* && \
-      curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.4.1.tgz" \
-      | tar -xz -C /tmp/oc && \
-      install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
-      /usr/local/bin/opencode --version)) && \
-    rm -rf /tmp/oc && \
-    mkdir -p /home/nextjs/.config/opencode /root/.config/opencode /app/.opencode
-
-# Copia todo o ecossistema de skills e configurações do OpenCode
-COPY --chown=nextjs:nodejs .opencode /home/nextjs/.config/opencode
-COPY --chown=nextjs:nodejs .opencode /app/.opencode
-COPY .opencode /root/.config/opencode
-
-# O 9Router dentro do container NÃO está em 127.0.0.1 (roda como serviço separado
-# no EasyPanel). Troca as credenciais fixas por variáveis de ambiente.
-RUN for d in /home/nextjs/.config/opencode /app/.opencode /root/.config/opencode; do \
-        if [ -f "$d/opencode.json" ]; then \
-            sed -i \
-                -e 's|http://127\.0\.0\.1:20128/v1|{env:ROUTER_BASE_URL}|g' \
-                -e 's|"apiKey": *"sk-9router"|"apiKey": "{env:ROUTER_API_KEY}"|g' \
-                "$d/opencode.json"; \
-        fi; \
-    done
-
-# Permissões de execução para scripts e binário nativo Linux x64 da Impeccable
-RUN chmod +x /home/nextjs/.config/opencode/skills/impeccable/scripts/impeccable \
-    /home/nextjs/.config/opencode/skills/impeccable/scripts/bin/linux-x64/impeccable \
-    /app/.opencode/skills/impeccable/scripts/impeccable \
-    /app/.opencode/skills/impeccable/scripts/bin/linux-x64/impeccable \
-    /root/.config/opencode/skills/impeccable/scripts/impeccable \
-    /root/.config/opencode/skills/impeccable/scripts/bin/linux-x64/impeccable 2>/dev/null || true && \
-    chown -R nextjs:nodejs /home/nextjs /app/.opencode
+# OpenCode CLI é opcional na imagem web (.opencode/ é ignorado no .dockerignore).
+# Passe --build-arg INSTALL_OPENCODE=true se este container executar o worker autônomo com skills montadas em volume.
+RUN if [ "$INSTALL_OPENCODE" = "true" ]; then \
+      rm -rf /tmp/oc && mkdir -p /tmp/oc && \
+      (curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.1.tgz" \
+        | tar -xz -C /tmp/oc && \
+        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
+        /usr/local/bin/opencode --version || \
+       (rm -rf /tmp/oc/* && \
+        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.4.1.tgz" \
+        | tar -xz -C /tmp/oc && \
+        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
+        /usr/local/bin/opencode --version)) && \
+      rm -rf /tmp/oc && \
+      mkdir -p /home/nextjs/.config/opencode /app/.opencode && \
+      chown -R nextjs:nodejs /home/nextjs/.config/opencode /app/.opencode; \
+    fi
 
 USER nextjs
 EXPOSE 3000

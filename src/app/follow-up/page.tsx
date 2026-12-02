@@ -145,6 +145,7 @@ export default function FollowUpPage(): ReactElement {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [actioning, setActioning] = useState(false);
+  const [agentWorkerStatus, setAgentWorkerStatus] = useState<"unknown" | "enabled" | "disabled">("unknown");
 
   // Preview de variáveis: lead "amostra" (real ou mock)
   const [previewLead, setPreviewLead] = useState<{
@@ -241,10 +242,25 @@ export default function FollowUpPage(): ReactElement {
   }, []);
 
   useEffect(() => {
-    loadCampaigns();
-    loadInstances();
-    loadModels();
-    loadAvailableLeads();
+    void Promise.resolve().then(() => {
+      void loadCampaigns();
+      void loadInstances();
+      void loadModels();
+      void loadAvailableLeads();
+    });
+    fetch("/api/system/health", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!Array.isArray(d?.checks)) return;
+        const check = d.checks.find((c: { id?: string }) => c.id === "workers_db") as
+          | { status?: string; summary?: string; actionHint?: string }
+          | undefined;
+        if (check?.status === "ok") setAgentWorkerStatus("enabled");
+        else if (!check || /AGENT_FOLLOWUP_WORKER_ENABLED|desligado/i.test(`${check.summary || ""} ${check.actionHint || ""}`)) {
+          setAgentWorkerStatus("disabled");
+        }
+      })
+      .catch(() => {});
     const t = setInterval(() => loadCampaigns(true), 8000);
     return () => clearInterval(t);
   }, [loadCampaigns, loadInstances, loadModels, loadAvailableLeads]);
@@ -253,7 +269,10 @@ export default function FollowUpPage(): ReactElement {
   // Logs ao vivo por campanha — igual disparo em massa
   // ============================================================
   useEffect(() => {
-    if (!activeLogCampaignId) { setLogs([]); return; }
+    if (!activeLogCampaignId) {
+      void Promise.resolve().then(() => setLogs([]));
+      return;
+    }
     let cancelled = false;
     let isRealtimeConnected = false;
     let logPoll: ReturnType<typeof setInterval> | null = null;
@@ -379,7 +398,7 @@ export default function FollowUpPage(): ReactElement {
   }
   useEffect(() => {
     if (!activeHistCampaignId) return;
-    loadHistTargets(activeHistCampaignId);
+    void Promise.resolve().then(() => loadHistTargets(activeHistCampaignId));
     const camp = campaigns.find(c => c.id === activeHistCampaignId);
     if (camp?.status !== "active") return;
     const t = setInterval(() => loadHistTargets(activeHistCampaignId), 5000);
@@ -714,7 +733,7 @@ export default function FollowUpPage(): ReactElement {
           </div>
           <div className={styles.headingActions}>
             <a href="/follow-up-control" className={styles.secondaryAction}>
-              <Bot className="w-4 h-4" aria-hidden="true" /> Controle Sarah
+              <Bot className="w-4 h-4" aria-hidden="true" /> Follow-up do Agente
             </a>
             <Button onClick={() => { resetForm(); setMsg(null); setShowForm(true); }} className={styles.primaryAction}>
               <Plus className="w-4 h-4" aria-hidden="true" /> Nova campanha
@@ -725,6 +744,16 @@ export default function FollowUpPage(): ReactElement {
           <span><Repeat aria-hidden="true" /><strong>{campaigns.length}</strong> campanhas</span>
           <span><Play aria-hidden="true" /><strong>{campaigns.filter(c => c.status === "active").length}</strong> ativas</span>
           <span><MessageSquare aria-hidden="true" /><strong>{campaigns.reduce((sum, c) => sum + c.total_responded, 0)}</strong> respostas</span>
+        </div>
+        <div className={styles.notice} role="note">
+          Campanhas aqui disparam por coluna do Kanban (worker contínuo a cada 2 min). Para follow-ups automáticos por conversa do agente, use{" "}
+          <a href="/follow-up-control" className="underline text-primary">Follow-up do Agente</a> ou{" "}
+          <a href="/agente" className="underline text-primary">Agente IA → Ajustes</a>{" "}
+          {agentWorkerStatus === "enabled"
+            ? "(worker do agente ativo: AGENT_FOLLOWUP_WORKER_ENABLED=true)."
+            : agentWorkerStatus === "disabled"
+              ? "(worker do agente desligado no servidor: AGENT_FOLLOWUP_WORKER_ENABLED != true)."
+              : "(separado das configurações do agente)."}
         </div>
 
         {msg && (

@@ -1,17 +1,19 @@
 /**
- * Brand assets centralizados — única fonte de verdade pra logo/cores da marca.
- * Login e navegação usam logoUrl; ícones de aba e celular ficam em src/app.
+ * Brand assets centralizados — única fonte de verdade para nome/logo/cores white-label.
+ * Parametrizável via NEXT_PUBLIC_APP_NAME e NEXT_PUBLIC_APP_LOGO_URL no deploy.
  */
 
+const appName = process.env.NEXT_PUBLIC_APP_NAME?.trim() || "Painel SDR";
+const appLogoUrl = process.env.NEXT_PUBLIC_APP_LOGO_URL?.trim() || "/brand/salomao-ai.png";
+
 export const BRAND = {
-  name: "Salomão AI",
-  // Original oficial incluído no deploy, sem depender de hospedagem externa.
-  logoUrl: "/brand/salomao-ai.png",
-  // Cores da marca (alinhadas ao login redesign — emerald → cyan).
-  // Use direto em estilos quando precisar (className TW continua funcionando).
+  name: appName,
+  // Original oficial incluído localmente no deploy, sem depender de CDN externa.
+  logoUrl: appLogoUrl,
+  // Cores da marca (emerald -> cyan).
   colors: {
     primary: "#10b981",   // emerald-500
     secondary: "#06b6d4", // cyan-500
-    accent: "#84cc16",    // lime-500 (verde da logo)
+    accent: "#84cc16",    // lime-500
   },
 } as const;

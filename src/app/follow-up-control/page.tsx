@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useEffect, useRef } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
@@ -9,7 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Toaster, toast as notify } from "sonner";
-import { Loader2, Save, RotateCcw, Bot, AlertCircle } from "lucide-react";
+import { Loader2, Save, RotateCcw, Bot, AlertCircle, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useClientSession } from "@/lib/use-session";
 
@@ -61,6 +62,8 @@ export default function FollowUpControlPage() {
   const [loadingStats, setLoadingStats] = useState(false);
   const configSequence = useRef(0);
   const [loadedAgentId, setLoadedAgentId] = useState<number | null>(null);
+  const [workerStatus, setWorkerStatus] = useState<"unknown" | "enabled" | "disabled" | "db_pending">("unknown");
+  const [workerHint, setWorkerHint] = useState<string | null>(null);
   const { clientId } = useClientSession();
   const canSaveConfig = loadedAgentId === selectedAgentId && loadedAgentId !== null;
   function toast(message: { title: string; description?: string; variant?: string }): void {
@@ -68,20 +71,35 @@ export default function FollowUpControlPage() {
     else notify.success(message.title, { description: message.description });
   }
 
-  useEffect(() => {
-    if (clientId) {
-      loadAgents();
+  async function loadWorkerStatus() {
+    try {
+      const res = await fetch("/api/system/health", { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !Array.isArray(data?.checks)) return;
+      const check = data.checks.find((c: { id?: string }) => c.id === "workers_db") as
+        | { status?: string; summary?: string; actionHint?: string }
+        | undefined;
+      if (!check) {
+        setWorkerStatus("disabled");
+        setWorkerHint("O worker de follow-up do agente (AGENT_FOLLOWUP_WORKER_ENABLED) não está ativo no servidor.");
+        return;
+      }
+      if (check.status === "ok") {
+        setWorkerStatus("enabled");
+        setWorkerHint(check.summary || null);
+        return;
+      }
+      if (/AGENT_FOLLOWUP_WORKER_ENABLED|desligado/i.test(`${check.summary || ""} ${check.actionHint || ""}`)) {
+        setWorkerStatus("disabled");
+        setWorkerHint(check.actionHint || check.summary || null);
+      } else {
+        setWorkerStatus("db_pending");
+        setWorkerHint(check.summary || null);
+      }
+    } catch {
+      // keep unknown on network/test mocks
     }
-  }, [clientId]);
-
-  useEffect(() => {
-    if (selectedAgentId) {
-      const sequence = ++configSequence.current;
-      void loadConfig(selectedAgentId, sequence);
-      void loadStats(selectedAgentId);
-    }
-    return () => { configSequence.current++; };
-  }, [selectedAgentId, clientId]);
+  }
 
   async function loadStats(agentId: number) {
     try {
@@ -167,6 +185,27 @@ export default function FollowUpControlPage() {
       });
     }
   }
+
+  useEffect(() => {
+    if (!clientId) return;
+    void Promise.resolve().then(() => {
+      void loadAgents();
+      void loadWorkerStatus();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clientId]);
+
+  useEffect(() => {
+    if (selectedAgentId) {
+      const sequence = ++configSequence.current;
+      void Promise.resolve().then(() => {
+        void loadConfig(selectedAgentId, sequence);
+        void loadStats(selectedAgentId);
+      });
+    }
+    return () => { configSequence.current++; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedAgentId, clientId]);
 
   async function saveConfig() {
     if (!selectedAgentId || !clientId || !canSaveConfig) {
@@ -339,7 +378,9 @@ export default function FollowUpControlPage() {
               <CardTitle>Status do Sistema</CardTitle>
               <CardDescription>
                 {config.enabled
-                  ? "✅ Follow-ups automáticos ATIVOS"
+                  ? workerStatus === "disabled" || workerStatus === "db_pending"
+                    ? "⚠️ Configurado no agente, mas o worker global do servidor está desligado"
+                    : "✅ Follow-ups automáticos ATIVOS"
                   : "⏸️ Follow-ups automáticos PAUSADOS"}
               </CardDescription>
             </div>
@@ -350,13 +391,38 @@ export default function FollowUpControlPage() {
             />
           </div>
         </CardHeader>
-        {!config.enabled && (
-          <CardContent className="pt-4">
+        <CardContent className="pt-4 space-y-3">
+          {workerStatus === "enabled" && (
+            <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>Worker do servidor ativo (<code className="font-mono">AGENT_FOLLOWUP_WORKER_ENABLED=true</code>).</span>
+            </div>
+          )}
+          {(workerStatus === "disabled" || workerStatus === "db_pending") && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
+              <div>
+                <p className="font-semibold">
+                  {workerStatus === "disabled"
+                    ? "Worker automático de follow-up do agente desligado no servidor (AGENT_FOLLOWUP_WORKER_ENABLED != true)"
+                    : "Pendência de banco detectada para o worker de follow-up"}
+                </p>
+                {workerHint && <p className="mt-1 text-amber-200/80">{workerHint}</p>}
+              </div>
+            </div>
+          )}
+          {!config.enabled && (
             <p className="text-sm text-amber-600 dark:text-amber-400">
-              ⚠️ Follow-ups estão pausados. Ative o switch acima para começar a enviar mensagens automáticas.
+              ⚠️ Follow-ups estão pausados para este agente. Ative o switch acima e salve para habilitar os disparos.
             </p>
-          </CardContent>
-        )}
+          )}
+          <p className="text-xs text-muted-foreground">
+            Esta tela controla a cadência fixa (1h, 4h, 24h, 48h) em <code className="font-mono">agent_settings.options.follow_up</code>.
+            Para configurar a estratégia consultiva com IA por etapa, use{" "}
+            <Link href="/agente" className="underline text-primary">Agente IA → Ajustes</Link>; para campanhas por coluna do Kanban, use{" "}
+            <Link href="/follow-up" className="underline text-primary">Follow-up (Campanhas)</Link>.
+          </p>
+        </CardContent>
       </Card>
 
       {/* Follow-up 1h */}

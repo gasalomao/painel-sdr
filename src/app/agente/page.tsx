@@ -35,21 +35,121 @@ import { AgentSwitcher } from "./_components/agent-switcher";
 import { SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
 import { DEFAULT_PREVIEW_SAMPLE, leadToPreviewSample, type PreviewLead, type PreviewSample } from "./_components/lead-selector";
 import dynamic from "next/dynamic";
-import {
-  AjustesTab,
-  CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
-  normalizeClientFollowupStrategy,
-  type IntelligentFollowupStrategyConfig,
-  type ScheduleRow,
+import type {
+  IntelligentFollowupStrategyConfig,
+  ScheduleRow,
+  WeekendGuardSetting,
 } from "./_tabs/ajustes-tab";
 import type { LogsFilterState, WebhookLogItem } from "./_tabs/logs-tab";
 import type { SandboxChannel } from "./_tabs/testes-tab";
 // Tabs pesadas carregam sob demanda — só 1 aba é visível por vez, mas antes
 // TODAS vinham no bundle da rota (info-tab sozinha = ~87KB de fonte).
+const AjustesTab = dynamic(() => import("./_tabs/ajustes-tab").then((m) => m.AjustesTab), { ssr: false });
 const EtapasTab = dynamic(() => import("./_tabs/etapas-tab").then((m) => m.EtapasTab), { ssr: false });
 const InfoTab = dynamic(() => import("./_tabs/info-tab").then((m) => m.InfoTab), { ssr: false });
 const LogsTab = dynamic(() => import("./_tabs/logs-tab").then((m) => m.LogsTab), { ssr: false });
 const TestesTab = dynamic(() => import("./_tabs/testes-tab").then((m) => m.TestesTab), { ssr: false });
+
+const DEFAULT_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  enabled: false,
+  preset: "felipe_consultive",
+  cold_delays_days: [3, 6, 9],
+  post_preview_delays_days: [1, 3, 6],
+  max_attempts: 3,
+  min_interval_hours: 24,
+  business_hours: { start: "08:30", end: "19:30", timezone: "America/Sao_Paulo" },
+  weekend_guard: "sunday_only",
+  daily_cap_per_instance: 25,
+  daily_cap_per_tenant: 80,
+  allow_after_human_handoff_post_preview: false,
+  human_handoff_cooldown_hours: 24,
+  breakup_on_last_step: true,
+  ai_contextual_enabled: true,
+  tone_instructions:
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo e respeitoso sem parecer vendedor insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
+  templates: {
+    cold: [
+      "{{saudacao}}! Passando rapidinho só pra ver se você chegou a ver minha mensagem sobre a {{empresa_curta}}. Faz sentido conversarmos rapidinho por aqui?",
+      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda vale te mostrar aquela ideia de presença no Google pra {{empresa_curta}}?",
+      "{{saudacao}}! Prometo não te incomodar mais por aqui. Se em algum momento fizer sentido revisarmos o site da {{empresa_curta}}, é só me dar um toque. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Só confirmando se você conseguiu abrir a prévia da {{empresa_curta}} certinho pelo celular.",
+      "{{saudacao}}! Queria saber o que achou da ideia da prévia da {{empresa_curta}}. Se quiser ajustar fotos, cores ou textos, me fala que alinhamos certinho.",
+      "{{saudacao}}! Prometo não insistir mais por aqui. Vou deixar a prévia da {{empresa_curta}} disponível só até amanhã caso queira dar uma olhada com calma.",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você chegou a dar uma olhada na prévia da {{empresa_curta}}. Ficou alguma dúvida ou tem algum detalhe que você mudaria?",
+      "{{saudacao}}! Sobre a prévia da {{empresa_curta}} que você conferiu: se quiser, te explico rapidinho como funciona pra colocar no ar no domínio próprio de vocês.",
+      "{{saudacao}}! Vou liberar o espaço da prévia da {{empresa_curta}} amanhã, então deixo o convite aberto: se quiser colocar no ar, me avisa por aqui. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada na proposta da {{empresa_curta}}? Se tiver qualquer dúvida sobre prazo ou forma de pagamento, me chama aqui.",
+      "{{saudacao}}! Passando só pra saber se a proposta da {{empresa_curta}} fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta da {{empresa_curta}}, continuo à disposição.",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos sobre a {{empresa_curta}}. Tudo certo por aí?",
+  },
+};
+
+function normalizeFollowupStrategy(raw: unknown): IntelligentFollowupStrategyConfig {
+  const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const base = DEFAULT_FOLLOWUP_STRATEGY;
+  const bh = src.business_hours && typeof src.business_hours === "object"
+    ? (src.business_hours as Record<string, unknown>)
+    : {};
+  const tpl = src.templates && typeof src.templates === "object"
+    ? (src.templates as Record<string, unknown>)
+    : {};
+  const wg = String(src.weekend_guard || "").trim().toLowerCase();
+  const weekendGuard: WeekendGuardSetting =
+    wg === "sat_sun" || wg === "none" || wg === "sunday_only" ? wg : base.weekend_guard;
+  const toDays = (val: unknown, fb: number[]) =>
+    Array.isArray(val) && val.length > 0
+      ? val.map((n) => Math.max(1, Math.min(30, Math.round(Number(n) || 1)))).slice(0, 6)
+      : [...fb];
+  const toStrings = (val: unknown, fb: string[]) =>
+    Array.isArray(val) && val.some((s) => typeof s === "string" && s.trim())
+      ? val.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [...fb];
+
+  return {
+    enabled: Boolean(src.enabled),
+    preset: src.preset === "felipe_consultive" ? "felipe_consultive" : "custom",
+    cold_delays_days: toDays(src.cold_delays_days, base.cold_delays_days),
+    post_preview_delays_days: toDays(src.post_preview_delays_days, base.post_preview_delays_days),
+    max_attempts: Math.max(1, Math.min(6, Math.round(Number(src.max_attempts) || base.max_attempts))),
+    min_interval_hours: Math.max(4, Math.min(168, Math.round(Number(src.min_interval_hours) || base.min_interval_hours))),
+    business_hours: {
+      start: typeof bh.start === "string" && /^\d{2}:\d{2}$/.test(bh.start) ? bh.start : base.business_hours.start,
+      end: typeof bh.end === "string" && /^\d{2}:\d{2}$/.test(bh.end) ? bh.end : base.business_hours.end,
+      timezone: typeof bh.timezone === "string" && bh.timezone.trim() ? bh.timezone.trim() : base.business_hours.timezone,
+    },
+    weekend_guard: weekendGuard,
+    daily_cap_per_instance: Math.max(1, Math.min(200, Math.round(Number(src.daily_cap_per_instance) || base.daily_cap_per_instance))),
+    daily_cap_per_tenant: Math.max(1, Math.min(1000, Math.round(Number(src.daily_cap_per_tenant) || base.daily_cap_per_tenant))),
+    allow_after_human_handoff_post_preview: Boolean(src.allow_after_human_handoff_post_preview),
+    human_handoff_cooldown_hours: Math.max(1, Math.min(168, Math.round(Number(src.human_handoff_cooldown_hours) || base.human_handoff_cooldown_hours))),
+    breakup_on_last_step: src.breakup_on_last_step !== false,
+    ai_contextual_enabled: src.ai_contextual_enabled !== false,
+    ai_model: typeof src.ai_model === "string" && src.ai_model.trim() ? src.ai_model.trim() : undefined,
+    tone_instructions:
+      typeof src.tone_instructions === "string" && src.tone_instructions.trim()
+        ? src.tone_instructions.trim()
+        : base.tone_instructions,
+    templates: {
+      cold: toStrings(tpl.cold, base.templates.cold),
+      post_preview_not_opened: toStrings(tpl.post_preview_not_opened, base.templates.post_preview_not_opened),
+      post_preview_opened: toStrings(tpl.post_preview_opened, base.templates.post_preview_opened),
+      proposal_sent: toStrings(tpl.proposal_sent, base.templates.proposal_sent),
+      scheduled_callback:
+        typeof tpl.scheduled_callback === "string" && tpl.scheduled_callback.trim()
+          ? tpl.scheduled_callback.trim()
+          : base.templates.scheduled_callback,
+    },
+  };
+}
 
 type Tab = "info" | "ajustes" | "etapas" | "testes" | "logs";
 
@@ -93,7 +193,7 @@ export default function AgentePage() {
 
   // ============= IDENTIDADE DO AGENTE =============
   const [isActiveAgente, setIsActiveAgente] = useState(true);
-  const [nomeAgente, setNomeAgente] = useState("Sarah SDR");
+  const [nomeAgente, setNomeAgente] = useState("Agente SDR");
   const [funcaoAgente, setFuncaoAgente] = useState("");
   const [personalidadeAgente, setPersonalidadeAgente] = useState("");
   const [tomAgente, setTomAgente] = useState("");
@@ -227,8 +327,7 @@ export default function AgentePage() {
   const [transcriptionMethod, setTranscriptionMethod] = useState<"auto" | "whisper" | "gemini" | "openrouter" | "disabled">("auto");
   const [mirrorAudioPtt, setMirrorAudioPtt] = useState(false);
   const [followupStrategy, setFollowupStrategy] = useState<IntelligentFollowupStrategyConfig>({
-    ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
-    enabled: false,
+    ...DEFAULT_FOLLOWUP_STRATEGY,
   });
 
   // ============= ETAPAS DO FUNIL =============
@@ -451,8 +550,8 @@ export default function AgentePage() {
       setMirrorAudioPtt(opts.mirror_audio_ptt === true);
       setFollowupStrategy(
         opts.followup_strategy
-          ? normalizeClientFollowupStrategy(opts.followup_strategy)
-          : { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: false },
+          ? normalizeFollowupStrategy(opts.followup_strategy)
+          : { ...DEFAULT_FOLLOWUP_STRATEGY },
       );
       // Segredos não retornam do BFF — campo fica vazio para digitar apenas se quiser substituir.
       setGoogleJson("");

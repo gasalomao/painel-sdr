@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { Header } from "@/components/layout/header";
 import { SystemHealthPanel } from "@/components/system-health-panel";
 import { Button } from "@/components/ui/button";
@@ -357,8 +358,14 @@ export default function ConfiguracoesPage() {
     }
   }
 
-  useEffect(() => { loadEvolutionConfig(); }, []);
-  useEffect(() => { loadGoConfig(); }, []);
+  useEffect(() => {
+    if (!sessionLoaded || !isAdmin) return;
+    void Promise.resolve().then(() => {
+      void loadEvolutionConfig();
+      void loadGoConfig();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionLoaded, isAdmin]);
 
   // Setup do Banco (Supabase)
   const [dbSql, setDbSql] = useState<string>("");
@@ -373,6 +380,7 @@ export default function ConfiguracoesPage() {
   const [customServiceRole, setCustomServiceRole] = useState("");
 
   useEffect(() => {
+    if (!sessionLoaded || !isAdmin) return;
     fetch("/api/setup-db", { cache: "no-store" })
       .then(r => r.json())
       .then(d => {
@@ -383,7 +391,7 @@ export default function ConfiguracoesPage() {
         }
       })
       .catch(() => {});
-  }, []);
+  }, [sessionLoaded, isAdmin]);
 
   async function checkDatabase(targetUrl?: string, targetRole?: string) {
     setDbCheckLoading(true);
@@ -417,21 +425,28 @@ export default function ConfiguracoesPage() {
     }
   }
 
-  // Load session to determine admin status
+  // Load session to determine admin status BEFORE firing admin-only API fetches
   useEffect(() => {
     fetch("/api/auth/session", { cache: "no-store" })
       .then(r => r.json())
       .then(d => {
+        const adminOk = !!d.authenticated && !!d.isAdmin && !d.impersonating;
         if (d.authenticated) {
-          setIsAdmin(!!d.isAdmin && !d.impersonating);
+          setIsAdmin(adminOk);
+        }
+        if (!adminOk) {
+          setLoading(false);
         }
       })
-      .catch(() => {})
+      .catch(() => {
+        setLoading(false);
+      })
       .finally(() => setSessionLoaded(true));
   }, []);
 
-  // Load current config
+  // Load current config (admin only)
   useEffect(() => {
+    if (!sessionLoaded || !isAdmin) return;
     fetch("/api/ai-organize/config", { cache: "no-store" })
       .then(r => r.json())
       .then(d => {
@@ -461,7 +476,7 @@ export default function ConfiguracoesPage() {
       })
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, []);
+  }, [sessionLoaded, isAdmin]);
 
   async function handleSaveOpenRouter() {
     if (!orKey.trim()) {
@@ -838,9 +853,10 @@ export default function ConfiguracoesPage() {
   }
 
   useEffect(() => {
-    refreshProxyStatus();
+    if (!sessionLoaded || !isAdmin) return;
+    void Promise.resolve().then(() => refreshProxyStatus());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [sessionLoaded, isAdmin]);
 
   /**
    * AUTO-START do proxy: ao focar na aba "Contas Grátis (Gateway)", se o proxy
@@ -862,9 +878,9 @@ export default function ConfiguracoesPage() {
 
     pxAutoStartTriedRef.current = true;
     let alive = true;
-    setPxAutoStarting(true);
 
     (async () => {
+      setPxAutoStarting(true);
       try {
         await pxCall({ action: "start" });
       } catch {
@@ -1137,8 +1153,11 @@ export default function ConfiguracoesPage() {
     catch { /* sem permissão / erro — UI mostra vazio */ }
   }
 
-  useEffect(() => { void refreshDsTokens(); // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useEffect(() => {
+    if (!sessionLoaded || !isAdmin) return;
+    void Promise.resolve().then(() => refreshDsTokens());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionLoaded, isAdmin]);
 
   // Quando há subscription ativa, faz polling leve a cada 15s: atualiza
   // tokens (pra mostrar conta nova capturada pelo userscript) E subs (pra
@@ -1333,7 +1352,11 @@ export default function ConfiguracoesPage() {
     catch { /* não-fatal */ }
   }
 
-  useEffect(() => { void refreshDsSubs(); }, []);
+  useEffect(() => {
+    if (!sessionLoaded || !isAdmin) return;
+    void refreshDsSubs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionLoaded, isAdmin]);
 
   /** Gera uma subscription nova. */
   /**
@@ -1676,18 +1699,31 @@ export default function ConfiguracoesPage() {
           {isAdmin && <span className={styles.adminBadge}>Acesso de administrador</span>}
         </div>
 
-        {!sessionLoaded && (
+        {(!sessionLoaded || (isAdmin && loading)) && (
           <p className={styles.loading} role="status"><Loader2 className="w-4 h-4 animate-spin" /> Carregando configurações…</p>
         )}
 
         {!isAdmin && sessionLoaded && (
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 text-xs text-amber-200">
-            <p className="font-bold">⚠ Configurações do sistema estão disponíveis apenas para administradores.</p>
-            <p className="text-xs text-amber-200/70 mt-1">Contate seu administrador para alterar API Keys, servidor Evolution ou banco de dados.</p>
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-5 text-sm text-amber-200 space-y-3">
+            <div>
+              <p className="font-bold">⚠ Configurações do sistema estão disponíveis apenas para administradores.</p>
+              <p className="text-xs text-amber-200/75 mt-1">
+                Contate seu administrador para alterar chaves globais de IA, servidores de WhatsApp ou banco de dados.
+                Para gerenciar os dados e a senha da sua conta, acesse Minha Conta.
+              </p>
+            </div>
+            <div>
+              <Link
+                href="/conta"
+                className="inline-flex items-center gap-2 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/30 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors"
+              >
+                Ir para Minha Conta
+              </Link>
+            </div>
           </div>
         )}
 
-        {isAdmin && (
+        {isAdmin && !loading && (
           <div className={styles.workspace}>
             <aside className={styles.aside}>
               <nav className={styles.navigation} aria-label="Categorias de configurações">

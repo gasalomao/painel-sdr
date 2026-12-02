@@ -8,6 +8,7 @@ declare global {
   var appointmentTickerId: NodeJS.Timeout | undefined;
   var agentFollowupTickerId: NodeJS.Timeout | undefined;
   var backupTickerId: NodeJS.Timeout | undefined;
+  var logRetentionTickerId: NodeJS.Timeout | undefined;
   // Flags in-flight pra impedir overlap quando um tick demora mais que o intervalo
   var organizerTicking: boolean | undefined;
   var automationTicking: boolean | undefined;
@@ -470,10 +471,9 @@ export async function register() {
   // ============================================================
   // PROSPECÇÃO AUTÔNOMA DE SITES — OpenCode + Impeccable + Vercel + QA
   // ============================================================
-  // Processa a fila de prévias solicitadas com geração headless na VPS
-  if (!globalThis.autonomousSiteWorkerStarted && (process.env.AUTONOMOUS_SITE_WORKER_ENABLED === "true" || process.env.NODE_ENV === "development")) {
+  // Processa a fila de prévias solicitadas apenas quando explicitamente habilitado.
+  if (!globalThis.autonomousSiteWorkerStarted && process.env.AUTONOMOUS_SITE_WORKER_ENABLED === "true") {
     globalThis.autonomousSiteWorkerStarted = true;
-    process.env.AUTONOMOUS_SITE_WORKER_ENABLED = "true";
     const workerController = new AbortController();
     workerControllers.push(workerController);
     void (async () => {
@@ -562,6 +562,7 @@ export async function register() {
       globalThis.warmupTickerId,
       globalThis.proxyWatchdogTickerId,
       globalThis.previewQueueTickerId,
+      globalThis.logRetentionTickerId,
     ]) {
       if (timer) clearInterval(timer);
     }
@@ -578,7 +579,7 @@ export async function register() {
   const retentionGlobal = globalThis as typeof globalThis & { __logRetentionLastRun?: number };
   const runLogRetention = async () => {
     const now = Date.now();
-    if (retentionGlobal.__logRetentionLastRun && now - retentionGlobal.__logRetentionLastRun < 24 * 3600_000) {
+    if (retentionGlobal.__logRetentionLastRun && now - retentionGlobal.__logRetentionLastRun < 23 * 3600_000) {
       return;
     }
     retentionGlobal.__logRetentionLastRun = now;
@@ -596,6 +597,13 @@ export async function register() {
     }
   };
   void runLogRetention();
+  if (globalThis.logRetentionTickerId) clearInterval(globalThis.logRetentionTickerId);
+  globalThis.logRetentionTickerId = setInterval(() => {
+    void runLogRetention();
+  }, 24 * 3600_000);
+  if (typeof globalThis.logRetentionTickerId.unref === "function") {
+    globalThis.logRetentionTickerId.unref();
+  }
   const runtimeProcess = Reflect.get(globalThis, "process") as NodeJS.Process | undefined;
   runtimeProcess?.once?.("SIGTERM", stopBackgroundWorkers);
   runtimeProcess?.once?.("SIGINT", stopBackgroundWorkers);
