@@ -215,6 +215,18 @@ vi.mock("@/lib/token-usage", () => ({
   logTokenUsage: vi.fn(async () => {}),
 }));
 
+vi.mock("@/lib/campaign-worker", () => ({
+  startCampaign: vi.fn(),
+  pauseCampaign: vi.fn(),
+  cancelCampaign: vi.fn(),
+  isCampaignActive: vi.fn(() => false),
+}));
+
+vi.mock("@/lib/campaign-instance-access", () => ({
+  validateCampaignInstanceAccess: vi.fn(async () => ({ ok: true })),
+  validateClientAgentAccess: vi.fn(async (_cid: string, id: unknown) => ({ ok: true, agentId: id })),
+}));
+
 import { isRealAdminActor, invalidateAdminActorCache } from "@/lib/admin-actor";
 import { isRealAdminActor as isRealAdminActorFromTenant } from "@/lib/tenant";
 import { syncClientAiModels, resolveModelSupportsTools } from "@/lib/client-model-sync";
@@ -228,6 +240,8 @@ import { PATCH as patchAdminClient } from "@/app/api/admin/clients/[id]/route";
 import { POST as postGoalTrigger } from "@/app/api/tasks/goal-trigger/route";
 import { PATCH as patchAgentSettings } from "@/app/api/agent/settings/route";
 import { PUT as putFollowupPreview } from "@/app/api/agent/followup-preview/route";
+import { PATCH as patchCampaignById } from "@/app/api/campaigns/[id]/route";
+import { PATCH as patchFollowupById } from "@/app/api/followup/[id]/route";
 
 describe("isRealAdminActor + /api/auth/session + cache TTL", () => {
   beforeEach(() => {
@@ -891,12 +905,11 @@ describe("Fechamento de brechas de modelo + liberação para Admin impersonando"
     expect(jsonImp.config.model).toBe("nvidia:meta/llama-3.3-70b-instruct");
   });
 
-  it("goal-task-generator resolve modelo via resolveModel e impede cliente comum de burlar default_ai_model", async () => {
-    // Cliente comum tem modelo forjado em features.goal_task_trigger.model
-    state.tables.clients.find((c) => c.id === "tenant-1")!.features.goal_task_trigger.model =
-      "openrouter:anthropic/claude-3-opus";
+  it("goal-task-generator herda default_ai_model quando config.model é null (pós-sync) e honra override explícito salvo por Admin", async () => {
+    // (a) Sem override (ou limpo pelo syncClientAiModels) → resolveModel(null, clientId) usa clients.default_ai_model
+    state.tables.clients.find((c) => c.id === "tenant-1")!.features.goal_task_trigger.model = null;
 
-    const res = await triggerGoalTaskGeneration({
+    const resInherited = await triggerGoalTaskGeneration({
       clientId: "tenant-1",
       leadId: 77,
       remoteJid: "5511999990000@s.whatsapp.net",
@@ -904,10 +917,30 @@ describe("Fechamento de brechas de modelo + liberação para Admin impersonando"
       businessName: "Clinica Alpha",
     });
 
-    expect(res.created).toBe(true);
+    expect(resInherited.created).toBe(true);
     expect(state.generateText).toHaveBeenCalledWith(
       expect.objectContaining({
         modelRef: "nvidia:meta/llama-3.3-70b-instruct",
+      }),
+    );
+
+    // (b) Override explícito salvo pelo Admin (protegido na escrita em POST /api/tasks/goal-trigger) é honrado
+    state.generateText.mockClear();
+    state.tables.clients.find((c) => c.id === "tenant-1")!.features.goal_task_trigger.model =
+      "openrouter:anthropic/claude-3.5-sonnet";
+
+    const resExplicit = await triggerGoalTaskGeneration({
+      clientId: "tenant-1",
+      leadId: 78,
+      remoteJid: "5511999990001@s.whatsapp.net",
+      goalText: "Fechar contrato",
+      businessName: "Clinica Beta",
+    });
+
+    expect(resExplicit.created).toBe(true);
+    expect(state.generateText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelRef: "openrouter:anthropic/claude-3.5-sonnet",
       }),
     );
   });
@@ -1128,5 +1161,102 @@ describe("Fechamento de brechas de modelo + liberação para Admin impersonando"
       ["ai_model"],
     );
     expect(bodyImpRevoked.ai_model).toBe("nvidia:meta/llama-3.3-70b-instruct");
+  });
+
+  it("PATCH /api/campaigns/[id] e PATCH /api/followup/[id] liberam troca de ai_model para Admin impersonando e bloqueiam cliente comum", async () => {
+    state.tables.campaigns.push({
+      id: "camp-imp-1",
+      client_id: "tenant-1",
+      name: "Disparo 1",
+      ai_model: "nvidia:meta/llama-3.3-70b-instruct",
+    });
+    state.tables.followup_campaigns.push({
+      id: "fup-imp-1",
+      client_id: "tenant-1",
+      name: "Follow-up 1",
+      ai_model: "nvidia:meta/llama-3.3-70b-instruct",
+      min_interval_seconds: 40,
+      max_interval_seconds: 90,
+    });
+
+    // 1) Admin impersonando preserva ai_model escolhido no PATCH
+    state.authCtx = {
+      ok: true,
+      clientId: "tenant-1",
+      isAdmin: false,
+      impersonating: true,
+      claims: {
+        clientId: "tenant-1",
+        actorId: "admin-1",
+        email: "c1@test.dev",
+        name: "Cliente 1",
+        isAdmin: false,
+        impersonating: true,
+        features: { disparo: true, followup: true },
+        sessionId: "s-imp",
+      },
+    };
+
+    const resCampImp = await patchCampaignById(
+      new NextRequest("http://localhost/api/campaigns/camp-imp-1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ai_model: "openrouter:anthropic/claude-3.5-sonnet" }),
+      }),
+      { params: Promise.resolve({ id: "camp-imp-1" }) },
+    );
+    expect(resCampImp.status).toBe(200);
+    expect(state.tables.campaigns[0].ai_model).toBe("openrouter:anthropic/claude-3.5-sonnet");
+
+    const resFupImp = await patchFollowupById(
+      new NextRequest("http://localhost/api/followup/fup-imp-1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ai_model: "openrouter:openai/gpt-4o-mini" }),
+      }),
+      { params: Promise.resolve({ id: "fup-imp-1" }) },
+    );
+    expect(resFupImp.status).toBe(200);
+    expect(state.tables.followup_campaigns[0].ai_model).toBe("openrouter:openai/gpt-4o-mini");
+
+    // 2) Cliente comum sofre enforceClientDefaultModel de volta para default_ai_model
+    state.authCtx = {
+      ok: true,
+      clientId: "tenant-1",
+      isAdmin: false,
+      impersonating: false,
+      claims: {
+        clientId: "tenant-1",
+        actorId: "tenant-1",
+        email: "c1@test.dev",
+        name: "Cliente 1",
+        isAdmin: false,
+        impersonating: false,
+        features: { disparo: true, followup: true },
+        sessionId: "s-cli",
+      },
+    };
+
+    const resCampCli = await patchCampaignById(
+      new NextRequest("http://localhost/api/campaigns/camp-imp-1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ai_model: "openrouter:anthropic/claude-3-opus" }),
+      }),
+      { params: Promise.resolve({ id: "camp-imp-1" }) },
+    );
+    expect(resCampCli.status).toBe(200);
+    expect(state.tables.campaigns[0].ai_model).toBe("nvidia:meta/llama-3.3-70b-instruct");
+
+    const resFupCli = await patchFollowupById(
+      new NextRequest("http://localhost/api/followup/fup-imp-1", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ai_model: "openrouter:anthropic/claude-3-opus" }),
+      }),
+      { params: Promise.resolve({ id: "fup-imp-1" }) },
+    );
+    expect(resFupCli.status).toBe(200);
+    expect(state.tables.followup_campaigns[0].ai_model).toBe("nvidia:meta/llama-3.3-70b-instruct");
   });
 });

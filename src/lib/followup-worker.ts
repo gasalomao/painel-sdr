@@ -1745,7 +1745,7 @@ async function processTarget(
         intelligentStrategyEnabled = true;
 
         // Valida cota mensal de IA ANTES de autorizar geração contextual no motor inteligente
-        let strategyAiEnabled = Boolean(camp.ai_enabled && (camp.ai_model || agRow?.target_model));
+        let strategyAiEnabled = Boolean(camp.ai_enabled);
         if (strategyAiEnabled) {
           const adminTenant = await isClientAdminCached(camp.client_id);
           const quota: { allowed: boolean; reason?: string } = adminTenant
@@ -2038,7 +2038,7 @@ async function processTarget(
   }
 
   // 4. Passa pela IA se habilitado (quando não resolvido pelo motor inteligente multi-agente).
-  if (!intelligentStrategyHandled && camp.ai_enabled && camp.ai_model) {
+  if (!intelligentStrategyHandled && camp.ai_enabled) {
     const adminTenant = await isClientAdminCached(camp.client_id);
     const quota: { allowed: boolean; reason?: string } = adminTenant
       ? { allowed: true }
@@ -2058,7 +2058,7 @@ async function processTarget(
         const ai = await personalizeFollowupWithAI({
           baseMessage: text,
           customPrompt: camp.ai_prompt ? renderTemplate(camp.ai_prompt, renderCtx) : "",
-          model: camp.ai_model,
+          model: camp.ai_model || "",
           nome_empresa: target.nome_negocio || "",
           ramo: target.ramo_negocio || "",
           history,

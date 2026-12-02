@@ -15,17 +15,23 @@ export const dynamic = "force-dynamic";
  * Retorna `true` se OK ou se for admin (ignora filtro pra dar visão global).
  * Sem isso, cliente A passa id da campanha do cliente B e edita/apaga/dispara.
  */
-async function ownsCampaign(req: NextRequest, id: string): Promise<{ ok: true; isAdmin: boolean; clientId: string } | { ok: false; res: NextResponse }> {
+async function ownsCampaign(req: NextRequest, id: string) {
   const tenant = await requireClientId(req);
-  if (!tenant.ok) return { ok: false, res: tenant.response };
+  if (!tenant.ok) return { ok: false as const, res: tenant.response };
   const denied = requireFeatureAccess(tenant, "disparo");
-  if (denied) return { ok: false, res: denied };
+  if (denied) return { ok: false as const, res: denied };
   const { data } = await supabase.from("campaigns").select("client_id").eq("id", id).maybeSingle();
-  if (!data) return { ok: false, res: NextResponse.json({ success: false, error: "Não encontrada" }, { status: 404 }) };
+  if (!data) return { ok: false as const, res: NextResponse.json({ success: false, error: "Não encontrada" }, { status: 404 }) };
   if (!tenant.isAdmin && data.client_id !== tenant.clientId) {
-    return { ok: false, res: NextResponse.json({ success: false, error: "Sem permissão" }, { status: 403 }) };
+    return { ok: false as const, res: NextResponse.json({ success: false, error: "Sem permissão" }, { status: 403 }) };
   }
-  return { ok: true, isAdmin: tenant.isAdmin, clientId: data.client_id };
+  return {
+    ok: true as const,
+    isAdmin: tenant.isAdmin,
+    impersonating: tenant.impersonating,
+    claims: tenant.claims,
+    clientId: data.client_id,
+  };
 }
 
 /** GET /api/campaigns/:id — detalhes + targets + progresso */
@@ -71,9 +77,17 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   const own = await ownsCampaign(req, id);
   if (!own.ok) return own.res;
   const body = await req.json();
-  // SaaS guard: cliente comum não pode mudar modelo no PATCH. Sobrescreve
-  // ai_model do body pelo client.default_ai_model antes do whitelist.
-  await enforceClientDefaultModel(body, { clientId: own.clientId, isAdmin: own.isAdmin }, ["ai_model"]);
+  // SaaS guard: cliente comum não pode mudar modelo no PATCH (Admin real e Admin impersonando podem).
+  await enforceClientDefaultModel(
+    body,
+    {
+      clientId: own.clientId,
+      isAdmin: own.isAdmin,
+      impersonating: own.impersonating,
+      claims: own.claims,
+    },
+    ["ai_model"],
+  );
   if ("instance_name" in body) {
     const access = await validateCampaignInstanceAccess(own.clientId, String(body.instance_name));
     if (!access.ok) {

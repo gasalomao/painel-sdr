@@ -12,7 +12,7 @@
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { generateText } from "@/lib/ai-provider";
-import { resolveModel } from "@/lib/ai-default-model";
+import { mapModelAsync, resolveModel } from "@/lib/ai-default-model";
 import { logTokenUsage } from "@/lib/token-usage";
 import {
   calculateDueAt,
@@ -145,10 +145,13 @@ ${recentDialog || "(Sem histórico recente adicional)"}
 
 Instrução: Gere o título executivo da tarefa para nossa equipe atender esse lead.`;
 
-  // 5. Executa a chamada à IA (sempre respeitando `resolveModel` para nunca burlar `default_ai_model`)
+  // 5. Executa a chamada à IA (honra override salvo por Admin; quando limpo/null herda `default_ai_model`)
   let taskText = "";
   try {
-    const resolvedModel = await resolveModel(config.model || null, clientId).catch(() => null);
+    const explicitGoalModel = typeof config.model === "string" ? config.model.trim() : "";
+    const resolvedModel = explicitGoalModel
+      ? await mapModelAsync(explicitGoalModel).catch(() => null)
+      : await resolveModel(null, clientId).catch(() => null);
     const targetModel =
       resolvedModel ||
       (typeof clientRow?.default_ai_model === "string" && clientRow.default_ai_model.trim()

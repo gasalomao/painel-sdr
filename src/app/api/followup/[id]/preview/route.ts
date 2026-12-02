@@ -119,7 +119,7 @@ export async function POST(
 
     let ai_message: string | null = null;
     let ai_error: string | null = null;
-    const should_ai = force_ai === true || (camp.ai_enabled && camp.ai_model);
+    const should_ai = force_ai === true || Boolean(camp.ai_enabled);
 
     if (should_ai) {
       const { getAiKeys } = await import("@/lib/ai-keys");

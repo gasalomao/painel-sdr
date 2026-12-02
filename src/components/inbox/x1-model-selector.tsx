@@ -49,7 +49,10 @@ function describeEffectiveSource(
     return impersonating ? "override deste cliente" : "padrão global X1";
   }
   const source = state?.source || "";
-  if (source === "global" || (impersonating && state?.globalModel)) {
+  if (source === "client_override") {
+    return "override deste cliente";
+  }
+  if (source === "global" || source === "global_setting" || (impersonating && state?.globalModel)) {
     return "padrão global X1";
   }
   if (source === "agent") return "herdado do agente";

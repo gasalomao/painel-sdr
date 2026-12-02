@@ -28,6 +28,8 @@ async function ownsFollowup(req: NextRequest, id: string) {
   return {
     ok: true as const,
     isAdmin: tenant.isAdmin,
+    impersonating: tenant.impersonating,
+    claims: tenant.claims,
     clientId: data.client_id,
     minInterval: typeof data.min_interval_seconds === "number" ? data.min_interval_seconds : null,
     maxInterval: typeof data.max_interval_seconds === "number" ? data.max_interval_seconds : null,
@@ -69,8 +71,17 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     if (!own.ok) return own.res;
 
     const body = await req.json();
-    // SaaS guard: cliente comum não pode escolher modelo arbitrário no PATCH.
-    await enforceClientDefaultModel(body, { clientId: own.clientId, isAdmin: own.isAdmin }, ["ai_model"]);
+    // SaaS guard: cliente comum não pode escolher modelo arbitrário no PATCH (Admin real e impersonando podem).
+    await enforceClientDefaultModel(
+      body,
+      {
+        clientId: own.clientId,
+        isAdmin: own.isAdmin,
+        impersonating: own.impersonating,
+        claims: own.claims,
+      },
+      ["ai_model"],
+    );
     if ("instance_name" in body) {
       const access = await validateCampaignInstanceAccess(own.clientId, String(body.instance_name));
       if (!access.ok) {

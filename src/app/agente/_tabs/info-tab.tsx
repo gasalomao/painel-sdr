@@ -135,7 +135,8 @@ export type InfoTabProps = {
   targetModel: string; setTargetModel: (v: string) => void;
   fallbackModel?: string; setFallbackModel?: (v: string) => void;
   modelOptions: GroupableModel[];
-  isAdmin?: boolean;  // só admin vê/altera modelo de IA (controle de custo)
+  isAdmin?: boolean;  // privilégios administrativos reais (não impersonando)
+  canConfigureAiModels?: boolean;  // admin real ou impersonando — libera apenas seletores de modelo/raciocínio
   defaultAiModel?: string | null;  // modelo padrão da conta definido pelo admin
   appUrl: string; setAppUrl: (v: string) => void;
   vinculoInstance: string; setVinculoInstance: (v: string) => void;
@@ -497,6 +498,7 @@ function AdvancedSection({ children, label = "Opções avançadas" }: { children
 }
 
 export function InfoTab(p: InfoTabProps) {
+  const canEditModels = Boolean(p.canConfigureAiModels ?? p.isAdmin);
   const [uploadingImg, setUploadingImg] = useState(false);
   const { savingConfig } = p;
   // Preset de identidade aplicado por último (só pra destaque visual dos cards)
@@ -773,7 +775,7 @@ export function InfoTab(p: InfoTabProps) {
             </div>
           </div>
 
-          {p.isAdmin ? (
+          {canEditModels ? (
             <div className="space-y-2">
               <label htmlFor="agent-model" className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Modelo de IA (Gemini ou OpenRouter)</label>
               <select
@@ -1148,7 +1150,7 @@ export function InfoTab(p: InfoTabProps) {
               <div className="flex flex-col sm:flex-row gap-2">
                 <Input
                   value={p.appUrl}
-                  readOnly={!p.isAdmin && Boolean(p.onSavePublicUrl)}
+                  readOnly={!p.isAdmin}
                   onChange={(e) => p.setAppUrl(e.target.value)}
                   placeholder="https://seu-dominio.com"
                   className="bg-white/5 border-white/10 h-10 rounded-xl text-xs flex-1"
@@ -1672,36 +1674,36 @@ export function InfoTab(p: InfoTabProps) {
               )}
             </div>
 
-            {/* Web Search MCP + Modo de Raciocínio (custo extra — somente admin) */}
+            {/* Web Search MCP (custo extra — somente admin real) */}
             {p.isAdmin && (
-              <>
-                <ToggleRow
-                  label="Pesquisar na internet (MCP)"
-                  labelColor="text-cyan-400"
-                  color="cyan"
-                  checked={p.webSearchEnabled}
-                  onChange={p.setWebSearchEnabled}
-                  hint={<>Habilita a tool <code className="text-cyan-300">web_search</code> (DuckDuckGo, sem chave). Funciona em qualquer modelo. Use quando precisar de fato/dado atualizado.</>}
-                />
+              <ToggleRow
+                label="Pesquisar na internet (MCP)"
+                labelColor="text-cyan-400"
+                color="cyan"
+                checked={p.webSearchEnabled}
+                onChange={p.setWebSearchEnabled}
+                hint={<>Habilita a tool <code className="text-cyan-300">web_search</code> (DuckDuckGo, sem chave). Funciona em qualquer modelo. Use quando precisar de fato/dado atualizado.</>}
+              />
+            )}
 
-                {/* Modo de Raciocínio UNIVERSAL — funciona em todos os modelos */}
-                <div className="space-y-2">
-                  <label className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Modo de Raciocínio (custo) — vale para todos os modelos</label>
-                  <select
-                    value={p.reasoningMode}
-                    onChange={(e) => p.setReasoningMode(Number(e.target.value) as 0 | 1 | 2 | 3)}
-                    className="w-full bg-white/5 border border-amber-400/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-amber-400/50"
-                  >
-                    <option value={0} className="bg-neutral-900 text-white">Econômico — sem raciocínio extra (recomendado p/ SDR)</option>
-                    <option value={1} className="bg-neutral-900 text-white">Equilibrado — pouco raciocínio (tools/agendamento)</option>
-                    <option value={2} className="bg-neutral-900 text-white">Intenso — raciocínio total (casos complexos, mais caro)</option>
-                    <option value={3} className="bg-neutral-900 text-white">Think Máximo — força máxima inteligência + max tokens (mais caro, qualquer modelo)</option>
-                  </select>
-                  <p className="text-[11px] text-white/40 leading-relaxed">
-                    Controla quanto a IA &quot;pensa&quot; antes de responder — <strong>em qualquer modelo</strong> (GPT, Claude, Gemini, DeepSeek). No modo <strong>Econômico</strong> responde direto (gasta menos token, ideal pra SDR). Suba pra <strong>Equilibrado</strong> se usar agendamento/tools, ou <strong>Intenso</strong> em casos complexos. <strong>Think Máximo</strong> força máxima inteligência (boost tokens + temperatura otimizada) em qualquer provedor. Modelos sem suporte ignoram silencioso.
-                  </p>
-                </div>
-              </>
+            {/* Modo de Raciocínio UNIVERSAL — admin real ou impersonando */}
+            {canEditModels && (
+              <div className="space-y-2">
+                <label className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">Modo de Raciocínio (custo) — vale para todos os modelos</label>
+                <select
+                  value={p.reasoningMode}
+                  onChange={(e) => p.setReasoningMode(Number(e.target.value) as 0 | 1 | 2 | 3)}
+                  className="w-full bg-white/5 border border-amber-400/20 text-white h-12 rounded-xl text-sm px-3 focus:outline-none focus:ring-1 focus:ring-amber-400/50"
+                >
+                  <option value={0} className="bg-neutral-900 text-white">Econômico — sem raciocínio extra (recomendado p/ SDR)</option>
+                  <option value={1} className="bg-neutral-900 text-white">Equilibrado — pouco raciocínio (tools/agendamento)</option>
+                  <option value={2} className="bg-neutral-900 text-white">Intenso — raciocínio total (casos complexos, mais caro)</option>
+                  <option value={3} className="bg-neutral-900 text-white">Think Máximo — força máxima inteligência + max tokens (mais caro, qualquer modelo)</option>
+                </select>
+                <p className="text-[11px] text-white/40 leading-relaxed">
+                  Controla quanto a IA &quot;pensa&quot; antes de responder — <strong>em qualquer modelo</strong> (GPT, Claude, Gemini, DeepSeek). No modo <strong>Econômico</strong> responde direto (gasta menos token, ideal pra SDR). Suba pra <strong>Equilibrado</strong> se usar agendamento/tools, ou <strong>Intenso</strong> em casos complexos. <strong>Think Máximo</strong> força máxima inteligência (boost tokens + temperatura otimizada) em qualquer provedor. Modelos sem suporte ignoram silencioso.
+                </p>
+              </div>
             )}
 
             {/* Limite de Tokens de Saída & Temperatura (avançado) */}
@@ -1868,8 +1870,8 @@ export function InfoTab(p: InfoTabProps) {
                         aria-pressed={(p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"}
                         onClick={() => p.setSdrEnrichmentDossierMode?.("strategic")}
                         className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${(p.sdrEnrichmentDossierMode ?? "strategic") === "strategic"
-                            ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
-                            : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
+                          ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
+                          : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
                           }`}
                       >
                         <span className="text-xs font-semibold block">Bastidores discretos (Recomendado)</span>
@@ -1882,8 +1884,8 @@ export function InfoTab(p: InfoTabProps) {
                         aria-pressed={p.sdrEnrichmentDossierMode === "full"}
                         onClick={() => p.setSdrEnrichmentDossierMode?.("full")}
                         className={`rounded-md p-2.5 text-left border transition-colors cursor-pointer ${p.sdrEnrichmentDossierMode === "full"
-                            ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
-                            : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
+                          ? "bg-[#162b21] border-[#2f5e49] text-[#6ee7b7]"
+                          : "bg-[#181d19] border-[#303a32] text-[#a5b1a8] hover:text-[#edf2ee]"
                           }`}
                       >
                         <span className="text-xs font-semibold block">Personalização completa</span>
@@ -1974,7 +1976,7 @@ export function InfoTab(p: InfoTabProps) {
                       A IA avaliadora processa apenas as últimas mensagens trocadas para verificar se houve concordância formal, sem gastar tokens com a conversa inteira.
                     </p>
 
-                    {p.isAdmin ? (
+                    {canEditModels ? (
                       <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
                         <label
                           htmlFor="site-preview-eval-model"
@@ -2539,7 +2541,7 @@ export function InfoTab(p: InfoTabProps) {
                               Cada nicho precisa de um resumo diferente — escreva o seu. Em branco = resumo padrão.
                             </p>
                           </div>
-                          {p.isAdmin ? (
+                          {canEditModels ? (
                             <div>
                               <label className="text-[10px] uppercase font-semibold text-muted-foreground">Modelo de IA do resumo</label>
                               <select

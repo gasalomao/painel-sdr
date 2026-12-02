@@ -278,4 +278,65 @@ describe("X1ModelSelector", () => {
     });
     expect(select.value).toBe("legacy-custom-model");
   });
+
+  it("mapeia corretamente source 'global_setting' e 'client_override' da API", async () => {
+    mocks.fetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/inbox/x1-copilot/model") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            scope: "client",
+            activeModel: "gemini-2.5-flash",
+            source: "client_override",
+            globalModel: "auto:free-fast",
+            clientOverrideModel: "gemini-2.5-flash",
+            inheritedModel: "auto:free-fast",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/ai-models") {
+        return new Response(
+          JSON.stringify({ success: true, models: SAMPLE_MODELS }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    });
+
+    const { rerender } = render(<X1ModelSelector canConfigureAiModels impersonating />);
+    const triggerClient = await screen.findByRole("button", {
+      name: /Modelo do Copiloto X1 \(Cliente\): gemini-2\.5-flash/i,
+    });
+    fireEvent.click(triggerClient);
+    expect(await screen.findByText(/override deste cliente/i)).toBeInTheDocument();
+
+    mocks.fetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/inbox/x1-copilot/model") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            scope: "global",
+            activeModel: "auto:free-fast",
+            source: "global_setting",
+            globalModel: null,
+            clientOverrideModel: null,
+            inheritedModel: "auto:free-fast",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ success: true, models: SAMPLE_MODELS }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    rerender(<X1ModelSelector canConfigureAiModels impersonating={false} />);
+    await waitFor(() => {
+      expect(screen.getByText(/padrão global X1/i)).toBeInTheDocument();
+    });
+  });
 });

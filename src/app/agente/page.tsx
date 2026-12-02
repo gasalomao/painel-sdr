@@ -2051,7 +2051,8 @@ export default function AgentePage() {
                 targetModel={targetModel} setTargetModel={setTargetModel}
                 fallbackModel={fallbackModel} setFallbackModel={setFallbackModel}
                 modelOptions={modelOptions}
-                isAdmin={canConfigureAiModels}
+                isAdmin={isAdmin}
+                canConfigureAiModels={canConfigureAiModels}
                 defaultAiModel={defaultAiModel}
                 appUrl={appUrl} setAppUrl={setAppUrl}
                 vinculoInstance={vinculoInstance} setVinculoInstance={setVinculoInstance}

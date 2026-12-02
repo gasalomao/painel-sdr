@@ -3207,7 +3207,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
         await addCampaignLog(campaignId, `Personalizando mensagem com IA para ${target.nome_negocio}...`, "info");
         const aiText = await personalizeWithAI({
           baseMessage: text,
-          model: c.ai_model || "gemini-2.5-flash",
+          model: c.ai_model || "",
           customPrompt: c.ai_prompt ? renderTemplate(c.ai_prompt, renderCtx) : null,
           nomeEmpresa: effectiveCompanyName || "",
           ramo: target.ramo_negocio || "",
@@ -4635,7 +4635,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
     try {
       const aiText = await personalizeWithAI({
         baseMessage: baseText,
-        model: c.ai_model || "gemini-2.5-flash",
+        model: c.ai_model || "",
         customPrompt: c.ai_prompt ? renderTemplate(c.ai_prompt, renderCtx) : null,
         nomeEmpresa: effectiveCompanyName || "",
         ramo: target.ramo_negocio || "",
