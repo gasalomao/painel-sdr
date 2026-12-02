@@ -12,6 +12,7 @@
  */
 
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -276,6 +277,56 @@ export function validateDedicatedBrProxy(proxyUrl, proxyType) {
   };
 }
 
+export async function resolveAndPinDedicatedBrProxy(proxyUrl, proxyType, lookupFn = dns.lookup) {
+  const base = validateDedicatedBrProxy(proxyUrl, proxyType);
+  if (!base.ok) return base;
+
+  const parsed = new URL(base.proxy.server);
+  const host = parsed.hostname;
+  if (net.isIP(host.replace(/^\[|\]$/g, "")) !== 0) {
+    return base;
+  }
+
+  let resolved;
+  try {
+    resolved = await lookupFn(host, { all: true });
+  } catch {
+    return {
+      ok: false,
+      code: "proxy_required",
+      error: `Falha ao resolver DNS do proxy ${host}.`,
+    };
+  }
+
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    return {
+      ok: false,
+      code: "proxy_required",
+      error: `DNS do proxy ${host} não retornou endereços.`,
+    };
+  }
+
+  for (const addr of resolved) {
+    if (isPrivateOrLoopbackHost(addr.address)) {
+      return {
+        ok: false,
+        code: "proxy_required",
+        error: `DNS do proxy resolveu para IP privado/loopback bloqueado (${addr.address}).`,
+      };
+    }
+  }
+
+  const pinnedIp = resolved[0].address;
+  const formattedIp = net.isIP(pinnedIp) === 6 ? `[${pinnedIp}]` : pinnedIp;
+  return {
+    ok: true,
+    proxy: {
+      ...base.proxy,
+      server: `${parsed.protocol}//${formattedIp}${parsed.port ? `:${parsed.port}` : ""}`,
+    },
+  };
+}
+
 /**
  * Fingerprint determinístico 1:1 por conta (preservado entre reinícios da mesma conta).
  */
@@ -534,8 +585,8 @@ export async function sendFirstColdDm(params) {
   const slowMode = params.slowMode !== false;
   const preInteract = params.preInteract !== false;
 
-  // 1. BLOQUEIO DURO: exige proxy residencial/4G BR dedicado
-  const proxyCheck = validateDedicatedBrProxy(params.proxyUrl, params.proxyType);
+  // 1. BLOQUEIO DURO: exige proxy residencial/4G BR dedicado + DNS pinning
+  const proxyCheck = await resolveAndPinDedicatedBrProxy(params.proxyUrl, params.proxyType);
   if (!proxyCheck.ok) {
     return {
       statusCode: 400,

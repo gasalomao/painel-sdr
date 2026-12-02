@@ -15,8 +15,8 @@ import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
  *   (`true`/`false`) tem precedência sobre a regra derivada.
  * - Lead sem campanha/automação vinculada → liberado (não quebra fluxo manual).
  *
- * Em caso de erro de banco a política falha ABERTA (libera), para nunca
- * derrubar a geração de prévia de quem realmente vende site.
+ * Em caso de erro de banco a política falha FECHADA (bloqueia), para evitar
+ * geração indevida em fluxos somente disparo ou isolamento multi-tenant quebrado.
  */
 
 const CACHE_TTL_MS = 60_000;
@@ -93,15 +93,14 @@ export async function resolveSitePreviewPolicyForLeads(
   }
   if (missing.length === 0) return allowedByJid;
 
-  const failOpen = (jids: string[]) => {
+  const failClosed = (jids: string[]) => {
     for (const jid of jids) {
-      allowedByJid.set(jid, true);
-      writeCache(clientId, jid, true, nowMs);
+      allowedByJid.set(jid, false);
     }
   };
 
   if (!clientId || !supabase) {
-    failOpen(missing);
+    failClosed(missing);
     return allowedByJid;
   }
 
@@ -150,11 +149,13 @@ export async function resolveSitePreviewPolicyForLeads(
       const first = await supabase
         .from("automations")
         .select("id, site_generation_enabled, scrape_filters")
+        .eq("client_id", clientId)
         .in("id", automationIds);
       if (first.error) {
         const retry = await supabase
           .from("automations")
           .select("id, scrape_filters")
+          .eq("client_id", clientId)
           .in("id", automationIds);
         if (retry.error) throw retry.error;
         automations = (retry.data || []) as AutomationPolicyRow[];
@@ -213,8 +214,8 @@ export async function resolveSitePreviewPolicyForLeads(
 
     return allowedByJid;
   } catch (err) {
-    console.warn("[preview-policy] Falha ao resolver política; liberando prévia:", (err as Error)?.message);
-    failOpen(missing);
+    console.warn("[preview-policy] Falha ao resolver política; bloqueando prévia (fail-closed):", (err as Error)?.message);
+    failClosed(missing);
     return allowedByJid;
   }
 }
@@ -226,7 +227,7 @@ export async function isSitePreviewAllowedForLead(
   nowMs = Date.now()
 ): Promise<boolean> {
   const map = await resolveSitePreviewPolicyForLeads(clientId, [remoteJid], nowMs);
-  return map.get(String(remoteJid || "").trim()) !== false;
+  return map.get(String(remoteJid || "").trim()) === true;
 }
 
 /**

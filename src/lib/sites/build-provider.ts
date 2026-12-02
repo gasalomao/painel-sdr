@@ -122,14 +122,8 @@ export function createSiteBuildProvider(): SiteBuildProvider {
       const result = await (async (): Promise<WebsiteBuildResult> => {
       try {
         combined.throwIfAborted();
-        let apiKey = process.env.E2B_API_KEY?.trim(), template = process.env.E2B_SITE_TEMPLATE_ID?.trim();
-        // Preserve the original checkout's worker credential reload; tests never load local secrets.
-        if (process.env.NODE_ENV !== "test" && (!apiKey || !template)) {
-          const dotenv = await bounded(import("dotenv"));
-          dotenv.config({ path: join(process.cwd(), ".env.local"), override: true });
-          combined.throwIfAborted();
-          apiKey = process.env.E2B_API_KEY?.trim(); template = process.env.E2B_SITE_TEMPLATE_ID?.trim();
-        }
+        const apiKey = process.env.E2B_API_KEY?.trim();
+        const template = process.env.E2B_SITE_TEMPLATE_ID?.trim();
         if (!apiKey || !template) return failed(SITE_PROVIDER_NOT_CONFIGURED, started, kind, stage, "unconfigured");
         stage = "validation"; kind = "source";
         validateFiles(files);

@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Image from "next/image";
 import Link from "next/link";
 import { toast } from "sonner";
 import { ArrowRight, ExternalLink, LayoutTemplate, Plus, Trash2 } from "lucide-react";
@@ -16,7 +15,7 @@ import type { WebsiteBuild, WebsiteProject } from "@/lib/sites/types";
 
 function ProjectThumb({ projectId, fallback }: { projectId: string; fallback: string }): React.JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
-  const [shot, setShot] = useState<string | null>(null);
+  const [buildStatus, setBuildStatus] = useState<"ready" | "failed" | null>(null);
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
@@ -24,16 +23,23 @@ function ProjectThumb({ projectId, fallback }: { projectId: string; fallback: st
     const observer = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       observer.disconnect();
-      apiJson<{ builds: Omit<WebsiteBuild, "artifact">[] }>(`/api/sites/${projectId}/builds`, { signal: controller.signal }).then((data) => {
-        const thumb = data.builds.find((build) => build.screenshots?.desktop?.startsWith("data:image/png;base64,iVBOR"))?.screenshots.desktop ?? null;
-        if (!controller.signal.aborted) setShot(thumb);
+      apiJson<{ builds: Array<Pick<WebsiteBuild, "id" | "success" | "status">> }>(`/api/sites/${projectId}/builds?summary=1`, { signal: controller.signal }).then((data) => {
+        const latest = data.builds[0];
+        if (!controller.signal.aborted && latest) {
+          setBuildStatus(latest.success ? "ready" : "failed");
+        }
       }).catch(() => undefined);
     }, { rootMargin: "200px" });
     observer.observe(node);
     return () => { observer.disconnect(); controller.abort(); };
   }, [projectId]);
   return <div ref={ref} className={styles.thumb}>
-    {shot ? <Image unoptimized src={shot} alt="" fill sizes="420px" className="object-cover object-top" /> : <span aria-hidden="true">{fallback}</span>}
+    <span aria-hidden="true">{fallback}</span>
+    {buildStatus && (
+      <span className="absolute bottom-2 right-2 rounded bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
+        {buildStatus === "ready" ? "Build validado" : "Build pendente"}
+      </span>
+    )}
   </div>;
 }
 

@@ -328,6 +328,7 @@ describe("MMZap Logout & Auto-Wipe", () => {
 
     it("faz fallback automático para DELETE /sessions/:instance quando /logout retorna 404", async () => {
       process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+      process.env.MMZAP_WORKER_SECRET = "sec-1";
 
       const calls: Array<{ url: string; method: string }> = [];
       globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -351,6 +352,7 @@ describe("MMZap Logout & Auto-Wipe", () => {
 
     it("trata sessão ausente (404 no fallback DELETE) de forma idempotente", async () => {
       process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+      process.env.MMZAP_WORKER_SECRET = "sec-1";
 
       globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ error: "Not found" }), { status: 404 })) as unknown as typeof fetch;
 
@@ -392,6 +394,7 @@ describe("MMZap Logout & Auto-Wipe", () => {
 
     it("executa logout completo, reseta campos no Supabase e grava log system claro", async () => {
       process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+      process.env.MMZAP_WORKER_SECRET = "sec-1";
 
       const calls: Array<{ url: string; method: string }> = [];
       globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -457,6 +460,7 @@ describe("MMZap Logout & Auto-Wipe", () => {
 
     it("alinha reset_profile ao mesmo fluxo logout+wipe e grava log system", async () => {
       process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+      process.env.MMZAP_WORKER_SECRET = "sec-1";
 
       const calls: string[] = [];
       globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {

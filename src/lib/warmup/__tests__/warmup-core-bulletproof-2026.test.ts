@@ -450,6 +450,7 @@ describe("Warmup Core Bulletproof 2026 — Deliverables 1-7 + Audit Fixes", () =
 
     // Orquestrador: recupera erro transitório após 3h, preserva qr_required, e trata sessionLoggedOut/qr_pending em turno ativo
     process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+    process.env.MMZAP_WORKER_SECRET = "test-mmzap-secret";
     const chipTransientErr = makeChip({
       instance_name: "chip-err-3h",
       mmzap_browser_status: "error",
@@ -542,6 +543,7 @@ describe("Warmup Core Bulletproof 2026 — Deliverables 1-7 + Audit Fixes", () =
     // - chip-paused está em "paused_safety" no dia anterior -> reset diário volta para "idle"
     // - chip-camp está com MMZap "running" E tem follow-up campaign rodando -> MMZap encerrado ANTES do orchestrator!
     process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+    process.env.MMZAP_WORKER_SECRET = "test-mmzap-secret";
     const yesterdayIso = new Date(Date.now() - 28 * 3600_000).toISOString();
 
     state.channel_connections.push(

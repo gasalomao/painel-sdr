@@ -388,7 +388,7 @@ export function getBrazilHour(date = new Date()): number {
     hour12: false,
   });
   const parsed = parseInt(formatter.format(date), 10);
-  return Number.isNaN(parsed) ? date.getHours() : parsed;
+  return Number.isNaN(parsed) ? date.getHours() : parsed % 24;
 }
 
 /**

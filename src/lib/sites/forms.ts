@@ -82,6 +82,25 @@ export async function websiteFormPreflight(req: NextRequest): Promise<NextRespon
   } catch (error) { return sitesErrorResponse(error); }
 }
 
+export function extractClientIp(req: NextRequest): string | null {
+  const candidates: Array<string | null | undefined> = [];
+  const trustedHeader = process.env.SITE_FORMS_TRUSTED_IP_HEADER?.trim();
+  if (trustedHeader) {
+    candidates.push(req.headers.get(trustedHeader)?.split(",")[0]);
+  }
+  candidates.push(
+    req.headers.get("cf-connecting-ip"),
+    req.headers.get("x-real-ip"),
+    req.headers.get("x-forwarded-for")?.split(",")[0],
+    (req as { ip?: string }).ip,
+  );
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (trimmed && isIP(trimmed) !== 0) return trimmed;
+  }
+  return null;
+}
+
 export async function submitWebsiteForm(req: NextRequest): Promise<NextResponse> {
   let allowedOrigin: string | undefined;
   try {
@@ -91,12 +110,16 @@ export async function submitWebsiteForm(req: NextRequest): Promise<NextResponse>
     const payload = validateWebsiteForm({ ...body, project_id: body.project_id ?? queryProjectId });
     const context = await publishedFormContext(payload.project_id, req.headers.get("origin"));
     allowedOrigin = context.origin;
-    await admitForm(`form:project:${context.clientId}:${payload.project_id}`, 100);
-    const trustedHeader = process.env.SITE_FORMS_TRUSTED_IP_HEADER;
-    const address = trustedHeader ? req.headers.get(trustedHeader) : null;
-    const identity = address && isIP(address) ? createHash("sha256").update(`${payload.project_id}:${address}`).digest("hex") : "unknown";
-    await admitForm(`form:ip:${payload.project_id}:${identity}`, 10);
     if (payload.company) return NextResponse.json({ ok: true }, { status: 202, headers: cors(context.origin) });
+    await admitForm(`form:project:${context.clientId}:${payload.project_id}`, 100);
+    const address = extractClientIp(req);
+    const fallbackFingerprint = [req.headers.get("user-agent") ?? "", req.headers.get("accept-language") ?? ""].join("|").trim();
+    const identity = address
+      ? createHash("sha256").update(`${payload.project_id}:${address}`).digest("hex")
+      : fallbackFingerprint
+        ? `anon:${createHash("sha256").update(`${payload.project_id}:${fallbackFingerprint}`).digest("hex")}`
+        : "unknown";
+    await admitForm(`form:ip:${payload.project_id}:${identity}`, 10);
     const { project_id, idempotency_key, name, email, phone, message, consent } = payload;
     const { data, error } = await getSitesDb().rpc("website_submit_form", {
       p_client_id: context.clientId, p_project_id: project_id, p_idempotency_key: idempotency_key,

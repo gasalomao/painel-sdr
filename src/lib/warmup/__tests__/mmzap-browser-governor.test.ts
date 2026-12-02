@@ -448,6 +448,7 @@ describe("MMZap Browser Governor & Orchestrator", () => {
 
     // Teste de orquestração completa com rotação de proxy derrubando sessão desatualizada
     process.env.MMZAP_WORKER_URL = "http://worker.internal:3099";
+    process.env.MMZAP_WORKER_SECRET = "secret-test";
     state.whatsapp_warmup_configs.push(
       makeChipConfig({
         instance_name: "chip-rotated",
@@ -621,6 +622,7 @@ describe("MMZap Browser Governor & Orchestrator", () => {
       server: string;
       username?: string;
       password?: string;
+      allowLoopbackForTest?: boolean;
     }) => Promise<{ localPort: number; close: () => Promise<void> } | null>;
 
     const receivedProxyAuths: string[] = [];
@@ -651,6 +653,7 @@ describe("MMZap Browser Governor & Orchestrator", () => {
       server: `http://127.0.0.1:${upstreamAddr.port}`,
       username: "user_br",
       password: "secret_pw",
+      allowLoopbackForTest: true,
     });
     expect(tunnel).not.toBeNull();
 

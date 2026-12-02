@@ -10,6 +10,7 @@
  *   e segue operando pelo IP da VPS marcando `proxy_pending_rotation: true` para resgate automático ao subir novo `.txt`.
  */
 
+import dns from "node:dns/promises";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
@@ -401,6 +402,24 @@ export async function testProxyEndpointConnectivity(
     return { ok: false, error: "Host privado bloqueado" };
   }
 
+  let connectHost = proxy.host;
+  if (net.isIP(proxy.host) === 0) {
+    try {
+      const resolved = await dns.lookup(proxy.host, { all: true });
+      if (!Array.isArray(resolved) || resolved.length === 0) {
+        return { ok: false, error: `Falha ao resolver DNS do proxy ${proxy.host}` };
+      }
+      for (const addr of resolved) {
+        if (isPrivateOrLocalHost(addr.address)) {
+          return { ok: false, error: `DNS do proxy resolveu para IP privado bloqueado (${addr.address})` };
+        }
+      }
+      connectHost = resolved[0].address;
+    } catch {
+      return { ok: false, error: `Falha ao resolver DNS do proxy ${proxy.host}` };
+    }
+  }
+
   return new Promise((resolve) => {
     let settled = false;
     const finish = (res: { ok: boolean; error?: string; authFailed?: boolean }) => {
@@ -411,7 +430,7 @@ export async function testProxyEndpointConnectivity(
       resolve(res);
     };
 
-    const socket = net.createConnection({ host: proxy.host, port: proxy.port });
+    const socket = net.createConnection({ host: connectHost, port: proxy.port });
     const timer = setTimeout(() => {
       finish({ ok: false, error: `Timeout (${timeoutMs}ms) conectando ao proxy ${proxy.host}:${proxy.port}` });
     }, timeoutMs);
@@ -663,19 +682,25 @@ export async function inspectProxyGeoAsn(
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3000);
-    const res = (await fetch(
-      `http://ip-api.com/json/${encodeURIComponent(cleanHost)}?fields=status,countryCode,country,hosting,proxy,mobile,isp`,
-      { signal: ctrl.signal }
-    )
-      .then((r) => r.json())
+    const proKey = process.env.IP_API_PRO_KEY?.trim();
+    const geoUrl = proKey
+      ? `https://pro.ip-api.com/json/${encodeURIComponent(cleanHost)}?key=${encodeURIComponent(proKey)}&fields=status,countryCode,country,hosting,proxy,mobile,isp`
+      : `https://ipwho.is/${encodeURIComponent(cleanHost)}`;
+    const res = (await fetch(geoUrl, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)) as {
       status?: string;
+      success?: boolean;
       countryCode?: string;
+      country_code?: string;
       country?: string;
       hosting?: boolean;
       proxy?: boolean;
       mobile?: boolean;
       isp?: string;
+      type?: string;
+      security?: { hosting?: boolean; proxy?: boolean; vpn?: boolean; tor?: boolean };
+      connection?: { isp?: string; org?: string };
     } | null;
     clearTimeout(timer);
 
@@ -687,6 +712,21 @@ export async function inspectProxyGeoAsn(
         proxy: Boolean(res.proxy),
         mobile: Boolean(res.mobile),
         isp: res.isp ? String(res.isp) : null,
+        checkedAt: now,
+      };
+      if (_geoIntelCache.size > 500) _geoIntelCache.clear();
+      _geoIntelCache.set(cleanHost, entry);
+      return entry;
+    }
+
+    if (res?.success === true) {
+      const entry: ProxyGeoIntel = {
+        countryCode: res.country_code ? String(res.country_code).toUpperCase() : null,
+        country: res.country ? String(res.country) : null,
+        hosting: Boolean(res.security?.hosting || res.type === "hosting"),
+        proxy: Boolean(res.security?.proxy || res.security?.vpn || res.security?.tor),
+        mobile: false,
+        isp: res.connection?.isp ? String(res.connection.isp) : res.connection?.org ? String(res.connection.org) : null,
         checkedAt: now,
       };
       if (_geoIntelCache.size > 500) _geoIntelCache.clear();
@@ -736,7 +776,8 @@ export async function countInstancesUsingVpsIp(
     }>) {
       const name = String(c?.instance_name || "").trim();
       if (!name || name === excludeInstanceName) continue;
-      if (c.provider === "whatsapp_cloud") continue;
+      const prov = String(c.provider || "").trim().toLowerCase();
+      if (prov === "whatsapp_cloud" || prov === "instagram_official" || prov === "instagram_browser" || prov.startsWith("instagram")) continue;
       const cfg = (c.provider_config || {}) as Record<string, unknown>;
       const mode = String(cfg.proxy_mode || "");
       const hasDedicatedProxy =

@@ -1362,17 +1362,23 @@ export async function checkProxyIpIntel(
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 2500);
-    const geoRes = (await fetch(
-      `http://ip-api.com/json/${encodeURIComponent(cleanHost)}?fields=status,countryCode,country,hosting,isp`,
-      { signal: ctrl.signal }
-    )
-      .then((r) => r.json())
+    const proKey = process.env.IP_API_PRO_KEY?.trim();
+    const geoUrl = proKey
+      ? `https://pro.ip-api.com/json/${encodeURIComponent(cleanHost)}?key=${encodeURIComponent(proKey)}&fields=status,countryCode,country,hosting,isp`
+      : `https://ipwho.is/${encodeURIComponent(cleanHost)}`;
+    const geoRes = (await fetch(geoUrl, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
       .catch(() => null)) as {
       status?: string;
+      success?: boolean;
       countryCode?: string;
+      country_code?: string;
       country?: string;
       hosting?: boolean;
       isp?: string;
+      type?: string;
+      security?: { hosting?: boolean };
+      connection?: { isp?: string; org?: string };
     } | null;
     clearTimeout(timer);
 
@@ -1382,6 +1388,19 @@ export async function checkProxyIpIntel(
         country: geoRes.country ? String(geoRes.country) : null,
         hosting: Boolean(geoRes.hosting),
         isp: geoRes.isp ? String(geoRes.isp) : null,
+        checkedAt: now,
+      };
+      pruneMapToLimit(_proxyIntelCache, 500);
+      _proxyIntelCache.set(cleanHost, entry);
+      return entry;
+    }
+
+    if (geoRes?.success === true) {
+      const entry: ProxyIpIntel = {
+        countryCode: geoRes.country_code ? String(geoRes.country_code).toUpperCase() : null,
+        country: geoRes.country ? String(geoRes.country) : null,
+        hosting: Boolean(geoRes.security?.hosting || geoRes.type === "hosting"),
+        isp: geoRes.connection?.isp ? String(geoRes.connection.isp) : geoRes.connection?.org ? String(geoRes.connection.org) : null,
         checkedAt: now,
       };
       pruneMapToLimit(_proxyIntelCache, 500);

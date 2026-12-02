@@ -84,15 +84,21 @@ describe("Ciclo Completo Sarah SDR/Closer: Aceite -> Geração -> Duplo Vínculo
           return {
             update: vi.fn((payload) => {
               capturedLeadUpdates = payload;
-              return {
-                eq: vi.fn().mockResolvedValue({ error: null }),
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => chain),
+                maybeSingle: vi.fn().mockResolvedValue({ data: { id: 999 }, error: null }),
+                then: (resolve: (v: unknown) => void) => resolve({ error: null }),
               };
+              return chain;
             }),
           };
         }
         if (table === "automations" || table === "automation_logs") {
           return {
             select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
             limit: vi.fn().mockReturnThis(),
             maybeSingle: vi.fn().mockResolvedValue({ data: { id: "auto-sarah" } }),
             insert: vi.fn().mockResolvedValue({ error: null }),

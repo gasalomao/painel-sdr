@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as path from "node:path";
 import * as os from "node:os";
-import { pathToFileURL } from "node:url";
 import { getAiKeys } from "@/lib/ai-keys";
+import { extractGeminiUsage } from "@/lib/token-usage";
 import { validateHtmlCss } from "./impeccable-detector";
 
 export type QaViewport = "desktop" | "mobile";
@@ -55,6 +56,13 @@ export interface TripleQAReport {
     strengths: string[];
     weaknesses: string[];
     summary: string;
+    usage?: {
+      model: string;
+      provider: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+    };
   };
   screenshotBase64?: string;
   error?: string;
@@ -94,11 +102,11 @@ function findChromeExecutable(): string | undefined {
   return undefined;
 }
 
-function emptyAudit(viewport: QaViewport): ViewportAudit {
+function failedAudit(viewport: QaViewport, reason: string): ViewportAudit {
   return {
     viewport,
-    ok: true,
-    violations: [],
+    ok: false,
+    violations: [{ code: "qa-browser-failed", message: reason }],
     totalImages: 0,
     brokenImages: [],
     whatsappLinks: [],
@@ -219,8 +227,27 @@ async function evaluateGeometry(
   return page.evaluate(buildGeometryScript(spec.width, spec.height));
 }
 
+const QA_STATIC_MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+};
+
 /**
- * Abre o alvo (URL http(s) ou file://) no Chromium headless e audita os
+ * Abre o alvo (URL http/https apenas) no Chromium headless e audita os
  * viewports pedidos com a mesma instância de browser.
  */
 export async function auditViewports(
@@ -228,6 +255,11 @@ export async function auditViewports(
   viewports: QaViewport[],
   screenshotFor?: QaViewport
 ): Promise<ViewportAudit[]> {
+  if (!/^https?:\/\//i.test(target)) {
+    console.warn("[qa-inspector] Alvo rejeitado: apenas URLs http(s) são permitidas.");
+    return [];
+  }
+
   const executablePath = findChromeExecutable();
   if (!executablePath) {
     console.warn("[qa-inspector] Chrome não encontrado, pulando inspeção geométrica.");
@@ -250,7 +282,6 @@ export async function auditViewports(
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
-        "--allow-file-access-from-files",
       ],
     });
 
@@ -284,6 +315,7 @@ export async function auditViewports(
     }
   } catch (err: any) {
     console.warn("[qa-inspector] Falha na inspeção geométrica:", err?.message);
+    return [];
   } finally {
     if (browser) await browser.close().catch(() => {});
   }
@@ -292,10 +324,57 @@ export async function auditViewports(
 }
 
 /**
- * Gate pré-deploy: inspeciona o index.html local (file://) em Desktop e Mobile.
+ * Gate pré-deploy: serve o diretório local sobre um servidor HTTP efêmero em 127.0.0.1
+ * (nunca file:// com --allow-file-access-from-files) e inspeciona Desktop e Mobile.
  */
 export async function inspectLocalHtmlGeometry(htmlPath: string): Promise<ViewportAudit[]> {
-  return auditViewports(pathToFileURL(htmlPath).href, ["desktop", "mobile"]);
+  const resolvedEntry = path.resolve(htmlPath);
+  const baseDir = path.dirname(resolvedEntry);
+  const entryName = path.basename(resolvedEntry);
+
+  const server = http.createServer((req, res) => {
+    try {
+      const rawUrl = (req.url || "/").split("?")[0] || "/";
+      const decoded = decodeURIComponent(rawUrl);
+      const rel = decoded === "/" ? entryName : decoded.replace(/^\/+/, "");
+      const candidate = path.resolve(baseDir, rel);
+      const insideBase = candidate === resolvedEntry || candidate.startsWith(baseDir + path.sep);
+      if (!insideBase) {
+        res.statusCode = 403;
+        res.end("Forbidden");
+        return;
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      const contentType = QA_STATIC_MIME_TYPES[ext];
+      if (!contentType || path.basename(candidate).startsWith(".")) {
+        res.statusCode = 404;
+        res.end("Not found");
+        return;
+      }
+      const data = fs.readFileSync(candidate);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", contentType);
+      res.end(data);
+    } catch {
+      res.statusCode = 404;
+      res.end("Not found");
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  try {
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    if (!port) return [];
+    const targetUrl = `http://127.0.0.1:${port}/${encodeURIComponent(entryName)}`;
+    return await auditViewports(targetUrl, ["desktop", "mobile"]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 /**
@@ -358,6 +437,7 @@ export async function inspectDomMobile(url: string): Promise<{
 
 /**
  * Camada 3: Crítica Estética e Funcional via LLM Vision (Checklist Impeccable).
+ * Fail-closed: retorna score 0 se screenshot estiver ausente ou se todos os provedores falharem.
  */
 export async function critiqueWithVision(opts: {
   screenshotBase64?: string;
@@ -368,15 +448,22 @@ export async function critiqueWithVision(opts: {
   strengths: string[];
   weaknesses: string[];
   summary: string;
+  usage?: {
+    model: string;
+    provider: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
 }> {
   const { screenshotBase64, leadName = "Empresa", niche = "Serviços Locais" } = opts;
 
   if (!screenshotBase64) {
     return {
-      score: 85,
-      strengths: ["Estrutura base gerada e publicada"],
+      score: 0,
+      strengths: [],
       weaknesses: ["Screenshot não disponível para avaliação visual por IA"],
-      summary: "Avaliação baseada nos testes estruturais e HTTP.",
+      summary: "Auditoria visual reprovada (fail-closed): screenshot indisponível.",
     };
   }
 
@@ -397,13 +484,19 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
   "summary": "Frase resumindo a impressão visual do site"
 }`;
 
-  // 1. Tenta o gateway local 9Router (suporta visão multimodal do combo-principal)
+  // 1. Tenta o gateway 9Router respeitando ROUTER_BASE_URL
+  const rawRouterBase = (process.env.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1").replace(/\/+$/, "");
+  const routerChatUrl = rawRouterBase.endsWith("/v1")
+    ? `${rawRouterBase}/chat/completions`
+    : `${rawRouterBase}/v1/chat/completions`;
+  const routerApiKey = process.env.ROUTER_API_KEY?.trim() || "sk-9router";
+
   try {
-    const ninerouterRes = await fetch("http://127.0.0.1:20128/v1/chat/completions", {
+    const ninerouterRes = await fetch(routerChatUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer sk-9router",
+        Authorization: `Bearer ${routerApiKey}`,
       },
       body: JSON.stringify({
         model: "combo-principal",
@@ -430,12 +523,28 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]);
-        return {
-          score: typeof parsed.score === "number" ? parsed.score : 88,
-          strengths: Array.isArray(parsed.strengths) ? parsed.strengths : ["Design autoral e refinado"],
-          weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
-          summary: typeof parsed.summary === "string" ? parsed.summary : "Site visualmente aprovado.",
-        };
+        if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+          const promptTokens = Number(data?.usage?.prompt_tokens || 0);
+          const completionTokens = Number(data?.usage?.completion_tokens || 0);
+          const totalTokens = Number(data?.usage?.total_tokens || promptTokens + completionTokens);
+          return {
+            score: Math.max(0, Math.min(100, parsed.score)),
+            strengths: Array.isArray(parsed.strengths) ? parsed.strengths : [],
+            weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
+            summary: typeof parsed.summary === "string" ? parsed.summary : "Site visualmente avaliado.",
+            ...(totalTokens > 0
+              ? {
+                  usage: {
+                    model: String(data?.model || "combo-principal"),
+                    provider: "9Router",
+                    promptTokens,
+                    completionTokens,
+                    totalTokens,
+                  },
+                }
+              : {}),
+          };
+        }
       }
     }
   } catch {
@@ -466,12 +575,24 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]);
-        return {
-          score: typeof parsed.score === "number" ? parsed.score : 85,
-          strengths: Array.isArray(parsed.strengths) ? parsed.strengths : ["Visual limpo"],
-          weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
-          summary: typeof parsed.summary === "string" ? parsed.summary : "Design aprovado.",
-        };
+        if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+          const gUsage = extractGeminiUsage(res.response);
+          return {
+            score: Math.max(0, Math.min(100, parsed.score)),
+            strengths: Array.isArray(parsed.strengths) ? parsed.strengths : [],
+            weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
+            summary: typeof parsed.summary === "string" ? parsed.summary : "Design avaliado.",
+            ...(gUsage.totalTokens > 0
+              ? {
+                  usage: {
+                    model: "gemini-2.5-flash",
+                    provider: "Gemini",
+                    ...gUsage,
+                  },
+                }
+              : {}),
+          };
+        }
       }
     }
   } catch (err: any) {
@@ -479,10 +600,10 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
   }
 
   return {
-    score: 88,
-    strengths: ["Layout mobile responsivo", "Estrutura visual autoral", "Zero imagens quebradas"],
-    weaknesses: [],
-    summary: "Aprovado com base nos gates técnicos do DOM e inspeção responsiva.",
+    score: 0,
+    strengths: [],
+    weaknesses: ["Falha na auditoria visual por IA (9Router e Gemini indisponíveis ou resposta inválida)"],
+    summary: "Auditoria visual reprovada (fail-closed): provedor de visão falhou.",
   };
 }
 
@@ -500,22 +621,24 @@ export async function inspectAutonomousSitePreview(opts: {
   const httpResult = await checkHttpHealth(url);
 
   // 2. Sintaxe CSS do HTML publicado
-  let css: { valid: boolean; errors: string[] } = { valid: true, errors: [] };
+  let css: { valid: boolean; errors: string[] } = { valid: false, errors: ["HTML inacessível para validação CSS"] };
   try {
     const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteQA/1.0)" } });
     if (res.ok) {
       const html = await res.text();
       const validation = validateHtmlCss(html);
       css = { valid: validation.valid, errors: validation.errors };
+    } else {
+      css = { valid: false, errors: [`HTTP ${res.status} ao buscar HTML`] };
     }
   } catch {
-    // sem HTML não há como validar CSS; o healthcheck já sinaliza
+    // mantém fail-closed
   }
 
   // 3. Geometria real em Desktop 1440x900 e Mobile 375x812
   const audits = await auditViewports(url, ["desktop", "mobile"], "mobile");
-  const desktop = audits.find((a) => a.viewport === "desktop") || emptyAudit("desktop");
-  const mobile = audits.find((a) => a.viewport === "mobile") || emptyAudit("mobile");
+  const desktop = audits.find((a) => a.viewport === "desktop") || failedAudit("desktop", "Inspeção Chromium indisponível ou falhou no viewport desktop.");
+  const mobile = audits.find((a) => a.viewport === "mobile") || failedAudit("mobile", "Inspeção Chromium indisponível ou falhou no viewport mobile.");
 
   // 4. Avaliação Estética com LLM Vision
   const critiqueResult = await critiqueWithVision({
@@ -524,9 +647,12 @@ export async function inspectAutonomousSitePreview(opts: {
     niche,
   });
 
+  const browserFailed = audits.length < 2;
+  const visionFailed = critiqueResult.score <= 0;
+
   let finalScore = critiqueResult.score;
 
-  if (!httpResult.ok) finalScore = 0;
+  if (!httpResult.ok || browserFailed || visionFailed) finalScore = 0;
   if (!css.valid) finalScore -= 40;
   if (desktop.brokenImages.length > 0) finalScore -= desktop.brokenImages.length * 15;
   if (mobile.brokenImages.length > 0) finalScore -= mobile.brokenImages.length * 15;
@@ -539,9 +665,11 @@ export async function inspectAutonomousSitePreview(opts: {
   if (finalScore < 0) finalScore = 0;
   if (finalScore > 100) finalScore = 100;
 
-  // Gate de aprovação: HTTP 200, CSS válido, geometria limpa nos 2 viewports.
+  // Gate de aprovação: HTTP 200, CSS válido, geometria limpa nos 2 viewports, Vision OK.
   const passed =
     httpResult.ok &&
+    !browserFailed &&
+    !visionFailed &&
     css.valid &&
     desktop.ok &&
     mobile.ok &&
@@ -550,6 +678,12 @@ export async function inspectAutonomousSitePreview(opts: {
     !desktop.hasHorizontalOverflow &&
     !mobile.hasHorizontalOverflow &&
     finalScore >= 75;
+
+  const errorMessage = browserFailed
+    ? "Inspeção de navegador headless (Chrome/Puppeteer) falhou ou está indisponível."
+    : visionFailed
+      ? critiqueResult.summary
+      : undefined;
 
   return {
     passed,
@@ -567,5 +701,6 @@ export async function inspectAutonomousSitePreview(opts: {
     css,
     critique: critiqueResult,
     screenshotBase64: mobile.screenshotBase64,
+    ...(errorMessage ? { error: errorMessage } : {}),
   };
 }

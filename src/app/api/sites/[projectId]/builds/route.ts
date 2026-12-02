@@ -11,12 +11,26 @@ export async function GET(req: NextRequest, context: Context): Promise<NextRespo
   if (!ctx.ok) return ctx.response;
   try {
     const project = await getProject(ctx.clientId, (await context.params).projectId);
-    const { data, error } = await ctx.db.from("website_builds").select("id,client_id,project_id,revision_id,status,success,logs,errors,warnings,duration_ms,screenshots,qa,created_at")
-      .eq("client_id", ctx.clientId).eq("project_id", project.id).order("created_at", { ascending: false }).limit(10);
+    const summary = req.nextUrl.searchParams.get("summary") === "1";
+    const columns = summary
+      ? "id,client_id,project_id,revision_id,status,success,duration_ms,created_at"
+      : "id,client_id,project_id,revision_id,status,success,logs,errors,warnings,duration_ms,screenshots,qa,created_at";
+    const { data, error } = await ctx.db.from("website_builds").select(columns)
+      .eq("client_id", ctx.clientId).eq("project_id", project.id).order("created_at", { ascending: false }).limit(summary ? 1 : 10);
     if (error) throw new SitesError(503, "Não foi possível carregar os builds.");
+    if (summary) {
+      const builds = ((data ?? []) as unknown as Array<Omit<WebsiteBuild, "artifact" | "logs" | "errors" | "warnings" | "screenshots" | "qa">>).map((build) => ({
+        ...build,
+        logs: "",
+        errors: [],
+        warnings: [],
+        screenshots: {},
+      }));
+      return NextResponse.json({ builds }, { headers: { "Cache-Control": "no-store" } });
+    }
     // ponytail: screenshots base64 pesam centenas de KB por build; só o build mais recente e os da revisão
     // atual saem completos (thumb da lista + checagem de reuso de publicação). Upgrade: endpoint de screenshot sob demanda.
-    const builds = ((data ?? []) as Omit<WebsiteBuild, "artifact">[]).map((build, index) =>
+    const builds = ((data ?? []) as unknown as Omit<WebsiteBuild, "artifact">[]).map((build, index) =>
       index === 0 || build.revision_id === project.current_revision_id ? build : { ...build, screenshots: {} });
     return NextResponse.json({ builds }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) { return sitesErrorResponse(error); }

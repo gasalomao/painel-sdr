@@ -75,9 +75,8 @@ export async function listWebsiteModels(settings: WebsiteSettings, force = false
     inputModalities: ["text", "image"],
     outputModalities: ["text"],
     contextLength: m.id.includes("pro") ? 2_000_000 : 1_000_000,
-    pricing: { prompt: "0", completion: "0" },
     provider: "gemini",
-    isFree: true,
+    isFree: false,
   }));
 
   const gatewayModels: WebsiteModel[] = (gatewayList ?? []).map((m) => ({
@@ -87,9 +86,8 @@ export async function listWebsiteModels(settings: WebsiteSettings, force = false
     inputModalities: ["text", "image"],
     outputModalities: ["text"],
     contextLength: 128_000,
-    pricing: { prompt: "0", completion: "0" },
     provider: "gateway",
-    isFree: true,
+    isFree: false,
   }));
 
   const nvidiaModels: WebsiteModel[] = (nvidiaList ?? []).map((m) => ({
@@ -99,9 +97,8 @@ export async function listWebsiteModels(settings: WebsiteSettings, force = false
     inputModalities: ["text"],
     outputModalities: ["text"],
     contextLength: m.contextLength ?? 128_000,
-    pricing: { prompt: "0", completion: "0" },
     provider: "nvidia",
-    isFree: true,
+    isFree: false,
   }));
 
   const openRouterProcessed: WebsiteModel[] = (openRouterModels ?? []).map((m) => {
@@ -187,7 +184,13 @@ export function selectWebsiteModels(models: WebsiteModel[], settings: WebsiteSet
   if (mode === "manual" && !vision) {
     if (!primary) throw new Error("Modelo manual indisponível ou sem suporte a ferramentas.");
     const fallbacks = candidates
-      .filter((m) => m.id !== primary.id && (!primary.isFree || m.isFree || primary.provider === "gateway" || m.provider === "gateway" || m.provider === "openrouter"))
+      .filter((m) => {
+        if (m.id === primary.id) return false;
+        if (freeOpenRouter(m)) return true;
+        if (primary.isFree) return false;
+        if (primary.provider === "gateway") return m.provider === "gateway";
+        return m.provider === primary.provider;
+      })
       .sort((a, b) => modelReliabilityScore(b, primary) - modelReliabilityScore(a, primary) || a.id.localeCompare(b.id));
     return [primary, ...fallbacks].slice(0, 3);
   }

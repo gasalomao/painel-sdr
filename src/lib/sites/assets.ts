@@ -142,11 +142,17 @@ function assertAssetScope(asset: WebsiteAsset, clientId: string, projectId: stri
   if (asset.client_id !== clientId || asset.project_id !== projectId || asset.path !== websiteAssetPath(clientId, projectId, asset.id, asset.mime)) throw new WebsiteInstructionError("Asset fora do projeto.", 404);
 }
 
+function getStorageClient() {
+  if (!supabaseAdmin) throw new WebsiteInstructionError("Storage do Site Studio indisponível.", 503);
+  return supabaseAdmin;
+}
+
 async function signAssets(clientId: string, projectId: string, assets: WebsiteAsset[]): Promise<WebsiteAsset[]> {
+  const storageClient = getStorageClient();
   assets.forEach((asset) => assertAssetScope(asset, clientId, projectId));
   return Promise.all(assets.map(async (asset) => {
     if (asset.status === "deleting") throw new WebsiteInstructionError("Asset em exclusão.", 409);
-    const { data, error } = await supabaseAdmin.storage.from(WEBSITE_ASSET_BUCKET).createSignedUrl(asset.path, WEBSITE_ASSET_URL_TTL);
+    const { data, error } = await storageClient.storage.from(WEBSITE_ASSET_BUCKET).createSignedUrl(asset.path, WEBSITE_ASSET_URL_TTL);
     if (error || !data?.signedUrl) throw new WebsiteInstructionError("Não foi possível assinar o asset.", 503);
     return { ...asset, url: data.signedUrl };
   }));
@@ -208,17 +214,22 @@ export async function uploadWebsiteAsset(clientId: string, projectId: string, up
     size: upload.bytes.length, width: image.width, height: image.height,
     purpose: upload.purpose, status: "pending", created_at: new Date().toISOString(),
   };
+  const storageClient = getStorageClient();
   const reserve = await getSitesDb().rpc("website_reserve_asset", {
     p_client_id: clientId, p_project_id: projectId, p_actor_id: actorId, p_asset: asset,
   });
   if (reserve.error) throw new WebsiteInstructionError("Não foi possível reservar o asset. Verifique os limites de armazenamento.", 409);
-  const { error: storageError } = await supabaseAdmin.storage.from(WEBSITE_ASSET_BUCKET).upload(asset.path, upload.bytes, { contentType: asset.mime, cacheControl: "300", upsert: false });
+  const { error: storageError } = await storageClient.storage.from(WEBSITE_ASSET_BUCKET).upload(asset.path, upload.bytes, { contentType: asset.mime, cacheControl: "300", upsert: false });
   if (storageError) {
     const { error: cleanupError } = await getSitesDb().from("website_assets").update({ status: "failed" }).eq("client_id", clientId).eq("project_id", projectId).eq("id", id).eq("status", "pending");
     throw new WebsiteInstructionError(cleanupError ? "Upload interrompido. Exclua o asset pendente antes de tentar novamente." : "Não foi possível armazenar a imagem.", 503);
   }
   const { data: confirmed, error: confirmError } = await getSitesDb().from("website_assets").update({ status: "ready" }).eq("client_id", clientId).eq("project_id", projectId).eq("id", id).eq("status", "pending").select("*").maybeSingle();
-  if (confirmError || !confirmed) throw new WebsiteInstructionError("Upload não pôde ser confirmado. Exclua o asset pendente e tente novamente.", 503);
+  if (confirmError || !confirmed) {
+    await storageClient.storage.from(WEBSITE_ASSET_BUCKET).remove([asset.path]).catch(() => undefined);
+    await getSitesDb().from("website_assets").update({ status: "failed" }).eq("client_id", clientId).eq("project_id", projectId).eq("id", id).eq("status", "pending");
+    throw new WebsiteInstructionError("Upload não pôde ser confirmado. Exclua o asset pendente e tente novamente.", 503);
+  }
   return (await signAssets(clientId, projectId, [confirmed as WebsiteAsset]))[0];
 }
 
@@ -237,13 +248,14 @@ export async function updateWebsiteAsset(clientId: string, projectId: string, as
     if (!["logo", "content", "reference"].includes(body.purpose as string)) throw new WebsiteInstructionError("Finalidade inválida.");
     patch.purpose = body.purpose as WebsiteAsset["purpose"];
   }
-  const { data, error } = await supabaseAdmin.from("website_assets").update(patch).eq("client_id", clientId).eq("project_id", projectId).eq("id", assetId).select("*").maybeSingle();
+  const { data, error } = await getSitesDb().from("website_assets").update(patch).eq("client_id", clientId).eq("project_id", projectId).eq("id", assetId).select("*").maybeSingle();
   if (error) throw new WebsiteInstructionError("Não foi possível atualizar o asset.", 503);
   if (!data) throw new WebsiteInstructionError("Asset não encontrado.", 404);
   return (await signAssets(clientId, projectId, [data as WebsiteAsset]))[0];
 }
 
 export async function deleteWebsiteAsset(clientId: string, projectId: string, assetId: string): Promise<void> {
+  const storageClient = getStorageClient();
   [clientId, projectId, assetId].forEach(assertWebsiteUuid);
   await getProject(clientId, projectId);
   const { data, error } = await getSitesDb().from("website_assets").select("*").eq("client_id", clientId).eq("project_id", projectId).eq("id", assetId).maybeSingle();
@@ -261,7 +273,7 @@ export async function deleteWebsiteAsset(clientId: string, projectId: string, as
     if (current.error || current.data) throw new WebsiteInstructionError("Asset alterado durante a exclusão. Tente novamente.", 409);
     return;
   }
-  const { error: storageError } = await supabaseAdmin.storage.from(WEBSITE_ASSET_BUCKET).remove([asset.path]);
+  const { error: storageError } = await storageClient.storage.from(WEBSITE_ASSET_BUCKET).remove([asset.path]);
   if (storageError) throw new WebsiteInstructionError("Não foi possível excluir o arquivo. Tente novamente.", 503);
   const { error: deleteError } = await getSitesDb().from("website_assets").delete().eq("client_id", clientId).eq("project_id", projectId).eq("id", assetId).eq("path", asset.path).eq("status", "deleting");
   if (deleteError) throw new WebsiteInstructionError("Arquivo removido; tente excluir novamente para concluir a limpeza do registro.", 503);

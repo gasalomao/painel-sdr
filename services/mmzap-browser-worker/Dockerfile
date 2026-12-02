@@ -24,11 +24,15 @@ COPY src ./src
 COPY README-EASYPANEL.md ./
 
 RUN mkdir -p /data/profiles /data/extensions/mmzap /opt/mmzap-extension \
-  && node src/install-default-mmzap.mjs
+  && node src/install-default-mmzap.mjs \
+  && (id -u pwuser >/dev/null 2>&1 || useradd -m -u 10001 pwuser) \
+  && chown -R pwuser:pwuser /app /data /opt/mmzap-extension
+
+USER pwuser
 
 EXPOSE 3099
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl -fsS http://127.0.0.1:3099/health || exit 1
 
-CMD ["sh", "-c", "xvfb-run --auto-servernum --server-args='-screen 0 1024x720x16' node src/server.mjs"]
+CMD ["sh", "-c", "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' node src/server.mjs"]

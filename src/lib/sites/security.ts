@@ -3,24 +3,18 @@
  */
 
 import { NextRequest } from "next/server";
+import { assertMutationOrigin } from "@/lib/sites/server";
 
 /**
- * Valida se a requisição veio de uma origem autorizada (e.g., sandbox do Site Studio)
- * Por enquanto, aceita qualquer origem - implementar validação real em produção
+ * Valida se a requisição de mutação veio da mesma origem (proteção CSRF).
  */
 export function assertWebsiteOrigin(request: NextRequest): void {
-  // TODO: Implementar validação real de origem em produção
-  // Por enquanto, aceita qualquer requisição autenticada
-  return;
+  assertMutationOrigin(request);
 }
 
 /**
- * Valida se a requisição tem um token válido do Site Studio
+ * Valida se a requisição tem um token válido do Site Studio (fail-closed).
  */
-export function validateWebsiteToken(token: string | null): boolean {
-  if (!token) return false;
-
-  // TODO: Implementar validação real de token
-  // Por enquanto, aceita qualquer token não-vazio
-  return token.length > 0;
+export function validateWebsiteToken(): boolean {
+  return false;
 }

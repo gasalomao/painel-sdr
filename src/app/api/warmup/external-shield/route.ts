@@ -53,8 +53,24 @@ export async function GET(req: NextRequest) {
     /* ignore */
   }
 
-  const diagnostics = await Promise.all(
-    Object.values(configs).map(async (cfg) => {
+  const configList = Object.values(configs);
+  const diagnostics: Array<{
+    instance_name: string;
+    shield_mode: string;
+    inbound_today: number;
+    inbound_total: number;
+    last_received_at: string | null;
+    webhook_ok: boolean;
+    webhook_url: string | null;
+    recent_webhook_upsert_at: string | null;
+  }> = new Array(configList.length);
+  const CONCURRENCY = 4;
+  let nextIdx = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIdx < configList.length) {
+      const idx = nextIdx++;
+      const cfg = configList[idx];
       let webhookOk = false;
       let webhookUrl: string | null = null;
       try {
@@ -74,7 +90,7 @@ export async function GET(req: NextRequest) {
 
       const lastUpsert = recentUpsertRows.find((r) => r.instance_name === cfg.instance_name);
 
-      return {
+      diagnostics[idx] = {
         instance_name: cfg.instance_name,
         shield_mode: cfg.external_warmup_mode || "off",
         inbound_today: cfg.external_warmup_inbound_today || 0,
@@ -84,7 +100,11 @@ export async function GET(req: NextRequest) {
         webhook_url: webhookUrl,
         recent_webhook_upsert_at: lastUpsert?.created_at || null,
       };
-    })
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, Math.max(1, configList.length)) }, () => runWorker())
   );
 
   return NextResponse.json({

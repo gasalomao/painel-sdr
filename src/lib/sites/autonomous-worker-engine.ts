@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { logTokenUsage } from "@/lib/token-usage";
 import { provisionLeadWorkspace } from "./workspace-provisioner";
 import { generateSiteWithAutoCorrection } from "./site-generation-loop";
 import { deployToVercel } from "./vercel-deployer";
@@ -23,10 +24,10 @@ export async function resolveInstanceForLead(
   clientId?: string | null,
   supabase = supabaseAdmin
 ): Promise<string | null> {
-  if (!supabase) return null;
+  if (!supabase || !clientId) return null;
 
-  // 1. Tenta a instância do histórico recente desta conversa
-  if (remoteJid && clientId) {
+  // 1. Tenta a instância do histórico recente desta conversa no mesmo tenant
+  if (remoteJid) {
     const { data: lastChat } = await supabase
       .from("chats_dashboard")
       .select("instance_name")
@@ -40,32 +41,16 @@ export async function resolveInstanceForLead(
     if (lastChat?.instance_name) return lastChat.instance_name;
   }
 
-  // 2. Tenta a instância vinculada ao tenant em channel_connections
-  if (clientId) {
-    const { data: conn } = await supabase
-      .from("channel_connections")
-      .select("instance_name")
-      .eq("client_id", clientId)
-      .order("status", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (conn?.instance_name) return conn.instance_name;
-  }
-
-  // 3. Fallback para qualquer conexão disponível no sistema
-  const { data: fallbackConn } = await supabase
+  // 2. Tenta a instância conectada vinculada ao tenant em channel_connections
+  const { data: conn } = await supabase
     .from("channel_connections")
     .select("instance_name")
+    .eq("client_id", clientId)
+    .order("status", { ascending: false })
     .limit(1)
     .maybeSingle();
 
-  return (
-    fallbackConn?.instance_name ||
-    process.env.EVOLUTION_INSTANCE_NAME ||
-    process.env.INSTANCE_NAME ||
-    null
-  );
+  return conn?.instance_name || null;
 }
 
 /**
@@ -80,26 +65,32 @@ export async function logAutonomousSiteEvent(
 ): Promise<void> {
   if (!supabase) return;
 
-  const clientId = typeof lead.client_id === "string" ? lead.client_id : null;
+  const clientId = typeof lead.client_id === "string" && lead.client_id.trim() ? lead.client_id.trim() : null;
   const leadId = lead.id;
+
+  if (!clientId) {
+    console.log(`[autonomous-site-log] [${level.toUpperCase()}] ${message}`);
+    return;
+  }
 
   try {
     let autoId: string | null = null;
 
-    // 1. Tenta extrair a automação vinculada diretamente ao lead (verificando existência)
+    // 1. Tenta extrair a automação vinculada diretamente ao lead (escopada por client_id)
     const directAutoId = (lead.business_details as any)?._automationCapture?.automationId || (lead as any).automation_id;
     if (typeof directAutoId === "string" && directAutoId.length > 10) {
       const { data: check } = await supabase
         .from("automations")
         .select("id")
         .eq("id", directAutoId)
+        .eq("client_id", clientId)
         .maybeSingle();
       if (check?.id) {
         autoId = check.id;
       }
     }
 
-    if (!autoId && clientId) {
+    if (!autoId) {
       const { data: auto } = await supabase
         .from("automations")
         .select("id")
@@ -112,23 +103,13 @@ export async function logAutonomousSiteEvent(
     }
 
     if (!autoId) {
-      const { data: anyAuto } = await supabase
-        .from("automations")
-        .select("id, client_id")
-        .limit(1)
-        .maybeSingle();
-
-      if (anyAuto?.id) autoId = anyAuto.id;
-    }
-
-    if (!autoId) {
       console.log(`[autonomous-site-log] [${level.toUpperCase()}] ${message}`);
       return;
     }
 
     const { error: insErr } = await supabase.from("automation_logs").insert({
       automation_id: autoId,
-      client_id: clientId || "00000000-0000-0000-0000-000000000001",
+      client_id: clientId,
       kind: "previa",
       level,
       message: String(message).slice(0, 1000),
@@ -164,10 +145,10 @@ export async function sendPingActiveMessage(
       : typeof lead.telefone === "string" && lead.telefone.replace(/\D/g, "").length >= 10
       ? `${lead.telefone.replace(/\D/g, "")}@s.whatsapp.net`
       : null;
-  const clientId = typeof lead.client_id === "string" ? lead.client_id : null;
+  const clientId = typeof lead.client_id === "string" && lead.client_id.trim() ? lead.client_id.trim() : null;
   const leadId = lead.id;
 
-  if (!remoteJid || !leadId || !supabase) return false;
+  if (!remoteJid || !leadId || !clientId || !supabase) return false;
 
   const instanceName = await resolveInstanceForLead(remoteJid, clientId, supabase);
   if (!instanceName) {
@@ -187,6 +168,7 @@ export async function sendPingActiveMessage(
     const { data: conn } = await supabase
       .from("channel_connections")
       .select("agent_id")
+      .eq("client_id", clientId)
       .eq("instance_name", instanceName)
       .maybeSingle();
 
@@ -195,6 +177,7 @@ export async function sendPingActiveMessage(
         .from("agent_settings")
         .select("options")
         .eq("id", conn.agent_id)
+        .eq("client_id", clientId)
         .maybeSingle();
 
       if (ag?.options) {
@@ -216,6 +199,21 @@ export async function sendPingActiveMessage(
     : `Oi! Tudo bem? Acabei de finalizar aqui no computador a prévia do site da ${nome} e já subi no ar para teste! Segue o link para dar uma olhadinha: ${link}. Me conta o que achou dessa estrutura inicial!`;
 
   const skipSend = opts?.skipWhatsApp || process.env.SKIP_PREVIEW_PING === "true";
+
+  // Claim atômico de idempotência antes de disparar o WhatsApp
+  const claimIso = new Date().toISOString();
+  const { data: claimed, error: claimErr } = await supabase
+    .from("leads_extraidos")
+    .update({ previa_ping_enviado_em: claimIso })
+    .eq("id", leadId)
+    .eq("client_id", clientId)
+    .is("previa_ping_enviado_em", null)
+    .select("id")
+    .maybeSingle();
+
+  if (claimErr || !claimed) {
+    return false;
+  }
 
   try {
     if (!skipSend) {
@@ -239,17 +237,13 @@ export async function sendPingActiveMessage(
       created_at: nowIso,
     });
 
-    const leadUpdates: Record<string, any> = {
-      previa_ping_enviado_em: nowIso,
-    };
     if (!confirmBeforeLink && link) {
-      leadUpdates.previa_link_enviado_em = nowIso;
+      await supabase
+        .from("leads_extraidos")
+        .update({ previa_link_enviado_em: nowIso })
+        .eq("id", leadId)
+        .eq("client_id", clientId);
     }
-
-    await supabase
-      .from("leads_extraidos")
-      .update(leadUpdates)
-      .eq("id", leadId);
 
     console.log(`[autonomous-worker] 🚀 #${leadId} Ping de atenção enviado ativamente via "${instanceName}" para ${remoteJid}`);
     await logAutonomousSiteEvent(
@@ -261,6 +255,12 @@ export async function sendPingActiveMessage(
     );
     return true;
   } catch (err: any) {
+    await supabase
+      .from("leads_extraidos")
+      .update({ previa_ping_enviado_em: null })
+      .eq("id", leadId)
+      .eq("client_id", clientId)
+      .eq("previa_ping_enviado_em", claimIso);
     console.error(`[autonomous-worker] Erro ao enviar Ping de atenção para lead #${leadId}:`, err?.message);
     return false;
   }
@@ -313,8 +313,19 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
     const { sendMessage } = await import("@/lib/channel");
 
     // Follow-up de 24h
-    if (elapsed >= TWENTY_FOUR_HOURS_MS && !lead.previa_fup_24h_enviado_em) {
+    if (elapsed >= TWENTY_FOUR_HOURS_MS && !lead.previa_fup_24h_enviado_em && lead.client_id) {
       const fup24hText = "Oi! Passando só pra saber se você conseguiu abrir o modelo do site no celular. Preciso saber se curtiu a ideia pra decidir se mantenho esse link de teste ativo aqui pra vocês!";
+      const claimIso = new Date().toISOString();
+      const { data: claimed24 } = await supabase
+        .from("leads_extraidos")
+        .update({ previa_fup_24h_enviado_em: claimIso })
+        .eq("id", lead.id)
+        .eq("client_id", lead.client_id)
+        .is("previa_fup_24h_enviado_em", null)
+        .select("id")
+        .maybeSingle();
+      if (!claimed24) continue;
+
       try {
         await sendMessage(lead.remoteJid, fup24hText, instanceName);
         const nowIso = new Date().toISOString();
@@ -331,11 +342,6 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
           created_at: nowIso,
         });
 
-        await supabase
-          .from("leads_extraidos")
-          .update({ previa_fup_24h_enviado_em: nowIso })
-          .eq("id", lead.id);
-
         console.log(`[autonomous-worker] ⏰ #${lead.id} Follow-up 24h enviado via "${instanceName}" para ${lead.remoteJid}`);
         await logAutonomousSiteEvent(
           lead,
@@ -345,12 +351,29 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
           supabase
         );
       } catch (err: any) {
+        await supabase
+          .from("leads_extraidos")
+          .update({ previa_fup_24h_enviado_em: null })
+          .eq("id", lead.id)
+          .eq("client_id", lead.client_id)
+          .eq("previa_fup_24h_enviado_em", claimIso);
         console.warn(`[autonomous-worker] Falha ao enviar follow-up 24h para #${lead.id}:`, err?.message);
       }
     }
     // Follow-up de 3h
-    else if (elapsed >= THREE_HOURS_MS && !lead.previa_fup_3h_enviado_em) {
+    else if (elapsed >= THREE_HOURS_MS && !lead.previa_fup_3h_enviado_em && lead.client_id) {
       const fup3hText = "E aí, conseguiu abrir o link aí no celular ou a correria hoje tá grande?";
+      const claimIso = new Date().toISOString();
+      const { data: claimed3 } = await supabase
+        .from("leads_extraidos")
+        .update({ previa_fup_3h_enviado_em: claimIso })
+        .eq("id", lead.id)
+        .eq("client_id", lead.client_id)
+        .is("previa_fup_3h_enviado_em", null)
+        .select("id")
+        .maybeSingle();
+      if (!claimed3) continue;
+
       try {
         await sendMessage(lead.remoteJid, fup3hText, instanceName);
         const nowIso = new Date().toISOString();
@@ -367,11 +390,6 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
           created_at: nowIso,
         });
 
-        await supabase
-          .from("leads_extraidos")
-          .update({ previa_fup_3h_enviado_em: nowIso })
-          .eq("id", lead.id);
-
         console.log(`[autonomous-worker] ⏰ #${lead.id} Follow-up 3h enviado via "${instanceName}" para ${lead.remoteJid}`);
         await logAutonomousSiteEvent(
           lead,
@@ -381,6 +399,12 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
           supabase
         );
       } catch (err: any) {
+        await supabase
+          .from("leads_extraidos")
+          .update({ previa_fup_3h_enviado_em: null })
+          .eq("id", lead.id)
+          .eq("client_id", lead.client_id)
+          .eq("previa_fup_3h_enviado_em", claimIso);
         console.warn(`[autonomous-worker] Falha ao enviar follow-up 3h para #${lead.id}:`, err?.message);
       }
     }
@@ -392,14 +416,14 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
  */
 export async function processSingleLeadPreview(lead: Record<string, unknown>): Promise<boolean> {
   const leadId = lead.id;
-  if (!leadId) return false;
+  const policyClientId = typeof lead.client_id === "string" ? lead.client_id.trim() : "";
+  if (!leadId || !policyClientId || !supabaseAdmin) return false;
 
   // Política: leads de fluxos somente disparo (Prospecção de Sites) não geram
   // prévia, mesmo se estiverem marcados como PREVIA_SOLICITADA (fila antiga).
-  const policyClientId = String((lead as any).client_id || "");
   const policyRemoteJid = String((lead as any).remoteJid || "");
-  if (policyClientId && policyRemoteJid) {
-    const allowed = await isSitePreviewAllowedForLead(policyClientId, policyRemoteJid).catch(() => true);
+  if (policyRemoteJid) {
+    const allowed = await isSitePreviewAllowedForLead(policyClientId, policyRemoteJid).catch(() => false);
     if (!allowed) {
       console.log(
         `[autonomous-worker] Lead #${leadId} ignorado: geração de prévia desativada (fluxo somente disparo).`,
@@ -414,6 +438,23 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
     }
   }
 
+  // Claim atômico do lead na fila antes de iniciar geração
+  const { data: claimedLead } = await supabaseAdmin
+    .from("leads_extraidos")
+    .update({
+      previa_status: "GERANDO_WORKSPACE",
+      previa_tentativas: Number(lead.previa_tentativas || 0) + 1,
+    })
+    .eq("id", leadId)
+    .eq("client_id", policyClientId)
+    .eq("previa_status", "PREVIA_SOLICITADA")
+    .select("id")
+    .maybeSingle();
+
+  if (!claimedLead) {
+    return false;
+  }
+
   const nome = typeof lead.nome_negocio === "string" ? lead.nome_negocio : "Empresa";
   console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}")`);
   await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}")`, "info");
@@ -421,15 +462,6 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
   let workspaceDir: string | null = null;
 
   try {
-    // 1. Atualiza status para GERANDO_WORKSPACE
-    await supabaseAdmin
-      .from("leads_extraidos")
-      .update({
-        previa_status: "GERANDO_WORKSPACE",
-        previa_tentativas: Number(lead.previa_tentativas || 0) + 1,
-      })
-      .eq("id", leadId);
-
     await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info");
 
     // 2. Monta Workspace (download de fotos Maps + extração WhatsApp + TXT do briefing)
@@ -442,7 +474,8 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
     await supabaseAdmin
       .from("leads_extraidos")
       .update({ previa_status: "EXECUTANDO_OPENCODE" })
-      .eq("id", leadId);
+      .eq("id", leadId)
+      .eq("client_id", policyClientId);
 
     console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
     await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + gate de layout (Desktop 1440x900 / Mobile 375x812)...`, "info");
@@ -471,6 +504,28 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
       },
     });
     const runResult = generation.run;
+
+    if (generation.usage && generation.usage.totalTokens > 0) {
+      await logTokenUsage({
+        source: "other",
+        sourceId: String(leadId),
+        sourceLabel: "Autonomous Site Worker",
+        clientId: policyClientId,
+        model: generation.usage.model || process.env.OPENCODE_MODEL || "9router/combo-principal",
+        provider: "9Router",
+        promptTokens: generation.usage.promptTokens,
+        completionTokens: generation.usage.completionTokens,
+        totalTokens: generation.usage.totalTokens,
+        cachedTokens: generation.usage.cachedTokens,
+        costUsd: generation.usage.costUsd,
+        metadata: {
+          feature: "autonomous-site-worker",
+          stage: "opencode-generation",
+          lead_id: leadId,
+          attempts: generation.attempts,
+        },
+      });
+    }
 
     if (!runResult.success) {
       throw new Error(`OpenCode falhou: ${runResult.error || "index.html não gerado"}`);
@@ -510,13 +565,16 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
     await supabaseAdmin
       .from("leads_extraidos")
       .update({ previa_status: "FAZENDO_DEPLOY" })
-      .eq("id", leadId);
+      .eq("id", leadId)
+      .eq("client_id", policyClientId);
 
     console.log(`[autonomous-worker] #${leadId} Realizando deploy na Vercel...`);
     await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info");
     const deployResult = await deployToVercel({
       workspaceDir: workspace.workspaceDir,
       projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
+      clientId: policyClientId,
+      leadId: String(leadId),
     });
 
     if (!deployResult.success || !deployResult.url) {
@@ -533,7 +591,8 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
         previa_status: "INSPECIONANDO_QA",
         link_previa: deployResult.url,
       })
-      .eq("id", leadId);
+      .eq("id", leadId)
+      .eq("client_id", policyClientId);
 
     console.log(`[autonomous-worker] #${leadId} Executando Auditoria Tripla de Qualidade (HTTP + Puppeteer + Vision)...`);
     await logAutonomousSiteEvent(lead, `[Site IA] 🔍 Auditoria Tripla de Qualidade (HTTP + DOM + Puppeteer)...`, "info");
@@ -542,6 +601,25 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
       leadName: nome,
       niche: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : "Serviços Locais",
     });
+
+    if (qaReport.critique.usage && qaReport.critique.usage.totalTokens > 0) {
+      await logTokenUsage({
+        source: "other",
+        sourceId: String(leadId),
+        sourceLabel: "Autonomous Site Worker (QA Vision)",
+        clientId: policyClientId,
+        model: qaReport.critique.usage.model,
+        provider: qaReport.critique.usage.provider,
+        promptTokens: qaReport.critique.usage.promptTokens,
+        completionTokens: qaReport.critique.usage.completionTokens,
+        totalTokens: qaReport.critique.usage.totalTokens,
+        metadata: {
+          feature: "autonomous-site-worker",
+          stage: "qa-vision",
+          lead_id: leadId,
+        },
+      });
+    }
 
     console.log(`[autonomous-worker] #${leadId} QA Concluído. Score: ${qaReport.score}/100 | Passou: ${qaReport.passed} | Imagens quebradas: ${qaReport.dom.brokenImages.length}`);
 
@@ -557,7 +635,8 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
           previa_qa_report: qaReport,
           previa_error: null,
         })
-        .eq("id", leadId);
+        .eq("id", leadId)
+        .eq("client_id", policyClientId);
 
       if (lead.client_id && lead.remoteJid) {
         try {
@@ -607,7 +686,8 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
           previa_qa_report: qaReport,
           previa_error: `Reprovado no QA: ${issues}`,
         })
-        .eq("id", leadId);
+        .eq("id", leadId)
+        .eq("client_id", policyClientId);
 
       console.warn(`[autonomous-worker] ❌ #${leadId} Prévia reprovada no QA: ${issues}`);
       await logAutonomousSiteEvent(lead, `[Site IA] ❌ Prévia reprovada no QA: ${issues}`, "error", { score: qaReport.score });
@@ -623,7 +703,8 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
           previa_status: "PREVIA_FALHOU",
           previa_error: err?.message || "Erro desconhecido",
         })
-        .eq("id", leadId);
+        .eq("id", leadId)
+        .eq("client_id", policyClientId);
     } catch {
       // ignora
     }
@@ -645,6 +726,12 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
  * Loop contínuo do worker consumindo a fila de prévias solicitadas e follow-ups.
  */
 export async function startAutonomousSiteWorker(signal?: AbortSignal, pollIntervalMs = 5000): Promise<void> {
+  if (process.env.AUTONOMOUS_SITE_WORKER_ENABLED !== "true") {
+    throw new Error("AUTONOMOUS_SITE_WORKER_ENABLED deve ser 'true' para iniciar o worker autônomo.");
+  }
+  if (!supabaseAdmin) {
+    throw new Error("supabaseAdmin indisponível para iniciar o worker autônomo.");
+  }
   console.log("[autonomous-worker] Worker autônomo iniciado na VPS.");
 
   let lastFollowupCheck = 0;
@@ -668,11 +755,12 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
         // resolvemos a política em lote e escolhemos o primeiro lead liberado.
         const policyByClient = new Map<string, Map<string, boolean>>();
         let chosen: (typeof leads)[number] | null = null;
-        const blockedIds: number[] = [];
+        const blockedByClient = new Map<string, number[]>();
 
         for (const lead of leads) {
           const cid = String((lead as any).client_id || "");
           const jid = String((lead as any).remoteJid || "");
+          if (!cid) continue;
           let policy = policyByClient.get(cid);
           if (!policy) {
             const jidsForClient = leads
@@ -683,19 +771,25 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
             );
             policyByClient.set(cid, policy);
           }
-          const allowed = !cid || !jid ? true : policy.get(jid) !== false;
+          const allowed = jid ? policy.get(jid) === true : true;
           if (!allowed) {
-            if ((lead as any).id) blockedIds.push(Number((lead as any).id));
+            if ((lead as any).id) {
+              const list = blockedByClient.get(cid) || [];
+              list.push(Number((lead as any).id));
+              blockedByClient.set(cid, list);
+            }
             continue;
           }
           if (!chosen) chosen = lead;
         }
 
-        if (blockedIds.length > 0) {
+        for (const [cid, ids] of blockedByClient.entries()) {
+          if (ids.length === 0) continue;
           await supabaseAdmin
             .from("leads_extraidos")
             .update({ previa_status: null })
-            .in("id", blockedIds)
+            .in("id", ids)
+            .eq("client_id", cid)
             .eq("previa_status", "PREVIA_SOLICITADA");
         }
 

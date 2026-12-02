@@ -70,11 +70,11 @@ beforeEach(() => {
   state.dbError = false;
   state.queries = [];
   state.rows = {
-    clients: [{ id: A, is_active: true, is_admin: false, features: { sites: true } }],
+    clients: [{ id: A, is_active: true, is_admin: true, features: { sites: true } }],
     website_projects: [{ id: PROJECT, client_id: A, current_revision_id: REVISION, deleted_at: null }],
     website_revisions: [{ id: REVISION, client_id: A, project_id: PROJECT, files: { "src/App.tsx": "safe" } }],
   };
-  state.auth.mockResolvedValue({ ok: true, clientId: A, isAdmin: false, impersonating: false, claims: { actorId: A } });
+  state.auth.mockResolvedValue({ ok: true, clientId: A, isAdmin: true, impersonating: false, claims: { actorId: A } });
   state.rpc.mockResolvedValue({ data: { id: REVISION }, error: null });
   vi.stubGlobal("fetch", vi.fn(() => { throw new Error("Network forbidden"); }));
 });
@@ -91,8 +91,9 @@ describe("Sites foundation", () => {
   it.each([
     { is_active: false, is_admin: true, features: { sites: true } },
     { is_active: true, is_admin: false, features: {} },
+    { is_active: true, is_admin: false, features: { sites: true } },
     { is_active: true, is_admin: false, features: { sites: "true" } },
-  ])("checks current account state rather than stale claims %j", async (row) => {
+  ])("checks current account state and requires admin %j", async (row) => {
     state.rows.clients = [{ id: A, ...row }];
     state.auth.mockResolvedValue({ ok: true, clientId: A, isAdmin: true, impersonating: false, claims: { actorId: A } });
     const context = await requireSitesContext(request());
@@ -106,9 +107,10 @@ describe("Sites foundation", () => {
     await expect(requireSitesProject(B, PROJECT)).rejects.toMatchObject({ status: 404 });
   });
 
-  it("rejects revoked impersonation actors", async () => {
-    state.auth.mockResolvedValue({ ok: true, clientId: A, impersonating: true, claims: { actorId: B } });
-    state.rows.clients.push({ id: B, is_active: false, is_admin: true });
+  it("rejects impersonation even for active admin actors", async () => {
+    state.rows.clients = [{ id: A, is_active: true, is_admin: true, features: { sites: true } }];
+    state.auth.mockResolvedValue({ ok: true, clientId: A, isAdmin: true, impersonating: true, claims: { actorId: B } });
+    state.rows.clients.push({ id: B, is_active: true, is_admin: true });
     expect(await requireSitesContext(request())).toMatchObject({ ok: false });
   });
 

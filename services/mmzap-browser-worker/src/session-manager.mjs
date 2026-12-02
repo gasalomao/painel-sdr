@@ -1013,14 +1013,6 @@ async function launchBrowserSession({ safeName, clientId, mode, proxy, shiftDura
     await context.addInitScript(applyStealthFingerprintInPage, fingerprint);
   }
 
-  // Preserva integralmente os sinais/mídias normais do WhatsApp Web e da extensão (C5):
-  // NÃO aborta rotas de mídia do WhatsApp Web para evitar anomalia de telemetria/cliente.
-  if (typeof context.route === "function") {
-    await context.route("**/*", async (route) => {
-      return route.continue().catch(() => {});
-    });
-  }
-
   const existingPages = context.pages();
   const page = existingPages[0] || (await context.newPage());
   for (let i = 1; i < existingPages.length; i++) {
@@ -1320,7 +1312,27 @@ export async function getPairingQr(instanceName) {
   };
 }
 
+export function isAllowedWhatsappNavigationUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || "").trim());
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "web.whatsapp.com" &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function openSetupSession({ instanceName, clientId, proxy, setupUrl }) {
+  if (setupUrl && !isAllowedWhatsappNavigationUrl(setupUrl)) {
+    return {
+      statusCode: 400,
+      body: { error: "setupUrl não permitida: apenas https://web.whatsapp.com é aceita." },
+    };
+  }
   const safeName = sanitizeInstanceName(instanceName);
   const existing = sessions.get(safeName);
   if (
@@ -1456,6 +1468,12 @@ export async function sendSessionInput(instanceName, input) {
   } else if (input?.type === "key" && typeof input.key === "string") {
     await session.page.keyboard.press(input.key).catch(() => {});
   } else if (input?.type === "goto" && typeof input.url === "string") {
+    if (!isAllowedWhatsappNavigationUrl(input.url)) {
+      return {
+        statusCode: 400,
+        body: { error: "URL não permitida em goto: apenas https://web.whatsapp.com é aceita." },
+      };
+    }
     await session.page.goto(input.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
   }
 
@@ -1849,18 +1867,109 @@ export async function deleteSessionProfile(instanceName) {
   };
 }
 
+const MAX_EXTENSION_ZIP_BYTES = 20 * 1024 * 1024;
+const MAX_EXTENSION_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
+const MAX_EXTENSION_ZIP_ENTRIES = 500;
+
+export function validateZipArchiveBuffer(zipBuf, extractRoot = "/tmp/mmzap-extract") {
+  if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 22 || zipBuf.length > MAX_EXTENSION_ZIP_BYTES) {
+    return { ok: false, error: "Arquivo ZIP inválido ou acima do limite de 20MB." };
+  }
+  if (zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+    return { ok: false, error: "Cabeçalho ZIP inválido (assinatura PK ausente)." };
+  }
+
+  const minOffset = Math.max(0, zipBuf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - 22; i >= minOffset; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    return { ok: false, error: "Diretório central do ZIP não encontrado." };
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries > MAX_EXTENSION_ZIP_ENTRIES || cdOffset + cdSize > eocdOffset) {
+    return { ok: false, error: "Estrutura ou quantidade de arquivos do ZIP inválida." };
+  }
+
+  const resolvedRoot = path.resolve(extractRoot);
+  let cursor = cdOffset;
+  let totalUncompressed = 0;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > cdOffset + cdSize || zipBuf.readUInt32LE(cursor) !== 0x02014b50) {
+      return { ok: false, error: "Entrada do diretório central ZIP corrompida." };
+    }
+    const compression = zipBuf.readUInt16LE(cursor + 10);
+    const uncompressedSize = zipBuf.readUInt32LE(cursor + 24);
+    const nameLen = zipBuf.readUInt16LE(cursor + 28);
+    const extraLen = zipBuf.readUInt16LE(cursor + 30);
+    const commentLen = zipBuf.readUInt16LE(cursor + 32);
+    const externalAttrs = zipBuf.readUInt32LE(cursor + 38);
+
+    if (cursor + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) {
+      return { ok: false, error: "Metadados de entrada ZIP inválidos." };
+    }
+
+    const entryName = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    const unixMode = (externalAttrs >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      return { ok: false, error: `Link simbólico não permitido no ZIP (${entryName}).` };
+    }
+    if (
+      !entryName ||
+      entryName.includes("\0") ||
+      entryName.includes("\\") ||
+      entryName.startsWith("/") ||
+      /^[a-zA-Z]:/.test(entryName) ||
+      entryName.split("/").includes("..")
+    ) {
+      return { ok: false, error: `Caminho inválido no ZIP (Zip Slip bloqueado): ${entryName}` };
+    }
+
+    const resolvedTarget = path.resolve(resolvedRoot, entryName);
+    if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+      return { ok: false, error: `Path traversal bloqueado no ZIP: ${entryName}` };
+    }
+
+    if (compression !== 0 && compression !== 8) {
+      return { ok: false, error: `Método de compressão ZIP não suportado (${compression}).` };
+    }
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_EXTENSION_UNCOMPRESSED_BYTES) {
+      return { ok: false, error: "Tamanho descomprimido do ZIP excede o limite de 50MB." };
+    }
+
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+
+  return { ok: true, entries: totalEntries };
+}
+
 export async function installExtensionZipBase64(zipBase64) {
   const clean = String(zipBase64 || "").replace(/^data:[^;]+;base64,/, "").trim();
   if (!clean) {
     return { statusCode: 400, body: { error: "ZIP base64 vazio" } };
   }
 
+  const zipBuf = Buffer.from(clean, "base64");
   const dataDir = getDataDir();
   const extensionDir = getExtensionDir();
   const tmpZip = path.join(dataDir, `mmzap-ext-${Date.now()}.zip`);
   const tmpExtract = path.join(dataDir, `mmzap-extract-${Date.now()}`);
+  const zipCheck = validateZipArchiveBuffer(zipBuf, tmpExtract);
+  if (!zipCheck.ok) {
+    return { statusCode: 400, body: { error: zipCheck.error } };
+  }
+
   await fs.mkdir(tmpExtract, { recursive: true });
-  await fs.writeFile(tmpZip, Buffer.from(clean, "base64"));
+  await fs.writeFile(tmpZip, zipBuf);
 
   try {
     await execFileAsync("unzip", ["-o", tmpZip, "-d", tmpExtract]);

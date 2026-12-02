@@ -224,7 +224,7 @@ function PreviewFrame({ candidateId, isPending, onResult }: { candidateId: strin
 function RetainedPreview({ files, preparationError, reload }: { files: SandpackFiles | null; preparationError: string; reload: number }): React.JSX.Element {
   type Attempt = { id: string; version: string; files: SandpackFiles };
   const [state, setState] = useState<{ accepted: Attempt | null; pending: Attempt | null; requested: string; error: string }>({ accepted: null, pending: null, requested: "", error: "" });
-  const version = JSON.stringify([files, reload]);
+  const version = useMemo(() => JSON.stringify([files, reload]), [files, reload]);
   const currentVersion = useRef(version);
   useLayoutEffect(() => { currentVersion.current = version; }, [version]);
   useEffect(() => {
@@ -254,17 +254,18 @@ function RetainedPreview({ files, preparationError, reload }: { files: SandpackF
       return { ...previous, accepted: previous.pending, pending: null, error: "" };
     });
   }, []);
+  const activeAttempt = state.pending ?? state.accepted;
+  const isPending = Boolean(state.pending && activeAttempt?.id === state.pending.id);
   return <div className="relative h-full w-full">
-    {[state.accepted, state.pending].filter((attempt): attempt is Attempt => Boolean(attempt)).map(attempt => {
-      const pending = attempt.id === state.pending?.id;
-      return <div key={attempt.id} data-preview-state={pending ? "pending" : "accepted"} aria-hidden={pending && Boolean(state.accepted)} inert={pending && Boolean(state.accepted)} className="absolute inset-0" style={{ opacity: pending && state.accepted ? 0 : 1, pointerEvents: pending ? "none" : "auto" }}>
-        <SandpackProvider theme="dark" files={attempt.files} customSetup={SITE_PREVIEW_SETUP} options={{ initMode: "immediate", activeFile: "/src/App.tsx", classes: { "sp-wrapper": "!h-full !w-full !border-0 !bg-transparent", "sp-layout": "!h-full !w-full !border-0 !bg-transparent", "sp-preview": "!h-full !w-full !border-0 !bg-transparent", "sp-preview-container": "!h-full !w-full !border-0 !bg-transparent" } }}>
+    {activeAttempt && (
+      <div key={activeAttempt.id} data-preview-state={isPending ? "pending" : "accepted"} className="absolute inset-0">
+        <SandpackProvider theme="dark" files={activeAttempt.files} customSetup={SITE_PREVIEW_SETUP} options={{ initMode: "immediate", activeFile: "/src/App.tsx", classes: { "sp-wrapper": "!h-full !w-full !border-0 !bg-transparent", "sp-layout": "!h-full !w-full !border-0 !bg-transparent", "sp-preview": "!h-full !w-full !border-0 !bg-transparent", "sp-preview-container": "!h-full !w-full !border-0 !bg-transparent" } }}>
           <SandpackLayout style={{ height: "100%", width: "100%", border: 0, background: "transparent" }}>
-            <PreviewFrame candidateId={attempt.id} isPending={pending} onResult={onResult} />
+            <PreviewFrame candidateId={activeAttempt.id} isPending={isPending} onResult={onResult} />
           </SandpackLayout>
         </SandpackProvider>
-      </div>;
-    })}
+      </div>
+    )}
     {state.error && <div role="alert" className="absolute inset-x-4 top-4 z-50 rounded-lg border border-destructive/30 bg-background p-4 text-sm"><p className="font-semibold">Não foi possível carregar a pré-visualização completa.</p><p>{state.error}</p></div>}
     {state.pending && <p role="status" className="absolute bottom-2 left-2 rounded bg-background p-2 text-xs">Verificando montagem inicial do rascunho...</p>}
   </div>;
@@ -297,6 +298,7 @@ export function SitePreview({
   const [screenHeight, setScreenHeight] = useState(600);
 
   const [assetState, setAssetState] = useState<{ scope: string; assets: WebsiteAsset[] } | null>(null);
+  const lastAssetsFetchAt = useRef(0);
   const projectId = projectScope?.id;
   const clientId = projectScope?.client_id;
   const assetScope = JSON.stringify([clientId, projectId]);
@@ -304,18 +306,22 @@ export function SitePreview({
     if (!projectId || !clientId) return;
     const controller = new AbortController();
     let pending = false;
-    const refresh = async () => {
+    const refresh = async (force = false) => {
       if (pending || controller.signal.aborted) return;
+      if (!force && Date.now() - lastAssetsFetchAt.current < 180_000) return;
       pending = true;
       try {
         const data = await apiJson<{ assets: WebsiteAsset[] }>(`/api/sites/${projectId}/assets`, { signal: controller.signal });
-        if (!controller.signal.aborted) setAssetState({ scope: assetScope, assets: data.assets });
+        if (!controller.signal.aborted) {
+          lastAssetsFetchAt.current = Date.now();
+          setAssetState({ scope: assetScope, assets: data.assets });
+        }
       } catch { /* Preserve last valid URLs; next interval/focus retries. */ }
       finally { pending = false; }
     };
-    void refresh();
-    const timer = setInterval(() => { void refresh(); }, 240_000);
-    const onFocus = () => { void refresh(); };
+    void refresh(true);
+    const timer = setInterval(() => { void refresh(true); }, 240_000);
+    const onFocus = () => { void refresh(false); };
     window.addEventListener("focus", onFocus);
     return () => { controller.abort(); clearInterval(timer); window.removeEventListener("focus", onFocus); };
   }, [projectId, clientId, assetScope, revisionId, reload]);
