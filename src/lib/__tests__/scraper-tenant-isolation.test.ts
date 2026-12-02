@@ -32,6 +32,7 @@ import {
 
 const tenantA = "tenant-A";
 const tenantB = "tenant-B";
+const tenantC = "tenant-C";
 
 function queryResult(result: unknown = { data: null, error: null }) {
   const query: Record<string, unknown> = {};
@@ -52,12 +53,14 @@ describe("SEC-H8 scraper tenant isolation", () => {
     stopScraper(tenantA, "automation-B");
     stopScraper(tenantA);
     stopScraper(tenantB);
+    stopScraper(tenantC);
     await vi.waitFor(() => {
       expect(getStatus(tenantA).isScraping).toBe(false);
       expect(getStatus(tenantA, "automation-A").isScraping).toBe(false);
       expect(getStatus(tenantA, "automation-B").isScraping).toBe(false);
       expect(getStatus(tenantB).isScraping).toBe(false);
-    });
+      expect(getStatus(tenantC).isScraping).toBe(false);
+    }, { timeout: 5000 });
   });
 
   it("rejeita run sem tenant explícito", () => {
@@ -107,7 +110,7 @@ describe("SEC-H8 scraper tenant isolation", () => {
     expect(getStatus(tenantA, "automation-A").isScraping).toBe(true);
   });
 
-  it("mantém singleton ocupado enquanto aguarda checkpoint protegido da automação", async () => {
+  it("isola runs por tenant até o limite global de 2 capturas simultâneas", async () => {
     let releaseUpdate = (): void => {};
     const pendingUpdate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
     mocks.from.mockImplementation((table: string) => {
@@ -128,13 +131,16 @@ describe("SEC-H8 scraper tenant isolation", () => {
     expect(first.ok).toBe(true);
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(getStatus(tenantA, "automation-A").isScraping).toBe(true);
-    expect(startScraperRun({ niches: ["clínica"], regions: ["Serra"], client_id: tenantB })).toMatchObject({ ok: false, busy: true });
+    // Segundo tenant pode iniciar em paralelo (isolamento por tenant)
+    expect(startScraperRun({ niches: ["clínica"], regions: ["Serra"], client_id: tenantB }).ok).toBe(true);
+    // Terceiro tenant bate no teto global de 2 browsers simultâneos
+    expect(startScraperRun({ niches: ["dentista"], regions: ["Vila Velha"], client_id: tenantC })).toMatchObject({ ok: false, busy: true });
     releaseUpdate();
     await vi.waitFor(() => expect(getStatus(tenantA, "automation-A").isScraping).toBe(false));
-    expect(startScraperRun({ niches: ["clínica"], regions: ["Serra"], client_id: tenantB }).ok).toBe(true);
+    expect(startScraperRun({ niches: ["dentista"], regions: ["Vila Velha"], client_id: tenantC }).ok).toBe(true);
   });
 
-  it("impede restart e stop do run ativo por outro tenant", () => {
+  it("impede stop de outro tenant de interromper o run ativo do tenantA", () => {
     const first = startScraperRun({
       niches: ["padaria"],
       regions: ["Vitória"],
@@ -144,16 +150,16 @@ describe("SEC-H8 scraper tenant isolation", () => {
     expect(first.ok).toBe(true);
     expect(getStatus(tenantA).isScraping).toBe(true);
 
-    const foreignRestart = startScraperRun({
+    // Tenant B iniciando seu próprio run não reinicia nem derruba Tenant A
+    const tenantBStart = startScraperRun({
       niches: ["clínica"],
       regions: ["Serra"],
       client_id: tenantB,
       forceRestart: true,
     });
 
-    expect(foreignRestart.ok).toBe(false);
-    expect(stopScraper(tenantB)).toBe(false);
-    expect(getStatus(tenantB)).toEqual({ isScraping: false, isPaused: false, leadCount: 0 });
+    expect(tenantBStart.ok).toBe(true);
+    expect(stopScraper(tenantB)).toBe(true);
     expect(getStatus(tenantA).isScraping).toBe(true);
   });
 

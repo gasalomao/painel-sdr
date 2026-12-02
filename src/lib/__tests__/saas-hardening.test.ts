@@ -347,7 +347,9 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
     expect(mocks.executarCicloDePrevias).not.toHaveBeenCalled();
   });
 
-  it("POST/GET /api/prospeccao-sites/reviews-ai força modelo do tenant e bloqueia lead_id de outro tenant", async () => {
+  it("POST/GET /api/prospeccao-sites/reviews-ai bloqueia não-admin (403) e como admin força modelo do tenant + bloqueia IDOR", async () => {
+    const { GET, POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
+
     mocks.requireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-prosp",
@@ -355,13 +357,26 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
       impersonating: false,
       claims: { features: { prospeccao_sites: true } },
     });
-    dbState.selectHandler = () => ({ data: null, error: null });
-
-    const { GET, POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
-    const postRes = await POST(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai", {
+    const nonAdminRes = await POST(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lead_ids: [10], model: "anthropic/claude-3-opus" }),
+    }));
+    expect(nonAdminRes.status).toBe(403);
+
+    mocks.requireClientId.mockResolvedValue({
+      ok: true,
+      clientId: "tenant-prosp",
+      isAdmin: true,
+      impersonating: false,
+      claims: { features: { prospeccao_sites: true } },
+    });
+    dbState.selectHandler = () => ({ data: null, error: null });
+
+    const postRes = await POST(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lead_ids: [10] }),
     }));
     expect(postRes.status).toBe(200);
     expect(mocks.resolveModelForClient).toHaveBeenCalledWith("tenant-prosp");

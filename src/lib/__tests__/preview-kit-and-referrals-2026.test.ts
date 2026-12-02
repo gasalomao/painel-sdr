@@ -27,6 +27,16 @@ function createQueryBuilder(table: string) {
         const val = settingsStore.get(String(eqKey.val));
         return { data: val !== undefined ? { key: String(eqKey.val), value: val } : null, error: null };
       }
+      const inKey = filters.find((f) => f.op === "in" && f.col === "key");
+      if (inKey && Array.isArray(inKey.val)) {
+        const rows = inKey.val
+          .map((k) => {
+            const val = settingsStore.get(String(k));
+            return val !== undefined ? { key: String(k), value: val } : null;
+          })
+          .filter(Boolean);
+        return { data: rows, error: null };
+      }
       return { data: [], error: null };
     }
 
@@ -112,6 +122,7 @@ import {
 } from "@/lib/instagram-enrichment";
 import {
   createTrackedPreviewUrl,
+  isSafePreviewTargetUrl,
   isValidPreviewToken,
   PREVIEW_KIT_CONFIG_PREFIX,
   PREVIEW_TRACK_PREFIX,
@@ -160,14 +171,22 @@ describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", (
     ).toBe(true);
     expect(isFranchiseLead({ nome_negocio: "Clínica Odontológica Dra. Ana" }).isFranchise).toBe(false);
 
-    // Worker skip por padrão
+    // Opt-in por padrão para tenants genéricos (não pula sem configuração explícita)
     const skipDefault = await shouldSkipTargetAsFranchise("camp-1", "client-1", {
       remote_jid: "5511999990001@s.whatsapp.net",
       nome_negocio: "Sorridents Jardins",
     });
-    expect(skipDefault.skip).toBe(true);
+    expect(skipDefault.skip).toBe(false);
 
-    // Opt-in explícito libera franquia
+    // Com exclusão de franquias ativada na campanha, pula franquia
+    settingsStore.set("campaign_exclude_franchises:camp-1", "true");
+    const skipWhenEnabled = await shouldSkipTargetAsFranchise("camp-1", "client-1", {
+      remote_jid: "5511999990001@s.whatsapp.net",
+      nome_negocio: "Sorridents Jardins",
+    });
+    expect(skipWhenEnabled.skip).toBe(true);
+
+    // Opt-in explícito libera franquia mesmo quando exclusão está ativa
     settingsStore.set("campaign_include_franchises:camp-1", "true");
     const allowOptIn = await shouldSkipTargetAsFranchise("camp-1", "client-1", {
       remote_jid: "5511999990001@s.whatsapp.net",
@@ -267,9 +286,11 @@ describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", (
     });
 
     expect(created.tracked).toBe(true);
-    expect(created.token).toMatch(/^clinica-sorriso-[a-f0-9]{4}$/);
+    expect(created.token).toMatch(/^clinica-sorriso-[A-Za-z0-9_-]{22}$/);
     expect(isValidPreviewToken(created.token)).toBe(true);
     expect(created.trackedUrl).toBe(`https://previas.agencia.com.br/p/${created.token}`);
+    expect(isSafePreviewTargetUrl("http://169.254.169.254/latest/meta-data")).toBe(false);
+    expect(isSafePreviewTargetUrl("http://127.0.0.1:8080/admin")).toBe(false);
 
     // Ativo com watermark -> HTML full-screen com iframe + beacon dwellMs
     const wmRes = await previewRouteGet(

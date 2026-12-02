@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { isInstagramJid } from "@/lib/jid-utils";
 import { resolveContactLead } from "@/lib/inbox/contact-crm";
 
@@ -21,6 +22,8 @@ function isMissingColumnError(err: unknown): boolean {
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const denied = requireFeatureAccess(auth, ["leads", "chat", "disparo", "followup", "calendario"]);
+  if (denied) return denied;
   if (!supabaseAdmin) {
     return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
   }

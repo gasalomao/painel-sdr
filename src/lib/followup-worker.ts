@@ -177,12 +177,13 @@ async function loadCampaign(id: string, clientId: string): Promise<FollowupCampa
 }
 
 async function getApiKey(): Promise<string | null> {
-  const { data } = await supabase
-    .from("ai_organizer_config")
-    .select("api_key")
-    .eq("id", 1)
-    .maybeSingle();
-  return data?.api_key || null;
+  try {
+    const { getAiKeys } = await import("@/lib/ai-keys");
+    const keys = await getAiKeys();
+    return keys.gemini || null;
+  } catch {
+    return null;
+  }
 }
 
 const IG_CAMPAIGN_FOLLOWUP_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -466,7 +467,7 @@ export async function personalizeFollowupWithAI(opts: {
   remoteJid?: string;
 }): Promise<string> {
   const { resolveModel } = await import("@/lib/ai-default-model");
-  const modelId = await resolveModel(opts.model);
+  const modelId = await resolveModel(opts.model, opts.clientId);
   if (!modelId) throw new Error("Modelo IA não configurado pelo admin");
 
   // Briefing cacheado entra antes das instruções pra IA.

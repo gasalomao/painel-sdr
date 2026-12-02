@@ -14,9 +14,11 @@ export async function GET(req: NextRequest) {
   const denied = requireFeatureAccess(ctx, "followup");
   if (denied) return denied;
 
-  let q = supabase.from("followup_campaigns").select("*").order("created_at", { ascending: false });
-  if (!ctx.isAdmin) q = q.eq("client_id", ctx.clientId);
-  const { data, error } = await q;
+  const { data, error } = await supabase
+    .from("followup_campaigns")
+    .select("*")
+    .eq("client_id", ctx.clientId)
+    .order("created_at", { ascending: false });
   if (error) {
     console.error("[followup/GET] Erro:", error.message);
     return NextResponse.json({ success: false, error: "Falha ao listar campanhas de follow-up" }, { status: 500 });

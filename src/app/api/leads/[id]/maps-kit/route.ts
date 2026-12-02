@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { buildLeadMapsKitArchive } from "@/lib/lead-maps-kit";
 import { getPhotoJid } from "@/lib/whatsapp-photo-utils";
@@ -15,6 +16,8 @@ export async function GET(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "prospeccao_sites"]);
+    if (denied) return denied;
 
     const { id } = await context.params;
     if (!id) {

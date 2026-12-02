@@ -7,8 +7,18 @@ import {
   type PreviewTrackRecord,
 } from "@/lib/preview-tracking";
 import { notifyOwnerPreviewOpened } from "@/lib/mentor-handoff";
+import { checkTenantRateLimit } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
+
+function extractClientIp(req: NextRequest): string {
+  const cf = req.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const fwd = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return fwd || "unknown";
+}
 
 function escapeHtml(raw: string): string {
   return String(raw || "")
@@ -238,6 +248,15 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ token: string }> }
 ): Promise<NextResponse> {
+  const ip = extractClientIp(req);
+  const rl = checkTenantRateLimit(`preview-open:ip:${ip}`, 60, 60_000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Muitas requisições em sequência. Aguarde alguns segundos." },
+      { status: 429, headers: rl.retryAfterSec ? { "Retry-After": String(rl.retryAfterSec) } : undefined },
+    );
+  }
+
   const { token } = await context.params;
   const cleanToken = String(token || "").trim();
 

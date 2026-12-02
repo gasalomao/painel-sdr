@@ -5,7 +5,7 @@ import {
 } from "@/lib/crm-lead-profile";
 import { enrichCapturedLead } from "@/lib/scraper-lead-enrichment";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantRateLimit } from "@/lib/saas-limits";
+import { checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export const dynamic = "force-dynamic";
@@ -53,6 +53,8 @@ export async function POST(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "chat"]);
+    if (denied) return denied;
 
     const { id } = await context.params;
     if (!id) {

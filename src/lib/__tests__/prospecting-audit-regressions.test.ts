@@ -157,8 +157,16 @@ vi.mock("@/lib/agent-config-cache", () => ({
   invalidateAgentConfigCache: vi.fn(),
 }));
 
+const authMockState = vi.hoisted(() => ({ isAdmin: true, impersonating: false }));
+
 vi.mock("@/lib/tenant", () => ({
-  requireClientId: vi.fn(async () => ({ ok: true, clientId: "tenant-1", isAdmin: false })),
+  requireClientId: vi.fn(async () => ({
+    ok: true,
+    clientId: "tenant-1",
+    isAdmin: authMockState.isAdmin,
+    impersonating: authMockState.impersonating,
+    claims: { features: { prospeccao_sites: true } },
+  })),
   isInstanceOwnedByClient: vi.fn(async () => true),
 }));
 
@@ -336,13 +344,24 @@ describe("Prospecting Audit Regressions", () => {
     expect(dbState.scheduled_preview_deliveries[1].instance_name).toBe("chip_ban");
   });
 
-  it("POST /api/prospeccao-sites/opt-out aplica opt_out em múltiplos lead_ids via .in()", async () => {
+  it("POST /api/prospeccao-sites/opt-out exige admin (403 para não-admin) e aplica opt_out em múltiplos lead_ids via .in()", async () => {
     dbState.leads_extraidos.push(
       { id: 10, client_id: CLIENT_ID, remoteJid: "5511911112222@s.whatsapp.net", opt_out: false },
       { id: 20, client_id: CLIENT_ID, remoteJid: "5511933334444@s.whatsapp.net", opt_out: false },
       { id: 30, client_id: "other-tenant", remoteJid: "5511955556666@s.whatsapp.net", opt_out: false }
     );
 
+    authMockState.isAdmin = false;
+    const forbiddenRes = await optOutPost(
+      new NextRequest("http://localhost/api/prospeccao-sites/opt-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: [10] }),
+      })
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    authMockState.isAdmin = true;
     const req = new NextRequest("http://localhost/api/prospeccao-sites/opt-out", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

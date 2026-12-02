@@ -18,6 +18,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +34,8 @@ function toRemoteJid(input: string): string | null {
 export async function POST(req: NextRequest) {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const denied = requireFeatureAccess(auth, ["leads", "chat"]);
+  if (denied) return denied;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
 
   const body = await req.json().catch(() => ({}));

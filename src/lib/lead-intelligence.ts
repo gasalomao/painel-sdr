@@ -15,6 +15,7 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { sanitizePromptSignal } from "@/lib/crm-lead-profile";
 import { logTokenUsage } from "@/lib/token-usage";
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
+import { checkTenantAiQuota, isClientAdminCached } from "@/lib/saas-limits";
 
 export interface LeadIntelligenceSources {
   /** Trecho do site oficial que foi usado como contexto (até 1500 chars). */
@@ -604,14 +605,11 @@ async function deepScrapeWebsite(
   budget: { maxPages?: number; maxChars?: number; perPageChars?: number } = {},
 ): Promise<{ text: string; visited: string[] }> {
   if (!rootUrl || !isSafePublicScrapeUrl(rootUrl)) return { text: "", visited: [] };
-  // Defaults agressivos: até 25 páginas, 50k chars total, 4k por página.
-  // Empresa típica de PME tem 5-15 páginas — cabe TUDO incluindo schema.org,
-  // alts, iframes, markdown JS-rendered. Sites grandes ficam limitados ao top-N
-  // por score. Gemini suporta 1M tokens — 50k chars é peanuts.
-  const maxPages = budget.maxPages ?? 25;
-  const maxChars = budget.maxChars ?? 50000;
+  // Budget controlado: até 5 páginas (home + principais páginas comerciais) com fallback em camadas.
+  const maxPages = Math.min(5, Math.max(1, budget.maxPages ?? 5));
+  const maxChars = budget.maxChars ?? 16000;
   const perPageChars = budget.perPageChars ?? 4000;
-  const FETCH_CONCURRENCY = 5; // paralelos; conservador pra Jina (500/min)
+  const FETCH_CONCURRENCY = 2;
 
   let origin = "";
   try { origin = new URL(rootUrl).origin; } catch { return { text: "", visited: [] }; }
@@ -632,18 +630,36 @@ async function deepScrapeWebsite(
   };
 
   /**
-   * Fetcher COMPLETO de uma página: pega html bruto (pra JSON-LD/alts/iframes/links)
-   * + markdown renderizado (Jina Reader → Firecrawl → fallback no html bruto).
-   * Tudo em paralelo. Latência limitada pelo provider mais lento (~5-8s).
+   * Fetcher em camadas (tiered fallback):
+   *   1. Fetch HTML direto (custo zero)
+   *   2. Jina Reader apenas se o HTML direto vier vazio/SPA (< 300 chars de texto útil)
+   *   3. Firecrawl pago apenas se explicitamente habilitado (LEAD_INTEL_ENABLE_FIRECRAWL=true) e Tier 1+2 insuficientes
    */
   const fetchPageRich = async (u: string): Promise<{ html: string; markdown: string }> => {
-    const [html, jina, fire] = await Promise.all([
-      fetchHtml(u),
-      jinaReaderFetch(u),
-      firecrawlScrape(u), // null se sem key
-    ]);
-    const markdown = (jina?.markdown || fire || "").trim();
-    return { html, markdown };
+    const html = await fetchHtml(u);
+    const plainTextLen = html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim().length;
+
+    if (plainTextLen >= 300) {
+      return { html, markdown: "" };
+    }
+
+    const jina = await jinaReaderFetch(u);
+    const jinaMd = (jina?.markdown || "").trim();
+    if (jinaMd.length >= 100) {
+      return { html, markdown: jinaMd };
+    }
+
+    if (process.env.LEAD_INTEL_ENABLE_FIRECRAWL === "true") {
+      const fire = await firecrawlScrape(u);
+      return { html, markdown: (fire || "").trim() };
+    }
+
+    return { html, markdown: jinaMd };
   };
 
   // ── Estágio 1: descoberta dupla — sitemap + homepage links ──
@@ -1413,12 +1429,18 @@ export async function analyzeLead(opts: {
   objective?: "site_sales" | "ai_automation" | "general";
   clientId?: string;
 }): Promise<AnalyzeResult | { error: string }> {
-  const { data: lead, error } = await supabaseAdmin
+  const scopedClientId = typeof opts.clientId === "string" && opts.clientId.trim() ? opts.clientId.trim() : null;
+  let leadQuery = supabaseAdmin
     .from("leads_extraidos")
     .select("id, client_id, \"remoteJid\", nome_negocio, ramo_negocio, categoria, endereco, website, instagram, avaliacao, reviews, business_details, intelligence, intelligence_at, icp_score, lead_type")
-    .eq("id", opts.leadId)
-    .maybeSingle();
+    .eq("id", opts.leadId);
+  if (scopedClientId) {
+    leadQuery = leadQuery.eq("client_id", scopedClientId);
+  }
+  const { data: lead, error } = await leadQuery.maybeSingle();
   if (error || !lead) return { error: error?.message || "Lead não encontrado" };
+
+  const effectiveClientId = scopedClientId || (typeof lead.client_id === "string" && lead.client_id.trim() ? lead.client_id.trim() : null);
 
   const tag = `lead-${lead.id}`;
   liLog(tag, `▶️ INÍCIO análise: "${lead.nome_negocio}" (${lead.ramo_negocio || lead.categoria || "?"})`);
@@ -1433,6 +1455,16 @@ export async function analyzeLead(opts: {
         intelligence: lead.intelligence as LeadIntelligence,
         cached: true,
       };
+    }
+  }
+
+  if (effectiveClientId) {
+    const isAdmin = await isClientAdminCached(effectiveClientId);
+    if (!isAdmin) {
+      const quota = await checkTenantAiQuota(effectiveClientId, false);
+      if (!quota.allowed) {
+        return { error: quota.reason || "Limite mensal de IA do plano atingido." };
+      }
     }
   }
 
@@ -1545,9 +1577,9 @@ export async function analyzeLead(opts: {
   const nvidiaAccounts = keys.nvidiaAccounts;
   const provider = providerOf(model);
   const providerLabel = providerDisplayName(provider);
-  // thinking nativo só no Gemini 2.5/3 (dynamic = -1). OpenRouter ignora.
+  // thinking nativo só no Gemini 2.5/3 (budget limitado para controle de custo). OpenRouter ignora.
   const supportsNativeThinking = provider === "gemini" && /gemini-(2\.5|3)/i.test(model);
-  const thinkingBudget: number | null | undefined = supportsNativeThinking ? -1 : undefined;
+  const thinkingBudget: number | null | undefined = supportsNativeThinking ? 1024 : undefined;
 
   const leadEnr = (lead.business_details as Record<string, unknown> | null | undefined)?.enrichment as Record<string, unknown> | undefined;
   const resolvedObjective =
@@ -1716,10 +1748,12 @@ export async function analyzeLead(opts: {
     ? { ...baseUpdate, instagram_source: "web" }
     : baseUpdate;
 
-  const updateRes = await supabaseAdmin
+  let updQ = supabaseAdmin
     .from("leads_extraidos")
     .update(updatePayload)
     .eq("id", lead.id);
+  if (effectiveClientId) updQ = updQ.eq("client_id", effectiveClientId);
+  const updateRes = await updQ;
 
   if (
     updateRes.error &&
@@ -1729,10 +1763,12 @@ export async function analyzeLead(opts: {
       /instagram_source/i.test(String((updateRes.error as { message?: string }).message || "")))
   ) {
     updatePayload = baseUpdate;
-    await supabaseAdmin
+    let retryQ = supabaseAdmin
       .from("leads_extraidos")
       .update(updatePayload)
       .eq("id", lead.id);
+    if (effectiveClientId) retryQ = retryQ.eq("client_id", effectiveClientId);
+    await retryQ;
   }
 
   return {

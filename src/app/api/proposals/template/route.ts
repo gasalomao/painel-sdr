@@ -12,7 +12,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
 
-    const template = await getProposalTemplateForClient(auth.clientId);
+    const template = await getProposalTemplateForClient(auth.clientId, {
+      isGenericTenant: !auth.isAdmin,
+    });
     return NextResponse.json({ ok: true, template });
   } catch (err: unknown) {
     return NextResponse.json(
@@ -38,7 +40,9 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
         ? input.template
         : input;
 
-    const saved = await saveProposalTemplateForClient(auth.clientId, rawTemplate);
+    const saved = await saveProposalTemplateForClient(auth.clientId, rawTemplate, {
+      isGenericTenant: !auth.isAdmin,
+    });
     return NextResponse.json({ ok: true, template: saved });
   } catch (err: unknown) {
     return NextResponse.json(

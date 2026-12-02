@@ -1,10 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isValidPreviewToken, recordPreviewDwell } from "@/lib/preview-tracking";
+import { checkTenantRateLimit } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
 
+function extractClientIp(req: NextRequest): string {
+  const cf = req.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const fwd = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return fwd || "unknown";
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
+    const ip = extractClientIp(req);
+    const ipLimit = checkTenantRateLimit(`preview-track:ip:${ip}`, 60, 60_000);
+    if (!ipLimit.allowed) {
+      return NextResponse.json(
+        { ok: false, error: "Muitas requisições de rastreamento. Tente novamente em instantes." },
+        { status: 429, headers: ipLimit.retryAfterSec ? { "Retry-After": String(ipLimit.retryAfterSec) } : undefined },
+      );
+    }
+
     let payload: Record<string, unknown> | null = null;
     const rawText = await req.text().catch(() => "");
     if (rawText) {

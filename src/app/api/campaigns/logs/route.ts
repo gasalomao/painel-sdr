@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
 
@@ -13,6 +14,8 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const denied = requireFeatureAccess(auth, ["disparo", "prospeccao_sites", "automacao"]);
+  if (denied) return denied;
   if (!supabaseAdmin) {
     return NextResponse.json({ success: false, error: "DB indisponível" }, { status: 500 });
   }
@@ -98,6 +101,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function DELETE(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const denied = requireFeatureAccess(auth, ["disparo", "prospeccao_sites", "automacao"]);
+  if (denied) return denied;
   if (!supabaseAdmin) {
     return NextResponse.json({ success: false, error: "DB indisponível" }, { status: 500 });
   }

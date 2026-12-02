@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { isPrivateOrLocalUrl } from "@/lib/url-guard";
 import {
   buildProposalDocument,
   generateProposalToken,
@@ -20,10 +21,23 @@ import {
 export const dynamic = "force-dynamic";
 
 function resolveBaseOrigin(req: NextRequest): string {
-  const forwardedHost = req.headers.get("x-forwarded-host")?.trim();
-  const forwardedProto = req.headers.get("x-forwarded-proto")?.trim() || "https";
-  if (forwardedHost) {
-    return `${forwardedProto}://${forwardedHost}`;
+  const candidates = [
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.APP_URL,
+    process.env.SITE_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//i, "")}` : null,
+  ];
+  for (const raw of candidates) {
+    const clean = String(raw || "").trim().replace(/\/+$/, "");
+    if (!clean) continue;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (process.env.NODE_ENV === "production" && isPrivateOrLocalUrl(parsed.toString())) continue;
+      return parsed.origin;
+    } catch {
+      continue;
+    }
   }
   return req.nextUrl.origin;
 }
@@ -152,9 +166,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
     const input = body as Record<string, unknown>;
 
-    const baseTemplate = await getProposalTemplateForClient(auth.clientId);
+    const baseTemplate = await getProposalTemplateForClient(auth.clientId, {
+      isGenericTenant: !auth.isAdmin,
+    });
     const template = input.template
-      ? normalizeProposalTemplate(input.template)
+      ? normalizeProposalTemplate(input.template, { isGenericTenant: !auth.isAdmin })
       : baseTemplate;
     const clientInfo = normalizeProposalClientInfo(input.clientInfo);
 

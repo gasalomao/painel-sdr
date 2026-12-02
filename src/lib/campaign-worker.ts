@@ -1238,11 +1238,56 @@ async function resolveCampaignChannelMode(
   return "whatsapp";
 }
 
+async function incrementCampaignCounter(
+  campaignId: string,
+  column: "sent_count" | "failed_count" | "skipped_count",
+  delta = 1,
+  touchUpdatedAt = false,
+): Promise<void> {
+  if (!delta || delta <= 0) return;
+  try {
+    const rpcFn = (supabase as unknown as { rpc?: (fn: string, params: Record<string, unknown>) => Promise<{ error?: unknown }> }).rpc;
+    if (typeof rpcFn === "function") {
+      const rpcRes = await rpcFn("increment_campaign_counter", {
+        p_campaign_id: campaignId,
+        p_column: column,
+        p_delta: delta,
+        p_touch_updated_at: touchUpdatedAt,
+      });
+      if (!rpcRes?.error) return;
+    }
+  } catch {
+    // fallback otimista caso a RPC ainda não exista
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { data: row } = await supabase
+      .from("campaigns")
+      .select(column)
+      .eq("id", campaignId)
+      .maybeSingle();
+    const currentVal = Number((row as Record<string, unknown> | null)?.[column] ?? 0) || 0;
+    const payload: Record<string, unknown> = { [column]: currentVal + delta };
+    if (touchUpdatedAt) payload.updated_at = new Date().toISOString();
+    const { data: updated, error } = await supabase
+      .from("campaigns")
+      .update(payload)
+      .eq("id", campaignId)
+      .eq(column, currentVal)
+      .select("id")
+      .maybeSingle();
+    if (!error && updated) return;
+    if (attempt === 2) {
+      await supabase.from("campaigns").update(payload).eq("id", campaignId);
+    }
+  }
+}
+
 /**
  * Diagnostica PRÉ-envio: falha cedo e claro se Evolution/instância/API estiver capenga.
  * Chamado por startCampaign antes de agendar o primeiro envio.
  */
-async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?: string }> {
+async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?: string; alreadyCompleted?: boolean }> {
   const { data: c } = await supabase.from("campaigns").select("*").eq("id", campaignId).single();
   if (!c) return { ok: false, error: "Campanha não encontrada no banco." };
   if (!c.client_id) return { ok: false, error: "Campanha sem client_id — vincule a campanha a um cliente antes de disparar." };
@@ -1272,26 +1317,36 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
     .eq("status", "pending");
 
   if (!pendingCount || pendingCount === 0) {
-    const { count: totalCount } = await supabase
-      .from("campaign_targets")
-      .select("id", { count: "exact", head: true })
-      .eq("campaign_id", campaignId);
+    const [{ count: totalCount }, { count: processingCount }] = await Promise.all([
+      supabase
+        .from("campaign_targets")
+        .select("id", { count: "exact", head: true })
+        .eq("campaign_id", campaignId),
+      supabase
+        .from("campaign_targets")
+        .select("id", { count: "exact", head: true })
+        .eq("campaign_id", campaignId)
+        .eq("status", "processing"),
+    ]);
+
+    if (processingCount && processingCount > 0) {
+      return { ok: true };
+    }
 
     if (totalCount && totalCount > 0) {
-      await supabase
-        .from("campaign_targets")
-        .update({ status: "pending", attempts: 0, error_message: null, sent_at: null })
-        .eq("campaign_id", campaignId);
-      
+      const nowIso = new Date().toISOString();
       await supabase
         .from("campaigns")
-        .update({ status: "draft", sent_count: 0, failed_count: 0, skipped_count: 0, last_error: null })
+        .update({ status: "done", finished_at: nowIso, updated_at: nowIso })
         .eq("id", campaignId);
-
-      pendingCount = totalCount;
-    } else {
-      return { ok: false, error: "Nenhum target pendente nesta campanha. Selecione leads e crie uma nova campanha." };
+      return {
+        ok: false,
+        alreadyCompleted: true,
+        error: "Todos os targets desta campanha já foram processados. Crie uma nova campanha ou use Reset explícito para novos disparos.",
+      };
     }
+
+    return { ok: false, error: "Nenhum target pendente nesta campanha. Selecione leads e crie uma nova campanha." };
   }
 
   // Campanhas puramente Instagram não usam Evolution nem pool WA (entram na Fila DM 1-Clique ou Browser Worker Fase 3)
@@ -1499,8 +1554,22 @@ export async function findOrCreateContactSession(clientId: string, remoteJidRaw:
   if (existingSession?.id) return { contactId, sessionId: existingSession.id };
 
   // Prioridade do agente: o explícito (config do disparo/automação) →
-  // o da instância → o padrão (1). Garante que a IA certa assuma a conversa.
-  const sessionAgentId = agentId || chan?.agent_id || 1;
+  // o da instância → primeiro agente do próprio tenant (nunca fallback cross-tenant `1`).
+  let sessionAgentId: number | null = agentId || chan?.agent_id || null;
+  if (!sessionAgentId) {
+    try {
+      const { data: ownAgent } = await supabase
+        .from("agent_settings")
+        .select("id")
+        .eq("client_id", clientId)
+        .order("id", { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      sessionAgentId = (ownAgent as { id?: number | null } | null)?.id ?? null;
+    } catch {
+      sessionAgentId = null;
+    }
+  }
   const ins = await supabase.from("sessions").insert({
     client_id: clientId,
     contact_id: contactId, instance_name: instanceName, agent_id: sessionAgentId, bot_status: "bot_active",
@@ -2449,16 +2518,44 @@ export async function shouldSkipTargetAsFranchise(
   target: { remote_jid: string; nome_negocio?: string | null }
 ): Promise<{ skip: boolean; reason?: string }> {
   try {
-    const { data: optInRow } = await supabase
+    const { data: cfgRows } = await supabase
       .from("app_settings")
-      .select("value")
-      .eq("key", `campaign_include_franchises:${campaignId}`)
-      .maybeSingle();
-    if (optInRow?.value === "true" || optInRow?.value === "1") {
+      .select("key, value")
+      .in("key", [
+        `campaign_include_franchises:${campaignId}`,
+        `campaign_exclude_franchises:${campaignId}`,
+        `tenant_exclude_franchises:${clientId}`,
+      ]);
+    const cfgMap = new Map<string, string>();
+    for (const row of (cfgRows || []) as Array<{ key?: string; value?: string }>) {
+      if (row?.key) cfgMap.set(String(row.key), String(row.value ?? ""));
+    }
+    const includeVal = cfgMap.get(`campaign_include_franchises:${campaignId}`);
+    if (includeVal === "true" || includeVal === "1") {
+      return { skip: false };
+    }
+    const campExcludeVal = cfgMap.get(`campaign_exclude_franchises:${campaignId}`);
+    const tenantExcludeVal = cfgMap.get(`tenant_exclude_franchises:${clientId}`);
+    let optedInExclude =
+      campExcludeVal === "true" ||
+      campExcludeVal === "1" ||
+      tenantExcludeVal === "true" ||
+      tenantExcludeVal === "1";
+
+    if (!optedInExclude) {
+      const { data: campRow } = await supabase
+        .from("campaigns")
+        .select("campaign_type")
+        .eq("id", campaignId)
+        .maybeSingle();
+      optedInExclude = (campRow as { campaign_type?: string | null } | null)?.campaign_type === "prospeccao_sites";
+    }
+
+    if (!optedInExclude) {
       return { skip: false };
     }
   } catch {
-    /* default: excluir franquias */
+    return { skip: false };
   }
 
   const byTargetName = isFranchiseLead({ nome_negocio: target.nome_negocio });
@@ -2758,15 +2855,12 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
       error_message: "Opt-out (lead pediu parar)",
       attempts: (target.attempts || 0) + 1,
     }).eq("id", target.id);
-    await supabase.from("campaigns").update({
-      skipped_count: (c.skipped_count || 0) + 1,
-      updated_at: new Date().toISOString(),
-    }).eq("id", campaignId);
+    await incrementCampaignCounter(campaignId, "skipped_count", 1, false);
     await addCampaignLog(campaignId, `⊘ Pulado ${target.remote_jid} — opt-out`, "warning");
     return "continue";
   }
 
-  // Filtro Anti-Franquias no dispatch (exclui grandes redes por padrão; opt-in via include_franchises: true)
+  // Filtro Anti-Franquias no dispatch (opt-in por campanha/tenant; default false para SaaS genérico)
   const franchiseCheck = await shouldSkipTargetAsFranchise(campaignId, clientId, {
     remote_jid: target.remote_jid,
     nome_negocio: target.nome_negocio,
@@ -2774,16 +2868,13 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
   if (franchiseCheck.skip) {
     await supabase.from("campaign_targets").update({
       status: "skipped",
-      error_message: `Franquia/Rede nacional excluída por padrão (${franchiseCheck.reason || "franchise"})`,
+      error_message: `Franquia/Rede nacional excluída (${franchiseCheck.reason || "franchise"})`,
       attempts: (target.attempts || 0) + 1,
     }).eq("id", target.id);
-    await supabase.from("campaigns").update({
-      skipped_count: (c.skipped_count || 0) + 1,
-      updated_at: new Date().toISOString(),
-    }).eq("id", campaignId);
+    await incrementCampaignCounter(campaignId, "skipped_count", 1, false);
     await addCampaignLog(
       campaignId,
-      `⊘ Pulado ${target.nome_negocio || target.remote_jid} — franquia excluída por padrão`,
+      `⊘ Pulado ${target.nome_negocio || target.remote_jid} — franquia excluída`,
       "warning"
     );
     return "continue";
@@ -2801,10 +2892,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
       error_message: `Cooldown entre campanhas (< ${CROSS_CAMPAIGN_COOLDOWN_HOURS}h)`,
       attempts: (target.attempts || 0) + 1,
     }).eq("id", target.id);
-    await supabase.from("campaigns").update({
-      skipped_count: (c.skipped_count || 0) + 1,
-      updated_at: new Date().toISOString(),
-    }).eq("id", campaignId);
+    await incrementCampaignCounter(campaignId, "skipped_count", 1, false);
     await addCampaignLog(
       campaignId,
       `⊘ Pulado ${target.remote_jid} — já abordado em outra campanha recentemente (${recentCrossSend.campaignId.slice(0, 8)}).`,
@@ -2886,10 +2974,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
             error_message: "Número não existe no WhatsApp (pré-check)",
             attempts: (target.attempts || 0) + 1,
           }).eq("id", target.id);
-          await supabase.from("campaigns").update({
-            skipped_count: (c.skipped_count || 0) + 1,
-            updated_at: new Date().toISOString(),
-          }).eq("id", campaignId);
+          await incrementCampaignCounter(campaignId, "skipped_count", 1, false);
           await addCampaignLog(campaignId, `⊘ Pulado ${target.remote_jid} — número não tem WhatsApp`, "warning");
           return "continue";
         }
@@ -2933,18 +3018,41 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
             if (updErr) {
               if (updErr.code === "23505" || updErr.message?.includes("unique")) {
                 console.log(`[CAMPAIGN ${c.name}] JID canônico ${sendJid} já existe em leads_extraidos. Iniciando merge de inteligência e dados.`);
-                const { data: oldLead } = await supabase
-                  .from("leads_extraidos")
-                  .select("*")
-                  .eq("remoteJid", target.remote_jid)
-                  .eq("client_id", clientId)
-                  .maybeSingle();
+                const [{ data: oldLead }, { data: canonicalLead }] = await Promise.all([
+                  supabase
+                    .from("leads_extraidos")
+                    .select("*")
+                    .eq("remoteJid", target.remote_jid)
+                    .eq("client_id", clientId)
+                    .maybeSingle(),
+                  supabase
+                    .from("leads_extraidos")
+                    .select("id, status, opt_out")
+                    .eq("remoteJid", sendJid)
+                    .eq("client_id", clientId)
+                    .maybeSingle(),
+                ]);
 
                 if (oldLead) {
+                  const MERGE_STATUS_RANK: Record<string, number> = {
+                    "": 0,
+                    "novo": 0,
+                    "primeiro_contato": 1,
+                    "em_conversa": 2,
+                    "interessado": 2,
+                    "previa_aceita": 2,
+                    "previa_enviada": 2,
+                    "negociacao_x1": 3,
+                    "follow-up": 3,
+                    "agendado": 4,
+                    "fechado": 5,
+                    "won": 5,
+                    "closed": 5,
+                  };
                   const mergePayload: Record<string, any> = {};
                   const fieldsToMerge = [
                     "nome_negocio", "ramo_negocio", "categoria", "endereco", "website",
-                    "instagram", "facebook", "avaliacao", "reviews", "status",
+                    "instagram", "facebook", "avaliacao", "reviews",
                     "intelligence", "intelligence_at", "icp_score", "lead_type",
                     "justificativa_ia", "resumo_ia", "ia_last_analyzed_at"
                   ];
@@ -2953,6 +3061,17 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
                     if (oldLead[field] !== undefined && oldLead[field] !== null) {
                       mergePayload[field] = oldLead[field];
                     }
+                  }
+
+                  const canonicalStatus = String((canonicalLead as any)?.status || "").trim().toLowerCase();
+                  const oldStatus = String(oldLead.status || "").trim().toLowerCase();
+                  const canonicalRank = MERGE_STATUS_RANK[canonicalStatus] ?? (canonicalStatus ? 1 : 0);
+                  const oldRank = MERGE_STATUS_RANK[oldStatus] ?? (oldStatus ? 1 : 0);
+                  if (oldLead.status && oldRank > canonicalRank && canonicalStatus !== "fechado") {
+                    mergePayload.status = oldLead.status;
+                  }
+                  if (oldLead.opt_out === true || (canonicalLead as any)?.opt_out === true) {
+                    mergePayload.opt_out = true;
                   }
 
                   await supabase
@@ -3088,7 +3207,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
         await addCampaignLog(campaignId, `Personalizando mensagem com IA para ${target.nome_negocio}...`, "info");
         const aiText = await personalizeWithAI({
           baseMessage: text,
-          model: c.ai_model || "gemini-1.5-flash",
+          model: c.ai_model || "gemini-2.5-flash",
           customPrompt: c.ai_prompt ? renderTemplate(c.ai_prompt, renderCtx) : null,
           nomeEmpresa: effectiveCompanyName || "",
           ramo: target.ramo_negocio || "",
@@ -3357,10 +3476,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
         console.warn("[CAMPAIGN] coluna ai_input não existe. Rode criar_campaign_logs.sql pra habilitar histórico do input da IA.");
       }
 
-      await supabase.from("campaigns").update({
-        sent_count: (c.sent_count || 0) + 1,
-        updated_at: new Date().toISOString(),
-      }).eq("id", campaignId);
+      await incrementCampaignCounter(campaignId, "sent_count", 1, true);
 
       if (chosenAbVariant) {
         await recordCampaignAbSend(c.id, clientId, sendJid, chosenAbVariant).catch(() => {});
@@ -3542,10 +3658,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
         attempts: (target.attempts || 0) + 1,
       }).eq("id", target.id);
 
-      await supabase.from("campaigns").update({
-        skipped_count: (c.skipped_count || 0) + 1,
-        updated_at: new Date().toISOString(),
-      }).eq("id", campaignId);
+      await incrementCampaignCounter(campaignId, "skipped_count", 1, false);
 
       consecutiveFailures.set(campaignId, 0); // reseta — não é falha real
       const skipMsg = `⊘ Pulado ${target.remote_jid} — número não existe no WhatsApp`;
@@ -3580,10 +3693,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
     }).eq("id", target.id);
 
     if (!is429) {
-      await supabase.from("campaigns").update({
-        failed_count: (c.failed_count || 0) + 1,
-        updated_at: new Date().toISOString(),
-      }).eq("id", campaignId);
+      await incrementCampaignCounter(campaignId, "failed_count", 1, true);
     }
 
     const errorMsg = `✗ Falha em ${target.remote_jid}: ${msg}`;
@@ -3910,13 +4020,7 @@ export async function preValidateCampaignNumbers(
     }
 
     if (skippedInvalid > 0) {
-      await supabase
-        .from("campaigns")
-        .update({
-          skipped_count: (Number((c as any).skipped_count) || 0) + skippedInvalid,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", campaignId);
+      await incrementCampaignCounter(campaignId, "skipped_count", skippedInvalid, false);
     }
   } catch {}
   return { checked, skippedInvalid, instanceUsed: checkInstance };
@@ -4170,13 +4274,15 @@ export async function startCampaign(campaignId: string): Promise<{ ok: boolean; 
   // Preflight — falha cedo com mensagem clara, em vez de deixar a campanha sofrer em silêncio.
   const check = await preflightCheck(campaignId);
   if (!check.ok) {
-    await addCampaignLog(campaignId, `Preflight falhou: ${check.error}`, "error");
-    await supabase.from("campaigns").update({
-      status: "draft", // volta pra draft — a campanha não chegou a rodar
-      last_error: check.error!.slice(0, 500),
-      last_error_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    }).eq("id", campaignId);
+    await addCampaignLog(campaignId, `Preflight falhou: ${check.error}`, check.alreadyCompleted ? "info" : "error");
+    if (!check.alreadyCompleted) {
+      await supabase.from("campaigns").update({
+        status: "draft", // volta pra draft — a campanha não chegou a rodar
+        last_error: check.error!.slice(0, 500),
+        last_error_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }).eq("id", campaignId);
+    }
     return { ok: false, error: check.error };
   }
 
@@ -4429,6 +4535,28 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
   if (!c.personalize_with_ai) return { ok: true, generated: 0, skipped: 0, failed: 0 };
   if (c.status !== "running") return { ok: false, generated: 0, skipped: 0, failed: 0, error: "Campanha não está running" };
 
+  if (!(await isClientActiveCached(c.client_id))) {
+    const msg = "Conta desativada — pré-geração de IA abortada.";
+    await addCampaignLog(campaignId, msg, "warning");
+    await supabase.from("campaigns").update({
+      status: "paused", last_error: msg, last_error_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    }).eq("id", campaignId).eq("client_id", c.client_id);
+    return { ok: false, generated: 0, skipped: 0, failed: 0, error: msg };
+  }
+
+  const adminTenant = await isClientAdminCached(c.client_id);
+  const initialQuota: { allowed: boolean; reason?: string } = adminTenant
+    ? { allowed: true }
+    : await checkTenantAiQuota(c.client_id, false);
+  if (!initialQuota.allowed) {
+    await addCampaignLog(
+      campaignId,
+      `Cota mensal de IA atingida (${initialQuota.reason || "plano"}) — pré-geração cancelada.`,
+      "warning",
+    );
+    return { ok: true, generated: 0, skipped: 0, failed: 0 };
+  }
+
   // Quando Teste A/B está habilitado, a variante (A ou B) e a auto-pausa precisam ser decididas no momento do envio.
   const abCfg = await getCampaignAbConfig(campaignId).catch(() => null);
   if (abCfg?.enabled) {
@@ -4454,7 +4582,26 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
   const { antibanMixerEnabled } = await resolveCampaignAntiBanContext(c);
 
   let generated = 0, failed = 0, skipped = 0;
-  for (const target of targets) {
+  for (let idx = 0; idx < targets.length; idx++) {
+    const target = targets[idx];
+    if (idx > 0) {
+      const { data: liveCamp } = await supabase
+        .from("campaigns")
+        .select("status")
+        .eq("id", campaignId)
+        .maybeSingle();
+      if (!liveCamp || liveCamp.status !== "running") {
+        await addCampaignLog(campaignId, "⏸️ Pré-geração interrompida — campanha pausada/cancelada.", "warning");
+        break;
+      }
+      if (!adminTenant) {
+        const qCheck = await checkTenantAiQuota(c.client_id, false);
+        if (!qCheck.allowed) {
+          await addCampaignLog(campaignId, `Cota mensal de IA atingida durante pré-geração (${qCheck.reason || "plano"}).`, "warning");
+          break;
+        }
+      }
+    }
     const leadFull: any = await fetchLeadFullForCampaign(target.remote_jid, c.client_id);
     const rawCompanyName = leadFull?.nome_negocio || target.nome_negocio;
     const effectiveCompanyName = antibanMixerEnabled
@@ -4488,7 +4635,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
     try {
       const aiText = await personalizeWithAI({
         baseMessage: baseText,
-        model: c.ai_model || "gemini-1.5-flash",
+        model: c.ai_model || "gemini-2.5-flash",
         customPrompt: c.ai_prompt ? renderTemplate(c.ai_prompt, renderCtx) : null,
         nomeEmpresa: effectiveCompanyName || "",
         ramo: target.ramo_negocio || "",
@@ -4572,7 +4719,7 @@ async function personalizeWithAI(opts: {
   const { resolveModel } = await import("@/lib/ai-default-model");
   const keys = await getAiKeys();
 
-  const modelId = (await resolveModel(opts.model)) || opts.model;
+  const modelId = (await resolveModel(opts.model, opts.clientId)) || opts.model || "gemini-2.5-flash";
   const provider = providerOf(modelId);
   if (provider === "gemini" && !keys.gemini) throw new Error("Sem API key Gemini configurada. Salve em Configurações.");
   if (provider === "openrouter" && !keys.openrouter) throw new Error("Sem API key OpenRouter configurada. Salve em Configurações.");
@@ -4814,7 +4961,7 @@ export async function previewCampaignMessageGeneration(opts: {
   if (opts.personalizeWithAi) {
     const aiText = await personalizeWithAI({
       baseMessage: text,
-      model: opts.aiModel || "gemini-1.5-flash",
+      model: opts.aiModel || "gemini-2.5-flash",
       customPrompt: opts.aiPrompt ? renderTemplate(opts.aiPrompt, renderCtx) : null,
       nomeEmpresa: effectiveCompanyName || rawCompanyName,
       ramo: ramoNegocio,

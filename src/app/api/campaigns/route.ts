@@ -306,6 +306,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: "Falha ao criar campanha" }, { status: 500 });
     }
 
+    // Para campanhas SaaS genéricas (/disparo), exclusão de franquias é opt-in (default false).
+    const excludeFranchises = Boolean(body.exclude_franchises);
+    const allowFranchises = include_franchises !== undefined ? Boolean(include_franchises) : !excludeFranchises;
     try {
       await supabase
         .from("app_settings")
@@ -316,7 +319,8 @@ export async function POST(req: NextRequest) {
             value: serializeWeekendB2BGuardMode(weekend_guard),
           },
           { key: `campaign_cold_shield:${camp.id}`, value: String(cold_shield !== false) },
-          { key: `campaign_include_franchises:${camp.id}`, value: String(Boolean(include_franchises)) },
+          { key: `campaign_include_franchises:${camp.id}`, value: String(allowFranchises) },
+          { key: `campaign_exclude_franchises:${camp.id}`, value: String(!allowFranchises) },
           { key: `campaign_channel:${camp.id}`, value: channelMode },
           ...(igInstanceName ? [{ key: `campaign_instagram_instance:${camp.id}`, value: igInstanceName }] : []),
         ], { onConflict: "key" });
@@ -336,7 +340,6 @@ export async function POST(req: NextRequest) {
     }
 
     // Resolve leads → targets (priorizados por Score ICP quando habilitado, aceitando leads só-IG em modos instagram/cascade)
-    const allowFranchises = Boolean(include_franchises);
     const targetsRows: Array<Record<string, unknown>> = selectedLeads
       .map((lead) => ({
         lead,

@@ -19,7 +19,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { analyzeLead } from "@/lib/lead-intelligence";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit } from "@/lib/saas-limits";
+import { checkTenantAiQuota, checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
 import { getAiKeys } from "@/lib/ai-keys";
 
 /** Mantém apenas IDs cujo client_id bate com o do auth. */
@@ -70,6 +70,8 @@ export async function POST(req: NextRequest) {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "automacao", "disparo"]);
+    if (denied) return denied;
     if (!auth.isAdmin) {
       const rl = checkTenantRateLimit(`leads_analyze:${auth.clientId}`, 10, 60_000);
       if (!rl.allowed) {

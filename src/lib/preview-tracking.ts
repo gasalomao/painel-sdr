@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { isPrivateOrLocalUrl } from "@/lib/url-guard";
 
 export const PREVIEW_TRACK_PREFIX = "preview_track:";
 export const PREVIEW_KIT_CONFIG_PREFIX = "preview_kit_config:";
@@ -79,7 +80,7 @@ export interface RecordPreviewOpenResult {
 }
 
 /**
- * Valida URLs de destino contra open-redirect (aceita apenas http: ou https:).
+ * Valida URLs de destino contra open-redirect e SSRF (aceita apenas http/https públicos).
  */
 export function isSafePreviewTargetUrl(raw: string | null | undefined): boolean {
   const value = String(raw || "").trim();
@@ -88,6 +89,7 @@ export function isSafePreviewTargetUrl(raw: string | null | undefined): boolean 
     const parsed = new URL(value);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
     if (!parsed.hostname) return false;
+    if (isPrivateOrLocalUrl(parsed.toString())) return false;
     return true;
   } catch {
     return false;
@@ -96,7 +98,7 @@ export function isSafePreviewTargetUrl(raw: string | null | undefined): boolean 
 
 export function isValidPreviewToken(token: string | null | undefined): boolean {
   const clean = String(token || "").trim();
-  return /^[A-Za-z0-9_-]{4,64}$/.test(clean);
+  return /^[A-Za-z0-9_-]{4,80}$/.test(clean);
 }
 
 export function resolvePreviewTrackingBaseUrl(explicitBaseUrl?: string | null): string | null {
@@ -237,12 +239,12 @@ export function slugifyCompanyForPreviewToken(companyName: string | null | undef
 }
 
 export function generatePreviewTrackToken(companyName?: string | null): string {
+  const suffix = crypto.randomBytes(16).toString("base64url");
   const slug = slugifyCompanyForPreviewToken(companyName);
   if (slug.length >= 2) {
-    const suffix = crypto.randomBytes(2).toString("hex");
     return `${slug}-${suffix}`;
   }
-  return crypto.randomBytes(8).toString("base64url");
+  return suffix;
 }
 
 export function isPreviewExpired(record: Pick<PreviewTrackRecord, "expiresAt">, nowMs = Date.now()): boolean {

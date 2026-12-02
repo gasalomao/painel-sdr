@@ -62,6 +62,10 @@ const mocks = vi.hoisted(() => {
         calls.push({ table: "campaign_targets", op: "eq", args });
         return chain;
       },
+      in: (...args: unknown[]) => {
+        calls.push({ table: "campaign_targets", op: "in", args });
+        return chain;
+      },
       then: (resolve: (v: QueryResult) => unknown) => Promise.resolve(campaignResult).then(resolve),
     };
     return chain;
@@ -136,7 +140,7 @@ describe("BFF CRM Leads: GET /api/leads & PATCH /api/leads/[id]/status", () => {
   it("escopa listagem paginada ao tenant da sessão, sanitiza busca PostgREST e retorna sentJids", async () => {
     mocks.setCampaignResult({ data: [{ remote_jid: "5511999991111@s.whatsapp.net" }], error: null });
     mocks.leadsResultsQueue.push({
-      data: [{ id: "1", nome_negocio: "Café Alpha", status: "new" }],
+      data: [{ id: "1", nome_negocio: "Café Alpha", status: "new", remoteJid: "5511999991111@s.whatsapp.net" }],
       count: 42,
       error: null,
     });
@@ -162,6 +166,11 @@ describe("BFF CRM Leads: GET /api/leads & PATCH /api/leads/[id]/status", () => {
       table: "leads_extraidos",
       op: "eq",
       args: ["client_id", "atacante"],
+    });
+    expect(mocks.calls).toContainEqual({
+      table: "campaign_targets",
+      op: "in",
+      args: ["remote_jid", ["5511999991111@s.whatsapp.net"]],
     });
     expect(mocks.calls).toContainEqual({
       table: "leads_extraidos",

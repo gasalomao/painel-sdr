@@ -14,6 +14,9 @@ export const dynamic = "force-dynamic";
 export async function POST(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return NextResponse.json({ ok: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+  }
   const denied = requireFeatureAccess(ctx, "prospeccao_sites");
   if (denied) return denied;
   if (!supabaseAdmin) {

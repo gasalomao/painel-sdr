@@ -31,58 +31,86 @@ function looksLikeHtml(message: string | undefined | null): boolean {
 export async function promoteStalePrimeiroContato(): Promise<number> {
   const cutoff = new Date(Date.now() - STALE_HOURS * 60 * 60 * 1000).toISOString();
 
-  // 1. Busca quem precisa promover (com 1 retry para cobrir boot lento do Supabase)
-  let stale: any[] | null = null;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const { data, error } = await supabase
-      .from("leads_extraidos")
-      .select("id, client_id, remoteJid, nome_negocio, status, primeiro_contato_at")
-      .eq("primeiro_contato_source", "disparo")
-      .lte("primeiro_contato_at", cutoff)
-      .limit(500);
-
-    if (!error) {
-      stale = data;
-      break;
-    }
-
-    if (looksLikeHtml(error.message)) {
-      console.warn("[AUTO-PROMOTER] Supabase indisponível (host respondeu HTML — provavelmente container reiniciando). Pulando este ciclo.");
-      return 0;
-    }
-
-    const cause = (error as any).cause ? ` (cause: ${(error as any).cause?.message || (error as any).cause})` : "";
-    console.error(`[AUTO-PROMOTER] erro na query (tentativa ${attempt}/2): ${error.message}${cause}`);
-    if (attempt < 2) {
-      console.log("[AUTO-PROMOTER] aguardando 5s para retry...");
-      await new Promise(r => setTimeout(r, 5000));
-    } else {
-      return 0;
-    }
-  }
-  if (!stale || stale.length === 0) return 0;
-
-  // Resolve colunas reais por tenant (suporta qualquer nicho que renomeie primeiro_contato/follow-up)
-  const clientIds = Array.from(
-    new Set(stale.map((l) => l.client_id).filter((id): id is string => typeof id === "string" && id.length > 0))
-  );
+  // Carrega primeiro os kanban_columns por tenant para:
+  //  1. saber quais status_key representam "contacted" (inclui "primeiro_contato")
+  //  2. filtrar a query no Postgres evitando starvation por leads já promovidos/fechados.
   const colsByClient = new Map<string, KanbanColLite[]>();
-  if (clientIds.length > 0) {
-    try {
-      const { data: colRows } = await supabase
-        .from("kanban_columns")
-        .select("client_id, status_key, label, order_index, is_terminal")
-        .in("client_id", clientIds)
-        .order("order_index", { ascending: true });
-      for (const c of (colRows || []) as Array<KanbanColLite & { client_id?: string }>) {
-        if (!c.client_id) continue;
-        if (!colsByClient.has(c.client_id)) colsByClient.set(c.client_id, []);
-        colsByClient.get(c.client_id)!.push(c);
+  const contactedStatusKeys = new Set<string>(["primeiro_contato"]);
+  try {
+    const { data: colRows } = await supabase
+      .from("kanban_columns")
+      .select("client_id, status_key, label, order_index, is_terminal")
+      .order("order_index", { ascending: true });
+    for (const c of (colRows || []) as Array<KanbanColLite & { client_id?: string }>) {
+      if (!c.client_id) continue;
+      if (!colsByClient.has(c.client_id)) colsByClient.set(c.client_id, []);
+      colsByClient.get(c.client_id)!.push(c);
+      if (inferStageRole(c) === "contacted" && c.status_key) {
+        contactedStatusKeys.add(c.status_key);
       }
-    } catch {
-      // fallback seguro abaixo se kanban_columns estiver indisponível
     }
+  } catch {
+    // fallback seguro para "primeiro_contato" se kanban_columns estiver indisponível
   }
+
+  // Pagina com keyset (id > lastId) para evitar que um único tenant ou
+  // leads inelegíveis (sem coluna follow-up) causem starvation global nos demais.
+  const stale: any[] = [];
+  const PAGE_SIZE = 500;
+  const MAX_PAGES = 10;
+  const PER_CLIENT_CAP = 100;
+  const countByClient = new Map<string, number>();
+  let lastId = 0;
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let pageData: any[] | null = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const { data, error } = await supabase
+        .from("leads_extraidos")
+        .select("id, client_id, remoteJid, nome_negocio, status, primeiro_contato_at")
+        .eq("primeiro_contato_source", "disparo")
+        .in("status", Array.from(contactedStatusKeys))
+        .lte("primeiro_contato_at", cutoff)
+        .gt("id", lastId)
+        .order("id", { ascending: true })
+        .limit(PAGE_SIZE);
+
+      if (!error) {
+        pageData = data;
+        break;
+      }
+
+      if (looksLikeHtml(error.message)) {
+        console.warn("[AUTO-PROMOTER] Supabase indisponível (host respondeu HTML — provavelmente container reiniciando). Pulando este ciclo.");
+        return 0;
+      }
+
+      const cause = (error as any).cause ? ` (cause: ${(error as any).cause?.message || (error as any).cause})` : "";
+      console.error(`[AUTO-PROMOTER] erro na query (tentativa ${attempt}/2): ${error.message}${cause}`);
+      if (attempt < 2) {
+        console.log("[AUTO-PROMOTER] aguardando 5s para retry...");
+        await new Promise(r => setTimeout(r, 5000));
+      } else {
+        return 0;
+      }
+    }
+
+    if (!pageData || pageData.length === 0) break;
+
+    for (const row of pageData) {
+      const numId = Number(row.id);
+      if (Number.isFinite(numId) && numId > lastId) lastId = numId;
+      const cid = String(row.client_id || "none");
+      const currentClientCount = countByClient.get(cid) || 0;
+      if (currentClientCount >= PER_CLIENT_CAP) continue;
+      countByClient.set(cid, currentClientCount + 1);
+      stale.push(row);
+    }
+
+    if (pageData.length < PAGE_SIZE) break;
+  }
+
+  if (stale.length === 0) return 0;
 
   const eligible: Array<{ lead: any; fromStatus: string; targetStatus: string }> = [];
   for (const lead of stale) {

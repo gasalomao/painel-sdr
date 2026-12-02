@@ -164,6 +164,7 @@ import {
   renderGovBrContract,
   toPublicProposalView,
 } from "@/lib/proposals";
+import { BRAND } from "@/lib/brand";
 import { GET as getTemplateRoute, PUT as putTemplateRoute } from "@/app/api/proposals/template/route";
 import {
   GET as getProposalsRoute,
@@ -496,9 +497,15 @@ describe("Proposal Generator, Gov.br Contract & CRM Upsell 2026", () => {
     expect(listBody.leads[0].indicacao?.indicatedByName).toBe("Clínica Vet Vida");
   });
 
-  it("uses Salomão AI as default studio/company name in template and Gov.br contract", () => {
+  it("uses BRAND.name as default studio name and neutral zero-price defaults for generic SaaS tenants + redacts expired PII", () => {
     const template = createDefaultProposalTemplate();
-    expect(template.studioName).toBe("Salomão AI");
+    expect(template.studioName).toBe(BRAND.name);
+
+    const genericTemplate = createDefaultProposalTemplate({ isGenericTenant: true });
+    expect(genericTemplate.studioName).toBe(BRAND.name);
+    expect(genericTemplate.siteBasePrice).toBe(0);
+    expect(genericTemplate.maintenanceMonthlyPrice).toBe(0);
+    expect(genericTemplate.addons).toEqual([]);
 
     const pricing = calculateProposalPricing({ template, selectedPlan: "option_a" });
     const contract = renderGovBrContract({
@@ -517,8 +524,40 @@ describe("Proposal Generator, Gov.br Contract & CRM Upsell 2026", () => {
       paymentMode: "split_50_50",
     });
 
-    expect(contract).toContain("CONTRATADA: Salomão AI,");
-    expect(contract).toContain("(Salomão AI)");
+    expect(contract).toContain(`CONTRATADA: ${BRAND.name},`);
+    expect(contract).toContain(`(${BRAND.name})`);
     expect(contract).not.toMatch(/Salom[aã]o\s*Web/i);
+
+    const expiredDoc = buildProposalDocument({
+      token: "exp-12345678",
+      clientId: "tenant-1",
+      baseUrl: "https://app.example.com",
+      template: {
+        ...template,
+        pixKey: "12345678900",
+        studioDocument: "12.345.678/0001-90",
+        studioWhatsapp: "5511999998888",
+        paymentLinkUrl: "https://pay.example.com/123",
+        validityDays: 1,
+      },
+      clientInfo: {
+        contactName: "Maria",
+        companyName: "Loja Maria",
+        document: "111.222.333-44",
+        phone: "11988887777",
+        email: "maria@example.com",
+        address: "Rua A",
+        niche: "Varejo",
+      },
+    });
+    expiredDoc.expiresAt = new Date(Date.now() - 86_400_000).toISOString();
+    const expiredView = toPublicProposalView(expiredDoc);
+    expect(expiredView.expired).toBe(true);
+    expect(expiredView.studio.pixKey).toBe("");
+    expect(expiredView.studio.studioDocument).toBe("");
+    expect(expiredView.studio.studioWhatsapp).toBe("");
+    expect(expiredView.studio.paymentLinkUrl).toBe("");
+    expect(expiredView.contractText).toBe("");
+    expect(expiredView.clientInfo.contactName).toBe("");
   });
 });

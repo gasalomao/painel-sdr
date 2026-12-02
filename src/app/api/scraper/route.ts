@@ -16,7 +16,7 @@ import {
   detachSseClient,
 } from "@/lib/scraper-engine";
 import { isSessionLiveStrict, SESSION_COOKIE, verifySession } from "@/lib/auth";
-import { isFeatureEnabledForSession } from "@/lib/saas-policy";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { cookies } from "next/headers";
 import { parseMinReviews } from "@/lib/scraper-review-count";
 import {
@@ -40,7 +40,11 @@ export async function GET() {
   if (!session?.clientId || !session.sessionId || !token || !(await isSessionLiveStrict(session.sessionId, token))) {
     return new Response("Não autenticado", { status: 401 });
   }
-  if (!isFeatureEnabledForSession("captador", session)) {
+  const denied = requireFeatureAccess(
+    { isAdmin: Boolean(session.isAdmin), impersonating: Boolean(session.impersonating), claims: session },
+    "captador",
+  );
+  if (denied) {
     return new Response("Módulo Captador Maps não liberado para esta conta.", { status: 403 });
   }
   let streamController: ReadableStreamDefaultController | null = null;
@@ -76,9 +80,11 @@ export async function POST(req: NextRequest) {
   if (!session?.clientId || !session.sessionId || !token || !(await isSessionLiveStrict(session.sessionId, token))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  if (!isFeatureEnabledForSession("captador", session)) {
-    return NextResponse.json({ error: "Módulo Captador Maps não liberado no seu plano." }, { status: 403 });
-  }
+  const denied = requireFeatureAccess(
+    { isAdmin: Boolean(session.isAdmin), impersonating: Boolean(session.impersonating), claims: session },
+    "captador",
+  );
+  if (denied) return denied;
 
   const body = await req.json();
   const { action } = body;

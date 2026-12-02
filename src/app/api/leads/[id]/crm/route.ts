@@ -12,6 +12,7 @@ import {
   type LeadReferralInfo,
 } from "@/lib/proposals";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { getPhotoJid } from "@/lib/whatsapp-photo-utils";
 import { readPhotoCache } from "@/lib/whatsapp-photos";
@@ -77,6 +78,8 @@ export async function GET(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "chat", "dashboard"]);
+    if (denied) return denied;
 
     const { id } = await context.params;
     if (!id) {
@@ -153,6 +156,8 @@ export async function PATCH(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "chat", "dashboard"]);
+    if (denied) return denied;
 
     const { id } = await context.params;
     if (!id) {

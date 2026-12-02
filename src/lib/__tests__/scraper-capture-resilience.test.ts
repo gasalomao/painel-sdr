@@ -308,7 +308,7 @@ describe("captura confirma persistência antes de contar", () => {
     closeBrowser = () => closing;
     expect(startScraperRun({ niches: ["dentista"], regions: ["Offline"], client_id: clientId, ...autoOpts })).toEqual({ ok: true });
     await vi.waitFor(() => expect(searchTerms).toHaveLength(1));
-    expect(startScraperRun({ niches: ["dentista"], regions: ["Offline"], client_id: "outro" })).toMatchObject({ busy: true });
+    expect(startScraperRun({ niches: ["dentista"], regions: ["Offline"], client_id: clientId, automation_id: "auto-outra" })).toMatchObject({ busy: true });
     filters()._captureAttemptId = "attempt-b";
     release();
     await vi.waitFor(() => expect(getStatus(clientId, automationId).isScraping).toBe(false));
@@ -578,7 +578,7 @@ describe("paridade de recuperação nas capturas manuais", () => {
     }
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(getStatus(clientId)).toMatchObject({ isScraping: true, isPaused: true, leadCount: 1 });
-    expect(startScraperRun({ niches: ["dentista"], regions: ["Offline"], client_id: "outro" })).toMatchObject({ busy: true });
+    expect(startScraperRun({ niches: ["dentista"], regions: ["Offline"], client_id: clientId, automation_id: "auto-2" })).toMatchObject({ busy: true });
     expect(mocks.launch).toHaveBeenCalledOnce();
     places = ["novo", "segundo"];
     expect(resumeScraper(clientId)).toBe(true);
