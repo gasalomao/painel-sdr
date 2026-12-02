@@ -1310,7 +1310,7 @@ async function preflightCheck(campaignId: string): Promise<{ ok: boolean; error?
   }
 
   // Checa se tem targets pending
-  let { count: pendingCount } = await supabase
+  const { count: pendingCount } = await supabase
     .from("campaign_targets")
     .select("id", { count: "exact", head: true })
     .eq("campaign_id", campaignId)

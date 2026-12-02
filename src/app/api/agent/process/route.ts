@@ -759,18 +759,25 @@ export async function POST(req: NextRequest) {
       const lastAwayMs = typeof lastAwayVar === "string" ? Date.parse(lastAwayVar) : NaN;
       let withinAwayCooldown = Number.isFinite(lastAwayMs) && Date.now() - lastAwayMs < AWAY_COOLDOWN_MS;
       if (!withinAwayCooldown && supabase) {
-        const sixHoursAgoIso = new Date(Date.now() - AWAY_COOLDOWN_MS).toISOString();
-        const { data: recentAwayRows } = await supabase
-          .from("chats_dashboard")
-          .select("id")
-          .eq("client_id", clientId)
-          .eq("remote_jid", remoteJid)
-          .eq("sender_type", "ai")
-          .like("message_id", "away-%")
-          .gte("created_at", sixHoursAgoIso)
-          .limit(1);
-        if (Array.isArray(recentAwayRows) && recentAwayRows.length > 0) {
-          withinAwayCooldown = true;
+        try {
+          const sixHoursAgoIso = new Date(Date.now() - AWAY_COOLDOWN_MS).toISOString();
+          let q = supabase
+            .from("chats_dashboard")
+            .select("id")
+            .eq("client_id", clientId)
+            .eq("remote_jid", remoteJid)
+            .eq("sender_type", "ai");
+          if (typeof q.like === "function") {
+            q = q.like("message_id", "away-%");
+          }
+          const { data: recentAwayRows } = await q
+            .gte("created_at", sixHoursAgoIso)
+            .limit(1);
+          if (Array.isArray(recentAwayRows) && recentAwayRows.length > 0) {
+            withinAwayCooldown = true;
+          }
+        } catch {
+          // Falha ao consultar histórico de away-% não deve bloquear o envio da mensagem de ausência
         }
       }
       if (withinAwayCooldown) {

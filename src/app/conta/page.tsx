@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
+import { useEffect, useState, type FormEvent, type JSX } from "react";
 import { Header } from "@/components/layout/header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -45,27 +45,28 @@ export default function ContaPage(): JSX.Element {
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
-  const loadAccount = useCallback(async () => {
-    setLoadingSession(true);
-    setLoadError(null);
-    try {
-      const res = await fetch("/api/auth/session?summary=1", { cache: "no-store" });
-      const data = (await res.json()) as AccountSessionResponse;
-      if (!res.ok || !data?.authenticated) {
-        setLoadError("Não foi possível carregar os dados da sua conta.");
-        return;
-      }
-      setSession(data);
-    } catch {
-      setLoadError("Falha de conexão ao carregar os dados da conta.");
-    } finally {
-      setLoadingSession(false);
-    }
-  }, []);
-
   useEffect(() => {
-    void loadAccount();
-  }, [loadAccount]);
+    let active = true;
+    fetch("/api/auth/session?summary=1", { cache: "no-store" })
+      .then(async (res) => {
+        const data = (await res.json()) as AccountSessionResponse;
+        if (!active) return;
+        if (!res.ok || !data?.authenticated) {
+          setLoadError("Não foi possível carregar os dados da sua conta.");
+          return;
+        }
+        setSession(data);
+      })
+      .catch(() => {
+        if (active) setLoadError("Falha de conexão ao carregar os dados da conta.");
+      })
+      .finally(() => {
+        if (active) setLoadingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleChangePassword(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();

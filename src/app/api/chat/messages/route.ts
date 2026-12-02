@@ -297,11 +297,17 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: "messageIds vazio" }, { status: 400 });
     }
 
-    const { data: targetRows } = await supabase
-      .from("chats_dashboard")
-      .select("id, message_id")
-      .eq("client_id", targetClientId)
-      .in("id", ids);
+    let targetRows: Array<{ id?: string; message_id?: string | null }> | null = null;
+    try {
+      const selRes = await supabase
+        .from("chats_dashboard")
+        .select("id, message_id")
+        .eq("client_id", targetClientId)
+        .in("id", ids);
+      targetRows = (selRes?.data as Array<{ id?: string; message_id?: string | null }> | null) ?? null;
+    } catch {
+      targetRows = null;
+    }
 
     const { error } = await supabase
       .from("chats_dashboard")
@@ -317,19 +323,21 @@ export async function DELETE(req: NextRequest) {
     const v2MessageIds = ((targetRows || []) as Array<{ message_id?: string | null }>)
       .map((r) => r.message_id)
       .filter((m): m is string => typeof m === "string" && m.trim().length > 0);
-    await supabase
-      .from("messages")
-      .delete()
-      .eq("client_id", targetClientId)
-      .in("id", ids)
-      .then(() => {}, () => {});
-    if (v2MessageIds.length > 0) {
+    try {
       await supabase
         .from("messages")
         .delete()
         .eq("client_id", targetClientId)
-        .in("message_id", v2MessageIds)
-        .then(() => {}, () => {});
+        .in("id", ids);
+      if (v2MessageIds.length > 0) {
+        await supabase
+          .from("messages")
+          .delete()
+          .eq("client_id", targetClientId)
+          .in("message_id", v2MessageIds);
+      }
+    } catch {
+      // Limpeza secundária na tabela v2 `messages` é best-effort
     }
 
     return NextResponse.json({

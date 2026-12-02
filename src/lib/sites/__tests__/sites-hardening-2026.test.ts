@@ -1,7 +1,38 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/ai-keys", () => ({
+  getAiKeys: vi.fn(async () => ({
+    gemini: null,
+    openrouter: null,
+    openrouterKeys: [],
+    gatewayBaseUrl: null,
+    gatewayApiKey: null,
+    gatewayFallbackModel: null,
+    gatewayEndpoints: [],
+    aiCombos: [],
+    nvidia: null,
+    nvidiaAccounts: [],
+    defaultAiModel: null,
+  })),
+  invalidateAiKeysCache: vi.fn(),
+}));
+
+vi.mock("puppeteer-extra", () => ({
+  default: {
+    use: vi.fn(),
+    launch: vi.fn(async () => {
+      throw new Error("Puppeteer disabled in offline unit test");
+    }),
+  },
+}));
+
+vi.mock("puppeteer-extra-plugin-stealth", () => ({
+  default: vi.fn(() => ({})),
+}));
+
 import { buildOpenCodeSpawnEnv } from "../opencode-runner";
 import { auditViewports, critiqueWithVision, inspectAutonomousSitePreview } from "../qa-inspector";
 import { deployToVercel } from "../vercel-deployer";
@@ -17,10 +48,16 @@ import {
 describe("Site Studio Hardening & Bugfixes 2026", () => {
   const originalFetch = globalThis.fetch;
 
+  beforeEach(() => {
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.stubEnv("GOOGLE_API_KEY", "");
+  });
+
   afterEach(() => {
     globalThis.fetch = originalFetch;
     delete process.env.AUTONOMOUS_SITE_WORKER_ENABLED;
     delete process.env.ROUTER_BASE_URL;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 

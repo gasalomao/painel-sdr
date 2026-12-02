@@ -55,6 +55,13 @@ vi.mock("@/lib/proxy-pool", () => ({
   getProxyPoolOverviewCache: vi.fn(async () => ({ hasPool: false, brHosts: [] })),
 }));
 
+vi.mock("@/lib/evolution", () => ({
+  evolution: {
+    findProxy: vi.fn(async () => null),
+  },
+  invalidateEvolutionCache: vi.fn(),
+}));
+
 vi.mock("@/lib/supabase_admin", () => {
   function applyFilters(
     rows: Array<Record<string, unknown>>,
@@ -243,12 +250,21 @@ describe("MMZap Browser Governor & Orchestrator", () => {
     authMock.isAdmin = true;
     authMock.impersonating = false;
     invalidateExternalShieldCache();
-    delete process.env.MMZAP_WORKER_URL;
-    delete process.env.MMZAP_WORKER_SECRET;
+    vi.stubEnv("EVOLUTION_API_URL", "");
+    vi.stubEnv("EVOLUTION_API_KEY", "");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "");
+    vi.stubEnv("APP_URL", "");
+    vi.stubEnv("MMZAP_WORKER_URL", "");
+    vi.stubEnv("MMZAP_BROWSER_WORKER_URL", "");
+    vi.stubEnv("MMZAP_WORKER_SECRET", "");
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+      throw new Error(`Unexpected real HTTP fetch in offline test: ${String(url)}`);
+    }) as unknown as typeof fetch;
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
