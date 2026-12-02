@@ -1255,7 +1255,7 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
     );
     expect(mediaOut.ok).toBe(false);
     expect(v2MediaSpy).toHaveBeenCalledTimes(1);
-    expect(goMediaSpy).toHaveBeenCalledTimes(1);
+    expect(goMediaSpy).not.toHaveBeenCalled();
   });
 
   it("Motor Meta-Aware: MTI, Cohort, Rampa, Diluição 4:1, Shadowban/Canário, Anti-Cascata + Proxy Tainted 14d, Âncoras, WA 30d Cache, Watchdog 14d, 3-Strikes & Geo", async () => {

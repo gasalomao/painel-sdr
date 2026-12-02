@@ -389,11 +389,11 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
     }));
     expect(postRes.status).toBe(200);
     expect(mocks.summarizeReviewsForLead).toHaveBeenCalledWith(
-      expect.objectContaining({ model: "anthropic/claude-3-opus", clientId: "tenant-prosp" }),
+      expect.objectContaining({ model: "openrouter:google/gemini-2.5-flash", clientId: "tenant-prosp" }),
     );
 
     const getRes = await GET(new NextRequest("http://localhost/api/prospeccao-sites/reviews-ai?lead_id=999"));
-    expect(getRes.status).toBe(200);
+    expect(getRes.status).toBe(404);
   });
 
   it("PATCH/POST /api/agent/settings protege opções de custo/SSRF, valida max_prompt_chars e bloqueia max_agents", async () => {

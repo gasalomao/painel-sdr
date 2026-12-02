@@ -4,6 +4,8 @@ import { NextRequest } from "next/server";
 vi.mock("@/lib/auth-edge", () => ({
   SESSION_COOKIE: "painel_session",
   verifySession: vi.fn(async () => null),
+  getInternalSecretEdge: () => "test-internal-secret",
+  timingSafeEqualEdge: vi.fn(() => false),
 }));
 
 import { GET } from "../route";

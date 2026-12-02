@@ -1075,15 +1075,16 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
       return { data: [], error: null };
     });
 
+    const requireClientIdOptOut = vi.fn(async () => ({
+      ok: true,
+      clientId: TENANT_A,
+      isAdmin: false,
+      impersonating: false,
+      claims: {},
+    }));
     mockModule("@/lib/supabase_admin", () => ({ supabaseAdmin: mockDb.client }));
     mockModule("@/lib/tenant", () => ({
-      requireClientId: vi.fn(async () => ({
-        ok: true,
-        clientId: TENANT_A,
-        isAdmin: false,
-        impersonating: false,
-        claims: {},
-      })),
+      requireClientId: requireClientIdOptOut,
       isInstanceOwnedByClient: vi.fn(async () => true),
     }));
     mockModule("@/lib/saas-limits", () => ({
@@ -1094,6 +1095,23 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     }));
 
     const optOutMod = await import("@/app/api/prospeccao-sites/opt-out/route");
+    const forbiddenOptRes = await optOutMod.POST(
+      new NextRequest("http://localhost/api/prospeccao-sites/opt-out", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: [901], reason: "Lead pediu remoção" }),
+      }),
+    );
+    expect(forbiddenOptRes.status).toBe(403);
+    expect(recordOptOutSpy).not.toHaveBeenCalled();
+
+    requireClientIdOptOut.mockResolvedValueOnce({
+      ok: true,
+      clientId: TENANT_A,
+      isAdmin: true,
+      impersonating: false,
+      claims: {},
+    });
     const optRes = await optOutMod.POST(
       new NextRequest("http://localhost/api/prospeccao-sites/opt-out", {
         method: "POST",
@@ -2145,7 +2163,7 @@ describe("Sprint 3 — Tokens, Prompt Cache & Failover", () => {
 
     const updates = recalcDb.ops.filter((o) => o.table === "ai_token_usage" && o.op === "update");
     expect(updates).toHaveLength(1);
-    expect(updates[0]?.filters).toEqual([["eq", "id", "row-cached"]]);
+    expect(updates[0]?.filters).toEqual([["in", "id", ["row-cached"]]]);
     expect((updates[0]?.payload as { cost_usd?: number })?.cost_usd).toBe(cachedCost);
   });
 

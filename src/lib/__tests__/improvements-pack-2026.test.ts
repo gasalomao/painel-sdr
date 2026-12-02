@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 type Row = Record<string, any>;
@@ -293,6 +293,10 @@ describe("Pacote de 8 melhorias (autonomia, anti-ban, proxies, A/B e áudio)", (
     mockEvoUpdatePic.mockClear();
     mockEvoSetProxy.mockClear();
     mockEvoRemoveProxy.mockClear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("1. release_quarantine e clearPhonePostBanRehab limpam quarentena + reabilitação pós-falso-428 preservando histórico", async () => {
@@ -649,19 +653,24 @@ describe("Pacote de 8 melhorias (autonomia, anti-ban, proxies, A/B e áudio)", (
     expect(verifyAllPages(extBuf)).toBeGreaterThanOrEqual(3);
     expect(shortBuf.length).toBeLessThan(extBuf.length);
 
-    await saveGlobalWarmupSettings(CLIENT_ID, {
-      default_profile_avatar_urls: "https://cdn.example.com/avatar-comercial.jpg",
-    });
-    dbState.tables.whatsapp_warmup_configs.push({
-      client_id: CLIENT_ID,
-      instance_name: "chip-avatar",
-      phone_number: "5511912345678",
-    });
-    await hydrateChipProfile(CLIENT_ID, "chip-avatar");
-    expect(mockEvoUpdatePic).toHaveBeenCalledWith(
-      "https://cdn.example.com/avatar-comercial.jpg",
-      "chip-avatar"
-    );
+    vi.useFakeTimers({ now: new Date("2026-11-26T17:00:00Z").getTime(), toFake: ["Date"] });
+    try {
+      await saveGlobalWarmupSettings(CLIENT_ID, {
+        default_profile_avatar_urls: "https://cdn.example.com/avatar-comercial.jpg",
+      });
+      dbState.tables.whatsapp_warmup_configs.push({
+        client_id: CLIENT_ID,
+        instance_name: "chip-avatar",
+        phone_number: "5511912345678",
+      });
+      await hydrateChipProfile(CLIENT_ID, "chip-avatar");
+      expect(mockEvoUpdatePic).toHaveBeenCalledWith(
+        "https://cdn.example.com/avatar-comercial.jpg",
+        "chip-avatar"
+      );
+    } finally {
+      vi.useRealTimers();
+    }
 
     const mmzapMgr = await import("../../../services/mmzap-browser-worker/src/session-manager.mjs");
     expect(mmzapMgr.shouldRunDailyRecycleBrt(new Date("2026-11-26T06:05:00Z").getTime(), null)).toBe(true);

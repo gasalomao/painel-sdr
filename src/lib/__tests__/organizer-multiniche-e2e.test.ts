@@ -76,7 +76,7 @@ interface AppointmentRecord {
 }
 
 interface FilterCond {
-  type: "eq" | "in" | "gte" | "lte" | "lt";
+  type: "eq" | "in" | "gte" | "lte" | "lt" | "gt";
   field: string;
   value: unknown;
 }
@@ -115,6 +115,10 @@ function matchesFilters(row: Record<string, unknown>, filters: FilterCond[]): bo
     if (f.type === "gte") return String(val ?? "") >= String(f.value);
     if (f.type === "lte") return String(val ?? "") <= String(f.value);
     if (f.type === "lt") return String(val ?? "") < String(f.value);
+    if (f.type === "gt") {
+      if (typeof val === "number" && typeof f.value === "number") return val > f.value;
+      return String(val ?? "") > String(f.value);
+    }
     return true;
   });
 }
@@ -232,7 +236,18 @@ function makeChain(table: string) {
         for (const row of matched) Object.assign(row, payload as Record<string, unknown>);
         return { data: matched, error: null };
       }
-      const rows = state.leads.filter((l) => matchesFilters(l as unknown as Record<string, unknown>, filters));
+      let rows = state.leads.filter((l) => matchesFilters(l as unknown as Record<string, unknown>, filters));
+      if (orderField) {
+        rows = [...rows].sort((a, b) => {
+          const av = (a as unknown as Record<string, unknown>)[orderField!];
+          const bv = (b as unknown as Record<string, unknown>)[orderField!];
+          if (typeof av === "number" && typeof bv === "number") return orderAsc ? av - bv : bv - av;
+          return orderAsc
+            ? String(av ?? "").localeCompare(String(bv ?? ""))
+            : String(bv ?? "").localeCompare(String(av ?? ""));
+        });
+      }
+      if (limitVal !== null) rows = rows.slice(0, limitVal);
       return { data: rows, error: null };
     }
     return { data: [], error: null };
@@ -248,6 +263,7 @@ function makeChain(table: string) {
   chain.gte = (field: string, value: unknown) => { filters.push({ type: "gte", field, value }); return chain; };
   chain.lte = (field: string, value: unknown) => { filters.push({ type: "lte", field, value }); return chain; };
   chain.lt = (field: string, value: unknown) => { filters.push({ type: "lt", field, value }); return chain; };
+  chain.gt = (field: string, value: unknown) => { filters.push({ type: "gt", field, value }); return chain; };
   chain.order = (field: string, opts?: { ascending?: boolean }) => {
     orderField = field;
     orderAsc = opts?.ascending !== false;

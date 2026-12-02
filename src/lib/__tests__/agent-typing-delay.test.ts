@@ -66,11 +66,48 @@ describe("Cálculo e Normalização de Delay de Digitação (Evolution API)", ()
 
 describe("Integração do Delay com Evolution API (v2 e Go)", () => {
   const axiosMock = vi.hoisted(() => vi.fn());
+  const supabaseFromMock = vi.hoisted(() => vi.fn());
   vi.mock("axios", () => ({ default: axiosMock }));
+  vi.mock("@/lib/supabase_admin", () => ({
+    supabaseAdmin: {
+      from: supabaseFromMock,
+    },
+  }));
 
   beforeEach(() => {
     axiosMock.mockReset();
     axiosMock.mockResolvedValue({ data: { key: { id: "msg-123" } } });
+    supabaseFromMock.mockReset();
+    supabaseFromMock.mockImplementation((table: string) => {
+      if (table === "app_settings") {
+        return {
+          select: () => ({
+            in: async () => ({ data: [], error: null }),
+          }),
+        };
+      }
+      if (table === "channel_connections") {
+        return {
+          select: () => ({
+            eq: (_col: string, instanceName: string) => ({
+              maybeSingle: async () => ({
+                data:
+                  instanceName === "go-inst"
+                    ? { provider_config: { evo_go_token: "inst-go-token-123" } }
+                    : null,
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
+          in: async () => ({ data: [], error: null }),
+        }),
+      };
+    });
     vi.stubEnv("EVOLUTION_API_URL", "https://evo.test");
     vi.stubEnv("EVOLUTION_API_KEY", "test-key");
     vi.stubEnv("EVOLUTION_INSTANCE", "inst-delay-test");
@@ -102,7 +139,8 @@ describe("Integração do Delay com Evolution API (v2 e Go)", () => {
     });
     vi.stubGlobal("fetch", goFetchMock);
 
-    const { evolutionGo } = await import("../providers/evolution-go");
+    const { evolutionGo, invalidateEvolutionGoCache } = await import("../providers/evolution-go");
+    invalidateEvolutionGoCache();
     await evolutionGo.sendText("5511991702108@s.whatsapp.net", "Mensagem Go", "go-inst", { delay: 12000 });
 
     const sendTextCall = goFetchMock.mock.calls.find((c) => String(c[0]).includes("/send/text"));

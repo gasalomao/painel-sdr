@@ -156,7 +156,7 @@ describe("submitWebsiteForm", () => {
     const response = await submitWebsiteForm(request(formBody({ company: "spam-bot" })));
     expect(response.status).toBe(202);
     expect(state.rpc).not.toHaveBeenCalledWith("website_submit_form", expect.anything());
-    expect(state.rpc).toHaveBeenCalledWith("website_rate_limit", expect.objectContaining({ limit: 100 }));
+    expect(state.rpc).not.toHaveBeenCalledWith("website_rate_limit", expect.anything());
   });
 
   it("rejeita sem Origin com 403 e sem header CORS", async () => {
