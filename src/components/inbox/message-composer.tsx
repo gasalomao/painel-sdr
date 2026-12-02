@@ -35,6 +35,7 @@ import {
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { ReplyQuote } from "./reply-quote";
+import { X1ModelSelector } from "./x1-model-selector";
 import {
   buildInstagramOpenUrlClient,
   cleanInstagramHandleClient,
@@ -79,6 +80,9 @@ interface MediaDraft {
 
 interface MessageComposerProps {
   conversationId?: string;
+  sessionId?: string | null;
+  canConfigureAiModels?: boolean;
+  impersonating?: boolean;
   sessionExpired?: boolean;
   channel?: ChannelFamily;
   igWindowExpiresAt?: string | null;
@@ -106,6 +110,9 @@ const MAX_RECORDING_SECONDS = 5 * 60; // 5 minutos máximo
 
 export function MessageComposer({
   conversationId,
+  sessionId,
+  canConfigureAiModels = false,
+  impersonating = false,
   sessionExpired,
   channel = "whatsapp",
   igWindowExpiresAt,
@@ -181,6 +188,7 @@ export function MessageComposer({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           remoteJid: conversationId,
+          sessionId: sessionId || undefined,
           draft: text.trim() || undefined,
         }),
       });
@@ -199,7 +207,7 @@ export function MessageComposer({
     } finally {
       setSuggestingX1(false);
     }
-  }, [conversationId, suggestingX1, sessionExpired, text, adjustHeight]);
+  }, [conversationId, sessionId, suggestingX1, sessionExpired, text, adjustHeight]);
 
   // Enviar mensagem de texto
   const handleSend = useCallback(async () => {
@@ -668,20 +676,28 @@ export function MessageComposer({
             </button>
           </div>
 
-          {isInstagram && text.length > 750 && (
-            <span
-              className={cn(
-                "text-[11px] font-mono tabular-nums",
-                text.length > 1000
-                  ? "text-red-300 font-semibold"
-                  : text.length > 900
-                    ? "text-amber-300"
-                    : "text-muted-foreground",
+          {((isInstagram && text.length > 750) || canConfigureAiModels) && (
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {isInstagram && text.length > 750 && (
+                <span
+                  className={cn(
+                    "text-[11px] font-mono tabular-nums",
+                    text.length > 1000
+                      ? "text-red-300 font-semibold"
+                      : text.length > 900
+                        ? "text-amber-300"
+                        : "text-muted-foreground",
+                  )}
+                  title="Limite de 1.000 caracteres por mensagem no Instagram (mensagens maiores são divididas automaticamente)"
+                >
+                  {text.length}/1000
+                </span>
               )}
-              title="Limite de 1.000 caracteres por mensagem no Instagram (mensagens maiores são divididas automaticamente)"
-            >
-              {text.length}/1000
-            </span>
+              <X1ModelSelector
+                canConfigureAiModels={Boolean(canConfigureAiModels)}
+                impersonating={Boolean(impersonating)}
+              />
+            </div>
           )}
         </div>
       )}

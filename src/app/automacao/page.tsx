@@ -160,7 +160,7 @@ export default function AutomacaoPage() {
   const [instances, setInstances] = useState<Instance[]>([]);
   const [igConnections, setIgConnections] = useState<InstagramConnectionSummary[]>([]);
   const [aiModels, setAiModels] = useState<GeminiModel[]>(FALLBACK_MODELS);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [canConfigureAiModels, setCanConfigureAiModels] = useState(false);
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
   const [loadingAiModels, setLoadingAiModels] = useState(false);
   const [aiModelsError, setAiModelsError] = useState<string | null>(null);
@@ -378,7 +378,12 @@ export default function AutomacaoPage() {
       const session = await sessRes.json();
       if (!session?.authenticated) return;
 
-      setIsAdmin(!!session?.isAdmin && !session?.impersonating);
+      setCanConfigureAiModels(
+        Boolean(
+          (session as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+            (session?.isAdmin && !session?.impersonating),
+        ),
+      );
       setDefaultAiModel(session?.defaultAiModel || null);
 
       const [autoRes, agRes, instRes, evoRes] = await Promise.all([
@@ -1812,30 +1817,35 @@ export default function AutomacaoPage() {
                             <div className={styles.labelRow}>
                               <label htmlFor="automation-dispatch-model">Modelo de IA do disparo</label>
                               {loadingAiModels && <Loader2 className="w-3 h-3 animate-spin" />}
-                              <button type="button" onClick={loadAiModels} className={styles.reloadAction}>Recarregar modelos</button>
+                              {canConfigureAiModels && (
+                                <button type="button" onClick={loadAiModels} className={styles.reloadAction}>Recarregar modelos</button>
+                              )}
                             </div>
-                            <select id="automation-dispatch-model" value={isAdmin ? (formData.dispatch_ai_model || aiModels[0]?.id || "") : (defaultAiModel || "")}
+                            <select id="automation-dispatch-model" value={canConfigureAiModels ? (formData.dispatch_ai_model || aiModels[0]?.id || "") : (defaultAiModel || "")}
                               onChange={e => setFormData({ ...formData, dispatch_ai_model: e.target.value })}
-                              disabled={!isAdmin || aiModels.length === 0}
+                              disabled={!canConfigureAiModels || aiModels.length === 0}
                               className="w-full mt-0.5 rounded-md px-2 disabled:opacity-50">
                               {aiModels.length === 0 ? (
                                 <option value="">{loadingAiModels ? "carregando…" : "(sem modelos — admin precisa configurar API key)"}</option>
                               ) : (
                                 <>
-                                  {!isAdmin && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
+                                  {!canConfigureAiModels && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
                                     <option value={defaultAiModel} className="bg-neutral-900">{defaultAiModel}</option>
+                                  )}
+                                  {canConfigureAiModels && formData.dispatch_ai_model && !aiModels.some(m => m.id === formData.dispatch_ai_model) && (
+                                    <option value={formData.dispatch_ai_model} className="bg-neutral-900">{formData.dispatch_ai_model} (salvo)</option>
                                   )}
                                   <ModelOptions models={aiModels as any} />
                                 </>
                               )}
                             </select>
-                            {!isAdmin && (
+                            {!canConfigureAiModels && (
                               <p className="text-xs text-[#9ce9bc] mt-1.5 flex items-center gap-1.5">
                                 <LockKeyhole aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
                                 <span>Modelo definido pelo administrador: <strong>{defaultAiModel || "Não configurado"}</strong></span>
                               </p>
                             )}
-                            {aiModelsError && isAdmin && (
+                            {aiModelsError && canConfigureAiModels && (
                               <p className="text-xs text-[#f4d68e] mt-1">{aiModelsError} — configure uma chave de IA em Configurações.</p>
                             )}
                           </div>
@@ -2025,30 +2035,35 @@ export default function AutomacaoPage() {
                         <div className={styles.labelRow}>
                           <label htmlFor="automation-followup-model">Modelo de IA do follow-up</label>
                           {loadingAiModels && <Loader2 className="w-3 h-3 animate-spin" />}
-                          <button type="button" onClick={loadAiModels} className={styles.reloadAction}>Recarregar modelos</button>
+                          {canConfigureAiModels && (
+                            <button type="button" onClick={loadAiModels} className={styles.reloadAction}>Recarregar modelos</button>
+                          )}
                         </div>
-                        <select id="automation-followup-model" value={isAdmin ? (formData.followup_ai_model || aiModels[0]?.id || "") : (defaultAiModel || "")}
+                        <select id="automation-followup-model" value={canConfigureAiModels ? (formData.followup_ai_model || aiModels[0]?.id || "") : (defaultAiModel || "")}
                           onChange={e => setFormData({ ...formData, followup_ai_model: e.target.value })}
-                          disabled={!isAdmin || aiModels.length === 0}
+                          disabled={!canConfigureAiModels || aiModels.length === 0}
                           className="w-full mt-0.5 rounded-md px-2 disabled:opacity-50">
                           {aiModels.length === 0 ? (
                             <option value="">{loadingAiModels ? "carregando…" : "(sem modelos — admin precisa configurar API key)"}</option>
                           ) : (
                             <>
-                              {!isAdmin && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
+                              {!canConfigureAiModels && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
                                 <option value={defaultAiModel} className="bg-neutral-900">{defaultAiModel}</option>
+                              )}
+                              {canConfigureAiModels && formData.followup_ai_model && !aiModels.some(m => m.id === formData.followup_ai_model) && (
+                                <option value={formData.followup_ai_model} className="bg-neutral-900">{formData.followup_ai_model} (salvo)</option>
                               )}
                               <ModelOptions models={aiModels as any} />
                             </>
                           )}
                         </select>
-                        {!isAdmin && (
+                        {!canConfigureAiModels && (
                           <p className="text-xs text-[#9ce9bc] mt-1.5 flex items-center gap-1.5">
                             <LockKeyhole aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
                             <span>Modelo definido pelo administrador: <strong>{defaultAiModel || "Não configurado"}</strong></span>
                           </p>
                         )}
-                        {aiModelsError && isAdmin && (
+                        {aiModelsError && canConfigureAiModels && (
                           <p className="text-xs text-[#f4d68e] mt-1">{aiModelsError} — configure uma chave de IA em Configurações.</p>
                         )}
                       </div>

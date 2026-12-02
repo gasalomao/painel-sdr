@@ -34,7 +34,12 @@ function ChatPageContent() {
   const deepLinkInstance = searchParams.get("i") || "";
   const deepLinkFilter = searchParams.get("filter") === "x1" ? "x1_queue" : "all";
 
-  const { clientId, loading: sessionLoading } = useClientSession();
+  const { session, clientId, loading: sessionLoading } = useClientSession();
+  const canConfigureAiModels = Boolean(
+    (session as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+      (session?.isAdmin && !session?.impersonating),
+  );
+  const impersonating = Boolean(session?.impersonating);
 
   // Estados de conexão/instâncias e Agentes de IA
   const [instances, setInstances] = useState<any[]>([]);
@@ -992,6 +997,8 @@ function ChatPageContent() {
             contactPanelOpen={contactPanelOpen}
             onToggleContactPanel={handleToggleContactPanel}
             lead={activeLead}
+            canConfigureAiModels={canConfigureAiModels}
+            impersonating={impersonating}
           />
         </div>
 

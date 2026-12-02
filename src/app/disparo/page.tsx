@@ -186,23 +186,34 @@ export default function DisparoPage() {
 
   // Agente IA da CAMPANHA (exclusivo, não usa agent_settings).
   // Só precisa de: modelo + prompt. A API Key vem central (Configurações).
-  // aiModel inicia com o último usado (localStorage) pra não precisar
-  // reescolher toda vez que criar uma campanha.
-  const [aiModel, setAiModel] = useState<string>(() => {
-    if (typeof window === "undefined") return "";
-    return localStorage.getItem("disparo_last_ai_model") || "";
-  });
+  // Para quem pode configurar modelos (admin real, inclusive impersonando),
+  // restaura o último modelo escolhido (localStorage); cliente comum ignora localStorage.
+  const [aiModel, setAiModel] = useState<string>("");
   const [aiPrompt, setAiPrompt] = useState<string>("");
   const [aiModels, setAiModels] = useState<Array<{ id: string; name: string }>>([]);
   const [loadingAiModels, setLoadingAiModels] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [canConfigureAiModels, setCanConfigureAiModels] = useState(false);
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
 
-  // Toda vez que o usuário escolhe um modelo, grava como default.
+  // Restaura o último modelo escolhido apenas quando o usuário tem permissão de configurar modelos.
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (!canConfigureAiModels || aiModel) return;
+    const saved =
+      typeof window !== "undefined"
+        ? localStorage.getItem("disparo_last_ai_model") || ""
+        : "";
+    if (saved) {
+      setAiModel(saved);
+    } else if (aiModels.length > 0) {
+      setAiModel(aiModels[0].id);
+    }
+  }, [canConfigureAiModels, aiModels, aiModel]);
+
+  // Toda vez que um usuário autorizado escolhe um modelo, grava como default.
+  useEffect(() => {
+    if (typeof window === "undefined" || !canConfigureAiModels) return;
     if (aiModel) localStorage.setItem("disparo_last_ai_model", aiModel);
-  }, [aiModel]);
+  }, [aiModel, canConfigureAiModels]);
 
   // Leads (CRM)
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -410,7 +421,12 @@ export default function DisparoPage() {
     const session = await sessRes.json().catch(() => null);
     const leadsJson = await leadsRes.json().catch(() => null);
 
-    setIsAdmin(!!session?.isAdmin && !session?.impersonating);
+    const canConfig = Boolean(
+      (session as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+        (session?.isAdmin && !session?.impersonating),
+    );
+    setCanConfigureAiModels(canConfig);
+    if (!canConfig) setAiModel("");
     setDefaultAiModel(session?.defaultAiModel || null);
 
     setLeads(Array.isArray(leadsJson?.leads) ? (leadsJson.leads as Lead[]) : []);
@@ -469,9 +485,6 @@ export default function DisparoPage() {
       const d = await r.json();
       if (d.success && Array.isArray(d.models)) {
         setAiModels(d.models);
-        // Mantém o que o usuário escolheu por último (já vem do localStorage).
-        // Só cai no default do Google quando não há escolha prévia.
-        setAiModel(prev => prev || d.models[0]?.id || "");
       } else if (d.error) {
         console.warn("[DISPARO] /api/ai-models:", d.error);
       }
@@ -796,7 +809,7 @@ export default function DisparoPage() {
       const ok = confirm(`Intervalo de ${minSec}s é muito agressivo — risco de ban pelo WhatsApp. Quer continuar assim mesmo?`);
       if (!ok) return;
     }
-    if (personalizeWithAI && !aiModel) {
+    if (personalizeWithAI && canConfigureAiModels && !aiModel) {
       return alert("Personalizar com IA ligado — escolha o modelo Gemini da campanha.");
     }
     setCreating(true);
@@ -825,7 +838,7 @@ export default function DisparoPage() {
               variantB_template: abVariantBTemplate,
             }
           : { enabled: false },
-        ai_model: personalizeWithAI ? aiModel : null,
+        ai_model: personalizeWithAI ? (canConfigureAiModels ? aiModel : null) : null,
         ai_prompt: personalizeWithAI ? (aiPrompt.trim() || null) : null,
         media_url: mediaUrl,
         media_type: mediaType,
@@ -1449,21 +1462,24 @@ export default function DisparoPage() {
                       <div>
                         <div className={styles.fieldHeading}>
                           <label className={styles.fieldLabel} htmlFor="campaign-ai-model">Modelo de IA da campanha</label>
-                          {isAdmin && <button type="button" onClick={loadAiModels} disabled={loadingAiModels} className={styles.inlineAction}>
+                          {canConfigureAiModels && <button type="button" onClick={loadAiModels} disabled={loadingAiModels} className={styles.inlineAction}>
                             <RefreshCw />
                             {loadingAiModels ? "Carregando…" : "Atualizar"}
                           </button>}
                         </div>
-                        <select id="campaign-ai-model" value={isAdmin ? aiModel : (defaultAiModel || "")} onChange={e => setAiModel(e.target.value)} disabled={!isAdmin || aiModels.length === 0} className={styles.field}>
+                        <select id="campaign-ai-model" value={canConfigureAiModels ? aiModel : (defaultAiModel || "")} onChange={e => setAiModel(e.target.value)} disabled={!canConfigureAiModels || aiModels.length === 0} className={styles.field}>
                           <option value="">
                             {aiModels.length === 0 ? loadingAiModels ? "Carregando modelos…" : "Atualize para carregar os modelos" : "Escolha um modelo"}
                           </option>
-                          {!isAdmin && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && <option value={defaultAiModel}>
+                          {!canConfigureAiModels && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && <option value={defaultAiModel}>
                             {defaultAiModel}
+                          </option>}
+                          {canConfigureAiModels && aiModel && !aiModels.some(m => m.id === aiModel) && <option value={aiModel}>
+                            {aiModel} (salvo)
                           </option>}
                           <ModelOptions models={aiModels} />
                         </select>
-                        {!isAdmin && <p className={cn(styles.helper, "mt-2")}>Modelo definido pelo administrador: {defaultAiModel || "Não configurado"}.</p>}
+                        {!canConfigureAiModels && <p className={cn(styles.helper, "mt-2")}>Modelo definido pelo administrador: {defaultAiModel || "Não configurado"}.</p>}
                         <p className={cn(styles.helper, "mt-2")}>Modelo e prompt exclusivos desta campanha. A chave da API é gerenciada em <a href="/configuracoes" className="text-primary underline underline-offset-4">Configurações</a>.</p>
                       </div>
                       <div>

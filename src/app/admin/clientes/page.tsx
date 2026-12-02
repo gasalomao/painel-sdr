@@ -11,8 +11,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { cn } from "@/lib/utils";
 import {
   Plus, Trash2, Pencil, LogIn, Power, X, Loader2,
-  Shield, Users, AlertCircle, Copy, ClipboardCheck, Search, MoreHorizontal, RefreshCw,
+  Shield, Users, AlertCircle, AlertTriangle, Info, Copy, ClipboardCheck, Search, MoreHorizontal, RefreshCw,
 } from "lucide-react";
+import { toast } from "sonner";
 import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { DEFAULT_ORGANIZER_BASE_PROMPT } from "@/lib/organizer-prompt";
@@ -436,6 +437,7 @@ function ClientEditor({
   const [password, setPassword] = useState("");
   const [isAdmin, setIsAdmin] = useState(client.is_admin);
   const [model, setModel] = useState(client.default_ai_model || "");
+  const [forceIncompatibleTools, setForceIncompatibleTools] = useState(false);
   const [features, setFeatures] = useState<Record<string, boolean>>(client.features || DEFAULT_FEATURES);
   const [limits, setLimits] = useState<SaasTenantLimits>(() =>
     normalizeSaasLimits(
@@ -489,6 +491,13 @@ function ClientEditor({
     }
   }, [isNew, models, model]);
 
+  const selectedCatalogModel = models.find((m) => m.id === model) || null;
+  const modelSupportsTools =
+    typeof selectedCatalogModel?.supportsTools === "boolean"
+      ? selectedCatalogModel.supportsTools
+      : undefined;
+  const lacksToolCalling = modelSupportsTools === false;
+
   const toggleFeature = (key: string) => setFeatures((f) => ({ ...f, [key]: !f[key] }));
 
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
@@ -509,6 +518,12 @@ function ClientEditor({
         organizer_prompt: organizerPrompt || null,
         notes: notes || null,
       };
+      if (!isNew) {
+        if (typeof modelSupportsTools === "boolean") {
+          payload.model_supports_tools = modelSupportsTools;
+        }
+        payload.force_incompatible_tools = Boolean(lacksToolCalling && forceIncompatibleTools);
+      }
       if (password) payload.password = password;
 
       let r: Response;
@@ -531,6 +546,26 @@ function ClientEditor({
       }
       const d = await r.json();
       if (!d.ok) { setError(d.error || "Falha ao salvar"); return; }
+
+      if (!isNew && d.model_sync && typeof d.model_sync === "object") {
+        const sync = d.model_sync as {
+          skippedToolAgents?: Array<{ id?: number; name?: string; currentModel?: string | null; reasons?: string[] }>;
+        };
+        const skipped = Array.isArray(sync.skippedToolAgents) ? sync.skippedToolAgents : [];
+        if (skipped.length > 0) {
+          const names = skipped
+            .map((a) => a.name)
+            .filter((n): n is string => Boolean(n && n.trim()));
+          const preview = names.slice(0, 3).join(", ");
+          const extraCount = names.length > 3 ? ` e +${names.length - 3}` : "";
+          toast.warning(
+            `Módulos de texto sincronizados, mas ${skipped.length} agente(s) com ferramentas ativas foram preservados${preview ? ` (${preview}${extraCount})` : ""}.`,
+          );
+        } else {
+          toast.success("Cliente salvo e módulos de IA de texto sincronizados.");
+        }
+      }
+
       onSaved();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Não foi possível salvar o cliente. Tente novamente.");
@@ -569,12 +604,52 @@ function ClientEditor({
               <legend>Inteligência artificial</legend>
               <div className={styles.field}>
                 <label htmlFor="client-model">Modelo de IA padrão</label>
-                <select id="client-model" value={model} onChange={(e) => setModel(e.target.value)} className={styles.input} aria-describedby="client-model-hint">
+                <select id="client-model" value={model} onChange={(e) => { setModel(e.target.value); setForceIncompatibleTools(false); }} className={styles.input} aria-describedby="client-model-hint client-model-sync-note">
                   <option value="" className="bg-neutral-900">{modelsLoading && isNew ? "Carregando modelos..." : "Padrão global"}</option>
                   {model && !models.some((m) => m.id === model) && <option value={model} className="bg-neutral-900">{model} (salvo)</option>}
-                  <ModelOptions models={models} />
+                  <ModelOptions models={models} markNoTools />
                 </select>
                 <p id="client-model-hint" className={cn(styles.hint, modelsError && styles.warning)}>{modelsLoading ? "Buscando modelos disponíveis..." : modelsError || `${models.length} modelo(s) disponíveis`}</p>
+                <div
+                  id="client-model-sync-note"
+                  className="mt-1 flex items-start gap-2 rounded-lg border border-[#303a32] bg-[#131915] px-3 py-2.5 text-xs leading-relaxed text-[#b5c4b9]"
+                >
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8daa97]" aria-hidden="true" />
+                  <p className="m-0">
+                    Salvar sincroniza automaticamente todos os módulos de IA de texto deste cliente (agentes, campanhas, follow-ups, automações e tarefas).{" "}
+                    <strong className="font-medium text-[#edf2ee]">
+                      RAG/Embeddings, Transcrição de Áudio, Aquecedor e Site Studio
+                    </strong>{" "}
+                    permanecem blindados.
+                  </p>
+                </div>
+                {lacksToolCalling && (
+                  <div
+                    role="status"
+                    className="mt-1 rounded-lg border border-[#6b5736] bg-[#30291d] px-3.5 py-3 text-xs leading-relaxed text-[#e4cba4]"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#efcd93]" aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <p className="m-0 font-semibold text-[#f4dfa8]">
+                          Modelo sem suporte a ferramentas (tool-calling)
+                        </p>
+                        <p className="m-0 mt-1 text-[#e4cba4]">
+                          Agentes com ferramentas ativas (Agenda, RAG ou Estágios) serão preservados automaticamente ao salvar para evitar falhas no atendimento.
+                        </p>
+                        <label className="mt-2.5 flex items-center gap-2.5 rounded-md border border-[#6b5736]/80 bg-[#241e14] px-2.5 py-2 text-xs text-[#f2dfb9] cursor-pointer hover:bg-[#2c2519] transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={forceIncompatibleTools}
+                            onChange={(e) => setForceIncompatibleTools(e.target.checked)}
+                            className="h-4 w-4 shrink-0 accent-[#efcd93] cursor-pointer"
+                          />
+                          <span>Forçar mesmo em agentes com ferramentas</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
               <label className={styles.toggleRow}>
                 <span><span className={styles.fieldLabel}>Organizador IA</span><span className={styles.hint}>Reorganiza os leads uma vez por dia, no horário definido em Configurações.{!organizerEnabled && " Desativado para este cliente."}</span></span>

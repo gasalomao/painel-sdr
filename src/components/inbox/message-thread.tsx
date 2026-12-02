@@ -79,6 +79,8 @@ interface MessageThreadProps {
     nome_negocio?: string;
     instagram?: string | null;
   } | null;
+  canConfigureAiModels?: boolean;
+  impersonating?: boolean;
 }
 
 // Coleta todas as variações de JID do contato e da conversa
@@ -176,6 +178,8 @@ export function MessageThread({
   contactPanelOpen = true,
   onToggleContactPanel,
   lead,
+  canConfigureAiModels = false,
+  impersonating = false,
 }: MessageThreadProps) {
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
@@ -909,6 +913,9 @@ export function MessageThread({
       {/* Compositor de Mensagens (Trap #13 corrigido: passa conversationId, canal e janela 24h) */}
       <MessageComposer
         conversationId={conversation.id}
+        sessionId={conversation.session_id ?? null}
+        canConfigureAiModels={canConfigureAiModels}
+        impersonating={impersonating}
         channel={isIgThread ? "instagram" : "whatsapp"}
         igWindowExpiresAt={conversation.ig_window_expires_at ?? null}
         igUsername={igHandle || null}

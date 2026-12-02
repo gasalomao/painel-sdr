@@ -117,7 +117,7 @@ export default function FollowUpPage(): ReactElement {
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiModel, setAiModel] = useState<string>("");
   const [aiModels, setAiModels] = useState<Array<{ id: string; name: string }>>([]);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [canConfigureAiModels, setCanConfigureAiModels] = useState(false);
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
   const [aiPrompt, setAiPrompt] = useState(
     "Você é um SDR profissional fazendo follow-up no WhatsApp. Seja breve, humano e nunca insista demais. Se o cliente já demonstrou indefinição, ofereça uma saída fácil."
@@ -188,7 +188,12 @@ export default function FollowUpPage(): ReactElement {
         fetch("/api/kanban-columns", { cache: "no-store" }),
       ]);
       const session = await sessRes.json().catch(() => null);
-      setIsAdmin(!!session?.isAdmin && !session?.impersonating);
+      setCanConfigureAiModels(
+        Boolean(
+          (session as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+            (session?.isAdmin && !session?.impersonating),
+        ),
+      );
       setDefaultAiModel(session?.defaultAiModel || null);
 
       const instJson = await instRes.json().catch(() => null);
@@ -596,7 +601,7 @@ export default function FollowUpPage(): ReactElement {
         name,
         instance_name: instanceName,
         ai_enabled: aiEnabled,
-        ai_model: aiModel,
+        ai_model: canConfigureAiModels ? aiModel : null,
         ai_prompt: aiPrompt,
         steps,
         min_interval_seconds: minSec,
@@ -1270,30 +1275,35 @@ export default function FollowUpPage(): ReactElement {
                 <div className="space-y-3">
                   <div>
                     <label htmlFor="campaign-model" className={styles.fieldLabel}>Modelo de IA</label>
-                    {aiModels.length === 0 && isAdmin ? (
+                    {aiModels.length === 0 && canConfigureAiModels ? (
                       <div className="mt-1 text-xs text-orange-300 bg-orange-500/10 border border-orange-500/30 rounded px-2 py-1.5">
                         Nenhum modelo disponível. Configure a API Key Gemini em <strong>Configurações → Organizador IA</strong>.
                       </div>
                     ) : (
                       <Select
-                        value={isAdmin ? aiModel : (defaultAiModel || "")}
+                        value={canConfigureAiModels ? aiModel : (defaultAiModel || "")}
                         onValueChange={(v) => setAiModel(v as string)}
-                        disabled={!isAdmin}
+                        disabled={!canConfigureAiModels}
                       >
                         <SelectTrigger id="campaign-model" className={styles.field}>
-                          <SelectValue placeholder="Escolher modelo">{aiModels.find(m => m.id === (isAdmin ? aiModel : defaultAiModel))?.name || (isAdmin ? aiModel : defaultAiModel) || "Escolher modelo"}</SelectValue>
+                          <SelectValue placeholder="Escolher modelo">{aiModels.find(m => m.id === (canConfigureAiModels ? aiModel : defaultAiModel))?.name || (canConfigureAiModels ? aiModel : defaultAiModel) || "Escolher modelo"}</SelectValue>
                         </SelectTrigger>
                         <SelectContent className={cn(styles.selectPopup, "max-h-[40vh]")}>
-                          {!isAdmin && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
+                          {!canConfigureAiModels && defaultAiModel && !aiModels.some(m => m.id === defaultAiModel) && (
                             <SelectItem key={defaultAiModel} value={defaultAiModel}>
                               {defaultAiModel}
+                            </SelectItem>
+                          )}
+                          {canConfigureAiModels && aiModel && !aiModels.some(m => m.id === aiModel) && (
+                            <SelectItem key={aiModel} value={aiModel}>
+                              {aiModel} (salvo)
                             </SelectItem>
                           )}
                           <RadixModelOptions models={aiModels as any} />
                         </SelectContent>
                       </Select>
                     )}
-                    {!isAdmin && (
+                    {!canConfigureAiModels && (
                       <p className="text-[10px] text-purple-300/80 mt-1.5 flex items-center gap-1">
                         <span>Modelo definido pelo administrador:</span>
                         <span className="font-mono font-bold bg-purple-500/10 px-1.5 py-0.5 rounded border border-purple-500/20">{defaultAiModel || "Não configurado"}</span>

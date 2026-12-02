@@ -200,7 +200,8 @@ export default function AgentePage() {
   const [targetModel, setTargetModel] = useState("");  // carregado do DB / hook em runtime
   const [fallbackModel, setFallbackModel] = useState(""); // modelo reserva de failover
   const [modelOptions, setModelOptions] = useState<GroupableModel[]>([]);
-  const [isAdmin, setIsAdmin] = useState(false);  // só admin altera modelo de IA
+  const [isAdmin, setIsAdmin] = useState(false);  // ações restritas de admin global (ex: public_url, web search)
+  const [canConfigureAiModels, setCanConfigureAiModels] = useState(false);  // admin real (inclusive impersonando) altera modelos de IA
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
   const [appUrl, setAppUrl] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
@@ -405,10 +406,17 @@ export default function AgentePage() {
   // Evita hydration mismatch — só popula depois do mount.
   const [browserOrigin, setBrowserOrigin] = useState("");
   useEffect(() => { setBrowserOrigin(window.location.origin); }, []);
-  // Carrega sessão pra saber se é admin (só admin altera modelo de IA).
+  // Carrega sessão pra saber se é admin global e se pode configurar modelos de IA (inclusive impersonando).
   useEffect(() => {
     fetch("/api/auth/session").then(r => r.json()).then(s => {
-      setIsAdmin(!!s?.isAdmin && !s?.impersonating);
+      const realNonImpersonatingAdmin = Boolean(s?.isAdmin && !s?.impersonating);
+      setIsAdmin(realNonImpersonatingAdmin);
+      setCanConfigureAiModels(
+        Boolean(
+          (s as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+            realNonImpersonatingAdmin,
+        ),
+      );
       setDefaultAiModel(s?.defaultAiModel || null);
     }).catch(() => {});
   }, []);
@@ -2033,7 +2041,7 @@ export default function AgentePage() {
                 channelSettings={channelSettings}
                 onChangeChannelSettings={handleChannelSettingsChange}
                 savingChannels={savingChannels}
-                onSavePublicUrl={savePublicUrl}
+                onSavePublicUrl={isAdmin ? savePublicUrl : undefined}
                 savingPublicUrl={savingPublicUrl}
                 nomeAgente={nomeAgente} setNomeAgente={setNomeAgente}
                 funcaoAgente={funcaoAgente} setFuncaoAgente={setFuncaoAgente}
@@ -2043,7 +2051,7 @@ export default function AgentePage() {
                 targetModel={targetModel} setTargetModel={setTargetModel}
                 fallbackModel={fallbackModel} setFallbackModel={setFallbackModel}
                 modelOptions={modelOptions}
-                isAdmin={isAdmin}
+                isAdmin={canConfigureAiModels}
                 defaultAiModel={defaultAiModel}
                 appUrl={appUrl} setAppUrl={setAppUrl}
                 vinculoInstance={vinculoInstance} setVinculoInstance={setVinculoInstance}

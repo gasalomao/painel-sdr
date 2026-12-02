@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/select";
 import { toast } from "sonner";
 import { useAiModels } from "@/hooks/use-ai-models";
+import { useClientSession } from "@/lib/use-session";
 import { RadixModelOptions, formatModelLabel } from "@/components/ai-module-shared";
 import { cn } from "@/lib/utils";
 import {
@@ -38,7 +39,69 @@ interface DashboardGoalTriggerDialogProps {
   disabled?: boolean;
 }
 
+function GoalTriggerModelSelector({
+  model,
+  onChange,
+}: {
+  model: string;
+  onChange: (value: string) => void;
+}) {
+  const { models } = useAiModels();
+  const selectedModelObj = models.find((m) => m.id === model);
+  const modelDisplayLabel =
+    !model || model === "_default"
+      ? "Padrão do Sistema / Agente ativo"
+      : selectedModelObj
+        ? formatModelLabel(selectedModelObj)
+        : model;
+
+  return (
+    <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#16171b] p-4 sm:p-5 shadow-sm">
+      <div>
+        <div className="flex items-center gap-2 text-sm font-semibold text-white">
+          <Bot className="size-4 text-primary" aria-hidden="true" />
+          <span>Modelo de IA para redigir a tarefa</span>
+        </div>
+        <p className="text-xs text-zinc-300 mt-1 leading-relaxed">
+          A IA analisará a conversa recente do lead para resumir exatamente o que deve ser feito.
+        </p>
+      </div>
+
+      <Select
+        value={model || "_default"}
+        onValueChange={(val) => onChange(val === "_default" ? "" : val || "")}
+      >
+        <SelectTrigger
+          id="goal-model-select"
+          className="h-10 w-full rounded-lg border border-white/10 bg-[#1c1d22] px-3.5 text-sm text-white hover:border-white/20 focus-visible:ring-2 focus-visible:ring-primary/40 focus:border-primary transition-colors cursor-pointer"
+        >
+          <span className="flex-1 text-left truncate text-white">
+            {modelDisplayLabel}
+          </span>
+        </SelectTrigger>
+        <SelectContent className="max-h-[45vh] bg-[#16171b] border border-white/15 text-white shadow-2xl rounded-xl p-1.5 [color-scheme:dark]">
+          <SelectItem value="_default" className="text-xs py-2 px-3 rounded-lg hover:bg-white/10 cursor-pointer">
+            <span className="text-zinc-300 italic">Padrão do Sistema / Agente ativo</span>
+          </SelectItem>
+          {model && !selectedModelObj && (
+            <SelectItem value={model} className="text-xs py-2 px-3 rounded-lg hover:bg-white/10 cursor-pointer">
+              {model} (salvo)
+            </SelectItem>
+          )}
+          <RadixModelOptions models={models} />
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 export function DashboardGoalTriggerDialog({ disabled }: DashboardGoalTriggerDialogProps): React.JSX.Element {
+  const { session } = useClientSession();
+  const canConfigureAiModels = Boolean(
+    (session as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
+      (session?.isAdmin && !session?.impersonating),
+  );
+
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -48,16 +111,6 @@ export function DashboardGoalTriggerDialog({ disabled }: DashboardGoalTriggerDia
   const [deadlineUnit, setDeadlineUnit] = useState<GoalTaskDeadlineUnit>(DEFAULT_GOAL_TASK_CONFIG.deadline_unit);
   const [model, setModel] = useState(DEFAULT_GOAL_TASK_CONFIG.model);
   const [prompt, setPrompt] = useState(DEFAULT_GOAL_TASK_CONFIG.prompt);
-
-  const { models } = useAiModels();
-
-  const selectedModelObj = models.find((m) => m.id === model);
-  const modelDisplayLabel =
-    !model || model === "_default"
-      ? "Padrão do Sistema / Agente ativo"
-      : selectedModelObj
-      ? formatModelLabel(selectedModelObj)
-      : model;
 
   useEffect(() => {
     if (!open) return;
@@ -97,16 +150,20 @@ export function DashboardGoalTriggerDialog({ disabled }: DashboardGoalTriggerDia
   const handleSave = async () => {
     setSaving(true);
     try {
+      const payload: Record<string, unknown> = {
+        enabled,
+        deadline_value: Math.max(1, Math.floor(deadlineValue)),
+        deadline_unit: deadlineUnit,
+        prompt,
+      };
+      if (canConfigureAiModels) {
+        payload.model = model;
+      }
+
       const res = await fetch("/api/tasks/goal-trigger", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled,
-          deadline_value: Math.max(1, Math.floor(deadlineValue)),
-          deadline_unit: deadlineUnit,
-          model,
-          prompt,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = await res.json();
@@ -282,38 +339,10 @@ export function DashboardGoalTriggerDialog({ disabled }: DashboardGoalTriggerDia
                 </div>
               </div>
 
-              {/* Seletor de Modelo de IA */}
-              <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#16171b] p-4 sm:p-5 shadow-sm">
-                <div>
-                  <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                    <Bot className="size-4 text-primary" aria-hidden="true" />
-                    <span>Modelo de IA para redigir a tarefa</span>
-                  </div>
-                  <p className="text-xs text-zinc-300 mt-1 leading-relaxed">
-                    A IA analisará a conversa recente do lead para resumir exatamente o que deve ser feito.
-                  </p>
-                </div>
-
-                <Select
-                  value={model || "_default"}
-                  onValueChange={(val) => setModel(val === "_default" ? "" : val || "")}
-                >
-                  <SelectTrigger
-                    id="goal-model-select"
-                    className="h-10 w-full rounded-lg border border-white/10 bg-[#1c1d22] px-3.5 text-sm text-white hover:border-white/20 focus-visible:ring-2 focus-visible:ring-primary/40 focus:border-primary transition-colors cursor-pointer"
-                  >
-                    <span className="flex-1 text-left truncate text-white">
-                      {modelDisplayLabel}
-                    </span>
-                  </SelectTrigger>
-                  <SelectContent className="max-h-[45vh] bg-[#16171b] border border-white/15 text-white shadow-2xl rounded-xl p-1.5 [color-scheme:dark]">
-                    <SelectItem value="_default" className="text-xs py-2 px-3 rounded-lg hover:bg-white/10 cursor-pointer">
-                      <span className="text-zinc-300 italic">Padrão do Sistema / Agente ativo</span>
-                    </SelectItem>
-                    <RadixModelOptions models={models} />
-                  </SelectContent>
-                </Select>
-              </div>
+              {/* Seletor de Modelo de IA — visível apenas para administradores (inclusive impersonando) */}
+              {canConfigureAiModels && (
+                <GoalTriggerModelSelector model={model} onChange={setModel} />
+              )}
 
               {/* Prompt de Instrução */}
               <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#16171b] p-4 sm:p-5 shadow-sm">
