@@ -73,6 +73,29 @@ function parseArchetype(raw: unknown): InstagramCopyArchetype | undefined {
   return undefined;
 }
 
+function generateGenericInstagramInviteCopy(params: {
+  companyName: string;
+  archetype?: InstagramCopyArchetype;
+  category?: string | null;
+  city?: string | null;
+  variantSeed?: number;
+}): { text: string; archetype: InstagramCopyArchetype } {
+  const shortName = String(params.companyName || "").trim() || "vocês";
+  const cityTag = params.city ? ` em ${params.city.trim()}` : "";
+  const catTag = params.category ? ` (${params.category.trim()})` : "";
+  const archetype: InstagramCopyArchetype = params.archetype || "google_praise";
+  const variants = [
+    `Oi, pessoal da ${shortName}! Vi o perfil de vocês${cityTag}${catTag} e curti muito o trabalho. Como está a demanda de atendimentos por aí hoje?`,
+    `Olá! Conheci a ${shortName}${cityTag} e achei muito legal o posicionamento de vocês. Posso te fazer uma pergunta rápida sobre o atendimento de novos clientes?`,
+    `Oi! Tudo bem? Encontrei a ${shortName}${cityTag} e vim acompanhar o trabalho de vocês — hoje o atendimento de novos contatos acontece mais por aqui ou WhatsApp?`,
+  ];
+  const idx =
+    typeof params.variantSeed === "number" && Number.isFinite(params.variantSeed)
+      ? Math.abs(Math.floor(params.variantSeed)) % variants.length
+      : 0;
+  return { text: variants[idx], archetype };
+}
+
 function parseQueueStatus(raw: string | null): InstagramDmQueueStatus | "all" {
   if (raw === "pending" || raw === "sent" || raw === "skipped" || raw === "replied" || raw === "all") {
     return raw;
@@ -440,15 +463,24 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           ? body.variantSeed
           : Math.floor(Math.random() * 1000);
 
-      const generated = generateSarahInstagramInviteCopy({
-        companyName,
-        archetype,
-        rating: ratingRaw !== null && Number.isFinite(ratingRaw) ? ratingRaw : null,
-        reviewsCount: reviewsRaw !== null && Number.isFinite(reviewsRaw) ? reviewsRaw : null,
-        category,
-        city,
-        variantSeed,
-      });
+      const isRealAdmin = Boolean(auth.isAdmin) && !auth.impersonating;
+      const generated = isRealAdmin
+        ? generateSarahInstagramInviteCopy({
+            companyName,
+            archetype,
+            rating: ratingRaw !== null && Number.isFinite(ratingRaw) ? ratingRaw : null,
+            reviewsCount: reviewsRaw !== null && Number.isFinite(reviewsRaw) ? reviewsRaw : null,
+            category,
+            city,
+            variantSeed,
+          })
+        : generateGenericInstagramInviteCopy({
+            companyName,
+            archetype,
+            category,
+            city,
+            variantSeed,
+          });
       const validation = validateInstagramInviteCopy(generated.text);
       return NextResponse.json({
         ok: true,
@@ -551,6 +583,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         );
       }
 
+      const isRealAdmin = Boolean(auth.isAdmin) && !auth.impersonating;
+      if (!isRealAdmin) {
+        for (let i = 0; i < inputs.length; i++) {
+          if (!inputs[i].copyText || !String(inputs[i].copyText).trim()) {
+            const gen = generateGenericInstagramInviteCopy({
+              companyName: inputs[i].companyName || inputs[i].igUsername,
+              archetype: inputs[i].archetype,
+              category: inputs[i].category,
+              city: inputs[i].city,
+              variantSeed: i,
+            });
+            inputs[i].copyText = gen.text;
+            inputs[i].archetype = gen.archetype;
+          }
+        }
+      }
+
       const result = await enqueueInstagramDmLeads(auth.clientId, inputs);
       const { stats, governor } = await buildQueueStatsAndGovernor(auth.clientId);
       return NextResponse.json({
@@ -613,7 +662,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         created_at: nowIso,
       });
 
-      // Move lead de "novo" para "1ª Msg Enviada" (preservando etapas já avançadas)
+      // Move lead de "novo" para o slug canônico "primeiro_contato" (preservando etapas já avançadas)
       const numericLeadId =
         typeof updated.lead_id === "number"
           ? updated.lead_id
@@ -633,7 +682,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             await supabaseAdmin
               .from("leads_extraidos")
               .update({
-                status: "1ª Msg Enviada",
+                status: "primeiro_contato",
                 primeiro_contato_at: nowIso,
                 primeiro_contato_source: "instagram_dm_1click",
               })
@@ -721,10 +770,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             .eq("client_id", auth.clientId)
             .maybeSingle();
           const st = String((leadRow as { status?: string | null } | null)?.status || "").trim().toLowerCase();
-          if (!st || st === "novo" || st === "novo_lead" || st === "1ª msg enviada" || st === "1a msg enviada") {
+          if (!st || st === "novo" || st === "novo_lead" || st === "primeiro_contato" || st === "1ª msg enviada" || st === "1a msg enviada") {
             await supabaseAdmin
               .from("leads_extraidos")
-              .update({ status: "Em Atendimento" })
+              .update({ status: "interessado" })
               .eq("id", numericLeadId)
               .eq("client_id", auth.clientId);
           }

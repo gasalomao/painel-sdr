@@ -179,13 +179,13 @@ export async function getCachedAgentStaticBundle(opts: {
   const [agentRes, stagesRes, kbRes] = await Promise.all([
     preloadedAgentConfig
       ? Promise.resolve({ data: preloadedAgentConfig })
-      : supabase.from("agent_settings").select("*").eq("id", agentId).single(),
-    supabase.from("agent_stages").select("*").eq("agent_id", agentId).order("order_index"),
+      : supabase.from("agent_settings").select("*").eq("id", agentId).eq("client_id", clientId).single(),
+    supabase.from("agent_stages").select("*").eq("agent_id", agentId).eq("client_id", clientId).order("order_index"),
     supabase
       .from("agent_knowledge")
       .select("id, title, content")
       .eq("agent_id", agentId)
-      .or(`client_id.eq.${clientId},client_id.is.null`)
+      .eq("client_id", clientId)
       .order("title"),
   ]);
 
@@ -198,17 +198,17 @@ export async function getCachedAgentStaticBundle(opts: {
   const hasStockKb = detectStockKb(kbDocsRaw);
   const hasCatalogOrPhotoKb = hasPhotoKb || hasStockKb;
 
+  const rawAgent = (agentRes.data as AgentSettingsConfig | null) ?? null;
+  const ownerMatchesTenant = Boolean(rawAgent && rawAgent.client_id === clientId);
+
   const bundle: AgentStaticBundle = {
-    agentConfig: (agentRes.data as AgentSettingsConfig | null) ?? null,
+    agentConfig: ownerMatchesTenant ? rawAgent : null,
     leadStages: (stagesRes.data || []) as Array<Record<string, unknown>>,
     knowledgeTopics,
     hasPhotoKb,
     hasStockKb,
     hasCatalogOrPhotoKb,
   };
-
-  const ownerMatchesTenant =
-    !bundle.agentConfig?.client_id || bundle.agentConfig.client_id === clientId;
 
   if (cacheEnabled && bundle.agentConfig && ownerMatchesTenant) {
     setBoundedBundleCache(key, bundle);

@@ -773,11 +773,37 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
     expect(classifyAppointmentReplyIntent("Quero remarcar")).toBe("reschedule");
     expect(classifyAppointmentReplyIntent("Qual o valor do site?")).toBeNull();
 
-    // 2. Resposta "1" confirma presença com fallback seguro quando colunas novas não existem no banco
+    // 2. Resposta "1" sem awaiting_reply_type NÃO intercepta; com awaiting_reply_type confirma presença com fallback seguro
     dbFlags.rejectAttendanceColumns = true;
     const now = new Date("2026-11-26T13:00:00.000Z"); // 10:00 BRT
     const upcomingStart = new Date(now.getTime() + 4 * 3600_000).toISOString();
     const upcomingEnd = new Date(now.getTime() + 4.5 * 3600_000).toISOString();
+    dbState.appointments.push({
+      id: "appt-unprompted",
+      client_id: CLIENT_ID,
+      agent_id: 10,
+      lead_id: 79,
+      remote_jid: "5511944440000@s.whatsapp.net",
+      instance_name: "chip_1",
+      title: "Sem pergunta pendente",
+      service_name: "Apresentação",
+      start_at: upcomingStart,
+      end_at: upcomingEnd,
+      status: "confirmed",
+      reminders_sent: [],
+      google_event_id: null,
+      metadata: {},
+      notes: null,
+    });
+    const unpromptedRes = await handleInboundAppointmentReply({
+      clientId: CLIENT_ID,
+      remoteJid: "5511944440000@s.whatsapp.net",
+      instanceName: "chip_1",
+      text: "1",
+      nowDate: now,
+    });
+    expect(unpromptedRes.handled).toBe(false);
+
     dbState.appointments.push({
       id: "appt-1",
       client_id: CLIENT_ID,
@@ -790,9 +816,9 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
       start_at: upcomingStart,
       end_at: upcomingEnd,
       status: "confirmed",
-      reminders_sent: [],
+      reminders_sent: ["1440min"],
       google_event_id: null,
-      metadata: {},
+      metadata: { awaiting_reply_type: "confirm_or_reschedule" },
       notes: null,
     });
 
@@ -805,10 +831,10 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
     });
     expect(confirmRes.handled).toBe(true);
     expect(confirmRes.action).toBe("confirmed");
-    expect(isAppointmentConfirmedByLead(dbState.appointments[0])).toBe(true);
-    expect(String(dbState.appointments[0].notes || "")).toContain("[CONFIRMADO_LEAD]");
+    expect(isAppointmentConfirmedByLead(dbState.appointments[1])).toBe(true);
+    expect(String(dbState.appointments[1].notes || "")).toContain("[CONFIRMADO_LEAD]");
 
-    // 3. Resposta "2" oferece imediatamente 2 horários livres via agenda-logic.ts
+    // 3. Resposta "2" oferece imediatamente 2 horários livres e resposta "1" seguinte remarca pro 1º horário oferecido
     dbFlags.rejectAttendanceColumns = false;
     dbState.appointments.push({
       id: "appt-2",
@@ -822,9 +848,9 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
       start_at: upcomingStart,
       end_at: upcomingEnd,
       status: "confirmed",
-      reminders_sent: [],
+      reminders_sent: ["1440min"],
       google_event_id: null,
-      metadata: {},
+      metadata: { awaiting_reply_type: "confirm_or_reschedule" },
     });
 
     const rescheduleRes = await handleInboundAppointmentReply({
@@ -839,6 +865,17 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
     expect(rescheduleRes.slots?.length).toBe(2);
     expect(rescheduleRes.replyText).toContain("1)");
     expect(rescheduleRes.replyText).toContain("2)");
+
+    const slotPickRes = await handleInboundAppointmentReply({
+      clientId: CLIENT_ID,
+      remoteJid: "5511955552222@s.whatsapp.net",
+      instanceName: "chip_1",
+      text: "1",
+      nowDate: now,
+    });
+    expect(slotPickRes.handled).toBe(true);
+    expect(slotPickRes.action).toBe("confirmed");
+    expect(dbState.appointments.find((a) => a.id === "appt-2")?.start_at).not.toBe(upcomingStart);
 
     // 4. Alerta no WhatsApp do dono se faltam <= 2h e o lead não confirmou
     dbState.appointments = [

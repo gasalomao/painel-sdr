@@ -147,7 +147,7 @@ describe("channel routing and fallback tests", () => {
       expect(mocks.mockV2SendText).not.toHaveBeenCalled();
     });
 
-    it("should fallback to secondary (evolutionV2) if evolutionGo fails", async () => {
+    it("does NOT fallback to evolutionV2 if evolutionGo fails (strict provider isolation)", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "go_inst", provider: "evolution_go" },
       });
@@ -155,10 +155,10 @@ describe("channel routing and fallback tests", () => {
       mocks.mockV2SendText.mockResolvedValueOnce({ ok: true, messageId: "msg_v2" });
 
       const res = await sendMessage("551199999999", "Hello", "go_inst");
-      expect(res.ok).toBe(true);
-      expect(res.messageId).toBe("msg_v2");
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("GO down");
       expect(mocks.mockGoSendText).toHaveBeenCalledTimes(1);
-      expect(mocks.mockV2SendText).toHaveBeenCalledWith("551199999999", "Hello", "go_inst");
+      expect(mocks.mockV2SendText).not.toHaveBeenCalled();
     });
 
     it("should route to primary (evolutionV2) if connection provider is evolution", async () => {
@@ -173,7 +173,7 @@ describe("channel routing and fallback tests", () => {
       expect(mocks.mockGoSendText).not.toHaveBeenCalled();
     });
 
-    it("should fallback to secondary (evolutionGo) if evolutionV2 fails", async () => {
+    it("does NOT fallback to evolutionGo if evolutionV2 fails (strict provider isolation)", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "v2_inst", provider: "evolution" },
       });
@@ -181,9 +181,10 @@ describe("channel routing and fallback tests", () => {
       mocks.mockGoSendText.mockResolvedValueOnce({ ok: true, messageId: "msg_go" });
 
       const res = await sendMessage("551199999999", "Hello", "v2_inst");
-      expect(res.ok).toBe(true);
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("V2 error");
       expect(mocks.mockV2SendText).toHaveBeenCalledTimes(1);
-      expect(mocks.mockGoSendText).toHaveBeenCalledWith("551199999999", "Hello", "v2_inst");
+      expect(mocks.mockGoSendText).not.toHaveBeenCalled();
     });
 
     it("should route directly to whatsapp_cloud with no fallback on error", async () => {
@@ -211,7 +212,7 @@ describe("channel routing and fallback tests", () => {
       mimetype: "image/jpeg",
     };
 
-    it("should route and convert media with fallback for evolution_go", async () => {
+    it("routes media strictly to evolution_go without cross-provider fallback", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "go_inst", provider: "evolution_go" },
       });
@@ -219,10 +220,10 @@ describe("channel routing and fallback tests", () => {
       mocks.mockV2SendMedia.mockResolvedValueOnce({ ok: true, messageId: "media_v2" });
 
       const res = await sendMedia("551199999999", "caption text", dummyMedia, "go_inst");
-      expect(res.ok).toBe(true);
-      expect(res.messageId).toBe("media_v2");
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe("GO fails");
       expect(mocks.mockGoSendMedia).toHaveBeenCalledTimes(1);
-      expect(mocks.mockV2SendMedia).toHaveBeenCalledTimes(1);
+      expect(mocks.mockV2SendMedia).not.toHaveBeenCalled();
     });
 
     it("should route directly to whatsapp_cloud sendMedia", async () => {
@@ -284,7 +285,7 @@ describe("channel routing and fallback tests", () => {
   });
 
   describe("other routes (getStatus, fetchProfilePicture, checkNumbersDetailed)", () => {
-    it("getStatus fallbacks correctly", async () => {
+    it("getStatus does not fallback cross-provider", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "go_inst", provider: "evolution_go" },
       });
@@ -292,10 +293,11 @@ describe("channel routing and fallback tests", () => {
       mocks.mockV2GetStatus.mockResolvedValueOnce({ state: "open" });
 
       const res = await getStatus("go_inst");
-      expect(res.state).toBe("open");
+      expect(res.state).toBe("unknown");
+      expect(mocks.mockV2GetStatus).not.toHaveBeenCalled();
     });
 
-    it("fetchProfilePicture fallbacks correctly", async () => {
+    it("fetchProfilePicture does not fallback cross-provider", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "v2_inst", provider: "evolution" },
       });
@@ -303,10 +305,11 @@ describe("channel routing and fallback tests", () => {
       mocks.mockGoFetchPic.mockResolvedValueOnce("http://pic.url");
 
       const res = await fetchProfilePicture("551199999999", "v2_inst");
-      expect(res).toBe("http://pic.url");
+      expect(res).toBeNull();
+      expect(mocks.mockGoFetchPic).not.toHaveBeenCalled();
     });
 
-    it("checkNumbersDetailed fallbacks correctly", async () => {
+    it("checkNumbersDetailed does not fallback cross-provider", async () => {
       mocks.mockMaybeSingle.mockResolvedValueOnce({
         data: { instance_name: "go_inst", provider: "evolution_go" },
       });
@@ -314,7 +317,8 @@ describe("channel routing and fallback tests", () => {
       mocks.mockV2CheckDetailed.mockResolvedValueOnce({ "55119": { exists: true, jid: "55119@s.whatsapp.net" } });
 
       const res = await checkNumbersDetailed(["55119"], "go_inst");
-      expect(res["55119"].exists).toBe(true);
+      expect(res).toEqual({});
+      expect(mocks.mockV2CheckDetailed).not.toHaveBeenCalled();
     });
   });
 });

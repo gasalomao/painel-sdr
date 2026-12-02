@@ -1609,7 +1609,7 @@ describe("Instagram Omnichannel Gratuito + Sarah IA — Matriz Sênior QA (7 Cam
       const item1Id = enqJson.inserted.find((i) => i.ig_username === "clinica.alpha")!.id;
       const item2Id = enqJson.inserted.find((i) => i.ig_username === "clinica.beta")!.id;
 
-      // 2) mark_sent -> cria contato ig-pending:<handle> com phone_number: null + registra 1ª DM + move lead -> "1ª Msg Enviada"
+      // 2) mark_sent -> cria contato ig-pending:<handle> com phone_number: null + registra 1ª DM + move lead -> "primeiro_contato"
       const sentRes = await igDmQueueRoute.POST(
         new NextRequest("http://localhost/api/instagram/dm-queue", {
           method: "POST",
@@ -1625,9 +1625,9 @@ describe("Instagram Omnichannel Gratuito + Sarah IA — Matriz Sênior QA (7 Cam
       expect(createdContact).toBeTruthy();
       expect(createdContact?.phone_number).toBeNull();
       const lead101AfterSent = hoisted.state.tables.leads_extraidos.find((l) => l.id === 101);
-      expect(lead101AfterSent?.status).toBe("1ª Msg Enviada");
+      expect(lead101AfterSent?.status).toBe("primeiro_contato");
 
-      // 3) mark_replied (pré-App Review!) -> registra resposta manual e move lead para "Em Atendimento"
+      // 3) mark_replied (pré-App Review!) -> registra resposta manual e move lead para "interessado"
       const repRes = await igDmQueueRoute.POST(
         new NextRequest("http://localhost/api/instagram/dm-queue", {
           method: "POST",
@@ -1640,7 +1640,7 @@ describe("Instagram Omnichannel Gratuito + Sarah IA — Matriz Sênior QA (7 Cam
         }),
       );
       expect(repRes.status).toBe(200);
-      expect(hoisted.state.tables.leads_extraidos.find((l) => l.id === 101)?.status).toBe("Em Atendimento");
+      expect(hoisted.state.tables.leads_extraidos.find((l) => l.id === 101)?.status).toBe("interessado");
       expect(
         hoisted.state.tables.chats_dashboard.some(
           (m) => m.remote_jid === "ig-pending:clinica.alpha" && m.sender_type === "customer",

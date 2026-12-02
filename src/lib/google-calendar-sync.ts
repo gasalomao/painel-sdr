@@ -20,6 +20,7 @@
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { listCalendarEvents, hasCalendarConnected, GoogleCalendarError } from "@/lib/google-calendar";
+import { isClientActiveCached } from "@/lib/saas-limits";
 
 export type SyncResult = {
   agent_id: number;
@@ -68,33 +69,68 @@ export async function syncGoogleEventsForAgent(
     return { pulled: 0, upserted: 0, error: err };
   }
 
+  // Batch lookup dos eventos já existentes para evitar N+1 queries no loop
+  const evIds = events.map((e) => e?.id).filter((id): id is string => typeof id === "string" && id.length > 0);
+  const existingSelectCols =
+    "id, google_event_id, status, title, start_at, end_at, description, location, all_day, visibility, color_id, attendees, html_link, recurrence, organizer_email";
+  const existingByGoogleId = new Map<string, any>();
+  let usedBatchLookup = false;
+  if (evIds.length > 0) {
+    const probeQ = supabaseAdmin.from("appointments").select(existingSelectCols) as unknown as {
+      in?: (col: string, vals: string[]) => any;
+    };
+    if (typeof probeQ.in === "function") {
+      usedBatchLookup = true;
+      const { data: existingRows } = await probeQ
+        .in("google_event_id", evIds)
+        .eq("client_id", agent.client_id)
+        .eq("agent_id", agent.id);
+      for (const row of (existingRows || []) as Array<{ google_event_id?: string | null }>) {
+        if (row?.google_event_id) existingByGoogleId.set(row.google_event_id, row);
+      }
+    }
+  }
+
   let upserted = 0;
   for (const ev of events) {
     if (!ev.id) continue;
 
-    // Detecta dia-inteiro (date sem dateTime) vs com hora
+    // Detecta dia-inteiro (date sem dateTime) convertendo dia calendário no fuso BRT (-03:00)
     const allDay = !ev.start?.dateTime && !!ev.start?.date;
     const startISO = ev.start?.dateTime
       ? new Date(ev.start.dateTime).toISOString()
       : ev.start?.date
-        ? new Date(ev.start.date + "T00:00:00Z").toISOString()
+        ? new Date(ev.start.date + "T00:00:00-03:00").toISOString()
         : null;
     const endISO = ev.end?.dateTime
       ? new Date(ev.end.dateTime).toISOString()
       : ev.end?.date
-        ? new Date(ev.end.date + "T00:00:00Z").toISOString()
+        ? new Date(ev.end.date + "T00:00:00-03:00").toISOString()
         : null;
     if (!startISO || !endISO) continue;
 
-    const { data: existing } = await supabaseAdmin
-      .from("appointments")
-      .select("id, status, title, start_at, end_at, description, location, all_day, visibility, color_id, attendees, html_link, recurrence, organizer_email")
-      .eq("google_event_id", ev.id)
-      .eq("client_id", agent.client_id)
-      .eq("agent_id", agent.id)
-      .maybeSingle();
+    let existing = existingByGoogleId.get(ev.id) ?? null;
+    if (!usedBatchLookup) {
+      const { data: singleExisting } = await supabaseAdmin
+        .from("appointments")
+        .select(existingSelectCols)
+        .eq("google_event_id", ev.id)
+        .eq("client_id", agent.client_id)
+        .eq("agent_id", agent.id)
+        .maybeSingle();
+      existing = singleExisting ?? null;
+    }
 
-    const evStatus = ev.status === "cancelled" ? "cancelled" : "confirmed";
+    if (ev.status === "cancelled" && !existing) continue;
+
+    const preserveLocalTerminal =
+      existing?.status === "completed" || existing?.status === "no_show";
+    const evStatus =
+      ev.status === "cancelled"
+        ? "cancelled"
+        : preserveLocalTerminal
+          ? existing.status
+          : "confirmed";
     const attendees = (ev.attendees || []).map((a: any) => ({
       email: a.email,
       displayName: a.displayName,
@@ -229,8 +265,17 @@ export async function tickGoogleSyncAll(opts?: {
 
   const results: SyncResult[] = [];
   let totalSynced = 0;
+  const activeClientCache = new Map<string, boolean>();
 
   for (const a of agents as any[]) {
+    if (!a.client_id) continue;
+    let clientActive = activeClientCache.get(a.client_id);
+    if (clientActive === undefined) {
+      clientActive = await isClientActiveCached(a.client_id);
+      activeClientCache.set(a.client_id, clientActive);
+    }
+    if (!clientActive) continue;
+
     const out = await syncGoogleEventsForAgent(
       {
         id: a.id,

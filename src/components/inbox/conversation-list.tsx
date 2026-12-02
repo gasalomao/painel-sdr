@@ -58,6 +58,7 @@ interface ConversationListProps {
   activeChannel?: ChannelFilterValue;
   instances?: any[];
   initialFilter?: InboxFilter;
+  realtimeConnected?: boolean;
 }
 
 const STATUS_COLORS: Record<ConversationStatus, string> = {
@@ -223,6 +224,7 @@ export function ConversationList({
   activeChannel = "all",
   instances = [],
   initialFilter = "all",
+  realtimeConnected = false,
 }: ConversationListProps) {
   
   const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
@@ -379,11 +381,14 @@ export function ConversationList({
     } catch {}
   }, [clientId]);
 
+  const lastPollSinceRef = useRef<string>(new Date(Date.now() - 2_000).toISOString());
+
   useEffect(() => {
     if (!clientId) return;
     let cancelled = false;
     const loadKey = `${clientId}:${resyncToken}`;
     hydratedForLoadKeyRef.current = null;
+    lastPollSinceRef.current = new Date(Date.now() - 2_000).toISOString();
 
     (async () => {
       try {
@@ -400,6 +405,7 @@ export function ConversationList({
         const msgsData = Array.isArray(payload.messages) ? payload.messages : [];
         const colsData = Array.isArray(payload.columns) ? payload.columns : [];
         const leadsData = Array.isArray(payload.leads) ? payload.leads : [];
+        const MAX_KANBAN_LEADS = 500;
 
         if (colsData.length > 0) {
           setKanbanCols(
@@ -410,7 +416,7 @@ export function ConversationList({
             }))
           );
         }
-        setKanbanLeads(leadsData as KanbanLeadItem[]);
+        setKanbanLeads((leadsData as KanbanLeadItem[]).slice(0, MAX_KANBAN_LEADS));
 
         const latestMap = new Map<string, { content: string; created_at: string }>();
         for (const msg of msgsData) {
@@ -496,24 +502,28 @@ export function ConversationList({
     }
   }, [loading, clientId, resyncToken, instances, conversations, hydrateAvatars]);
 
-  // Polling em background silencioso (5s) para manter a lista de conversas e contadores atualizados
+  // Polling em background silencioso com ?since= (20s quando SSE ativo, 5s em fallback)
   useEffect(() => {
     if (!clientId) return;
 
     // Assinatura do último ciclo — se nada mudou, NÃO dispara setState
-    // (evita re-render da lista inteira a cada 5s = "pisca").
+    // (evita re-render da lista inteira a cada ciclo = "pisca").
     let lastSig: string | null = null;
     const sigOf = (list: any[]) =>
       list
         .map((c) => `${c.id}|${c.last_message_at}|${c.last_message_text}|${c.unread_count}|${c.status}|${c.bot_status}|${c.contact?.avatar_url || ""}`)
         .join(";");
 
+    const pollIntervalMs = realtimeConnected ? 20_000 : 5_000;
     const interval = setInterval(async () => {
       if (document.hidden) return;
 
-      const res = await fetch("/api/inbox/conversations?mode=poll", { cache: "no-store" }).catch(() => null);
+      const sinceParam = encodeURIComponent(lastPollSinceRef.current);
+      const nextSince = new Date(Date.now() - 2_000).toISOString();
+      const res = await fetch(`/api/inbox/conversations?mode=poll&since=${sinceParam}`, { cache: "no-store" }).catch(() => null);
       const payload = res ? await res.json().catch(() => null) : null;
       if (!res?.ok || !payload?.ok || !Array.isArray(payload.sessions)) return;
+      lastPollSinceRef.current = nextSince;
 
       const latestMap = new Map<string, { content: string; created_at: string }>();
       if (Array.isArray(payload.messages)) {
@@ -536,6 +546,12 @@ export function ConversationList({
         }
       }
 
+      const prevById = new Map<string, OmnichannelConversation>();
+      for (const prev of conversationsRef.current) {
+        prevById.set(prev.id, prev);
+        prevById.set(prev.id.toLowerCase(), prev);
+      }
+
       const sessionMetaMap = extractSessionMetaMap(payload.sessions);
       const normalized: OmnichannelConversation[] = normalizeConversations(payload.sessions).map((c) => {
         const meta = sessionMetaMap.get(c.id) || sessionMetaMap.get(c.id.toLowerCase());
@@ -550,7 +566,12 @@ export function ConversationList({
             (contactPhoneDigits ? latestMap.get(contactPhoneDigits) : undefined) ||
             (contactJidDigits ? latestMap.get(contactJidDigits) : undefined));
 
-        const text = lastMsgObj?.content || formatLastMessagePreview(c.last_message_text) || "";
+        const prevConv = prevById.get(c.id) || prevById.get(c.id.toLowerCase());
+        const text =
+          lastMsgObj?.content ||
+          formatLastMessagePreview(c.last_message_text) ||
+          prevConv?.last_message_text ||
+          "";
         return {
           ...c,
           ...(meta || {}),
@@ -564,10 +585,10 @@ export function ConversationList({
       lastSig = sig;
 
       onConversationsLoadedRef.current(normalized);
-    }, 5000);
+    }, pollIntervalMs);
 
     return () => clearInterval(interval);
-  }, [clientId]);
+  }, [clientId, realtimeConnected]);
 
   // Empresas extraídas derivam das conversas carregadas
   const companies = useMemo(() => {
@@ -725,10 +746,14 @@ export function ConversationList({
       convList = convList.filter((c) => c.kanban_status === selectedKanbanColumn);
     }
 
-    // 3. Monta lista de leads que AINDA NÃO têm conversa iniciada
+    // 3. Monta lista de leads que AINDA NÃO têm conversa iniciada (com limite de renderização)
     let targetLeads = kanbanLeads.filter((l) => !matchedLeadIds.has(l.id));
     if (selectedKanbanColumn) {
       targetLeads = targetLeads.filter((l) => (l.status || "novo") === selectedKanbanColumn);
+    }
+    const MAX_SYNTHETIC_LEADS = 200;
+    if (!search.trim() && targetLeads.length > MAX_SYNTHETIC_LEADS) {
+      targetLeads = targetLeads.slice(0, MAX_SYNTHETIC_LEADS);
     }
 
     const syntheticConversations: OmnichannelConversation[] = targetLeads.map((lead) => {

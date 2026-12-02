@@ -258,7 +258,7 @@ export async function POST(req: NextRequest) {
       }
 
       const results = await Promise.all([
-        clearGlobalPause(),
+        clearGlobalPause(auth.clientId),
         ...names.map((inst) => clearGlobalPause(inst)),
       ]);
       return NextResponse.json({
@@ -326,7 +326,15 @@ export async function POST(req: NextRequest) {
     if (isIg) {
       contactQuery = contactQuery.in("remote_jid", jids);
     } else if (cleanPhone) {
-      contactQuery = contactQuery.or(`remote_jid.in.(${jids.map((j) => `"${j}"`).join(",")}),phone_number.eq.${cleanPhone}`);
+      const safeJids = jids.map((j) => j.replace(/["\\,()]/g, "")).filter(Boolean);
+      const safePhone = cleanPhone.replace(/\D/g, "");
+      if (safeJids.length > 0 && safePhone) {
+        contactQuery = contactQuery.or(`remote_jid.in.(${safeJids.map((j) => `"${j}"`).join(",")}),phone_number.eq.${safePhone}`);
+      } else if (safePhone) {
+        contactQuery = contactQuery.eq("phone_number", safePhone);
+      } else {
+        contactQuery = contactQuery.in("remote_jid", jids);
+      }
     } else {
       contactQuery = contactQuery.in("remote_jid", jids);
     }
@@ -430,6 +438,19 @@ export async function POST(req: NextRequest) {
         }
 
         return NextResponse.json({ success: true, bot_status: "bot_paused", resume_at: null, blocked: true, permanent: true });
+      }
+      case "close": {
+        const now = new Date().toISOString();
+        const patch = { bot_status: "closed", paused_by: "human", paused_at: now, resume_at: null };
+
+        if (sessionIds.length > 0) {
+          await supabase.from("sessions").update(patch).eq("client_id", auth.clientId).in("id", sessionIds);
+        }
+        if (contactId) {
+          await supabase.from("sessions").update(patch).eq("client_id", auth.clientId).eq("contact_id", contactId);
+        }
+
+        return NextResponse.json({ success: true, bot_status: "closed", resume_at: null, blocked: true, permanent: true });
       }
       case "snooze": {
         const minutes = Number(durationMinutes) || 60;

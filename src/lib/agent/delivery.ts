@@ -243,10 +243,10 @@ export function createWhatsAppDeliveryHelpers(params: {
         })
         .then(() => {}, () => {});
     }
+    let insertedDashId: unknown = null;
     if (supabase) {
-      await supabase
-        .from("chats_dashboard")
-        .insert({
+      try {
+        const dashPayload: Record<string, unknown> = {
           message_id: msgId,
           remote_jid: remoteJid,
           sender_type: "ai",
@@ -257,8 +257,59 @@ export function createWhatsAppDeliveryHelpers(params: {
           ...(mediaUrl ? { media_url: mediaUrl } : {}),
           ...(effectiveMediaKind ? { media_type: effectiveMediaKind } : {}),
           created_at: nowIso,
+        };
+        const dashQuery = supabase.from("chats_dashboard").insert(dashPayload);
+        const dashRes =
+          typeof (dashQuery as { select?: unknown }).select === "function"
+            ? await dashQuery.select("id").maybeSingle()
+            : await dashQuery;
+        insertedDashId = (dashRes?.data as { id?: unknown } | null)?.id ?? null;
+      } catch {
+        // não-fatal em mocks parciais
+      }
+    }
+
+    if (!isTestMode && supabase && clientId) {
+      if (sessionId) {
+        try {
+          await supabase
+            .from("sessions")
+            .update({
+              last_message_at: nowIso,
+              last_message: persistedContent || text || "",
+            })
+            .eq("id", sessionId)
+            .eq("client_id", clientId);
+        } catch {
+          // não-fatal
+        }
+      }
+
+      import("@/lib/realtime-hub")
+        .then((m) => {
+          m.publishTenantRealtimeEvent?.(clientId, "chats_dashboard", "INSERT", {
+            id: insertedDashId ?? msgId,
+            client_id: clientId,
+            instance_name: instanceName,
+            message_id: msgId,
+            remote_jid: remoteJid,
+            sender_type: "ai",
+            content: persistedContent,
+            status_envio: ok ? "sent" : "error",
+            media_type: effectiveMediaKind ?? null,
+            media_url: mediaUrl ?? null,
+            created_at: nowIso,
+          });
+          if (sessionId) {
+            m.publishTenantRealtimeEvent?.(clientId, "sessions", "UPDATE", {
+              id: sessionId,
+              instance_name: instanceName,
+              last_message_at: nowIso,
+              _signal_only: true,
+            });
+          }
         })
-        .then(() => {}, () => {});
+        .catch(() => {});
     }
   }
 
@@ -474,8 +525,22 @@ export function createWhatsAppDeliveryHelpers(params: {
         registerAiSend(msgId);
       } catch { /* ignore */ }
 
+      let pttMediaUrl: string | undefined =
+        typeof (mediaRes as { mediaUrl?: unknown })?.mediaUrl === "string"
+          ? ((mediaRes as { mediaUrl?: string }).mediaUrl || undefined)
+          : undefined;
+      if (!pttMediaUrl && !isTestMode && supabase) {
+        try {
+          const { uploadMediaBase64 } = await import("@/app/api/webhooks/shared-helpers");
+          pttMediaUrl =
+            (await uploadMediaBase64(cleanBase64, remoteJid, mimetype, clientId, fileName)) || undefined;
+        } catch {
+          // non-fatal: playback URL opcional
+        }
+      }
+
       lastSendResult = mediaRes;
-      await persistOutboundMessage(msgId, audioParams.transcriptText, true, undefined, "audio");
+      await persistOutboundMessage(msgId, audioParams.transcriptText, true, pttMediaUrl, "audio");
       reportAgentSendOutcome(clientId, instanceName, isTestMode, true, undefined, targetChannelFamily, {
         messageId: msgId,
         remoteJid,

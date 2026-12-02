@@ -35,7 +35,7 @@ import { isAiSend, isManualSend, isPendingAutomatedSend, isPendingAutomatedMedia
 import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import { shouldSkipGroupActions, resolveTranscriptionConfig } from "@/lib/bot-status";
-import { evolution } from "@/lib/evolution";
+import { evolutionGo } from "@/lib/providers/evolution-go";
 import { handleIncomingOptOutIfDetected } from "@/lib/opt-out";
 import { detectWarmupPeerTraffic } from "@/lib/warmup/warmup-firewall";
 import { checkExternalWarmupInbound } from "@/lib/warmup/warmup-external-shield";
@@ -264,18 +264,22 @@ export async function POST(req: NextRequest) {
             console.warn("[evo-go-webhook] auto-link falhou:", (e as Error).message);
           }
 
-          // C7: Reconciliação automática de telefone e identidade do aquecedor (paridade whatsapp/route.ts)
+          // C7: Reconciliação automática de telefone e identidade do aquecedor via Evolution GO (nunca chamar v2)
           try {
-            const evoStatus =
-              typeof (evolution as { getStatus?: (inst: string) => Promise<{ data?: { owner?: string } } | null> })
-                ?.getStatus === "function"
-                ? await (
-                    evolution as { getStatus: (inst: string) => Promise<{ data?: { owner?: string } } | null> }
-                  )
-                    .getStatus(instanceName)
-                    .catch(() => null)
-                : null;
-            const owner = evoStatus?.data?.owner || raw?.owner || raw?.jid || null;
+            const goStatus = await evolutionGo.getStatus(instanceName).catch(() => null);
+            const goData = (goStatus?.data || null) as {
+              owner?: string;
+              jid?: string;
+              data?: { owner?: string; jid?: string };
+            } | null;
+            const owner =
+              goData?.owner ||
+              goData?.jid ||
+              goData?.data?.owner ||
+              goData?.data?.jid ||
+              raw?.owner ||
+              raw?.jid ||
+              null;
             const phone = owner ? String(owner).replace(/\D/g, "") : null;
             if (phone) {
               const phoneInstanceName = `phone:${phone}`;
@@ -553,7 +557,9 @@ export async function POST(req: NextRequest) {
 
     // ===== MÍDIA: transcrever/descrever ANTES de salvar (o chat só mostra
     // o áudio já transcrito; placeholder apenas se transcrição falhou) =====
-    let base64Media = extractBase64Media(unwrapped);
+    const rawInlineBase64 =
+      typeof raw?.base64 === "string" && raw.base64.trim() ? raw.base64.trim() : null;
+    const base64Media = extractBase64Media(unwrapped) || rawInlineBase64;
     let enrichedContent: string | null = null;
     let mediaUrl: string | null = null;
     // Provider da transcrição (UI only — badge no chat; nunca vai pro agente).
@@ -568,27 +574,6 @@ export async function POST(req: NextRequest) {
         ? { allowed: true }
         : await checkTenantAiQuota(clientId, false);
     const aiQuotaAllowed = aiQuotaResult.allowed;
-
-    const shouldFetchMediaBase64 =
-      sender !== "ai" &&
-      !base64Media &&
-      Boolean(messageId) &&
-      clientActive &&
-      aiQuotaAllowed &&
-      (msgType === "audio" || (!fromMe && !groupDisabled && (msgType === "image" || msgType === "document")));
-    if (shouldFetchMediaBase64 && messageId) {
-      try {
-        const got = await evolution.getBase64FromMedia(messageId, instanceName, remoteJid, fromMe);
-        base64Media = got?.base64 || got?.data?.base64 || got?.message?.base64 || null;
-        if (!base64Media && fromMe) {
-          await new Promise((r) => setTimeout(r, 800));
-          const retryGot = await evolution.getBase64FromMedia(messageId, instanceName, remoteJid, fromMe);
-          base64Media = retryGot?.base64 || retryGot?.data?.base64 || retryGot?.message?.base64 || null;
-        }
-      } catch (fErr: unknown) {
-        console.warn("[evo-go-webhook] getBase64FromMedia falhou:", fErr instanceof Error ? fErr.message : String(fErr));
-      }
-    }
 
     if (sender !== "ai" && base64Media) {
       try {
@@ -680,7 +665,11 @@ export async function POST(req: NextRequest) {
           if (goMime) enrichUpd.mimetype = goMime;
           if (mediaUrl) enrichUpd.media_url = mediaUrl;
           supabase.from("chats_dashboard").update(enrichUpd).eq("message_id", messageId).eq("client_id", clientId).then(() => {}, () => {});
-          supabase.from("messages").update({ content: enrichedContent, ...(goMime ? { mimetype: goMime } : {}) }).eq("message_id", messageId).eq("client_id", clientId).then(() => {}, () => {});
+          supabase.from("messages").update({
+            content: enrichedContent,
+            ...(goMime ? { mimetype: goMime } : {}),
+            ...(mediaUrl ? { media_url: mediaUrl } : {}),
+          }).eq("message_id", messageId).eq("client_id", clientId).then(() => {}, () => {});
         }
         seenMessageIds.add(dedupeKey);
         return NextResponse.json({ ok: true, skipped: true, reason: "db-dup-insert" });
@@ -723,6 +712,7 @@ export async function POST(req: NextRequest) {
           sender,
           content: enrichedContent || text || null,
           media_category: msgType as any,
+          media_url: mediaUrl || null,
           mimetype: goMime || null,
           file_name: fileName || null,
           delivery_status: fromMe ? "sent" : "pending",
@@ -771,7 +761,7 @@ export async function POST(req: NextRequest) {
             .gte("created_at", recentSinceIso)
             .limit(1);
           isEchoOfAi = !!(recentAi && recentAi.length > 0);
-        } else if (["image", "document"].includes(msgType)) {
+        } else if (["image", "document", "audio", "video"].includes(msgType)) {
           const { data: recentAiMedia } = await supabase
             .from("chats_dashboard")
             .select("id")

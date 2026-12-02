@@ -41,7 +41,7 @@ export async function GET(req: NextRequest) {
     .maybeSingle();
 
   if (!agent) return NextResponse.json({ ok: false, error: "Agente não encontrado" }, { status: 404 });
-  if (!auth.isAdmin && agent.client_id && agent.client_id !== auth.clientId) {
+  if (!auth.isAdmin && agent.client_id !== auth.clientId) {
     return NextResponse.json({ ok: false, error: "Agente não pertence a este cliente" }, { status: 403 });
   }
 
@@ -78,7 +78,7 @@ export async function POST(req: NextRequest) {
     .eq("id", Number(agent_id))
     .maybeSingle();
   if (!agent) return NextResponse.json({ ok: false, error: "Agente não encontrado" }, { status: 404 });
-  if (!auth.isAdmin && agent.client_id && agent.client_id !== auth.clientId) {
+  if (!auth.isAdmin && agent.client_id !== auth.clientId) {
     return NextResponse.json({ ok: false, error: "Agente não pertence a este cliente" }, { status: 403 });
   }
 
@@ -112,6 +112,27 @@ export async function POST(req: NextRequest) {
     if (!creds?.client_id || !creds?.client_secret || !Array.isArray(creds?.redirect_uris) || creds.redirect_uris.length === 0) {
       return NextResponse.json(
         { ok: false, error: "JSON precisa ter web.client_id, web.client_secret e web.redirect_uris" },
+        { status: 400 }
+      );
+    }
+    const validRedirectUris = creds.redirect_uris.every((uri: unknown) => {
+      if (typeof uri !== "string" || !uri.trim()) return false;
+      try {
+        const u = new URL(uri.trim());
+        const isLocalDev =
+          process.env.NODE_ENV !== "production" &&
+          (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+        if (u.protocol !== "https:" && !(u.protocol === "http:" && isLocalDev)) {
+          return false;
+        }
+        return u.pathname.endsWith("/api/auth/callback/google");
+      } catch {
+        return false;
+      }
+    });
+    if (!validRedirectUris) {
+      return NextResponse.json(
+        { ok: false, error: "web.redirect_uris deve conter apenas URLs HTTPS válidas apontando para /api/auth/callback/google" },
         { status: 400 }
       );
     }

@@ -78,11 +78,10 @@ describe("SEC-H4 /api/agent/knowledge/save isolamento", () => {
     expect((insert?.args[0] as any).client_id).toBe("tenant-A");
   });
 
-  it("create em agent legado sem dono (client_id NULL) ainda funciona", async () => {
+  it("create em agent sem dono (client_id NULL) é bloqueado com 403", async () => {
     results["agent_settings"] = { data: { id: 1, client_id: null } };
-    results["agent_knowledge:single"] = { data: { id: 11, agent_id: 1 }, error: null };
     const res = await POST(req({ action: "create", agent_id: 1, title: "t", content: "c" }));
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
   });
 
   it("update reindexa com o agent_id REAL da row, não o do body", async () => {

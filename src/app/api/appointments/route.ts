@@ -16,7 +16,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
-import { createCalendarEvent, GoogleCalendarError, hasCalendarConnected } from "@/lib/google-calendar";
+import { cancelCalendarEvent, createCalendarEvent, GoogleCalendarError, hasCalendarConnected } from "@/lib/google-calendar";
 
 export const dynamic = "force-dynamic";
 
@@ -37,13 +37,16 @@ export async function GET(req: NextRequest) {
   const GOOGLE_FIELDS = ", location, attendees, all_day, visibility, color_id, html_link, recurrence, conference_data, organizer_email, google_error";
   const BASE_FIELDS = "id, client_id, agent_id, lead_id, remote_jid, instance_name, google_event_id, calendar_id, title, description, service_name, start_at, end_at, status, reminders_sent, created_by, metadata, cancelled_reason, cancelled_at, completed_at, created_at, updated_at";
 
+  const scope = sp.get("scope");
+  const wantAll = scope === "all" && auth.isAdmin && !auth.impersonating;
+
   const buildQuery = (fields: string) => {
     let query = supabaseAdmin
       .from("appointments")
       .select(fields)
       .order("start_at", { ascending: true })
       .limit(limit);
-    if (!auth.isAdmin) query = query.eq("client_id", auth.clientId);
+    if (!wantAll) query = query.eq("client_id", auth.clientId);
     if (from) query = query.gte("start_at", new Date(from).toISOString());
     if (to) query = query.lte("start_at", new Date(to).toISOString());
     if (status) query = query.eq("status", status);
@@ -174,42 +177,15 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Sync com Google Calendar (best-effort: se falhar, grava só local + warn).
-  if (sync_google !== false && googleAgentId && !google_error) {
-    try {
-      const ev = await createCalendarEvent({
-        agentId: googleAgentId,
-        calendarId: calendar_id || "primary",
-        title,
-        description,
-        startAt: start,
-        endAt: end,
-        location,
-        attendees,
-        allDay: !!all_day,
-        visibility,
-        colorId: color_id,
-        recurrence,
-        createMeet: !!create_meet,
-      });
-      google_event_id = ev.id || null;
-      google_html_link = ev.htmlLink || null;
-      google_conference_data = (ev as any).conferenceData || null;
-    } catch (e) {
-      const err = e instanceof GoogleCalendarError ? e : new Error(String(e));
-      google_error = err.message;
-      console.warn(`[appointments] Google sync falhou (gravando só local):`, err.message);
-    }
-  }
-
   // Normaliza attendees pro formato salvo no banco (sempre array de objetos)
   const attendeesJson = (attendees || []).map((a: any) =>
     typeof a === "string" ? { email: a } : { email: a.email, displayName: a.displayName }
   );
 
+  // 1. Insere no DB ANTES de criar no Google Calendar (evita eventos órfãos / convites fantasma em 23505)
   const insertPayload: any = {
     client_id: auth.clientId,
-    // Vincula ao agente que de fato sincronizou no Google (se houve fallback),
+    // Vincula ao agente que vai sincronizar no Google (se houve fallback),
     // pra que PATCH/cancelar/lembrete usem o mesmo agente conectado.
     agent_id: googleAgentId ?? (agent_id ? Number(agent_id) : null),
     lead_id: lead_id ? Number(lead_id) : null,
@@ -221,10 +197,10 @@ export async function POST(req: NextRequest) {
     visibility: visibility || "default",
     color_id: color_id || null,
     recurrence: recurrence || null,
-    html_link: google_html_link,
-    conference_data: google_conference_data,
+    html_link: null,
+    conference_data: null,
     google_error,
-    google_event_id,
+    google_event_id: null,
     calendar_id: calendar_id || "primary",
     title: String(title).slice(0, 500),
     description: description || null,
@@ -288,18 +264,99 @@ export async function POST(req: NextRequest) {
     return await supabaseAdmin.from("appointments").insert(payload).select().single();
   };
 
-  const { data, error } = await insertAppointment(insertPayload);
+  const { data: insertedRow, error } = await insertAppointment(insertPayload);
 
-  if (error) {
+  if (error || !insertedRow) {
     // Constraint anti-double-booking: agent_id + start_at conflicting.
-    if (error.code === "23505") {
+    if (error?.code === "23505") {
       return NextResponse.json(
         { ok: false, error: "Este horário já está ocupado para esse agente." },
         { status: 409 }
       );
     }
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ ok: false, error: error?.message || "Erro ao salvar agendamento" }, { status: 500 });
   }
 
-  return NextResponse.json({ ok: true, appointment: data, google_error, google_account: googleAccountEmail });
+  let finalRow = insertedRow;
+
+  // 2. Sync com Google Calendar após DB persistido (com compensação se atualização falhar)
+  if (sync_google !== false && googleAgentId && !google_error) {
+    try {
+      const ev = await createCalendarEvent({
+        agentId: googleAgentId,
+        calendarId: calendar_id || "primary",
+        title,
+        description,
+        startAt: start,
+        endAt: end,
+        location,
+        attendees,
+        allDay: !!all_day,
+        visibility,
+        colorId: color_id,
+        recurrence,
+        createMeet: !!create_meet,
+      });
+      google_event_id = ev.id || null;
+      google_html_link = ev.htmlLink || null;
+      google_conference_data = (ev as any).conferenceData || null;
+    } catch (e) {
+      const err = e instanceof GoogleCalendarError ? e : new Error(String(e));
+      google_error = err.message;
+      console.warn(`[appointments] Google sync falhou (gravando só local):`, err.message);
+    }
+
+    const syncPatch: Record<string, unknown> = {
+      google_event_id,
+      html_link: google_html_link,
+      conference_data: google_conference_data,
+      google_error,
+    };
+    const updateSyncedRow = async (patchObj: Record<string, unknown>) => {
+      const p = { ...patchObj };
+      for (let i = 0; i < 6; i++) {
+        const uRes = await supabaseAdmin!
+          .from("appointments")
+          .update(p)
+          .eq("id", insertedRow.id)
+          .eq("client_id", auth.clientId)
+          .select()
+          .single();
+        if (!uRes.error) return uRes;
+        const uMsg = String(uRes.error.message || "");
+        const uCode = String(uRes.error.code || "");
+        const isMiss =
+          uCode === "PGRST204" ||
+          uCode === "42703" ||
+          /does not exist/i.test(uMsg) ||
+          /Could not find the .* column/i.test(uMsg);
+        if (!isMiss) return uRes;
+        const mCol =
+          uMsg.match(/column (?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']? does not exist/i) ||
+          uMsg.match(/Could not find the '([a-zA-Z0-9_]+)' column/i);
+        if (mCol?.[1] && mCol[1] in p) {
+          delete p[mCol[1]];
+        } else {
+          delete p.google_error;
+          delete p.conference_data;
+          delete p.html_link;
+        }
+      }
+      return { data: null, error: { message: "update_failed" } };
+    };
+
+    const updRes = await updateSyncedRow(syncPatch);
+    if (updRes.error && google_event_id) {
+      // Compensação: não deixa evento órfão no Google se DB falhou ao gravar vínculo
+      try {
+        await cancelCalendarEvent(googleAgentId, google_event_id, calendar_id || "primary");
+      } catch {
+        // non-fatal
+      }
+    } else if (updRes.data) {
+      finalRow = updRes.data;
+    }
+  }
+
+  return NextResponse.json({ ok: true, appointment: finalRow, google_error, google_account: googleAccountEmail });
 }

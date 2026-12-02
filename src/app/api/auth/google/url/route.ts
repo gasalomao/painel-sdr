@@ -50,7 +50,7 @@ export async function GET(req: NextRequest) {
     if (error || !agent) {
       return NextResponse.json({ error: "Agent not found" }, { status: 404 });
     }
-    if (!auth.isAdmin && agent.client_id && agent.client_id !== auth.clientId) {
+    if (!auth.isAdmin && agent.client_id !== auth.clientId) {
       return NextResponse.json({ error: "Agent não pertence a este cliente" }, { status: 403 });
     }
 

@@ -15,6 +15,7 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { assertTenantCanCreateInstance, isClientAdminCached } from "@/lib/saas-limits";
 import { invalidateChannelCache } from "@/lib/channel";
 import { autoLinkAgentOnConnect } from "@/lib/auto-link-agent";
 import { getInternalSecret } from "@/lib/internal-auth";
@@ -242,6 +243,15 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       instanceName = `${baseName}_${clientId.slice(0, 6)}`;
     } else if (conflict && conflict.client_id === clientId && conflict.provider_config) {
       existingConfig = conflict.provider_config as Record<string, unknown>;
+    }
+  }
+
+  const isCreatingNewConnection = !existingByAccount && Object.keys(existingConfig).length === 0;
+  if (isCreatingNewConnection) {
+    const isAdminTenant = await isClientAdminCached(clientId).catch(() => false);
+    const instDenied = await assertTenantCanCreateInstance(clientId, isAdminTenant);
+    if (instDenied) {
+      return redirectWithError(req, "instance_limit");
     }
   }
 

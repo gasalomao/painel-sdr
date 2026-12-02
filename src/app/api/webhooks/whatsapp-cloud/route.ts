@@ -125,9 +125,10 @@ export async function GET(req: NextRequest) {
     .select("instance_name")
     .eq("provider", "whatsapp_cloud")
     .eq("provider_config->>verify_token", token)
-    .maybeSingle();
+    .limit(1);
 
-  if (data?.instance_name) {
+  const matched = Array.isArray(data) ? data[0] : data;
+  if ((matched as { instance_name?: string } | null)?.instance_name) {
     return new NextResponse(challenge || "", { status: 200 });
   }
 
@@ -620,7 +621,7 @@ export async function POST(req: NextRequest) {
         : effectiveMime || m.mimetype || null;
 
       const createdAtIso = new Date(m.timestamp * 1000).toISOString();
-      const { error: dashErr } = await supabase.from("chats_dashboard").insert({
+      const dashInsQuery = supabase.from("chats_dashboard").insert({
         client_id: clientId,
         instance_name: instanceName,
         message_id: m.messageId,
@@ -633,15 +634,22 @@ export async function POST(req: NextRequest) {
         ...(cloudMime ? { mimetype: cloudMime } : {}),
         created_at: createdAtIso,
       });
+      const dashInsRes =
+        typeof (dashInsQuery as { select?: unknown }).select === "function"
+          ? await dashInsQuery.select("id").single()
+          : await dashInsQuery;
+      const dashErr = dashInsRes.error;
+      const insertedDashId = (dashInsRes.data as { id?: unknown } | null)?.id ?? null;
       if (dashErr) {
         if (dashErr.code === "23505") {
-          return NextResponse.json({ ok: true, skipped: true, reason: "duplicata" });
+          continue;
         }
         console.warn("[Cloud Webhook] dash insert:", dashErr.message);
       } else {
         import("@/lib/realtime-hub")
           .then((mod) => {
             mod.publishTenantRealtimeEvent?.(clientId, "chats_dashboard", "INSERT", {
+              ...(insertedDashId != null ? { id: insertedDashId } : {}),
               client_id: clientId,
               instance_name: instanceName,
               message_id: m.messageId,
@@ -704,7 +712,7 @@ export async function POST(req: NextRequest) {
       // Áudio: `content` já contém a transcrição (ou placeholder de falha).
       // Duplicata (Meta reentregou) → NÃO dispara de novo (resposta dupla).
       if (msgDup) {
-        return NextResponse.json({ ok: true, skipped: true, reason: "duplicata-messages" });
+        continue;
       }
 
       // Pausa automática humana quando operador envia via app WhatsApp Business (smb_message_echoes)

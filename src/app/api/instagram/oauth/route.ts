@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { buildInstagramOAuthUrl } from "@/lib/instagram-official";
 import { getInternalSecret } from "@/lib/internal-auth";
@@ -70,6 +71,23 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   if (!auth.ok) return auth.response;
 
   const isJsonMode = req.nextUrl.searchParams.get("mode") === "json";
+
+  if (supabaseAdmin) {
+    const { data: existingIg } = await supabaseAdmin
+      .from("channel_connections")
+      .select("id")
+      .eq("client_id", auth.clientId)
+      .eq("provider", "instagram_official")
+      .limit(1);
+    if (!Array.isArray(existingIg) || existingIg.length === 0) {
+      const instDenied = await assertTenantCanCreateInstance(auth.clientId, auth.isAdmin);
+      if (instDenied) {
+        if (isJsonMode) return instDenied;
+        const limitUrl = new URL("/whatsapp?tab=instagram&oauth_error=instance_limit", req.nextUrl.origin);
+        return NextResponse.redirect(limitUrl);
+      }
+    }
+  }
   const appId = (process.env.INSTAGRAM_APP_ID || "").trim();
   const appSecret = (process.env.INSTAGRAM_APP_SECRET || "").trim();
 

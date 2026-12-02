@@ -173,10 +173,19 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
   let googleError: string | null = null;
   const agentChanged = effectiveAgentId !== existing.agent_id;
   if (agentChanged) {
-    // O evento existente pertence ao agente anterior. Invalidate o vínculo
-    // antes de sincronizar: se a criação no novo agente falhar, não deve
-    // sobrar google_event_id antigo para uma edição futura tentar atualizar
-    // com credenciais do agente novo.
+    // O evento existente pertence ao agente anterior. Cancela no calendário do
+    // agente antigo antes de invalidar e recriar no novo agente.
+    if (existing.google_event_id && existing.agent_id && body.sync_google !== false) {
+      try {
+        await cancelCalendarEvent(
+          existing.agent_id,
+          existing.google_event_id,
+          existing.calendar_id || "primary",
+        );
+      } catch (e) {
+        console.warn("[appointments PATCH] falha ao remover evento do agente anterior:", (e as Error)?.message);
+      }
+    }
     patch.google_event_id = null;
     patch.html_link = null;
   }
@@ -330,6 +339,16 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
   //                      Se ainda tem google_event_id (raro), cancela no Google também.
   const hard = req.nextUrl.searchParams.get("hard") === "true";
 
+  if (hard) {
+    // Checa elegibilidade ANTES de cancelar no Google Calendar!
+    if (existing.status !== "cancelled" && existing.status !== "no_show" && existing.status !== "completed") {
+      return NextResponse.json(
+        { ok: false, error: "Só agendamentos cancelados/concluídos podem ser apagados permanentemente. Cancele primeiro." },
+        { status: 409 }
+      );
+    }
+  }
+
   // SEMPRE tenta cancelar no Google (best-effort). Só pula se já tá null.
   let googleOk = true;
   let googleError: string | null = null;
@@ -344,14 +363,6 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
   }
 
   if (hard) {
-    // HARD: remove a row de vez. Antes, conferia se status já era cancelled
-    // (segurança extra contra apagar appointment confirmado por engano).
-    if (existing.status !== "cancelled" && existing.status !== "no_show" && existing.status !== "completed") {
-      return NextResponse.json(
-        { ok: false, error: "Só agendamentos cancelados/concluídos podem ser apagados permanentemente. Cancele primeiro." },
-        { status: 409 }
-      );
-    }
     const { error } = await supabaseAdmin.from("appointments").delete().eq("id", id);
     if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     return NextResponse.json({ ok: true, mode: "hard_deleted", google: googleOk, google_error: googleError });

@@ -19,8 +19,15 @@ export const dynamic = "force-dynamic";
 
 function maskToken(t?: string | null): string {
   if (!t) return "";
-  if (t.length <= 12) return "••••";
+  if (t.length <= 12) return "••••…••••";
   return `${t.slice(0, 4)}…${t.slice(-4)}`;
+}
+
+function isMaskedSecret(v: unknown): boolean {
+  if (typeof v !== "string") return true;
+  const trimmed = v.trim();
+  if (!trimmed) return true;
+  return trimmed.includes("…") || /^[•]+$/.test(trimmed);
 }
 
 /**
@@ -150,10 +157,10 @@ export async function POST(req: NextRequest) {
 
     const provider_config = {
       phone_number_id:     String(cfgIn.phone_number_id).trim(),
-      access_token:        cfgIn.access_token && !cfgIn.access_token.includes("…") ? String(cfgIn.access_token).trim() : prev.access_token,
+      access_token:        !isMaskedSecret(cfgIn.access_token) ? String(cfgIn.access_token).trim() : prev.access_token,
       business_account_id: cfgIn.business_account_id ? String(cfgIn.business_account_id).trim() : (prev.business_account_id || null),
       verify_token:        cfgIn.verify_token ? String(cfgIn.verify_token).trim() : (prev.verify_token || null),
-      app_secret:          cfgIn.app_secret && !cfgIn.app_secret.includes("…") ? String(cfgIn.app_secret).trim() : prev.app_secret,
+      app_secret:          !isMaskedSecret(cfgIn.app_secret) ? String(cfgIn.app_secret).trim() : prev.app_secret,
       graph_version:       /^v\d+\.\d+$/.test(String(cfgIn.graph_version || "")) ? String(cfgIn.graph_version).trim() : (prev.graph_version || "v21.0"),
     };
 

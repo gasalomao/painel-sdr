@@ -70,6 +70,18 @@ export async function resolveAppRedirectUri(): Promise<string> {
   let appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL;
   if (!appUrl && supabaseAdmin) {
     try {
+      const { data: pubSetting } = await supabaseAdmin
+        .from("app_settings")
+        .select("value")
+        .eq("key", "public_url")
+        .maybeSingle();
+      if (typeof pubSetting?.value === "string" && pubSetting.value.trim()) {
+        appUrl = pubSetting.value.trim();
+      }
+    } catch { }
+  }
+  if (!appUrl && supabaseAdmin) {
+    try {
       const { data: config } = await supabaseAdmin
         .from("ai_organizer_config")
         .select("app_url")
@@ -80,6 +92,18 @@ export async function resolveAppRedirectUri(): Promise<string> {
   }
   if (!appUrl) appUrl = "http://localhost:3000";
   return `${appUrl.replace(/\/+$/, "")}/api/auth/callback/google`;
+}
+
+function formatAllDayDateInTz(value: Date | string, timeZone: string): string {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    return value.trim();
+  }
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(value));
 }
 
 /**
@@ -278,12 +302,12 @@ export async function createCalendarEvent(input: CreateEventInput): Promise<Goog
     typeof a === "string" ? { email: a } : { email: a.email, displayName: a.displayName }
   );
 
-  // Datas dia-inteiro usam `date` (sem dateTime). Eventos com hora usam dateTime.
+  // Datas dia-inteiro usam `date` (sem dateTime) no fuso local (BRT por padrão).
   const start = input.allDay
-    ? { date: new Date(input.startAt).toISOString().slice(0, 10) }
+    ? { date: formatAllDayDateInTz(input.startAt, tz) }
     : { dateTime: new Date(input.startAt).toISOString(), timeZone: tz };
   const end = input.allDay
-    ? { date: new Date(input.endAt).toISOString().slice(0, 10) }
+    ? { date: formatAllDayDateInTz(input.endAt, tz) }
     : { dateTime: new Date(input.endAt).toISOString(), timeZone: tz };
 
   try {
@@ -343,6 +367,7 @@ export async function listCalendarEvents(input: ListEventsInput): Promise<Google
       timeMax: input.timeMax ? new Date(input.timeMax).toISOString() : undefined,
       maxResults: input.maxResults || 50,
       singleEvents: true,
+      showDeleted: true,
       orderBy: "startTime",
     });
     return (res.data.items || []) as GoogleCalendarEvent[];
@@ -392,12 +417,12 @@ export async function updateCalendarEvent(input: UpdateEventInput): Promise<Goog
   if (input.recurrence !== undefined) patch.recurrence = input.recurrence;
   if (input.startAt) {
     patch.start = input.allDay
-      ? { date: new Date(input.startAt).toISOString().slice(0, 10) }
+      ? { date: formatAllDayDateInTz(input.startAt, tz) }
       : { dateTime: new Date(input.startAt).toISOString(), timeZone: tz };
   }
   if (input.endAt) {
     patch.end = input.allDay
-      ? { date: new Date(input.endAt).toISOString().slice(0, 10) }
+      ? { date: formatAllDayDateInTz(input.endAt, tz) }
       : { dateTime: new Date(input.endAt).toISOString(), timeZone: tz };
   }
   if (input.attendees !== undefined) {

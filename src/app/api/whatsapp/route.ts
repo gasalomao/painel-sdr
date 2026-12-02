@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomBytes } from "node:crypto";
 import { evolution } from "@/lib/evolution";
-import { evolutionGo } from "@/lib/providers/evolution-go";
 import { requireClientId } from "@/lib/tenant";
 import { assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
@@ -290,15 +289,21 @@ export async function POST(req: NextRequest) {
             ? ((existingConn as { provider_config?: Record<string, unknown> }).provider_config || {})
             : {};
         const hasExplicitAuto = typeof body?.autoProxy === "boolean";
+        const canManageAutoProxy = Boolean(session.isAdmin) && !session.impersonating;
+        if (hasExplicitAuto && body.autoProxy === true && !existingCfg.auto_proxy && !canManageAutoProxy) {
+          return NextResponse.json(
+            { success: false, error: "Apenas administradores podem ativar proxy automático." },
+            { status: 403 },
+          );
+        }
         // Para tenants Admin em instância inédita: se o pool tiver proxies disponíveis e `autoProxy`
         // não foi explicitamente desativado, nasce com proxy dedicado ANTES do 1º QR Code.
         const defaultAdminAutoProxy =
           !hasExplicitAuto &&
           !existingConn &&
-          Boolean(session.isAdmin) &&
-          !session.impersonating &&
+          canManageAutoProxy &&
           (await hasAvailablePoolProxies().catch(() => false));
-        const autoProxyOpt = hasExplicitAuto
+        const autoProxyOpt = hasExplicitAuto && canManageAutoProxy
           ? Boolean(body.autoProxy)
           : defaultAdminAutoProxy
             ? true
@@ -381,103 +386,114 @@ export async function POST(req: NextRequest) {
         let pairingCode: string | null = null;
 
         if (providerType === "evolution_go") {
-          // Evolution GO: cria instância + conecta + busca QR.
+          // Evolution GO: cria instância com evo_go_token exclusivo + conecta + busca QR (sem fallback para v2).
+          const { getEvolutionGoServerConfig } = await import("@/lib/providers/evolution-go");
+          const srv = await getEvolutionGoServerConfig();
+          if (!srv) {
+            return NextResponse.json({ success: false, error: "Evolution GO não configurado" }, { status: 500 });
+          }
+          const goUrl = srv.url;
+          const goKey = srv.key;
+          const goHeaders: Record<string, string> = { "Content-Type": "application/json", apikey: goKey, token: goKey };
+
+          const existingGoToken =
+            typeof existingCfg.evo_go_token === "string" && existingCfg.evo_go_token.trim()
+              ? existingCfg.evo_go_token.trim()
+              : "";
+          let instanceToken =
+            existingGoToken && existingGoToken !== goKey ? existingGoToken : randomBytes(24).toString("hex");
+
           try {
-            const { supabaseAdmin: sa } = await import("@/lib/supabase_admin");
-            const { data: goCfg } = await sa.from("app_settings").select("key,value").in("key", ["evolution_go_url", "evolution_go_key"]);
-            const cfgMap: Record<string, string> = {};
-            (goCfg || []).forEach((r: any) => cfgMap[r.key] = r.value);
-            const goUrl = cfgMap.evolution_go_url?.replace(/\/+$/, "") || process.env.EVOLUTION_GO_URL || "";
-            const goKey = cfgMap.evolution_go_key || process.env.EVOLUTION_GO_KEY || "";
-            if (!goUrl) throw new Error("Evolution GO não configurado");
+            const createRes = await fetch(`${goUrl}/instance/create`, {
+              method: "POST",
+              headers: goHeaders,
+              body: JSON.stringify({ name: instanceName, token: instanceToken }),
+              signal: AbortSignal.timeout(15000),
+            });
+            const createJson = await createRes.json().catch(() => ({}));
+            const createdTok = createJson?.data?.token || createJson?.token;
+            if (typeof createdTok === "string" && createdTok.trim() && createdTok.trim() !== goKey) {
+              instanceToken = createdTok.trim();
+            }
+          } catch { }
 
-            const goHeaders: Record<string, string> = { "Content-Type": "application/json", apikey: goKey, token: goKey };
+          let matchedGoId: string | null = null;
+          try {
+            const allRes = await fetch(`${goUrl}/instance/all`, {
+              headers: goHeaders,
+              signal: AbortSignal.timeout(10_000),
+            });
+            const allJson = await allRes.json().catch(() => ({}));
+            const list = allJson?.data || [];
+            const match = (list as Array<{ id?: string; name?: string; token?: string }>).find(
+              (x) => x.name === instanceName,
+            );
+            if (match?.id) matchedGoId = String(match.id);
+            if (typeof match?.token === "string" && match.token.trim() && match.token.trim() !== goKey) {
+              instanceToken = match.token.trim();
+            }
+          } catch { }
 
-            // Cria instância (se não existir) e descobre token específico da instância alvo.
-            let instanceToken = goKey;
-            try {
-              const createRes = await fetch(`${goUrl}/instance/create`, {
-                method: "POST", headers: goHeaders,
-                body: JSON.stringify({ name: instanceName, token: goKey }),
-                signal: AbortSignal.timeout(15000),
-              });
-              const createJson = await createRes.json().catch(() => ({}));
-              const createdTok = createJson?.data?.token || createJson?.token;
-              if (typeof createdTok === "string" && createdTok.trim()) {
-                instanceToken = createdTok.trim();
-              }
-            } catch { }
+          if (instanceToken !== existingGoToken) {
+            await supabaseAdmin
+              .from("channel_connections")
+              .update({
+                provider_config: {
+                  ...existingCfg,
+                  webhook_secret: effectiveWebhookSecret,
+                  evo_go_token: instanceToken,
+                },
+              })
+              .eq("instance_name", instanceName)
+              .eq("client_id", session.clientId);
+            channel.invalidateChannelCache(instanceName);
+          }
 
-            let matchedGoId: string | null = null;
-            try {
-              const allRes = await fetch(`${goUrl}/instance/all`, {
-                headers: goHeaders,
+          const instGoHeaders: Record<string, string> = {
+            "Content-Type": "application/json",
+            apikey: goKey,
+            token: instanceToken,
+          };
+
+          if (autoProxyOpt) {
+            proxyEnsureResult = await ensureProxyForInstance({
+              instanceName,
+              clientId: session.clientId,
+              reason: "connect",
+              providerHint: "evolution_go",
+            }).catch(() => null);
+          }
+
+          await fetch(`${goUrl}/instance/connect`, {
+            method: "POST",
+            headers: instGoHeaders,
+            body: JSON.stringify({ instance: instanceName }),
+            signal: AbortSignal.timeout(30000),
+          });
+
+          for (let i = 0; i < 5; i++) {
+            await new Promise(r => setTimeout(r, 2000));
+            const qrRes = await fetch(`${goUrl}/instance/qr`, { headers: instGoHeaders, signal: AbortSignal.timeout(10000) });
+            const qrJson = await qrRes.json().catch(() => ({}));
+            const qrData = qrJson?.data || {};
+            const qr = qrData.qrcode || qrData.qr;
+            if (qr && qr !== "") {
+              qrCode = qr.startsWith("data:") ? qr : `data:image/png;base64,${qr}`;
+              break;
+            }
+          }
+
+          try {
+            if (matchedGoId) {
+              await fetch(`${goUrl}/instance/${matchedGoId}/advanced-settings`, {
+                method: "PUT",
+                headers: instGoHeaders,
+                body: JSON.stringify({ alwaysOnline: true, readMessages: true, rejectCall: true, ignoreGroups: true, ignoreStatus: true }),
                 signal: AbortSignal.timeout(10_000),
               });
-              const allJson = await allRes.json().catch(() => ({}));
-              const list = allJson?.data || [];
-              const match = (list as Array<{ id?: string; name?: string; token?: string }>).find(
-                (x) => x.name === instanceName,
-              );
-              if (match?.id) matchedGoId = String(match.id);
-              if (typeof match?.token === "string" && match.token.trim()) {
-                instanceToken = match.token.trim();
-              }
-            } catch { }
-
-            const instGoHeaders: Record<string, string> = {
-              "Content-Type": "application/json",
-              apikey: goKey,
-              token: instanceToken,
-            };
-
-            // Se opt-in de proxy automático estiver ligado, vincula antes de gerar QR no Evolution GO
-            if (autoProxyOpt) {
-              proxyEnsureResult = await ensureProxyForInstance({
-                instanceName,
-                clientId: session.clientId,
-                reason: "connect",
-                providerHint: "evolution_go",
-              }).catch(() => null);
             }
-
-            // Conecta usando o token da instância específica (evita cruzar sessões entre tenants).
-            await fetch(`${goUrl}/instance/connect`, {
-              method: "POST", headers: instGoHeaders,
-              body: JSON.stringify({ instance: instanceName }),
-              signal: AbortSignal.timeout(30000),
-            });
-
-            // Busca QR (até 5 tentativas com 2s de intervalo).
-            for (let i = 0; i < 5; i++) {
-              await new Promise(r => setTimeout(r, 2000));
-              const qrRes = await fetch(`${goUrl}/instance/qr`, { headers: instGoHeaders, signal: AbortSignal.timeout(10000) });
-              const qrJson = await qrRes.json().catch(() => ({}));
-              const qrData = qrJson?.data || {};
-              const qr = qrData.qrcode || qrData.qr;
-              if (qr && qr !== "") {
-                qrCode = qr.startsWith("data:") ? qr : `data:image/png;base64,${qr}`;
-                break;
-              }
-            }
-
-            // Advanced settings.
-            try {
-              if (matchedGoId) {
-                await fetch(`${goUrl}/instance/${matchedGoId}/advanced-settings`, {
-                  method: "PUT", headers: instGoHeaders,
-                  body: JSON.stringify({ alwaysOnline: true, readMessages: true, rejectCall: true, ignoreGroups: true, ignoreStatus: true }),
-                  signal: AbortSignal.timeout(10_000),
-                });
-              }
-            } catch { }
-          } catch (e: any) {
-            console.warn("[WhatsApp/Connect] Evolution GO falhou, tentando fallback Evolution API v2:", e.message);
-          }
-        }
-
-        // Fallback / default: Evolution API v2
-        if (!qrCode && !pairingCode) {
+          } catch { }
+        } else if (!qrCode && !pairingCode) {
           const applyPreservedWebhook = async () => {
             if (
               effectiveWebhookSecret &&
@@ -566,54 +582,48 @@ export async function POST(req: NextRequest) {
       }
 
       case "logout": {
+        const cfg = (existingConn?.provider_config || {}) as Record<string, unknown>;
+        const explicitToken = typeof cfg.evo_go_token === "string" ? cfg.evo_go_token : undefined;
         if (providerType === "evolution_go") {
-          // GO: usa a API de disconnect.
-          const { supabaseAdmin: sa } = await import("@/lib/supabase_admin");
-          const { data: goCfg } = await sa.from("app_settings").select("key,value").in("key", ["evolution_go_url", "evolution_go_key"]);
-          const cfgMap: Record<string, string> = {};
-          (goCfg || []).forEach((r: any) => cfgMap[r.key] = r.value);
-          const goUrl = cfgMap.evolution_go_url?.replace(/\/+$/, "") || process.env.EVOLUTION_GO_URL || "";
-          const goKey = cfgMap.evolution_go_key || process.env.EVOLUTION_GO_KEY || "";
-          if (goUrl) {
-            await fetch(`${goUrl}/instance/disconnect`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", apikey: goKey, token: goKey },
-              signal: AbortSignal.timeout(10_000),
-            }).catch(() => { });
-          }
+          const { disconnectEvolutionGoInstance } = await import("@/lib/providers/evolution-go");
+          await disconnectEvolutionGoInstance(instanceName, explicitToken).catch(() => false);
+        } else {
+          await evolution.logout(instanceName).catch(() => { });
         }
-        await evolution.logout(instanceName).catch(() => { });
+        await supabaseAdmin
+          .from("channel_connections")
+          .update({ status: "close" })
+          .eq("instance_name", instanceName)
+          .eq("client_id", session.clientId);
+        channel.invalidateChannelCache(instanceName);
+        return NextResponse.json({ success: true });
+      }
+
+      case "restart": {
+        const cfg = (existingConn?.provider_config || {}) as Record<string, unknown>;
+        const explicitToken = typeof cfg.evo_go_token === "string" ? cfg.evo_go_token : undefined;
+        if (providerType === "evolution_go") {
+          const { restartEvolutionGoInstance } = await import("@/lib/providers/evolution-go");
+          await restartEvolutionGoInstance(instanceName, explicitToken);
+        } else {
+          await evolution.restartInstance(instanceName);
+        }
+        channel.invalidateChannelCache(instanceName);
         return NextResponse.json({ success: true });
       }
 
       case "delete": {
+        const cfg = (existingConn?.provider_config || {}) as Record<string, unknown>;
+        const explicitToken = typeof cfg.evo_go_token === "string" ? cfg.evo_go_token : undefined;
         if (providerType === "evolution_go") {
-          const { supabaseAdmin: sa } = await import("@/lib/supabase_admin");
-          const { data: goCfg } = await sa.from("app_settings").select("key,value").in("key", ["evolution_go_url", "evolution_go_key"]);
-          const cfgMap: Record<string, string> = {};
-          (goCfg || []).forEach((r: any) => cfgMap[r.key] = r.value);
-          const goUrl = cfgMap.evolution_go_url?.replace(/\/+$/, "") || process.env.EVOLUTION_GO_URL || "";
-          const goKey = cfgMap.evolution_go_key || process.env.EVOLUTION_GO_KEY || "";
-          if (goUrl) {
-            const allRes = await fetch(`${goUrl}/instance/all`, {
-              headers: { "Content-Type": "application/json", apikey: goKey, token: goKey },
-              signal: AbortSignal.timeout(10_000),
-            });
-            const allJson = await allRes.json().catch(() => ({}));
-            const list = allJson?.data || [];
-            const match = list.find((x: any) => x.name === instanceName);
-            if (match?.id) {
-              await fetch(`${goUrl}/instance/delete/${match.id}`, {
-                method: "DELETE",
-                headers: { "Content-Type": "application/json", apikey: goKey, token: goKey },
-                signal: AbortSignal.timeout(10_000),
-              }).catch(() => { });
-            }
-          }
+          const { deleteEvolutionGoInstance } = await import("@/lib/providers/evolution-go");
+          await deleteEvolutionGoInstance(instanceName, explicitToken).catch(() => false);
+        } else {
+          try { await evolution.logout(instanceName); } catch { /* ignore */ }
+          await evolution.deleteInstance(instanceName).catch(() => { });
         }
-        try { await evolution.logout(instanceName); } catch { /* ignore */ }
-        await evolution.deleteInstance(instanceName).catch(() => { });
         await retireInstanceProxyAsUsed(instanceName, session.clientId, providerType).catch(() => null);
+        channel.invalidateChannelCache(instanceName);
         return NextResponse.json({ success: true });
       }
 

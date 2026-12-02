@@ -27,8 +27,9 @@ export async function GET(req: NextRequest) {
     .maybeSingle();
 
   // Cliente comum (ou admin impersonando) só vê diagnóstico da SUA instância.
-  // Admin não-impersonando vê qualquer uma.
-  if (!auth.isAdmin) {
+  // Admin não-impersonando vê qualquer uma e detalhes internos de infra.
+  const isRealAdmin = Boolean(auth.isAdmin) && !auth.impersonating;
+  if (!isRealAdmin) {
     if (!conn?.client_id) {
       return NextResponse.json({ error: "Instância sem vínculo de cliente" }, { status: 404 });
     }
@@ -63,11 +64,21 @@ export async function GET(req: NextRequest) {
 
   // ===== 1. Checa env =====
   if (!EVO_URL || !EVO_KEY || EVO_URL.includes("url_aqui")) {
-    diagnosis.checks.push({ step: "env", ok: false, message: "EVOLUTION_API_URL/KEY não configurados em .env.local" });
-    diagnosis.verdict = "Evolution não configurada";
+    diagnosis.checks.push({
+      step: "env",
+      ok: false,
+      message: isRealAdmin
+        ? "EVOLUTION_API_URL/KEY não configurados em .env.local"
+        : "Provedor WhatsApp não configurado no servidor. Contate o administrador.",
+    });
+    diagnosis.verdict = "Serviço WhatsApp não configurado";
     return NextResponse.json(diagnosis);
   }
-  diagnosis.checks.push({ step: "env", ok: true, message: `Evolution API: ${EVO_URL}` });
+  diagnosis.checks.push({
+    step: "env",
+    ok: true,
+    message: isRealAdmin ? `Evolution API: ${EVO_URL}` : "Servidor WhatsApp configurado.",
+  });
 
   // ===== 2. Checa webhook registrado na Evolution =====
   let registeredUrl: string | null = null;
@@ -80,9 +91,17 @@ export async function GET(req: NextRequest) {
     const text = await r.text();
     // Detecta HTML (Evolution offline)
     if (text.trim().toLowerCase().startsWith("<!doctype") || text.trim().toLowerCase().startsWith("<html")) {
-      diagnosis.checks.push({ step: "webhook_lookup", ok: false, message: "Evolution respondeu HTML (container offline no Easypanel)." });
-      diagnosis.verdict = "Evolution API está OFFLINE.";
-      diagnosis.action = "Reinicia o container no Easypanel.";
+      diagnosis.checks.push({
+        step: "webhook_lookup",
+        ok: false,
+        message: isRealAdmin
+          ? "Evolution respondeu HTML (container offline no Easypanel)."
+          : "Servidor WhatsApp temporariamente offline.",
+      });
+      diagnosis.verdict = "Serviço WhatsApp está OFFLINE.";
+      diagnosis.action = isRealAdmin
+        ? "Reinicia o container no Easypanel."
+        : "Aguarde alguns instantes ou contate o suporte.";
       return NextResponse.json(diagnosis);
     }
     const j = JSON.parse(text);
@@ -209,7 +228,7 @@ export async function GET(req: NextRequest) {
       step: "persistence_errors",
       ok: false,
       message: `${recentFails.length} erro(s) ao salvar no banco nos últimos 10 min. Última: ${recentFails[0].payload?.error || "ver logs"}`,
-      sample: recentFails[0],
+      ...(isRealAdmin ? { sample: recentFails[0] } : {}),
     });
     if (!diagnosis.verdict) {
       diagnosis.verdict = "Webhook chega mas falha ao gravar no Supabase.";

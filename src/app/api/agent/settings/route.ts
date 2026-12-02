@@ -278,7 +278,7 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
       .from("agent_knowledge")
       .select("*")
       .eq("agent_id", agentId)
-      .or(`client_id.eq.${clientId},client_id.is.null`)
+      .eq("client_id", clientId)
       .order("created_at"),
     supabaseAdmin
       .from("channel_connections")
@@ -1300,6 +1300,20 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
         { status: 400 },
       );
     }
+
+    // Desvincula referências de channel_connections e sessions antes de excluir o agente
+    await Promise.all([
+      supabaseAdmin
+        .from("channel_connections")
+        .update({ agent_id: null })
+        .eq("agent_id", agentId)
+        .eq("client_id", auth.clientId),
+      supabaseAdmin
+        .from("sessions")
+        .update({ agent_id: null })
+        .eq("agent_id", agentId)
+        .eq("client_id", auth.clientId),
+    ]);
 
     const { data: deleted, error: delErr } = await supabaseAdmin
       .from("agent_settings")

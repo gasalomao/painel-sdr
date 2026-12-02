@@ -30,6 +30,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId, invalidateInstanceCache } from "@/lib/tenant";
+import { invalidateChannelCache } from "@/lib/channel";
 import { evolution } from "@/lib/evolution";
 import { retireInstanceProxyAsUsed } from "@/lib/proxy-pool";
 import {
@@ -93,22 +94,23 @@ export async function POST(req: NextRequest) {
     const { count } = await q;
     return count || 0;
   };
-  const [chatsCount, sessionsCount, logsCount] = await Promise.all([
+  const [chatsCount, messagesCount, sessionsCount, logsCount] = await Promise.all([
     countScoped("chats_dashboard"),
+    countScoped("messages"),
     countScoped("sessions"),
     countScoped("webhook_logs"),
   ]);
   const counts = {
     chats: chatsCount,
+    messages: messagesCount,
     sessions: sessionsCount,
     logs: logsCount,
   };
 
-  // 4) Tenta apagar da Evolution VPS — best-effort. Se falhar (ex: já não
-  //    existe lá, ou Evolution offline), prossegue com cleanup do banco.
+  // 4) Tenta apagar do provedor (Evolution v2 ou Evolution GO) — best-effort.
   let evolutionOk = false;
   let evolutionError: string | null = null;
-  if (conn.provider === "evolution") {
+  if (conn.provider === "evolution" || conn.provider === "evolution_v2") {
     try {
       await evolution.deleteInstance(instanceName);
       evolutionOk = true;
@@ -117,8 +119,20 @@ export async function POST(req: NextRequest) {
       evolutionError = msg.slice(0, 200);
       console.warn(`[delete] Evolution deleteInstance falhou (continuando):`, evolutionError);
     }
+  } else if (conn.provider === "evolution_go") {
+    try {
+      const cfg = (conn.provider_config || {}) as Record<string, unknown>;
+      const explicitToken = typeof cfg.evo_go_token === "string" ? cfg.evo_go_token : undefined;
+      const { deleteEvolutionGoInstance } = await import("@/lib/providers/evolution-go");
+      await deleteEvolutionGoInstance(instanceName, explicitToken);
+      evolutionOk = true;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      evolutionError = msg.slice(0, 200);
+      console.warn(`[delete] Evolution GO delete falhou (continuando):`, evolutionError);
+    }
   } else {
-    // WhatsApp Cloud: não tem "delete" externo — só o registro local.
+    // WhatsApp Cloud / Instagram: não tem "delete" externo — só o registro local.
     evolutionOk = true;
   }
 
@@ -146,6 +160,7 @@ export async function POST(req: NextRequest) {
 
   if (purgeMessages) {
     await drop("chats_dashboard", "instance_name", "chats_dashboard");
+    await drop("messages", "instance_name", "messages");
     await drop("sessions", "instance_name", "sessions");
     await drop("webhook_logs", "instance_name", "webhook_logs");
     await drop("whatsapp_warmup_configs", "instance_name", "whatsapp_warmup_configs");
@@ -229,8 +244,9 @@ export async function POST(req: NextRequest) {
     if (error) errors.push({ step: "channel_connections", error: error.message });
   }
 
-  // 6) Invalida cache de instance→client (próximo webhook precisa re-resolver)
+  // 6) Invalida cache de instance→client e channel (próximo webhook precisa re-resolver)
   invalidateInstanceCache(instanceName);
+  invalidateChannelCache(instanceName);
 
   // 7) Audit log do delete (não fatal se falhar)
   await supabaseAdmin.from("webhook_logs").insert({

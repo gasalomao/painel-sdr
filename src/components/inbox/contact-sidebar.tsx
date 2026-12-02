@@ -468,7 +468,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
       return;
     }
 
-    const activeInstance = instanceName || sessionInstanceName || "sdr";
+    const activeInstance = instanceName || sessionInstanceName || null;
 
     const validReminders = reminders
       .filter((r) => Number.isFinite(r.offset_minutes) && r.offset_minutes > 0 && r.message?.trim())

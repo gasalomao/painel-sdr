@@ -48,25 +48,21 @@ export function CalendarStatusBar({
   const [modelOptions, setModelOptions] = useState<ModelOpt[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
 
-  // Carrega modelo atual do organizer config + opções disponíveis
+  // Carrega modelo atual do organizer config + opções disponíveis apenas para admin
   useEffect(() => {
+    if (!isAdmin) return;
     fetch("/api/organizer", { cache: "no-store" })
       .then(r => r.json())
       .then(d => {
-        // GET /api/organizer devolve { ok, model } no nível raiz (não
-        // { success, config.model }). Ler o shape errado fazia o modelo
-        // aparecer VAZIO ao voltar pra página.
         if (d?.ok && d.model) setCurrentModel(d.model);
       })
       .catch(() => {});
-    if (isAdmin) {
-      fetch("/api/ai-models", { cache: "no-store" })
-        .then(r => r.json())
-        .then(d => {
-          if (d?.success && Array.isArray(d.models)) setModelOptions(d.models);
-        })
-        .catch(() => {});
-    }
+    fetch("/api/ai-models", { cache: "no-store" })
+      .then(r => r.json())
+      .then(d => {
+        if (d?.success && Array.isArray(d.models)) setModelOptions(d.models);
+      })
+      .catch(() => {});
   }, [isAdmin]);
 
   useEffect(() => {
@@ -109,16 +105,16 @@ export function CalendarStatusBar({
 
   return (
     <div className={styles.statusBar} aria-label="Contexto da agenda">
-      {/* Card 1: Modelo IA */}
-      <div className={styles.statusItem}>
-        <div className={styles.statusIcon}>
-          <Cpu className="w-4 h-4" />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className={styles.statusLabel}>
-            Modelo IA {!isAdmin && <span className="opacity-60">(somente leitura)</span>}
+      {/* Card 1: Modelo IA (visível apenas para administradores) */}
+      {isAdmin && (
+        <div className={styles.statusItem}>
+          <div className={styles.statusIcon}>
+            <Cpu className="w-4 h-4" />
           </div>
-          {isAdmin ? (
+          <div className="min-w-0 flex-1">
+            <div className={styles.statusLabel}>
+              Modelo IA
+            </div>
             <Select value={currentModel} onValueChange={(v) => saveModel(v || "")} disabled={savingModel}>
               <SelectTrigger className={styles.modelSelect} aria-label="Modelo IA da agenda">
                 <SelectValue placeholder={savingModel ? "salvando…" : "—"} />
@@ -139,13 +135,9 @@ export function CalendarStatusBar({
                 )}
               </SelectContent>
             </Select>
-          ) : (
-            <div className={styles.statusValue} title={currentModel}>
-              {currentModel || "—"}
-            </div>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Card 2: Agente vinculado */}
       <div className={styles.statusItem}>

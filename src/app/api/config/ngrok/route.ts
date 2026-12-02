@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomBytes } from "node:crypto";
 import axios from "axios";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import { requireClientId } from "@/lib/tenant";
+import { assertPublicHttpUrl } from "@/lib/safe-url";
+import { isUrlSafeForProd } from "@/lib/url-guard";
+import { invalidateChannelCache } from "@/lib/channel";
 import { INSTAGRAM_GRAPH_VERSION, subscribeInstagramWebhooks } from "@/lib/instagram-official";
 
 export const dynamic = 'force-dynamic';
@@ -10,7 +14,7 @@ export const dynamic = 'force-dynamic';
 async function requireAdmin(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
-  if (!ctx.isAdmin) {
+  if (!ctx.isAdmin || ctx.impersonating) {
     return NextResponse.json({ success: false, error: "Apenas admin pode configurar URL pública" }, { status: 403 });
   }
   return null;
@@ -35,9 +39,9 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const detect = searchParams.get("detect");
 
-  // MODO: Auto-detectar via Ngrok local API — só admin + só em dev
+  // MODO: Auto-detectar via Ngrok local API — só admin (não impersonando) + só em dev
   if (detect === "true") {
-    if (!ctx.isAdmin) {
+    if (!ctx.isAdmin || ctx.impersonating) {
       return NextResponse.json({ success: false, error: "Apenas admin pode auto-detectar ngrok" }, { status: 403 });
     }
     if (process.env.NODE_ENV === "production") {
@@ -85,12 +89,19 @@ export async function POST(req: NextRequest) {
   try {
     const { url } = await req.json();
 
-    if (!url || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+    if (!url || typeof url !== "string" || (!url.startsWith("https://") && !url.startsWith("http://"))) {
       return NextResponse.json({ error: "URL inválida. Use https://..." }, { status: 400 });
     }
 
     // Normaliza: remove barra final
-    const cleanUrl = url.endsWith("/") ? url.slice(0, -1) : url;
+    const cleanUrl = url.trim().replace(/\/+$/, "");
+    const ssrfCheck = assertPublicHttpUrl(cleanUrl);
+    if (!ssrfCheck.ok || !isUrlSafeForProd(cleanUrl)) {
+      return NextResponse.json(
+        { error: ssrfCheck.ok ? "URL pública deve ser HTTPS válida e não apontar para rede privada." : ssrfCheck.reason },
+        { status: 400 },
+      );
+    }
 
     console.log(`[NGROK] Salvando URL pública: ${cleanUrl}`);
 
@@ -112,7 +123,7 @@ export async function POST(req: NextRequest) {
     // 2. Buscar todas as conexões e registrar webhook conforme o provider
     const { data: instances } = await supabase
       .from("channel_connections")
-      .select("instance_name, provider, provider_config");
+      .select("instance_name, client_id, provider, provider_config");
 
     const webhookUrlEvolution = `${cleanUrl}/api/webhooks/whatsapp`;
     const webhookUrlCloud     = `${cleanUrl}/api/webhooks/whatsapp-cloud`;
@@ -182,22 +193,36 @@ export async function POST(req: NextRequest) {
               success: true,
               detail: "Conexão instagram_browser ignorada (não usa webhook HTTP).",
             });
+          } else if (prov === "evolution_go") {
+            results.push({
+              instance: inst.instance_name,
+              provider: prov,
+              success: true,
+              detail: `Conexão Evolution GO usa ${cleanUrl}/api/webhooks/evolution-go (ignorado na Evolution v2).`,
+            });
           } else {
+            const cfg = (inst.provider_config || {}) as Record<string, unknown>;
+            let webhookSecret = typeof cfg.webhook_secret === "string" && cfg.webhook_secret.trim()
+              ? cfg.webhook_secret.trim()
+              : "";
+            if (!webhookSecret) {
+              webhookSecret = randomBytes(32).toString("hex");
+              let upd = supabase
+                .from("channel_connections")
+                .update({ provider_config: { ...cfg, webhook_secret: webhookSecret } })
+                .eq("instance_name", inst.instance_name);
+              if (inst.client_id) upd = upd.eq("client_id", inst.client_id);
+              await upd;
+              invalidateChannelCache(inst.instance_name);
+            }
             console.log(`[NGROK] Registrando webhook Evolution para ${inst.instance_name}: ${webhookUrlEvolution}`);
-            await evolution.setWebhook(webhookUrlEvolution, inst.instance_name);
+            await evolution.setWebhook(webhookUrlEvolution, inst.instance_name, webhookSecret);
             results.push({ instance: inst.instance_name, provider: prov, success: true });
           }
         } catch (err: any) {
           console.error(`[NGROK] Erro webhook ${inst.instance_name}:`, err.message);
           results.push({ instance: inst.instance_name, provider: prov, success: false, error: err.message });
         }
-      }
-    } else {
-      try {
-        await evolution.setWebhook(webhookUrlEvolution);
-        results.push({ instance: evolution.instanceName, provider: "evolution", success: true });
-      } catch (err: any) {
-        results.push({ instance: evolution.instanceName, provider: "evolution", success: false, error: err.message });
       }
     }
 

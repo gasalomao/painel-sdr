@@ -4,6 +4,11 @@ import { requireClientId } from "@/lib/tenant";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import {
+  checkTenantAiQuota,
+  checkTenantRateLimit,
+  requireFeatureAccess,
+} from "@/lib/saas-limits";
+import {
   buildLegacyFollowUpConfigFromStrategy,
   evaluateIntelligentFollowupFull,
   FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY,
@@ -23,6 +28,23 @@ const SECRET_OPTION_KEYS = [
   "openrouter_api_key",
   "nvidia_api_key",
 ] as const;
+
+const FOLLOWUP_MODEL_ALLOWLIST = new Set<string>([
+  "auto-free:fast",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+  "google/gemini-2.5-flash-lite",
+  "google/gemini-2.5-flash",
+  "openrouter/free",
+  "openai/gpt-4o-mini",
+]);
+
+function isFollowupModelAllowed(modelRef: string, agentTargetModel?: unknown): boolean {
+  const clean = modelRef.trim();
+  if (!clean) return true;
+  if (typeof agentTargetModel === "string" && agentTargetModel.trim() === clean) return true;
+  return FOLLOWUP_MODEL_ALLOWLIST.has(clean) || FOLLOWUP_MODEL_ALLOWLIST.has(clean.replace(/^openrouter:/i, ""));
+}
 
 function parseAgentId(raw: unknown): number | null {
   const n = Number(raw);
@@ -94,6 +116,17 @@ function normalizeFollowupStepPayload(
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const featureBlocked = requireFeatureAccess(auth, "followup");
+  if (featureBlocked) return featureBlocked;
+  if (!auth.isAdmin) {
+    const rl = checkTenantRateLimit(`followup_preview:${auth.clientId}`, 20, 60_000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: `Muitas simulações em sequência. Aguarde ${rl.retryAfterSec ?? 1}s.` },
+        { status: 429 },
+      );
+    }
+  }
   if (!supabaseAdmin) {
     return NextResponse.json({ error: "Banco de dados indisponível." }, { status: 500 });
   }
@@ -137,6 +170,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ...normalizeFollowupStepPayload(rawStrategyBase, body),
       ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
     });
+
+    if (!auth.isAdmin && strategy.ai_model && !isFollowupModelAllowed(strategy.ai_model, agent.target_model)) {
+      return NextResponse.json(
+        { error: "Modelo de IA fora da allowlist do plano." },
+        { status: 403 },
+      );
+    }
+    if (strategy.ai_contextual_enabled && body.run_ai !== false) {
+      const quota = await checkTenantAiQuota(auth.clientId, auth.isAdmin);
+      if (!quota.allowed) {
+        return NextResponse.json(
+          { error: quota.reason || "Cota mensal de IA atingida para esta conta." },
+          { status: 429 },
+        );
+      }
+    }
 
     const leadIdNum = Number(body.lead_id);
     const hasLeadId = Number.isSafeInteger(leadIdNum) && leadIdNum > 0;
@@ -376,6 +425,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 export async function PUT(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  const featureBlocked = requireFeatureAccess(auth, "followup");
+  if (featureBlocked) return featureBlocked;
   if (!supabaseAdmin) {
     return NextResponse.json({ error: "Banco de dados indisponível." }, { status: 500 });
   }
@@ -393,7 +444,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
 
     const { data: existing, error: findErr } = await supabaseAdmin
       .from("agent_settings")
-      .select("id, client_id, options")
+      .select("id, client_id, target_model, options")
       .eq("id", agentId)
       .eq("client_id", auth.clientId)
       .maybeSingle();
@@ -425,6 +476,16 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
             : (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>);
       const mergedStrategy = normalizeFollowupStepPayload(baseStrategy, body);
       const normalized = normalizeIntelligentFollowupStrategy(mergedStrategy);
+      if (
+        !auth.isAdmin &&
+        normalized.ai_model &&
+        !isFollowupModelAllowed(normalized.ai_model, (existing as { target_model?: string | null }).target_model)
+      ) {
+        return NextResponse.json(
+          { error: "Modelo de IA fora da allowlist do plano." },
+          { status: 403 },
+        );
+      }
       nextOpts.followup_strategy = normalized;
       nextOpts.follow_up = buildLegacyFollowUpConfigFromStrategy(normalized);
     }

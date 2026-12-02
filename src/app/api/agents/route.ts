@@ -12,7 +12,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { hasCalendarConnected } from "@/lib/google-calendar";
+import { resolveGoogleCredentials } from "@/lib/google-calendar";
 
 export const dynamic = "force-dynamic";
 
@@ -22,11 +22,9 @@ export async function GET(req: NextRequest) {
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
 
   // SaaS: sempre escopado pelo client_id do usuário logado. Admin precisa
-  // explicitar ?scope=all pra ver agentes de outros tenants — não é o default
-  // porque os selects do UI (ex: conectar Google, criar appointment) precisam
-  // mostrar SÓ os agentes do tenant atual mesmo logado como admin.
+  // explicitar ?scope=all (sem impersonação) pra ver agentes de outros tenants.
   const scope = req.nextUrl.searchParams.get("scope");
-  const wantAll = scope === "all" && auth.isAdmin;
+  const wantAll = scope === "all" && auth.isAdmin && !auth.impersonating;
 
   let q = supabaseAdmin
     .from("agent_settings")
@@ -37,16 +35,41 @@ export async function GET(req: NextRequest) {
   const { data, error } = await q;
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-  // Enriquecimento: flag google_connected — útil pra UI decidir mostrar
-  // o "✓" no select. NÃO faz request de rede (apenas checa se tem refresh_token).
+  // Enriquecimento sem N+1: usa options já carregado e resolve credenciais globais no máximo 1x
+  let platformCredsChecked = false;
+  let hasPlatformCreds = false;
+  const checkPlatformCreds = async (): Promise<boolean> => {
+    if (!platformCredsChecked) {
+      platformCredsChecked = true;
+      try {
+        hasPlatformCreds = Boolean(await resolveGoogleCredentials(null));
+      } catch {
+        hasPlatformCreds = false;
+      }
+    }
+    return hasPlatformCreds;
+  };
+
   const enriched = await Promise.all((data || []).map(async (a: any) => {
+    const opts = (a.options || {}) as {
+      google_tokens?: { refresh_token?: string };
+      google_credentials?: string;
+      calendar_connected_email?: string;
+    };
     let google_connected = false;
     let google_email: string | null = null;
-    try {
-      const c = await hasCalendarConnected(a.id);
-      google_connected = c.connected;
-      google_email = c.email || null;
-    } catch { /* ignora */ }
+    if (opts.google_tokens?.refresh_token) {
+      try {
+        if (opts.google_credentials) {
+          google_connected = Boolean(await resolveGoogleCredentials(opts));
+        } else {
+          google_connected = await checkPlatformCreds();
+        }
+        if (google_connected) {
+          google_email = opts.calendar_connected_email || null;
+        }
+      } catch { /* ignora */ }
+    }
     return {
       id: a.id,
       client_id: a.client_id,

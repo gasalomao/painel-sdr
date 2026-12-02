@@ -194,6 +194,11 @@ export default function CalendarioPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from.getTime(), to.getTime(), filterAgent]);
 
+  // Quando filterStatus muda, recarrega imediatamente os agendamentos locais sem forçar sync Google
+  useEffect(() => {
+    loadAppointments(true);
+  }, [filterStatus, loadAppointments]);
+
   // Polling em background: a cada 60s revalida com Google enquanto a aba tá ativa.
   useEffect(() => {
     const id = setInterval(() => {
@@ -212,7 +217,7 @@ export default function CalendarioPage() {
     }
   }
 
-  async function patchAppointment(id: string, patch: Record<string, any>) {
+  const patchAppointment = useCallback(async (id: string, patch: Record<string, any>) => {
     try {
       const r = await fetch(`/api/appointments/${id}`, {
         method: "PATCH",
@@ -229,7 +234,7 @@ export default function CalendarioPage() {
     } catch (e: any) {
       setToast({ kind: "err", text: e.message });
     }
-  }
+  }, [loadAppointments]);
 
   // Cancela um appointment ativo. Soft delete: vira status=cancelled, evento
   // no Google é removido. Mantém row pra histórico.
@@ -318,8 +323,7 @@ export default function CalendarioPage() {
     const end_at = new Date(end).toISOString();
     setAppointments((prev) => prev.map((x) => (x.id === a.id ? { ...x, start_at, end_at } : x)));
     await patchAppointment(a.id, { start_at, end_at });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [patchAppointment]);
 
   const onSelectSlot = useCallback((slot: any) => {
     setEditing(null);

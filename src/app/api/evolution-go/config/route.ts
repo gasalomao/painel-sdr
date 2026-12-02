@@ -9,19 +9,28 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { randomBytes } from "node:crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { assertPublicHttpUrl } from "@/lib/safe-url";
+import { isUrlSafeForProd } from "@/lib/url-guard";
+import { invalidateChannelCache } from "@/lib/channel";
 import { invalidateEvolutionGoCache } from "@/lib/providers/evolution-go";
 
 export const dynamic = "force-dynamic";
 
-async function requireAdmin(req: NextRequest) {
+async function requireAdmin(req: NextRequest): Promise<
+  { ok: true; clientId: string } | { ok: false; response: NextResponse }
+> {
   const ctx = await requireClientId(req);
-  if (!ctx.ok) return ctx.response;
-  if (!ctx.isAdmin) {
-    return NextResponse.json({ success: false, error: "Apenas admin." }, { status: 403 });
+  if (!ctx.ok) return { ok: false, response: ctx.response };
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return {
+      ok: false,
+      response: NextResponse.json({ success: false, error: "Apenas admin." }, { status: 403 }),
+    };
   }
-  return null;
+  return { ok: true, clientId: ctx.clientId };
 }
 
 const KEYS = ["evolution_go_url", "evolution_go_key"] as const;
@@ -52,8 +61,8 @@ async function writeSetting(key: string, value: string) {
 
 /** GET — devolve config atual. */
 export async function GET(req: NextRequest) {
-  const guard = await requireAdmin(req);
-  if (guard) return guard;
+  const admin = await requireAdmin(req);
+  if (!admin.ok) return admin.response;
   try {
     const map = await readSettings();
     return NextResponse.json({
@@ -70,12 +79,21 @@ export async function GET(req: NextRequest) {
 
 /** PATCH — salva config. */
 export async function PATCH(req: NextRequest) {
-  const guard = await requireAdmin(req);
-  if (guard) return guard;
+  const admin = await requireAdmin(req);
+  if (!admin.ok) return admin.response;
   try {
     const body = await req.json();
     if (typeof body.url === "string") {
       const url = body.url.trim().replace(/\/+$/, "");
+      if (url) {
+        const ssrfCheck = assertPublicHttpUrl(url);
+        if (!ssrfCheck.ok || !isUrlSafeForProd(url)) {
+          return NextResponse.json(
+            { success: false, error: ssrfCheck.ok ? "URL deve ser HTTPS pública válida." : ssrfCheck.reason },
+            { status: 400 },
+          );
+        }
+      }
       await writeSetting("evolution_go_url", url);
     }
     if (typeof body.apiKey === "string" && body.apiKey.trim()) {
@@ -98,8 +116,8 @@ export async function PATCH(req: NextRequest) {
  *   (default)     → teste.
  */
 export async function POST(req: NextRequest) {
-  const guard = await requireAdmin(req);
-  if (guard) return guard;
+  const admin = await requireAdmin(req);
+  if (!admin.ok) return admin.response;
 
   const action = req.nextUrl.searchParams.get("connect")
     ? "connect"
@@ -112,6 +130,13 @@ export async function POST(req: NextRequest) {
     const url = (map.evolution_go_url || "").replace(/\/+$/, "");
     const key = map.evolution_go_key || "";
     if (!url) return NextResponse.json({ success: false, error: "URL não configurada." }, { status: 400 });
+    const ssrfCheck = assertPublicHttpUrl(url);
+    if (!ssrfCheck.ok || !isUrlSafeForProd(url)) {
+      return NextResponse.json(
+        { success: false, error: ssrfCheck.ok ? "URL do Evolution GO bloqueada (use HTTPS pública)." : ssrfCheck.reason },
+        { status: 400 },
+      );
+    }
 
     const headers: Record<string, string> = { "Content-Type": "application/json", apikey: key, token: key };
 
@@ -126,8 +151,22 @@ export async function POST(req: NextRequest) {
     // ===== STATUS =====
     if (action === "status") {
       const body = await req.json().catch(() => ({}));
-      const inst = body.instance || "sdr";
-      const res = await fetch(`${url}/instance/status`, { headers, method: "GET", signal: AbortSignal.timeout(10000) });
+      const inst = typeof body.instance === "string" ? body.instance.trim() : "";
+      if (!inst) {
+        return NextResponse.json({ success: false, error: "Nome da instância obrigatório." }, { status: 400 });
+      }
+      const { data: connRow } = await supabaseAdmin
+        .from("channel_connections")
+        .select("provider_config")
+        .eq("instance_name", inst)
+        .eq("client_id", admin.clientId)
+        .maybeSingle();
+      const instToken =
+        typeof (connRow?.provider_config as Record<string, unknown> | null)?.evo_go_token === "string"
+          ? String((connRow?.provider_config as Record<string, unknown>).evo_go_token).trim()
+          : "";
+      const statusHeaders = { "Content-Type": "application/json", apikey: key, token: instToken || key };
+      const res = await fetch(`${url}/instance/status`, { headers: statusHeaders, method: "GET", signal: AbortSignal.timeout(10000) });
       const json = await res.json().catch(() => ({}));
       const data = json?.data || {};
       const state = String(data.Connected ? "open" : data.LoggedIn ? "open" : "close").toLowerCase();
@@ -137,23 +176,56 @@ export async function POST(req: NextRequest) {
     // ===== CONNECT (cria instância + gera QR) =====
     if (action === "connect") {
       const body = await req.json().catch(() => ({}));
-      const inst = body.instance || "sdr";
+      const inst = typeof body.instance === "string" ? body.instance.trim() : "";
+      if (!inst) {
+        return NextResponse.json({ success: false, error: "Nome da instância obrigatório." }, { status: 400 });
+      }
 
-      // 1. Cria instância (se não existir).
+      const { data: existing } = await supabaseAdmin
+        .from("channel_connections")
+        .select("id, agent_id, client_id, provider_config")
+        .eq("instance_name", inst)
+        .eq("client_id", admin.clientId)
+        .maybeSingle();
+
+      const existingCfg = (existing?.provider_config || {}) as Record<string, unknown>;
+      const savedToken = typeof existingCfg.evo_go_token === "string" ? existingCfg.evo_go_token.trim() : "";
+      let instanceToken = savedToken && savedToken !== key ? savedToken : randomBytes(24).toString("hex");
+
+      // 1. Cria instância (se não existir) com token exclusivo por instância.
       try {
-        await fetch(`${url}/instance/create`, {
+        const createRes = await fetch(`${url}/instance/create`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ name: inst, token: key }),
+          body: JSON.stringify({ name: inst, token: instanceToken }),
           signal: AbortSignal.timeout(15000),
         });
+        const createJson = await createRes.json().catch(() => ({}));
+        const createdTok = createJson?.data?.token || createJson?.token;
+        if (typeof createdTok === "string" && createdTok.trim() && createdTok.trim() !== key) {
+          instanceToken = createdTok.trim();
+        }
       } catch {}
+
+      let matchedGoId: string | null = null;
+      try {
+        const allRes = await fetch(`${url}/instance/all`, { headers, signal: AbortSignal.timeout(10000) });
+        const allJson = await allRes.json().catch(() => ({}));
+        const list = allJson?.data || [];
+        const match = (list as Array<{ id?: string; name?: string; token?: string }>).find((x) => x.name === inst);
+        if (match?.id) matchedGoId = String(match.id);
+        if (typeof match?.token === "string" && match.token.trim() && match.token.trim() !== key) {
+          instanceToken = match.token.trim();
+        }
+      } catch {}
+
+      const instHeaders: Record<string, string> = { "Content-Type": "application/json", apikey: key, token: instanceToken };
 
       // 2. Conecta (gera QR code).
       const connRes = await fetch(`${url}/instance/connect`, {
         method: "POST",
-        headers,
-        body: JSON.stringify({}),
+        headers: instHeaders,
+        body: JSON.stringify({ instance: inst }),
         signal: AbortSignal.timeout(30000),
       });
       const connJson = await connRes.json().catch(() => ({}));
@@ -166,7 +238,7 @@ export async function POST(req: NextRequest) {
       const pairingCode: string | null = null;
       for (let i = 0; i < 5; i++) {
         await new Promise((r) => setTimeout(r, 2000));
-        const qrRes = await fetch(`${url}/instance/qr`, { headers, signal: AbortSignal.timeout(10000) });
+        const qrRes = await fetch(`${url}/instance/qr`, { headers: instHeaders, signal: AbortSignal.timeout(10000) });
         const qrJson = await qrRes.json().catch(() => ({}));
         const qrData = qrJson?.data || {};
         const qr = qrData.qrcode || qrData.qr;
@@ -178,15 +250,10 @@ export async function POST(req: NextRequest) {
 
       // 4. Configura advanced settings (always online, read messages, etc).
       try {
-        // Pega o instance ID da lista.
-        const allRes = await fetch(`${url}/instance/all`, { headers, signal: AbortSignal.timeout(10000) });
-        const allJson = await allRes.json().catch(() => ({}));
-        const list = allJson?.data || [];
-        const match = list.find((x: any) => x.name === inst);
-        if (match?.id) {
-          await fetch(`${url}/instance/${match.id}/advanced-settings`, {
+        if (matchedGoId) {
+          await fetch(`${url}/instance/${matchedGoId}/advanced-settings`, {
             method: "PUT",
-            headers,
+            headers: instHeaders,
             body: JSON.stringify({ alwaysOnline: true, readMessages: true, rejectCall: true, ignoreGroups: true, ignoreStatus: true }),
             signal: AbortSignal.timeout(10000),
           });
@@ -194,43 +261,40 @@ export async function POST(req: NextRequest) {
       } catch {}
 
       // ===== SINCRONIZAÇÃO COM O PAINEL =====
-      // Garante que a instância existe em channel_connections com
-      // provider=evolution_go e todas as configurações necessárias pra
-      // o sistema funcionar (agente vinculado, webhook ativo, etc).
       try {
-        const ctx = await requireClientId(req).catch(() => null);
-        const clientId = ctx?.ok ? ctx.clientId : "00000000-0000-0000-0000-000000000001";
-
-        // Upsert channel_connections com provider=evolution_go.
-        const { data: existing } = await supabaseAdmin
-          .from("channel_connections")
-          .select("id, agent_id")
-          .eq("instance_name", inst)
-          .maybeSingle();
+        const clientId = admin.clientId;
+        const mergedCfg = { ...existingCfg, evo_go_token: instanceToken };
 
         if (existing) {
-          // Atualiza pro provider evolution_go + garante token.
           await supabaseAdmin
             .from("channel_connections")
             .update({
               provider: "evolution_go",
               status: "open",
-              provider_config: { evo_go_token: key },
+              provider_config: mergedCfg,
             })
-            .eq("id", existing.id);
+            .eq("id", existing.id)
+            .eq("client_id", clientId);
         } else {
-          // Cria nova conexão.
+          const { data: firstAgent } = await supabaseAdmin
+            .from("agent_settings")
+            .select("id")
+            .eq("client_id", clientId)
+            .order("id", { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
           await supabaseAdmin.from("channel_connections").insert({
             instance_name: inst,
             provider: "evolution_go",
             status: "open",
             client_id: clientId,
-            agent_id: 1, // agente default
-            provider_config: { evo_go_token: key },
+            agent_id: firstAgent?.id ?? null,
+            provider_config: mergedCfg,
           });
         }
+        invalidateChannelCache(inst);
 
-        // Auto-vincula agente se não tiver.
         if (!existing?.agent_id) {
           try {
             const { autoLinkAgentOnConnect } = await import("@/lib/auto-link-agent");

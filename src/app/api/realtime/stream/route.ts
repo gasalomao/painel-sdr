@@ -6,6 +6,7 @@ import {
   formatSseDataFrame,
   formatSseEventFrame,
   formatSsePingFrame,
+  isRealtimeHubHealthy,
   parseRealtimeTopics,
   sanitizeRealtimeRecord,
   subscribeTenantRealtimeHub,
@@ -16,7 +17,8 @@ import {
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const DELTA_POLL_INTERVAL_MS = 3_000;
+const HEALTHY_DELTA_POLL_INTERVAL_MS = 10_000;
+const DEGRADED_DELTA_POLL_INTERVAL_MS = 3_000;
 const DELTA_LIMIT_PER_TOPIC = 50;
 const SEEN_FINGERPRINTS_MAX = 1_000;
 const DEFAULT_TOPICS: RealtimeTopic[] = ["chats_dashboard", "sessions"];
@@ -180,10 +182,15 @@ type DynamicQueryChain = PromiseLike<{ data?: unknown; error?: unknown }> & {
   limit?: (n: number) => DynamicQueryChain;
 };
 
+interface TopicCursors {
+  createdAt: string;
+  updatedAt: string;
+}
+
 async function fetchTopicDeltaRows(
   clientId: string,
   topic: RealtimeTopic,
-  cursorIso: string,
+  cursors: TopicCursors,
 ): Promise<Array<Record<string, unknown>>> {
   if (!supabaseAdmin || typeof supabaseAdmin.from !== "function") {
     return [];
@@ -196,9 +203,10 @@ async function fetchTopicDeltaRows(
       .eq("client_id", clientId) as unknown as DynamicQueryChain;
 
     if (spec.useOrUpdatedAt && typeof query.or === "function") {
-      query = query.or(`created_at.gte.${cursorIso},updated_at.gte.${cursorIso}`);
+      query = query.or(`created_at.gte.${cursors.createdAt},updated_at.gte.${cursors.updatedAt}`);
     } else {
-      query = query.gte(spec.cursorColumn, cursorIso);
+      const targetCursor = spec.cursorColumn === "updated_at" ? cursors.updatedAt : cursors.createdAt;
+      query = query.gte(spec.cursorColumn, targetCursor);
     }
 
     if (typeof query.order === "function") {
@@ -244,9 +252,9 @@ export async function GET(req: NextRequest): Promise<Response> {
   const { clientId } = auth;
   const encoder = new TextEncoder();
   const initialCursor = new Date(Date.now() - 1_000).toISOString();
-  const cursors = new Map<RealtimeTopic, string>();
+  const cursors = new Map<RealtimeTopic, TopicCursors>();
   for (const t of topics) {
-    cursors.set(t, initialCursor);
+    cursors.set(t, { createdAt: initialCursor, updatedAt: initialCursor });
   }
   const seenFingerprints = new Set<string>();
 
@@ -280,9 +288,13 @@ export async function GET(req: NextRequest): Promise<Response> {
         try {
           for (const topic of topics) {
             if (closed) break;
-            const cursor = cursors.get(topic) ?? initialCursor;
-            const rows = await fetchTopicDeltaRows(clientId, topic, cursor);
-            let maxCursor = cursor;
+            const topicCursors = cursors.get(topic) ?? {
+              createdAt: initialCursor,
+              updatedAt: initialCursor,
+            };
+            const rows = await fetchTopicDeltaRows(clientId, topic, topicCursors);
+            let maxCreatedAt = topicCursors.createdAt;
+            let maxUpdatedAt = topicCursors.updatedAt;
 
             for (const row of rows) {
               if (closed) break;
@@ -291,14 +303,13 @@ export async function GET(req: NextRequest): Promise<Response> {
 
               const projected = projectTopicRecord(topic, row);
               const fp = buildRowFingerprint(topic, projected);
-              const rowStamp =
-                typeof row.updated_at === "string"
-                  ? row.updated_at
-                  : typeof row.created_at === "string"
-                    ? row.created_at
-                    : "";
-              if (rowStamp && rowStamp > maxCursor) {
-                maxCursor = rowStamp;
+              const rowCreated = typeof row.created_at === "string" ? row.created_at : "";
+              const rowUpdated = typeof row.updated_at === "string" ? row.updated_at : "";
+              if (rowCreated && rowCreated > maxCreatedAt) {
+                maxCreatedAt = rowCreated;
+              }
+              if (rowUpdated && rowUpdated > maxUpdatedAt) {
+                maxUpdatedAt = rowUpdated;
               }
               if (!trackSeenFingerprint(seenFingerprints, fp)) {
                 continue;
@@ -306,15 +317,18 @@ export async function GET(req: NextRequest): Promise<Response> {
 
               const event: TenantRealtimeEvent = {
                 topic,
-                eventType: resolveDeltaEventType(topic, row, cursor),
+                eventType: resolveDeltaEventType(topic, row, topicCursors.createdAt),
                 record: projected,
                 ts: new Date().toISOString(),
               };
               enqueueText(formatSseDataFrame(event));
             }
 
-            if (maxCursor > cursor) {
-              cursors.set(topic, maxCursor);
+            if (maxCreatedAt > topicCursors.createdAt || maxUpdatedAt > topicCursors.updatedAt) {
+              cursors.set(topic, {
+                createdAt: maxCreatedAt,
+                updatedAt: maxUpdatedAt,
+              });
             }
           }
         } finally {
@@ -390,9 +404,12 @@ export async function GET(req: NextRequest): Promise<Response> {
         (heartbeatTimer as { unref: () => void }).unref();
       }
 
+      const pollIntervalMs = isRealtimeHubHealthy()
+        ? HEALTHY_DELTA_POLL_INTERVAL_MS
+        : DEGRADED_DELTA_POLL_INTERVAL_MS;
       pollTimer = setInterval(() => {
         void pollDeltas();
-      }, DELTA_POLL_INTERVAL_MS);
+      }, pollIntervalMs);
       if (typeof (pollTimer as { unref?: () => void }).unref === "function") {
         (pollTimer as { unref: () => void }).unref();
       }

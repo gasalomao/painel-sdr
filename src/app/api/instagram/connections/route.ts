@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { invalidateChannelCache } from "@/lib/channel";
 import { INSTAGRAM_PROVIDERS } from "@/lib/providers/types";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
@@ -229,13 +230,20 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   try {
     if (action === "save_manual") {
+      const isRealAdmin = Boolean(auth.isAdmin) && !auth.impersonating;
       const igAccountId = readStr(body.ig_account_id);
       const igUsername = sanitizeHandle(readStr(body.ig_username));
       const accessTokenInput = readStr(body.access_token);
       const verifyTokenInput = readStr(body.verify_token);
       const metaAppSecretInput = readStr(body.meta_app_secret);
+      if (body.outreach_mode === "browser_worker" && !isRealAdmin) {
+        return NextResponse.json(
+          { ok: false, error: "O modo Browser Worker é exclusivo para administradores." },
+          { status: 403 },
+        );
+      }
       const outreachMode: "assisted_1click" | "browser_worker" =
-        body.outreach_mode === "browser_worker" ? "browser_worker" : "assisted_1click";
+        isRealAdmin && body.outreach_mode === "browser_worker" ? "browser_worker" : "assisted_1click";
       const enabledInput = typeof body.enabled === "boolean" ? body.enabled : undefined;
 
       // Valida agent_id se informado
@@ -272,6 +280,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           .eq("provider_config->>ig_account_id", igAccountId)
           .maybeSingle();
         existing = (byAcc as RawConnectionRow | null) || null;
+      }
+
+      if (!existing) {
+        const instDenied = await assertTenantCanCreateInstance(auth.clientId, auth.isAdmin);
+        if (instDenied) return instDenied;
       }
 
       const prevCfg =
@@ -418,6 +431,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         return NextResponse.json(
           { ok: false, error: 'outreach_mode inválido. Use "assisted_1click" ou "browser_worker".' },
           { status: 400 },
+        );
+      }
+      if (mode === "browser_worker" && (!auth.isAdmin || auth.impersonating)) {
+        return NextResponse.json(
+          { ok: false, error: "O modo Browser Worker é exclusivo para administradores." },
+          { status: 403 },
         );
       }
       if (mode === "browser_worker" && body.confirm_opt_in !== true) {

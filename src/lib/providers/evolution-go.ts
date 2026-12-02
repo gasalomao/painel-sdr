@@ -71,14 +71,16 @@ export function invalidateEvolutionGoCache(): void {
 async function goFetch(path: string, body?: unknown, instanceToken?: string, timeoutMs: number = 30000): Promise<any> {
   await loadConfig();
   if (!GO_URL) throw new Error("Evolution GO não configurado. Defina EVOLUTION_GO_URL nas configurações.");
+  const cleanToken = typeof instanceToken === "string" ? instanceToken.trim() : "";
+  if (!cleanToken || (GO_KEY && cleanToken === GO_KEY)) {
+    throw new Error("Evolution GO requer evo_go_token exclusivo da instância (token global não permitido).");
+  }
   const url = GO_URL.replace(/\/+$/, "") + path;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     apikey: GO_KEY,
+    token: cleanToken,
   };
-  // Token da instância — se não vier, usa o GLOBAL_API_KEY como fallback
-  // (funciona quando a instância foi criada com token = GLOBAL_API_KEY).
-  headers["token"] = instanceToken || GO_KEY;
   const res = await fetch(url, {
     method: body ? "POST" : "GET",
     headers,
@@ -94,25 +96,27 @@ async function goFetch(path: string, body?: unknown, instanceToken?: string, tim
 }
 
 /**
- * Resolve o token da instância pelo nome. O Evolution GO exige um header
- * `token` (token da instância específica) além do `apikey` (GLOBAL_API_KEY).
- * Se não achar o token no banco, usa GLOBAL_API_KEY como fallback (funciona
- * quando a instância foi criada com token = GLOBAL_API_KEY).
+ * Resolve o token exclusivo da instância pelo nome (`provider_config.evo_go_token`).
+ * Nunca faz fallback para o token global `GO_KEY` para evitar isolamento cross-tenant.
  */
 async function resolveInstanceToken(instanceName: string): Promise<string> {
-  try {
-    const { supabaseAdmin } = await import("@/lib/supabase_admin");
-    if (!supabaseAdmin) return GO_KEY;
+  await loadConfig();
+  const globalKey = GO_KEY || process.env.EVOLUTION_GO_KEY || "";
+  const { supabaseAdmin } = await import("@/lib/supabase_admin");
+  let instanceToken = "";
+  if (supabaseAdmin) {
     const { data } = await supabaseAdmin
       .from("channel_connections")
       .select("provider_config")
       .eq("instance_name", instanceName)
       .maybeSingle();
-    const cfg = (data as any)?.provider_config || {};
-    return cfg.evo_go_token || GO_KEY;
-  } catch {
-    return GO_KEY;
+    const cfg = (data as { provider_config?: Record<string, unknown> } | null)?.provider_config;
+    instanceToken = typeof cfg?.evo_go_token === "string" ? cfg.evo_go_token.trim() : "";
   }
+  if (!instanceToken || (globalKey && instanceToken === globalKey)) {
+    throw new Error(`Evolution GO requer evo_go_token exclusivo da instância "${instanceName}" (token global não permitido).`);
+  }
+  return instanceToken;
 }
 
 function formatNumberForGo(remoteJid: string): string {
@@ -288,23 +292,7 @@ export const evolutionGo: WhatsAppProvider = {
   },
 
   async fetchProfilePicture(remoteJid: string, instanceName: string): Promise<string | null> {
-    await loadConfig();
-    const globalKey = GO_KEY || process.env.EVOLUTION_GO_KEY || "";
-
-    const { supabaseAdmin } = await import("@/lib/supabase_admin");
-    let instanceToken = "";
-    if (supabaseAdmin) {
-      const { data } = await supabaseAdmin
-        .from("channel_connections")
-        .select("provider_config")
-        .eq("instance_name", instanceName)
-        .maybeSingle();
-      instanceToken = (data as any)?.provider_config?.evo_go_token || "";
-    }
-
-    if (!instanceToken || !instanceToken.trim() || (globalKey && instanceToken === globalKey)) {
-      throw new Error(`Evolution GO requer evo_go_token exclusivo da instância "${instanceName}" (token global não permitido para fotos).`);
-    }
+    const instanceToken = await resolveInstanceToken(instanceName);
 
     const cleanNumber = formatNumberForGo(remoteJid);
     if (!cleanNumber) return null;
@@ -387,4 +375,87 @@ export async function removeEvolutionGoProxy(instanceName: string): Promise<unkn
     username: "",
     password: "",
   });
+}
+
+export async function getEvolutionGoServerConfig(): Promise<{ url: string; key: string } | null> {
+  await loadConfig();
+  const cleanUrl = (GO_URL || process.env.EVOLUTION_GO_URL || "").trim().replace(/\/+$/, "");
+  const cleanKey = (GO_KEY || process.env.EVOLUTION_GO_KEY || "").trim();
+  if (!cleanUrl) return null;
+  return { url: cleanUrl, key: cleanKey };
+}
+
+export async function disconnectEvolutionGoInstance(
+  instanceName: string,
+  explicitToken?: string,
+): Promise<boolean> {
+  const srv = await getEvolutionGoServerConfig();
+  if (!srv) return false;
+  const token = (explicitToken && explicitToken.trim()) || (await resolveInstanceToken(instanceName));
+  const res = await fetch(`${srv.url}/instance/disconnect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: srv.key, token },
+    body: JSON.stringify({ instance: instanceName }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return res.ok;
+}
+
+export async function restartEvolutionGoInstance(
+  instanceName: string,
+  explicitToken?: string,
+): Promise<boolean> {
+  const srv = await getEvolutionGoServerConfig();
+  if (!srv) throw new Error("Evolution GO não configurado");
+  const token = (explicitToken && explicitToken.trim()) || (await resolveInstanceToken(instanceName));
+  const headers = { "Content-Type": "application/json", apikey: srv.key, token };
+  await fetch(`${srv.url}/instance/disconnect`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ instance: instanceName }),
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => {});
+  const res = await fetch(`${srv.url}/instance/connect`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ instance: instanceName }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Evolution GO restart HTTP ${res.status}`);
+  }
+  return true;
+}
+
+export async function deleteEvolutionGoInstance(
+  instanceName: string,
+  explicitToken?: string,
+): Promise<boolean> {
+  const srv = await getEvolutionGoServerConfig();
+  if (!srv) return false;
+  let token = explicitToken?.trim() || "";
+  if (!token) {
+    token = await resolveInstanceToken(instanceName).catch(() => "");
+  }
+  const allHeaders = { "Content-Type": "application/json", apikey: srv.key, token: token || srv.key };
+  const allRes = await fetch(`${srv.url}/instance/all`, {
+    headers: allHeaders,
+    signal: AbortSignal.timeout(10_000),
+  });
+  const allJson = (await allRes.json().catch(() => ({}))) as {
+    data?: Array<{ id?: string | number; name?: string; token?: string }>;
+  };
+  const list = Array.isArray(allJson?.data) ? allJson.data : [];
+  const match = list.find((x) => x?.name === instanceName);
+  if (!match?.id) return false;
+  const delToken = token || (typeof match.token === "string" && match.token.trim()) || srv.key;
+  const delRes = await fetch(`${srv.url}/instance/delete/${encodeURIComponent(String(match.id))}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json", apikey: srv.key, token: delToken },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!delRes.ok) {
+    throw new Error(`Evolution GO delete HTTP ${delRes.status}`);
+  }
+  return true;
 }

@@ -30,7 +30,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     .from("chats_dashboard")
     .select("*")
     .eq("client_id", session.clientId)
-    .order("created_at", { ascending: true })
+    .order("created_at", { ascending: false })
     .limit(limit);
 
   if (isInstagramJid(rawConversationId)) {
@@ -45,7 +45,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ error: "Falha ao listar mensagens" }, { status: 500 });
   }
 
-  return NextResponse.json({ success: true, messages: data || [] });
+  const ordered = Array.isArray(data) ? [...data].reverse() : [];
+  return NextResponse.json({ success: true, messages: ordered });
 }
 
 /**
@@ -296,6 +297,12 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: "messageIds vazio" }, { status: 400 });
     }
 
+    const { data: targetRows } = await supabase
+      .from("chats_dashboard")
+      .select("id, message_id")
+      .eq("client_id", targetClientId)
+      .in("id", ids);
+
     const { error } = await supabase
       .from("chats_dashboard")
       .delete()
@@ -305,6 +312,24 @@ export async function DELETE(req: NextRequest) {
     if (error) {
       console.error("[chat/messages] delete error:", error.message);
       return NextResponse.json({ error: "Falha ao apagar mensagens" }, { status: 500 });
+    }
+
+    const v2MessageIds = ((targetRows || []) as Array<{ message_id?: string | null }>)
+      .map((r) => r.message_id)
+      .filter((m): m is string => typeof m === "string" && m.trim().length > 0);
+    await supabase
+      .from("messages")
+      .delete()
+      .eq("client_id", targetClientId)
+      .in("id", ids)
+      .then(() => {}, () => {});
+    if (v2MessageIds.length > 0) {
+      await supabase
+        .from("messages")
+        .delete()
+        .eq("client_id", targetClientId)
+        .in("message_id", v2MessageIds)
+        .then(() => {}, () => {});
     }
 
     return NextResponse.json({

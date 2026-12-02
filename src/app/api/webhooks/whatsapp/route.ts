@@ -386,7 +386,11 @@ async function findOrCreateContact(remoteJid: string, pushName: string | undefin
     // negócio (definido pelo disparo da automação) NÃO é sobrescrito depois
     // pela alcunha do WhatsApp — a conversa segue identificada pela empresa.
     if (pushName && !existing.push_name) {
-      await supabase.from("contacts").update({ push_name: pushName }).eq("id", existing.id);
+      await supabase
+        .from("contacts")
+        .update({ push_name: pushName })
+        .eq("id", existing.id)
+        .eq("client_id", clientId);
     }
     return existing.id;
   }
@@ -401,28 +405,15 @@ async function findOrCreateContact(remoteJid: string, pushName: string | undefin
 
   if (error) {
     if (error.code === "23505") {
-      // Retry resiliente: MESMO tenant (constraint composta). Busca escopada —
-      // se a linha existente for de OUTRO tenant, cria o próprio (permitido
-      // após a migração) em vez de herdar o contato alheio.
+      // Retry resiliente escopado estritamente ao client_id atual (nunca cruzar tenants).
       const { data: retry } = await supabase
-        .from("contacts").select("id, client_id")
+        .from("contacts")
+        .select("id, client_id")
         .eq("remote_jid", remoteJid)
         .eq("client_id", clientId)
         .maybeSingle();
 
-      if (retry) {
-        return retry.id;
-      }
-
-      // Linha global antiga de outro tenant (migração não rodou ainda):
-      // tenta criar de novo; se seguir conflitando, desiste com log claro.
-      console.warn(`[contact] remote_jid ${remoteJid} pertence a outro tenant — rode OTIMIZACAO_contacts_multi_tenant.sql`);
-      const { data: retry2 } = await supabase
-        .from("contacts").select("id")
-        .eq("remote_jid", remoteJid)
-        .not("client_id", "is", null)
-        .limit(1);
-      return retry2?.[0]?.id ?? null;
+      return retry?.id ?? null;
     }
     throw error;
   }
@@ -430,9 +421,11 @@ async function findOrCreateContact(remoteJid: string, pushName: string | undefin
 }
 
 async function findOrCreateSession(contactId: string, instanceName: string, remoteJid: string, clientId: string) {
+  const sessionSelect = "id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id, unread_count";
   const { data: existing } = await supabase
     .from("sessions")
-    .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id")
+    .select(sessionSelect)
+    .eq("client_id", clientId)
     .eq("contact_id", contactId)
     .eq("instance_name", instanceName)
     .maybeSingle();
@@ -442,17 +435,6 @@ async function findOrCreateSession(contactId: string, instanceName: string, remo
     return { ...existing, bot_status: eff.status, resume_at: eff.resumeAt, _effective_active: eff.isActive };
   }
 
-  // === MIGRAÇÃO DE SESSÃO POR NÚMERO DE TELEFONE CONECTADO ==================
-  // Sessões são chaveadas por (contact_id, instance_name). Mas o que o
-  // usuário quer é continuidade pelo NÚMERO conectado: se desconectou
-  // WhatsApp em "sdr" e reconectou o MESMO nº em "sdr_v2", a IA deve manter
-  // estado (pausa, variáveis do funil, memória) — não reiniciar do zero.
-  // Aqui detectamos instâncias "irmãs" pelo owner_phone persistido em
-  // channel_connections.provider_config e MIGRAMOS a sessão pra instância
-  // atual (UPDATE do instance_name preserva tudo: bot_status, paused_*,
-  // current_stage_id, variables, last_message_at). agent_id é atualizado
-  // pro agente vinculado à nova instância.
-  // ==========================================================================
   const { data: allConns } = await supabase
     .from("channel_connections")
     .select("instance_name, agent_id, provider_config")
@@ -467,47 +449,62 @@ async function findOrCreateSession(contactId: string, instanceName: string, remo
     if (siblingNames.length > 0) {
       const { data: siblingSess } = await supabase
         .from("sessions")
-        .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id")
+        .select(sessionSelect)
+        .eq("client_id", clientId)
         .eq("contact_id", contactId)
         .in("instance_name", siblingNames)
         .order("last_message_at", { ascending: false, nullsFirst: false })
         .limit(1)
         .maybeSingle();
       if (siblingSess) {
-        const newAgentId = currentConn?.agent_id || siblingSess.agent_id || 1;
+        const newAgentId = currentConn?.agent_id ?? siblingSess.agent_id ?? null;
         const { data: migrated, error: migErr } = await supabase
           .from("sessions")
-          .update({ instance_name: instanceName, agent_id: newAgentId })
+          .update({ instance_name: instanceName, ...(newAgentId != null ? { agent_id: newAgentId } : {}) })
           .eq("id", siblingSess.id)
-          .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id")
+          .eq("client_id", clientId)
+          .select(sessionSelect)
           .maybeSingle();
         if (!migErr && migrated) {
           console.log(`[SESSION MIGRATE] sessão ${siblingSess.id} de "${siblingSess.instance_name}" → "${instanceName}" (mesmo nº ${ownerPhone}) — estado preservado.`);
           const eff = await getEffectiveStatus(migrated as any);
           return { ...migrated, bot_status: eff.status, resume_at: eff.resumeAt, _effective_active: eff.isActive };
         }
-        // Se a UPDATE bater em unique (race com outro processo criando a
-        // sessão na nova instância), cai pro INSERT abaixo e o 23505 catch
-        // recupera a versão existente.
       }
     }
   }
 
   // Não tem instância irmã com sessão pré-existente → cria nova.
   const channel = currentConn || null;
+  let defaultAgentId: number | null = channel?.agent_id ?? null;
+  if (defaultAgentId == null) {
+    const { data: firstAgent } = await supabase
+      .from("agent_settings")
+      .select("id")
+      .eq("client_id", clientId)
+      .order("id", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    defaultAgentId = firstAgent?.id ?? null;
+  }
+
   const { data: newSession, error } = await supabase.from("sessions").insert({
     client_id: clientId,
     contact_id: contactId,
     instance_name: instanceName,
-    agent_id: channel?.agent_id || 1,
+    agent_id: defaultAgentId,
     bot_status: 'bot_active',
-  }).select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id").single();
+  }).select(sessionSelect).single();
 
   if (error) {
     if (error.code === "23505") {
       const { data: retry } = await supabase
-        .from("sessions").select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, agent_id")
-        .eq("contact_id", contactId).eq("instance_name", instanceName).single();
+        .from("sessions")
+        .select(sessionSelect)
+        .eq("client_id", clientId)
+        .eq("contact_id", contactId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
       return retry;
     }
     throw error;
@@ -1085,7 +1082,13 @@ export async function POST(req: NextRequest) {
           created_at: new Date().toISOString(),
         };
 
-        let { error: dashErr } = await supabase.from("chats_dashboard").insert(basePayload);
+        const dashInsQuery = supabase.from("chats_dashboard").insert(basePayload);
+        const dashInsRes =
+          typeof (dashInsQuery as { select?: unknown }).select === "function"
+            ? await dashInsQuery.select("id").single()
+            : await dashInsQuery;
+        let dashErr = dashInsRes.error as { code?: string; message?: string } | null;
+        let insertedDashId: unknown = (dashInsRes.data as { id?: unknown } | null)?.id ?? null;
 
         // Se falhou por coluna faltando (PGRST204), tenta ainda mais minimal
         if (dashErr?.code === "PGRST204") {
@@ -1099,8 +1102,13 @@ export async function POST(req: NextRequest) {
             instance_name: instanceName,
             created_at: new Date().toISOString(),
           };
-          const retry = await supabase.from("chats_dashboard").insert(minimal);
-          dashErr = retry.error as any;
+          const retryQuery = supabase.from("chats_dashboard").insert(minimal);
+          const retry =
+            typeof (retryQuery as { select?: unknown }).select === "function"
+              ? await retryQuery.select("id").single()
+              : await retryQuery;
+          dashErr = retry.error as { code?: string; message?: string } | null;
+          insertedDashId = (retry.data as { id?: unknown } | null)?.id ?? insertedDashId;
         }
 
         if (dashErr) {
@@ -1123,7 +1131,7 @@ export async function POST(req: NextRequest) {
             if (session?.id) {
               const bumpPayload: any = { last_message_at: new Date().toISOString() };
               if (!fromMe) bumpPayload.unread_count = (session as any).unread_count ? (session as any).unread_count + 1 : 1;
-              supabase.from("sessions").update(bumpPayload).eq("id", session.id).then(() => { }, () => { });
+              supabase.from("sessions").update(bumpPayload).eq("id", session.id).eq("client_id", clientId).then(() => { }, () => { });
             }
             return NextResponse.json({ success: true, message: "Já processada (duplicata concorrente 23505)" });
           } else {
@@ -1196,6 +1204,7 @@ export async function POST(req: NextRequest) {
         import("@/lib/realtime-hub")
           .then((m) => {
             m.publishTenantRealtimeEvent?.(clientId!, "chats_dashboard", "INSERT", {
+              ...(insertedDashId != null ? { id: insertedDashId } : {}),
               client_id: clientId,
               instance_name: instanceName,
               message_id: finalId,
@@ -1218,7 +1227,7 @@ export async function POST(req: NextRequest) {
             const prevUnread = (session as { unread_count?: number }).unread_count;
             updatePayload.unread_count = prevUnread ? prevUnread + 1 : 1;
           }
-          supabase.from("sessions").update(updatePayload).eq("id", session.id).then(() => {
+          supabase.from("sessions").update(updatePayload).eq("id", session.id).eq("client_id", clientId).then(() => {
             import("@/lib/realtime-hub")
               .then((m) => {
                 m.publishTenantRealtimeEvent?.(clientId!, "sessions", "UPDATE", {
