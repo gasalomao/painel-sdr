@@ -84,4 +84,4 @@ Para rodar esses testes localmente sem precisar de um banco externo:
 TZ=UTC npm test
 ```
 
-Para conferir manualmente colunas básicas de migrations antigas contra um Supabase ativo, também existe o utilitário somente-leitura [`scripts/check-migrations.mjs`](../scripts/check-migrations.mjs).
+Para verificar manualmente em um ambiente ativo se as tabelas essenciais do schema foram aplicadas, o admin autenticado também pode consultar o endpoint somente-leitura `GET /api/setup-db?check=1`.
