@@ -22,19 +22,21 @@
  */
 
 import { resolveModelForClient } from "@/lib/ai-default-model";
+import { isRealAdminActor, type AdminActorContext } from "@/lib/admin-actor";
 
 /** Forma mínima que aceitamos pro caller — bate com tanto requireClientId
- *  quanto verifySession. Só lemos clientId + isAdmin + impersonating. */
-type AuthLike = {
+ *  quanto verifySession. Aceita também `canConfigureModels` explícito ou
+ *  `claims.actorId` para liberar Admin real durante impersonation. */
+export type AuthLike = AdminActorContext & {
   clientId: string;
-  isAdmin?: boolean;
-  impersonating?: boolean;
+  canConfigureModels?: boolean;
 };
 
 /**
  * MUTA o body — sobrescreve cada campo listado pelo modelo padrão do cliente
- * SE o caller não for admin. Para admin, deixa o body como veio (admin pode
- * escolher qualquer modelo).
+ * SE o caller não for admin real (`isRealAdminActor`, incluindo admin ativo
+ * durante impersonation). Para cliente comum (ou admin revogado), sobrescreve
+ * pelo modelo padrão do cliente.
  *
  * Idempotente — chamar 2x não tem efeito colateral.
  */
@@ -42,11 +44,15 @@ export async function enforceClientDefaultModel(
   body: Record<string, any>,
   auth: AuthLike,
   fields: string[],
+  opts?: { canConfigureModels?: boolean },
 ): Promise<void> {
-  // Admin não-impersonando: livre pra trocar modelo. Quando impersonando
-  // um cliente, tem que respeitar o limite do cliente (consistência total).
-  const isRealAdmin = !!auth.isAdmin && !auth.impersonating;
-  if (isRealAdmin) return;
+  const canConfigureModels =
+    typeof opts?.canConfigureModels === "boolean"
+      ? opts.canConfigureModels
+      : typeof auth.canConfigureModels === "boolean"
+        ? auth.canConfigureModels
+        : await isRealAdminActor(auth);
+  if (canConfigureModels) return;
   const effectiveModel = await resolveModelForClient(auth.clientId);
   // Se NEM modelo default tem, preserva o body mas é responsabilidade do
   // caller decidir o que fazer (provavelmente erro 400 em outro lugar).

@@ -9,6 +9,8 @@ import {
   saasLimitsKey,
   saveTenantSaasLimits,
 } from "@/lib/saas-limits";
+import { invalidateAdminActorCache } from "@/lib/admin-actor";
+import { syncClientAiModels, type SyncClientAiModelsResult } from "@/lib/client-model-sync";
 
 export const dynamic = "force-dynamic";
 
@@ -106,10 +108,44 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 
   if ("is_active" in patch || "is_admin" in patch) {
     invalidateClientStatusCache(id);
+    invalidateAdminActorCache(id);
   }
   if (isAdminChanged) {
     invalidateTenantLimitsCache(id);
   }
+
+  let modelSync: SyncClientAiModelsResult | undefined;
+  const shouldSyncModels =
+    typeof body.default_ai_model !== "undefined" && body.sync_all_models !== false;
+  if (shouldSyncModels) {
+    modelSync = await syncClientAiModels({
+      clientId: id,
+      newModel: data.default_ai_model ?? null,
+      forceIncompatibleTools: Boolean(body.force_incompatible_tools),
+      modelSupportsTools:
+        typeof body.model_supports_tools === "boolean"
+          ? body.model_supports_tools
+          : undefined,
+    });
+    if (
+      modelSync.clearedGoalTaskTriggerModel &&
+      data.features &&
+      typeof data.features === "object" &&
+      !Array.isArray(data.features) &&
+      (data.features as Record<string, unknown>).goal_task_trigger &&
+      typeof (data.features as Record<string, unknown>).goal_task_trigger === "object"
+    ) {
+      const curFeatures = data.features as Record<string, unknown>;
+      data.features = {
+        ...curFeatures,
+        goal_task_trigger: {
+          ...(curFeatures.goal_task_trigger as Record<string, unknown>),
+          model: "",
+        },
+      };
+    }
+  }
+
   let limits = await getTenantSaasLimits(id, data.is_admin);
   if (body.limits && typeof body.limits === "object") {
     limits = await saveTenantSaasLimits(id, body.limits);
@@ -130,9 +166,24 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       limits_updated: Boolean(body.limits),
       plan: limits.plan,
       sessions_revoked: revokeAfter,
+      ...(modelSync
+        ? {
+            model_sync: {
+              updated_agents: modelSync.updatedAgents,
+              skipped_tool_agents: modelSync.skippedToolAgents.length,
+              updated_campaigns: modelSync.updatedCampaigns,
+              updated_followup_campaigns: modelSync.updatedFollowupCampaigns,
+              updated_automations: modelSync.updatedAutomations,
+            },
+          }
+        : {}),
     },
   });
-  return NextResponse.json({ ok: true, client: { ...data, limits } });
+  return NextResponse.json({
+    ok: true,
+    client: { ...data, limits },
+    ...(modelSync ? { model_sync: modelSync } : {}),
+  });
 }
 
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -188,5 +239,6 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   } catch { /* não-fatal */ }
   invalidateTenantLimitsCache(id);
   invalidateClientStatusCache(id);
+  invalidateAdminActorCache(id);
   return NextResponse.json({ ok: true });
 }

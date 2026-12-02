@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { isRealAdminActor } from "@/lib/admin-actor";
 import { assertTenantCanCreateAgent, assertTenantCanCreateInstance, getTenantSaasLimits } from "@/lib/saas-limits";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { cloneAgentForClient } from "@/lib/agent-clone";
@@ -528,6 +529,7 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
 
     const existingOpts = ((existing.options as JsonObject | null) || {}) as JsonObject;
     const existingSched = ((existing.scheduler_config as JsonObject | null) || {}) as JsonObject;
+    const canEditModels = await isRealAdminActor(auth);
     let updatePayload: JsonObject;
 
     if (section === "identity") {
@@ -597,13 +599,18 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             ? incomingOpts.site_preview_ping_message
             : existingOpts.site_preview_ping_message)
           : existingOpts.site_preview_ping_message,
-        site_preview_eval_model: auth.isAdmin
+        site_preview_eval_model: canEditModels
           ? (typeof incomingOpts.site_preview_eval_model === "string"
             ? incomingOpts.site_preview_eval_model
             : existingOpts.site_preview_eval_model)
           : existingOpts.site_preview_eval_model,
-        // Segurança: apenas admin pode configurar modelo reserva (mesmo controle de custo de target_model).
-        fallback_model: auth.isAdmin
+        ...(canEditModels && typeof incomingOpts.custom_goal_eval_model === "string"
+          ? { custom_goal_eval_model: incomingOpts.custom_goal_eval_model }
+          : existingOpts.custom_goal_eval_model !== undefined
+            ? { custom_goal_eval_model: existingOpts.custom_goal_eval_model }
+            : {}),
+        // Segurança: apenas admin real (incluindo impersonando) pode configurar modelo reserva.
+        fallback_model: canEditModels
           ? (typeof incomingOpts.fallback_model === "string"
             ? incomingOpts.fallback_model.trim()
             : existingOpts.fallback_model || "")
@@ -618,7 +625,7 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
           : {}),
       });
 
-      if (auth.isAdmin) {
+      if (canEditModels) {
         mergedOpts.reasoning_mode =
           incomingOpts.reasoning_mode === 0 ||
           incomingOpts.reasoning_mode === 1 ||
@@ -685,9 +692,13 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         role: String(body.role ?? ""),
         personality: String(body.personality ?? ""),
         tone: String(body.tone ?? ""),
-        // Segurança: somente admin (não impersonando) pode alterar modelo do agente.
-        target_model: auth.isAdmin
-          ? (typeof body.target_model === "string" ? body.target_model : existing.target_model)
+        // Segurança: somente admin real (incluindo impersonando) pode alterar modelo do agente.
+        target_model: canEditModels
+          ? (body.target_model === null
+            ? null
+            : typeof body.target_model === "string"
+              ? body.target_model
+              : existing.target_model)
           : existing.target_model,
         options: mergedOpts,
         lead_intelligence_enabled: Boolean(body.lead_intelligence_enabled),
@@ -767,8 +778,8 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         owner_summary_enabled: Boolean(incomingSched.owner_summary_enabled),
         owner_summary_prompt:
           typeof incomingSched.owner_summary_prompt === "string" ? incomingSched.owner_summary_prompt : "",
-        // Segurança: apenas admin real altera o modelo de resumo do dono.
-        owner_summary_model: auth.isAdmin
+        // Segurança: apenas admin real (incluindo impersonando) altera o modelo de resumo do dono.
+        owner_summary_model: canEditModels
           ? (typeof incomingSched.owner_summary_model === "string" && incomingSched.owner_summary_model.trim()
             ? incomingSched.owner_summary_model.trim()
             : null)
@@ -791,10 +802,27 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         is_active: Boolean(body.is_active),
       };
     } else if (section === "follow_up") {
-      const incomingFollowUp =
-        body.follow_up && typeof body.follow_up === "object"
-          ? (body.follow_up as JsonObject)
+      const incomingFollowUp: JsonObject =
+        body.follow_up && typeof body.follow_up === "object" && !Array.isArray(body.follow_up)
+          ? { ...(body.follow_up as JsonObject) }
           : {};
+      const existingFollowUp: JsonObject =
+        existingOpts.follow_up && typeof existingOpts.follow_up === "object" && !Array.isArray(existingOpts.follow_up)
+          ? (existingOpts.follow_up as JsonObject)
+          : {};
+
+      if (!canEditModels) {
+        // Segurança: apenas admin real (incluindo impersonando) pode alterar `contextual_ai_model`.
+        if (
+          typeof existingFollowUp.contextual_ai_model === "string" &&
+          existingFollowUp.contextual_ai_model.trim()
+        ) {
+          incomingFollowUp.contextual_ai_model = existingFollowUp.contextual_ai_model;
+        } else {
+          delete incomingFollowUp.contextual_ai_model;
+        }
+      }
+
       const hasChannelSettings =
         body.channel_settings && typeof body.channel_settings === "object";
       const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
@@ -809,6 +837,29 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             }
           : {}),
       });
+
+      if (
+        body.followup_strategy &&
+        typeof body.followup_strategy === "object" &&
+        !Array.isArray(body.followup_strategy)
+      ) {
+        const incomingStrategy: JsonObject = { ...(body.followup_strategy as JsonObject) };
+        const existingStrategy: JsonObject =
+          existingOpts.followup_strategy &&
+          typeof existingOpts.followup_strategy === "object" &&
+          !Array.isArray(existingOpts.followup_strategy)
+            ? (existingOpts.followup_strategy as JsonObject)
+            : {};
+        if (!canEditModels) {
+          if (typeof existingStrategy.ai_model === "string" && existingStrategy.ai_model.trim()) {
+            incomingStrategy.ai_model = existingStrategy.ai_model;
+          } else {
+            delete incomingStrategy.ai_model;
+          }
+        }
+        mergedOpts.followup_strategy = incomingStrategy;
+      }
+
       updatePayload = {
         options: mergedOpts,
       };
@@ -897,7 +948,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         client_id: auth.clientId,
         schedules: Array.isArray(body.schedules) ? body.schedules : [],
       };
-      if (auth.isAdmin && typeof body.target_model === "string" && body.target_model.trim()) {
+      const canEditModels = await isRealAdminActor(auth);
+      if (canEditModels && typeof body.target_model === "string" && body.target_model.trim()) {
         insertPayload.target_model = body.target_model.trim();
       }
 

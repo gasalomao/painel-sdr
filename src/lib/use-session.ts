@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 
-export interface SessionInfo {
+export interface ClientSession {
   authenticated: boolean;
   clientId: string | null;
   actorId?: string;
@@ -10,8 +10,12 @@ export interface SessionInfo {
   email?: string;
   isAdmin?: boolean;
   impersonating?: boolean;
+  canConfigureAiModels?: boolean;
+  defaultAiModel?: string | null;
   features?: Record<string, boolean>;
 }
+
+export type SessionInfo = ClientSession;
 
 /**
  * Fetch de sessão com cache de PROMISE em nível de módulo: header, sidebar e

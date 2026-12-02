@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { isRealAdminActor } from "@/lib/admin-actor";
+import { AUTO_FREE_FAST_MODEL_REF } from "@/lib/ai-smart-free-router";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import {
@@ -30,17 +32,24 @@ const SECRET_OPTION_KEYS = [
 ] as const;
 
 const FOLLOWUP_MODEL_ALLOWLIST = new Set<string>([
-  "auto-free:fast",
+  AUTO_FREE_FAST_MODEL_REF,
   "gemini-2.5-flash-lite",
   "gemini-2.5-flash",
   "google/gemini-2.5-flash-lite",
   "google/gemini-2.5-flash",
   "openrouter/free",
-  "openai/gpt-4o-mini",
 ]);
 
+function normalizeFollowupModelRef(modelRef: string | undefined): string | undefined {
+  const clean = typeof modelRef === "string" ? modelRef.trim() : "";
+  if (!clean) return undefined;
+  // Corrige typo legado `"auto-free:fast"` para `"auto:free-fast"` (`AUTO_FREE_FAST_MODEL_REF`).
+  if (clean.toLowerCase() === "auto-free:fast") return AUTO_FREE_FAST_MODEL_REF;
+  return clean;
+}
+
 function isFollowupModelAllowed(modelRef: string, agentTargetModel?: unknown): boolean {
-  const clean = modelRef.trim();
+  const clean = normalizeFollowupModelRef(modelRef);
   if (!clean) return true;
   if (typeof agentTargetModel === "string" && agentTargetModel.trim() === clean) return true;
   return FOLLOWUP_MODEL_ALLOWLIST.has(clean) || FOLLOWUP_MODEL_ALLOWLIST.has(clean.replace(/^openrouter:/i, ""));
@@ -170,8 +179,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ...normalizeFollowupStepPayload(rawStrategyBase, body),
       ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
     });
+    const normalizedPostModel = normalizeFollowupModelRef(strategy.ai_model);
+    if (normalizedPostModel) strategy.ai_model = normalizedPostModel;
+    else delete strategy.ai_model;
 
-    if (!auth.isAdmin && strategy.ai_model && !isFollowupModelAllowed(strategy.ai_model, agent.target_model)) {
+    const canConfigureModels = await isRealAdminActor(auth);
+    if (!canConfigureModels && strategy.ai_model && !isFollowupModelAllowed(strategy.ai_model, agent.target_model)) {
       return NextResponse.json(
         { error: "Modelo de IA fora da allowlist do plano." },
         { status: 403 },
@@ -462,6 +475,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
         : {};
 
     const nextOpts: Record<string, unknown> = { ...existingOpts };
+    const canConfigureModels = await isRealAdminActor(auth);
 
     if (
       body.followup_strategy !== undefined ||
@@ -476,15 +490,17 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
             : (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>);
       const mergedStrategy = normalizeFollowupStepPayload(baseStrategy, body);
       const normalized = normalizeIntelligentFollowupStrategy(mergedStrategy);
-      if (
-        !auth.isAdmin &&
-        normalized.ai_model &&
-        !isFollowupModelAllowed(normalized.ai_model, (existing as { target_model?: string | null }).target_model)
-      ) {
-        return NextResponse.json(
-          { error: "Modelo de IA fora da allowlist do plano." },
-          { status: 403 },
-        );
+      if (canConfigureModels) {
+        const cleanModel = normalizeFollowupModelRef(normalized.ai_model);
+        if (cleanModel) {
+          normalized.ai_model = cleanModel;
+        } else {
+          delete normalized.ai_model;
+        }
+      } else {
+        // Segurança SaaS: somente admin real (incluindo impersonando) salva override
+        // em `followup_strategy.ai_model`; cliente comum herda o padrão automaticamente.
+        delete normalized.ai_model;
       }
       nextOpts.followup_strategy = normalized;
       nextOpts.follow_up = buildLegacyFollowUpConfigFromStrategy(normalized);

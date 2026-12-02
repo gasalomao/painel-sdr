@@ -22,6 +22,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySession, type SessionClaims } from "@/lib/auth-edge";
 import { isSessionLiveStrict } from "@/lib/auth";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+export {
+  isRealAdminActor,
+  invalidateAdminActorCache,
+  type AdminActorContext,
+} from "@/lib/admin-actor";
 
 export type TenantContext =
   | { ok: true; clientId: string; isAdmin: boolean; impersonating: boolean; claims: SessionClaims }

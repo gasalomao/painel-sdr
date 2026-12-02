@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { isRealAdminActor } from "@/lib/admin-actor";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import {
   DEFAULT_GOAL_TASK_CONFIG,
@@ -80,11 +81,30 @@ async function handleSave(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ ok: false, error: fetchErr.message }, { status: 500 });
     }
 
+    const canConfigureModels = await isRealAdminActor(auth);
     const currentFeatures = (client?.features ?? {}) as Record<string, unknown>;
-    const normalizedConfig: GoalTaskTriggerConfig = normalizeGoalTaskConfig({
-      ...(currentFeatures.goal_task_trigger as Record<string, unknown> || {}),
-      ...body,
-    });
+    const existingTrigger =
+      currentFeatures.goal_task_trigger &&
+      typeof currentFeatures.goal_task_trigger === "object" &&
+      !Array.isArray(currentFeatures.goal_task_trigger)
+        ? (currentFeatures.goal_task_trigger as Record<string, unknown>)
+        : {};
+
+    const mergedInput: Record<string, unknown> = {
+      ...existingTrigger,
+      ...(body as Record<string, unknown>),
+    };
+
+    if (!canConfigureModels) {
+      // Segurança SaaS: cliente comum não pode gravar override em `model`.
+      // Preserva o valor anterior configurado pelo admin (ou vazio para herdar `default_ai_model`).
+      mergedInput.model =
+        typeof existingTrigger.model === "string" && existingTrigger.model.trim()
+          ? existingTrigger.model.trim()
+          : "";
+    }
+
+    const normalizedConfig: GoalTaskTriggerConfig = normalizeGoalTaskConfig(mergedInput);
 
     const updatedFeatures = {
       ...currentFeatures,

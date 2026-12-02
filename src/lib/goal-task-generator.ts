@@ -12,6 +12,7 @@
 
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { generateText } from "@/lib/ai-provider";
+import { resolveModel } from "@/lib/ai-default-model";
 import { logTokenUsage } from "@/lib/token-usage";
 import {
   calculateDueAt,
@@ -144,10 +145,16 @@ ${recentDialog || "(Sem histórico recente adicional)"}
 
 Instrução: Gere o título executivo da tarefa para nossa equipe atender esse lead.`;
 
-  // 5. Executa a chamada à IA
+  // 5. Executa a chamada à IA (sempre respeitando `resolveModel` para nunca burlar `default_ai_model`)
   let taskText = "";
   try {
-    const targetModel = config.model || clientRow?.default_ai_model || "gemini:gemini-2.5-flash";
+    const resolvedModel = await resolveModel(config.model || null, clientId).catch(() => null);
+    const targetModel =
+      resolvedModel ||
+      (typeof clientRow?.default_ai_model === "string" && clientRow.default_ai_model.trim()
+        ? clientRow.default_ai_model.trim()
+        : "") ||
+      "gemini:gemini-2.5-flash";
     const aiRes = await generateText({
       modelRef: targetModel,
       system: config.prompt,
