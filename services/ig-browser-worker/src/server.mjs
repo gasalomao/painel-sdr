@@ -82,16 +82,26 @@ function timingSafeTokenEquals(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function isAuthorized(req) {
-  if (!AUTH_TOKEN) {
-    // Em produção, fail-closed se token não foi configurado!
-    return process.env.NODE_ENV !== "production";
-  }
-  const bearer = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
-  const tokenHeader = String(
-    req.headers["x-ig-worker-token"] || req.headers["x-internal-secret"] || bearer || "",
+function getConfiguredToken() {
+  return String(
+    process.env.IG_BROWSER_WORKER_TOKEN ||
+      process.env.IG_WORKER_SECRET ||
+      process.env.INTERNAL_SECRET ||
+      "",
   ).trim();
-  return timingSafeTokenEquals(tokenHeader, AUTH_TOKEN);
+}
+
+export function isAuthorized(req, configuredToken = getConfiguredToken()) {
+  const expected = String(configuredToken || "").trim();
+  if (!expected) {
+    // Estritamente fail-closed em qualquer ambiente se nenhum token foi configurado
+    return false;
+  }
+  const bearer = String(req?.headers?.authorization || "").replace(/^Bearer\s+/i, "").trim();
+  const tokenHeader = String(
+    req?.headers?.["x-ig-worker-token"] || req?.headers?.["x-internal-secret"] || bearer || "",
+  ).trim();
+  return timingSafeTokenEquals(tokenHeader, expected);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -175,6 +185,8 @@ async function gracefulShutdown(signal) {
 process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[ig-browser-worker] Ouvindo na porta ${PORT} (modo 1ª DM fria isolada · zero polling inbox)`);
-});
+if (process.env.VITEST !== "true") {
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`[ig-browser-worker] Ouvindo na porta ${PORT} (modo 1ª DM fria isolada · zero polling inbox)`);
+  });
+}

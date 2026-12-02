@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import {
   deleteSessionProfile,
@@ -77,10 +78,23 @@ async function readJsonBody(req) {
   return JSON.parse(raw);
 }
 
-function isAuthorized(req) {
-  if (!SECRET) return true;
-  const header = String(req.headers["x-internal-secret"] || "").trim();
-  return header === SECRET;
+function getConfiguredSecret() {
+  return String(
+    process.env.MMZAP_WORKER_SECRET ||
+      process.env.MMZAP_BROWSER_WORKER_SECRET ||
+      process.env.INTERNAL_SECRET ||
+      ""
+  ).trim();
+}
+
+export function isAuthorized(req, configuredSecret = getConfiguredSecret()) {
+  const expected = String(configuredSecret || "").trim();
+  if (!expected) return false;
+  const header = String(req?.headers?.["x-internal-secret"] || "").trim();
+  if (!header) return false;
+  const a = Buffer.from(header, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -227,6 +241,8 @@ async function gracefulShutdown(signal) {
 process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[mmzap-browser-worker] Ouvindo na porta ${PORT}`);
-});
+if (process.env.VITEST !== "true") {
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`[mmzap-browser-worker] Ouvindo na porta ${PORT}`);
+  });
+}

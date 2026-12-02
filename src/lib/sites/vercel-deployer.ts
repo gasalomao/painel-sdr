@@ -4,6 +4,8 @@ import * as path from "node:path";
 export interface VercelDeployOptions {
   workspaceDir: string;
   projectName: string;
+  clientId?: string;
+  leadId?: string | number;
   token?: string;
   teamId?: string;
 }
@@ -21,9 +23,41 @@ interface VercelFilePayload {
   encoding: "utf-8" | "base64";
 }
 
+const DEPLOY_BINARY_EXTENSIONS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".ico",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+]);
+
+const DEPLOY_TEXT_EXTENSIONS = new Set([
+  ".html",
+  ".css",
+  ".js",
+  ".mjs",
+  ".json",
+  ".svg",
+  ".webmanifest",
+]);
+
+const DEPLOY_BLOCKED_FILENAMES = new Set([
+  "opencode.json",
+  "informacoes-do-negocio.txt",
+  "prompt.md",
+  "agents.md",
+  "product.md",
+  "design.md",
+]);
+
 /**
  * Lê recursivamente os arquivos do workspace e empacota para a API da Vercel.
- * Filtra fotos não utilizadas no index.html para manter o payload leve e o deploy veloz.
+ * Usa allowlist estrita de extensões e filtra fotos não utilizadas no index.html.
  */
 async function collectFilesForDeploy(
   dir: string,
@@ -36,14 +70,12 @@ async function collectFilesForDeploy(
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
+    const lowerName = entry.name.toLowerCase();
 
-    // Ignora pastas e arquivos desnecessários
     if (
       entry.name.startsWith(".") ||
       entry.name === "node_modules" ||
-      entry.name === "INFORMACOES-DO-NEGOCIO.txt" ||
-      entry.name === "PROMPT.md" ||
-      entry.name.endsWith(".md")
+      DEPLOY_BLOCKED_FILENAMES.has(lowerName)
     ) {
       continue;
     }
@@ -53,7 +85,11 @@ async function collectFilesForDeploy(
       result.push(...nested);
     } else {
       const ext = path.extname(entry.name).toLowerCase();
-      const isBinary = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".ico", ".svg"].includes(ext);
+      const isBinary = DEPLOY_BINARY_EXTENSIONS.has(ext);
+      const isText = DEPLOY_TEXT_EXTENSIONS.has(ext);
+      if (!isBinary && !isText) {
+        continue;
+      }
 
       // Se for foto dentro de fotos/, só envia se estiver realmente citada no index.html
       if (relPath.startsWith("fotos/") && indexContent) {
@@ -137,7 +173,14 @@ export async function deployToVercel(
       };
     }
 
-    const safeName = sanitizeVercelProjectName(projectName);
+    const baseSlug = sanitizeVercelProjectName(projectName);
+    const tenantTag = opts.clientId ? sanitizeVercelProjectName(opts.clientId).slice(0, 8) : "";
+    const leadTag = opts.leadId !== undefined && opts.leadId !== null
+      ? `l${String(opts.leadId).replace(/[^a-z0-9]/gi, "").slice(0, 12)}`
+      : "";
+    const safeName = sanitizeVercelProjectName(
+      [baseSlug.slice(0, 28), tenantTag, leadTag].filter(Boolean).join("-")
+    );
     const query = teamId ? `?teamId=${encodeURIComponent(teamId)}` : "";
     const endpoint = `https://api.vercel.com/v13/deployments${query}`;
 

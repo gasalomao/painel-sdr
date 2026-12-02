@@ -106,8 +106,8 @@ CONTEÚDO VERDADEIRO:
 - CTA sem endpoint = declare "formulário não configurado"
 
 Priorize acessibilidade (ARIA, keyboard, contrast), responsividade e desempenho. Faça alterações mínimas e verificáveis.`,
-  max_sites: 1000, max_runs_per_day: 1000, max_builds_per_day: 500, max_deploys_per_day: 200,
-  max_storage_mb: 10240, max_images_per_day: 100, max_tokens_per_month: 100_000_000,
+  max_sites: 10, max_runs_per_day: 30, max_builds_per_day: 20, max_deploys_per_day: 10,
+  max_storage_mb: 160, max_images_per_day: 0, max_tokens_per_month: 1_000_000,
   model_allowlist: [], quality_model: "", economy_model: "", image_model: "",
   image_generation_enabled: false, base_domain: "",
 });

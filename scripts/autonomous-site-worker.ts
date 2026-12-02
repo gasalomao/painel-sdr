@@ -4,6 +4,9 @@ config({ path: ".env.local", quiet: true });
 config({ quiet: true });
 
 async function main(): Promise<void> {
+  if (process.env.AUTONOMOUS_SITE_WORKER_ENABLED !== "true") {
+    throw new Error("AUTONOMOUS_SITE_WORKER_ENABLED deve ser 'true'.");
+  }
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     throw new Error("Credenciais do Supabase não encontradas no ambiente (NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
   }

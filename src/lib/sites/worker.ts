@@ -1,6 +1,5 @@
 import { CHECKPOINT_RECOVERY_WARNING, loadRunCheckpoint, saveRunCheckpoint } from "./run-checkpoint";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { AiEmptyResponseError, ProviderHttpError } from "@/lib/ai-provider";
@@ -213,14 +212,7 @@ export function createWebsiteAgentDependencies(db: SupabaseClient, workerId: str
       const { getReferencedAssets } = await import("./assets");
       const assets = await getReferencedAssets(run.client_id, run.project_id, input.files);
       signal.throwIfAborted();
-      let e2bConfigured = Boolean(process.env.E2B_API_KEY?.trim() && process.env.E2B_SITE_TEMPLATE_ID?.trim());
-      if (process.env.NODE_ENV !== "test" && !e2bConfigured) {
-        try {
-          const dotenv = await import("dotenv");
-          dotenv.config({ path: join(process.cwd(), ".env.local"), override: true });
-          e2bConfigured = Boolean(process.env.E2B_API_KEY?.trim() && process.env.E2B_SITE_TEMPLATE_ID?.trim());
-        } catch { /* ignore */ }
-      }
+      const e2bConfigured = Boolean(process.env.E2B_API_KEY?.trim() && process.env.E2B_SITE_TEMPLATE_ID?.trim());
       const provider = Object.assign({ configured: () => e2bConfigured }, createSiteBuildProvider());
       if (provider.configured()) {
         const { data, error } = await db.rpc("website_consume_quota", { p_client_id: run.client_id, p_metric: "builds", p_amount: 1 });

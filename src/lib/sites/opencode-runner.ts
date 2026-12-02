@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -20,6 +21,14 @@ export interface OpenCodeRunOptions {
   onLog?: (line: string) => void;
 }
 
+export interface OpenCodeTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cachedTokens?: number;
+  costUsd?: number;
+}
+
 export interface OpenCodeRunResult {
   success: boolean;
   generatedFiles: string[];
@@ -29,6 +38,8 @@ export interface OpenCodeRunResult {
   skillActivated?: boolean;
   error?: string;
   detectorReport?: ImpeccableDetectResult;
+  usage?: OpenCodeTokenUsage;
+  modelUsed?: string;
 }
 
 /**
@@ -158,6 +169,102 @@ export function buildRepairPrompt(opts: {
   ].join("\n");
 }
 
+const OPENCODE_ALLOWED_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "TMP",
+  "TEMP",
+  "TMPDIR",
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "COMSPEC",
+  "PATHEXT",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "NO_COLOR",
+  "CI",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+] as const;
+
+const FORBIDDEN_OPENCODE_ENV_KEYS = new Set([
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "AUTH_SECRET",
+  "VERCEL_TOKEN",
+  "CLOUDFLARE_API_TOKEN",
+  "E2B_API_KEY",
+  "OPENROUTER_API_KEY",
+  "INTERNAL_SECRET",
+  "MMZAP_WORKER_SECRET",
+]);
+
+export function buildOpenCodeSpawnEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: "production",
+    ROUTER_BASE_URL: sourceEnv.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1",
+    ROUTER_API_KEY: sourceEnv.ROUTER_API_KEY?.trim() || "sk-9router",
+  };
+  for (const key of OPENCODE_ALLOWED_ENV_KEYS) {
+    if (FORBIDDEN_OPENCODE_ENV_KEYS.has(key)) continue;
+    const value = sourceEnv[key];
+    if (typeof value === "string" && value.length > 0) {
+      safeEnv[key] = value;
+    }
+  }
+  return safeEnv;
+}
+
+function resolveOpenCodeInvocation(): { command: string; prefixArgs: string[] } {
+  if (process.platform !== "win32") {
+    return { command: "opencode", prefixArgs: [] };
+  }
+
+  const exeCandidates = [
+    path.join(path.dirname(process.execPath), "node_modules/@opencode/cli/bin/opencode.exe"),
+    path.join(process.cwd(), "node_modules/@opencode/cli/bin/opencode.exe"),
+    path.join(process.cwd(), "node_modules/opencode-windows-x64/bin/opencode.exe"),
+    ...(process.env.APPDATA
+      ? [
+          path.join(process.env.APPDATA, "npm/node_modules/@opencode/cli/bin/opencode.exe"),
+          path.join(process.env.APPDATA, "npm/node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe"),
+        ]
+      : []),
+    ...(process.env.PATH || "")
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((dir) => path.join(dir, "opencode.exe")),
+  ];
+
+  for (const candidate of exeCandidates) {
+    if (candidate && fsSync.existsSync(candidate)) {
+      return { command: candidate, prefixArgs: [] };
+    }
+  }
+
+  const jsCandidates = [
+    path.join(path.dirname(process.execPath), "node_modules/opencode-ai/bin/opencode"),
+    path.join(process.cwd(), "node_modules/opencode-ai/bin/opencode"),
+    ...(process.env.APPDATA
+      ? [path.join(process.env.APPDATA, "npm/node_modules/opencode-ai/bin/opencode")]
+      : []),
+  ];
+  for (const candidate of jsCandidates) {
+    if (candidate && fsSync.existsSync(candidate)) {
+      return { command: process.execPath, prefixArgs: [candidate] };
+    }
+  }
+
+  return { command: "opencode", prefixArgs: [] };
+}
+
 /**
  * Executa o OpenCode CLI na VPS em modo headless (--standalone --auto).
  */
@@ -235,25 +342,7 @@ export async function runOpenCodeHeadless(
     );
   }
 
-  const isWindows = process.platform === "win32";
-  let binaryName = "opencode";
-  let useShell = false;
-
-  if (isWindows) {
-    // No Windows, prefere o binário executável direto para evitar que o cmd.exe mutile argumentos ou flags
-    const directExePath = path.join(
-      path.dirname(process.execPath),
-      "node_modules/@opencode/cli/bin/opencode.exe"
-    );
-    try {
-      await fs.access(directExePath);
-      binaryName = directExePath;
-      useShell = false;
-    } catch {
-      binaryName = "opencode.cmd";
-      useShell = true;
-    }
-  }
+  const { command, prefixArgs } = resolveOpenCodeInvocation();
 
   const args = [
     "run",
@@ -314,36 +403,32 @@ export async function runOpenCodeHeadless(
     args.push("-m", model);
   }
 
-  // Invocação canônica segura com referência direta aos artefatos anexados
+  // Invocação canônica segura com referência direta aos artefatos anexados (sem interpolar leadName em CLI args)
   if (mode === "repair") {
     args.push(
       `Execute o MODO REPARO descrito em PROMPT.md: corrija os anti-patterns listados editando apenas o index.html existente e valide com o detector oficial até zerar.`
     );
   } else {
     args.push(
-      `Siga rigorosamente as instruções de PROMPT.md e DESIGN.md anexados e crie o arquivo index.html autoral de alto padrão para ${leadName || "a empresa"} utilizando as fotos reais de ./fotos/.`,
+      `Siga rigorosamente as instruções de PROMPT.md e DESIGN.md anexados e crie o arquivo index.html autoral de alto padrão para a empresa descrita no briefing utilizando as fotos reais de ./fotos/.`,
       `ORÇAMENTO DE IMAGENS: o gateway aceita no máximo 8 imagens por prompt e elas ficam no histórico da sessão. As 4 fotos acima JÁ estão anexadas. NÃO abra arquivos .jpg/.png com a ferramenta read (a sessão morre com erro de gateway). Para conhecer nomes e dimensões das demais fotos use apenas shell.`
     );
   }
 
   let stdout = "";
   let stderr = "";
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedTokens = 0;
+  let costUsd = 0;
 
   return new Promise((resolve) => {
     let resolved = false;
 
-    const child = spawn(binaryName, args, {
+    const child = spawn(command, [...prefixArgs, ...args], {
       cwd: workspaceDir,
-      env: {
-        ...process.env,
-        // Garante que o OpenCode encontre suas configurações e tokens
-        NODE_ENV: "production",
-        // Aponta o provider "9router" do opencode.json para o gateway correto:
-        // 127.0.0.1 em dev local, http://9router:20128/v1 no EasyPanel.
-        ROUTER_BASE_URL: process.env.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1",
-        ROUTER_API_KEY: process.env.ROUTER_API_KEY?.trim() || "sk-9router",
-      },
-      shell: useShell,
+      env: buildOpenCodeSpawnEnv(),
+      shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -392,6 +477,16 @@ export async function runOpenCodeHeadless(
             onLog?.(`[OpenCode Tool] Executando: ${toolName}`);
           } else if (parsed.type === "step_start") {
             onLog?.(`[OpenCode Step] Avançando etapa de raciocínio...`);
+          } else if (parsed.type === "step_finish" && parsed.part) {
+            const tokens = parsed.part.tokens;
+            if (tokens && typeof tokens === "object") {
+              promptTokens += Number(tokens.input || 0);
+              completionTokens += Number(tokens.output || 0) + Number(tokens.reasoning || 0);
+              cachedTokens += Number(tokens.cache?.read || 0);
+            }
+            if (typeof parsed.part.cost === "number" && Number.isFinite(parsed.part.cost)) {
+              costUsd += parsed.part.cost;
+            }
           } else if (parsed.type === "text" && parsed.part?.text) {
             const preview = parsed.part.text.trim().split("\n")[0]?.slice(0, 100);
             if (preview) onLog?.(`[OpenCode Resposta] ${preview}`);
@@ -497,6 +592,17 @@ export async function runOpenCodeHeadless(
           ? Boolean(beforeEdit) !== Boolean(afterEdit)
           : afterEdit.mtimeMs !== beforeEdit.mtimeMs || afterEdit.size !== beforeEdit.size;
 
+      const totalTokens = promptTokens + completionTokens;
+      const usage: OpenCodeTokenUsage | undefined = totalTokens > 0
+        ? {
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            ...(cachedTokens > 0 ? { cachedTokens } : {}),
+            ...(costUsd > 0 ? { costUsd } : {}),
+          }
+        : undefined;
+
       // Erro de provider (modelo inexistente, gateway fora) sai no stdout/stderr.
       const providerError = /provider\.(no-route|error)|Model unavailable|No active credentials|has reached its end of life|"type"\s*:\s*"error"/i.test(
         `${stdout}\n${stderr}`
@@ -514,6 +620,8 @@ export async function runOpenCodeHeadless(
           durationMs: Date.now() - startTime,
           error: `OpenCode falhou: ${msg}`,
           detectorReport,
+          usage,
+          modelUsed: model,
         });
         return;
       }
@@ -537,6 +645,8 @@ export async function runOpenCodeHeadless(
             ? `OpenCode finalizou com código ${code} sem alterar o index.html.`
             : `OpenCode finalizou com código ${code} ou sem index.html gerado.`,
         detectorReport,
+        usage,
+        modelUsed: model,
       });
     });
   });

@@ -1,5 +1,6 @@
-import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
+import { INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { isPrivateOrLocalHost } from "@/lib/url-guard";
 
 export interface MmzapWorkerProxyInput {
   server: string;
@@ -70,10 +71,37 @@ let _dbWorkerSecret: string | null = null;
 let _cfgLoadedAt = 0;
 let _cfgInFlight: Promise<void> | null = null;
 
+const METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "metadata.google.internal",
+  "metadata",
+  "100.100.100.200",
+]);
+
+function isAllowedWorkerUrl(parsed: URL): boolean {
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().trim().replace(/^\[|\]$/g, "");
+  if (!host || METADATA_HOSTS.has(host)) return false;
+  if (isPrivateOrLocalHost(host)) {
+    // Permite `.local`/`.internal` apenas em suítes Vitest/testes unitários (ex: http://mmzap.local:3099, http://worker.internal:3099)
+    const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+    if (isTestEnv && (host.endsWith(".local") || host.endsWith(".internal"))) return true;
+    return false;
+  }
+  return true;
+}
+
 function normalizeWorkerUrl(raw: string | null | undefined): string | null {
   const clean = String(raw || "").trim();
   if (!clean) return null;
-  return clean.replace(/\/+$/, "");
+  try {
+    const parsed = new URL(clean);
+    if (!isAllowedWorkerUrl(parsed)) return null;
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
 }
 
 function getEnvWorkerBaseUrl(): string | null {
@@ -84,10 +112,15 @@ function getEnvWorkerBaseUrl(): string | null {
 
 function getEnvWorkerSecret(): string {
   const explicit = String(
-    process.env.MMZAP_WORKER_SECRET || process.env.MMZAP_BROWSER_WORKER_SECRET || ""
+    process.env.MMZAP_WORKER_SECRET ||
+      process.env.MMZAP_BROWSER_WORKER_SECRET ||
+      process.env.INTERNAL_SECRET ||
+      ""
   ).trim();
-  if (explicit) return explicit;
-  return getInternalSecret() || "";
+  if (!explicit) return "";
+  const serviceRole = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (serviceRole && explicit === serviceRole) return "";
+  return explicit;
 }
 
 /**
@@ -158,10 +191,6 @@ function getWorkerBaseUrl(): string | null {
   return _dbWorkerUrl || getEnvWorkerBaseUrl();
 }
 
-function getWorkerSecret(): string {
-  return _dbWorkerSecret || getEnvWorkerSecret();
-}
-
 /**
  * Garante carregamento assíncrono da configuração do worker no banco (`app_settings`)
  * antes de verificar se o MMZap Browser Worker está configurado (corrige C5 pós-restart).
@@ -197,14 +226,18 @@ async function callMmzapWorker<T>(
 ): Promise<MmzapWorkerCallResult<T>> {
   const { url: baseUrl, secret } = await getMmzapWorkerConfig();
   if (!baseUrl) {
-    return { configured: false, ok: false, error: "MMZAP_WORKER_URL não configurada" };
+    return { configured: false, ok: false, error: "MMZAP_WORKER_URL não configurada ou bloqueada (SSRF)" };
+  }
+  const serviceRole = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!secret || (serviceRole && secret === serviceRole)) {
+    return { configured: true, ok: false, error: "MMZAP_WORKER_SECRET não configurado" };
   }
 
   const headers: Record<string, string> = {
     Accept: "application/json",
+    [INTERNAL_SECRET_HEADER]: secret,
   };
   if (body) headers["Content-Type"] = "application/json";
-  if (secret) headers[INTERNAL_SECRET_HEADER] = secret;
 
   try {
     const res = await fetch(`${baseUrl}${path}`, {

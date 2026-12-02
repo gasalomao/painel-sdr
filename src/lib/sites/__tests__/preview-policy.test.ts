@@ -67,7 +67,7 @@ describe("Política de prévia de site (Prospecção de Sites = somente disparo)
 
   it("bloqueia lead de automação com scrape_filters._source = prospeccao-sites", async () => {
     tables.campaigns.push({ id: "camp-2", client_id: CLIENT, campaign_type: null, automation_id: "auto-1" });
-    tables.automations.push({ id: "auto-1", site_generation_enabled: true, scrape_filters: { _source: "prospeccao-sites" } });
+    tables.automations.push({ id: "auto-1", client_id: CLIENT, site_generation_enabled: true, scrape_filters: { _source: "prospeccao-sites" } });
     tables.campaign_targets.push({ client_id: CLIENT, campaign_id: "camp-2", remote_jid: "5511999990003@s.whatsapp.net" });
 
     expect(await isSitePreviewAllowedForLead(CLIENT, "5511999990003@s.whatsapp.net")).toBe(false);
@@ -75,7 +75,7 @@ describe("Política de prévia de site (Prospecção de Sites = somente disparo)
 
   it("bloqueia automação com site_generation_enabled = false", async () => {
     tables.campaigns.push({ id: "camp-3", client_id: CLIENT, campaign_type: null, automation_id: "auto-2" });
-    tables.automations.push({ id: "auto-2", site_generation_enabled: false, scrape_filters: {} });
+    tables.automations.push({ id: "auto-2", client_id: CLIENT, site_generation_enabled: false, scrape_filters: {} });
     tables.campaign_targets.push({ client_id: CLIENT, campaign_id: "camp-3", remote_jid: "5511999990004@s.whatsapp.net" });
 
     expect(await isSitePreviewAllowedForLead(CLIENT, "5511999990004@s.whatsapp.net")).toBe(false);
@@ -83,7 +83,7 @@ describe("Política de prévia de site (Prospecção de Sites = somente disparo)
 
   it("mantém liberado para automação comum (sem origem de prospecção)", async () => {
     tables.campaigns.push({ id: "camp-4", client_id: CLIENT, campaign_type: null, automation_id: "auto-3" });
-    tables.automations.push({ id: "auto-3", site_generation_enabled: true, scrape_filters: { _source: "automacao" } });
+    tables.automations.push({ id: "auto-3", client_id: CLIENT, site_generation_enabled: true, scrape_filters: { _source: "automacao" } });
     tables.campaign_targets.push({ client_id: CLIENT, campaign_id: "camp-4", remote_jid: "5511999990005@s.whatsapp.net" });
 
     expect(await isSitePreviewAllowedForLead(CLIENT, "5511999990005@s.whatsapp.net")).toBe(true);
@@ -91,7 +91,7 @@ describe("Política de prévia de site (Prospecção de Sites = somente disparo)
 
   it("override explícito em app_settings tem precedência sobre a origem", async () => {
     tables.campaigns.push({ id: "camp-5", client_id: CLIENT, campaign_type: "prospeccao_sites", automation_id: "auto-4" });
-    tables.automations.push({ id: "auto-4", site_generation_enabled: false, scrape_filters: { _source: "prospeccao-sites" } });
+    tables.automations.push({ id: "auto-4", client_id: CLIENT, site_generation_enabled: false, scrape_filters: { _source: "prospeccao-sites" } });
     tables.campaign_targets.push({ client_id: CLIENT, campaign_id: "camp-5", remote_jid: "5511999990006@s.whatsapp.net" });
     tables.app_settings.push({ key: "site_preview_enabled:auto-4", value: "true" });
 
@@ -126,5 +126,9 @@ describe("Política de prévia de site (Prospecção de Sites = somente disparo)
     tables.campaign_targets.push({ client_id: "outro-cliente", campaign_id: "camp-x", remote_jid: "5511999990020@s.whatsapp.net" });
 
     expect(await isSitePreviewAllowedForLead(CLIENT, "5511999990020@s.whatsapp.net")).toBe(true);
+  });
+
+  it("falha fechada (false) quando clientId está ausente", async () => {
+    expect(await isSitePreviewAllowedForLead("", "5511999990021@s.whatsapp.net")).toBe(false);
   });
 });

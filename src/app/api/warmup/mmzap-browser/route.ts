@@ -443,6 +443,20 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    const cleanB64 = zipBase64.replace(/^data:[^;]+;base64,/, "").trim();
+    if (cleanB64.length > 28 * 1024 * 1024) {
+      return NextResponse.json(
+        { success: false, error: "Arquivo .zip excede o tamanho máximo permitido (20MB)." },
+        { status: 413 }
+      );
+    }
+    const zipBuf = Buffer.from(cleanB64, "base64");
+    if (zipBuf.length < 22 || zipBuf.length > 20 * 1024 * 1024 || zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+      return NextResponse.json(
+        { success: false, error: "Arquivo inválido: envie um pacote .zip válido (cabeçalho PK)." },
+        { status: 400 }
+      );
+    }
     const res = await uploadMmzapExtensionZip(zipBase64);
     if (!res.ok) {
       return NextResponse.json(
@@ -466,6 +480,17 @@ export async function POST(req: NextRequest) {
       readInstanceWarmupRow(clientId, instanceName),
       resolveAlignedMmzapProxyForInstance(clientId, instanceName),
     ]);
+    const campaignConflict = await findActiveCampaignConflictForChip(clientId, instanceName, row);
+    if (campaignConflict) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "active_campaign_conflict",
+          error: `Pareamento MMZap bloqueado: existe ${campaignConflict} utilizando este chip. Pause a campanha antes de parear no MMZap.`,
+        },
+        { status: 409 }
+      );
+    }
     if (!proxyAlignment.ok) {
       return NextResponse.json(
         {

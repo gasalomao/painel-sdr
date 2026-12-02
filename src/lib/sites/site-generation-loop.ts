@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { runOpenCodeHeadless, type OpenCodeRunResult } from "./opencode-runner";
+import { runOpenCodeHeadless, type OpenCodeRunResult, type OpenCodeTokenUsage } from "./opencode-runner";
 import { detectImpeccableAntiPatterns, type ImpeccableDetectResult } from "./impeccable-detector";
 import { inspectLocalHtmlGeometry } from "./qa-inspector";
 import {
@@ -34,6 +34,7 @@ export interface GenerateSiteResult {
   violations: QualityViolation[];
   detector?: ImpeccableDetectResult;
   run: OpenCodeRunResult;
+  usage?: OpenCodeTokenUsage & { model?: string };
 }
 
 async function countPhotos(workspaceDir: string): Promise<number> {
@@ -110,21 +111,46 @@ export async function generateSiteWithAutoCorrection(
   const envLoops = Number.parseInt(process.env.SITE_QA_MAX_LOOPS || "", 10);
   const maxLoops = Math.max(0, opts.maxLoops ?? (Number.isFinite(envLoops) ? envLoops : 3));
 
-  const runOnce = (additionalPrompt?: string) =>
+  const totalUsage: OpenCodeTokenUsage & { model?: string } = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    costUsd: 0,
+  };
+  const accumulateUsage = (r: OpenCodeRunResult) => {
+    if (r.modelUsed && !totalUsage.model) totalUsage.model = r.modelUsed;
+    if (!r.usage) return;
+    totalUsage.promptTokens += r.usage.promptTokens;
+    totalUsage.completionTokens += r.usage.completionTokens;
+    totalUsage.totalTokens += r.usage.totalTokens;
+    totalUsage.cachedTokens = (totalUsage.cachedTokens ?? 0) + (r.usage.cachedTokens ?? 0);
+    totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (r.usage.costUsd ?? 0);
+  };
+
+  const runOnce = (mode: "build" | "repair", additionalPrompt?: string) =>
     runOpenCodeHeadless({
       workspaceDir: opts.workspaceDir,
       leadName: opts.leadName,
       niche: opts.niche,
-      timeoutMs: opts.timeoutMs ?? 1_500_000,
+      mode,
+      timeoutMs: opts.timeoutMs ?? (mode === "repair" ? 600_000 : 1_500_000),
       additionalPrompt,
       onLog: opts.onLog,
     });
 
   let attempts = 1;
-  let run = await runOnce();
+  let run = await runOnce("build");
+  accumulateUsage(run);
 
   if (!run.success) {
-    return { success: false, attempts, violations: [], run };
+    return {
+      success: false,
+      attempts,
+      violations: [],
+      run,
+      usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+    };
   }
 
   let evaluation = await evaluateSiteQuality(opts.workspaceDir);
@@ -134,7 +160,8 @@ export async function generateSiteWithAutoCorrection(
       `[Quality Gate] 🔁 Tentativa ${attempts}/${maxLoops} de correção — ${evaluation.violations.length} violação(ões): ${evaluation.violations.map((v) => v.code).join(", ")}`
     );
 
-    run = await runOnce(buildQualityCorrectionPrompt(evaluation.violations, attempts, maxLoops));
+    run = await runOnce("repair", buildQualityCorrectionPrompt(evaluation.violations, attempts, maxLoops));
+    accumulateUsage(run);
     attempts += 1;
 
     if (!run.success) break;
@@ -155,6 +182,7 @@ export async function generateSiteWithAutoCorrection(
     violations: evaluation.violations,
     detector: evaluation.detector,
     run,
+    usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
   };
 }
 

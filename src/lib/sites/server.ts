@@ -52,14 +52,8 @@ export async function requireSitesContext(req: NextRequest): Promise<SitesContex
     if (error) throw new SitesError(503, "Não foi possível verificar o acesso.");
     if (!client || client.is_active !== true) throw new SitesError(403, "Acesso não permitido.");
     const isAdmin = client.is_admin === true && !auth.impersonating;
-    if (!isAdmin && client.features?.sites !== true) throw new SitesError(403, "Site Studio não habilitado.");
-    if (auth.impersonating) {
-      const { data: actor, error: actorError } = await db.from("clients")
-        .select("id,is_active,is_admin").eq("id", auth.claims.actorId).maybeSingle();
-      if (actorError || !actor || actor.is_active !== true || actor.is_admin !== true) {
-        throw new SitesError(403, "Acesso não permitido.");
-      }
-    } else if (auth.claims.actorId !== auth.clientId) {
+    if (!isAdmin) throw new SitesError(403, "Site Studio restrito a administradores.");
+    if (auth.claims.actorId !== auth.clientId) {
       throw new SitesError(403, "Acesso não permitido.");
     }
     if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) assertMutationOrigin(req);

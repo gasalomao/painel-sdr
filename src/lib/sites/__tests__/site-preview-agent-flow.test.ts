@@ -43,13 +43,18 @@ describe("Fluxo de Envio e Duplo Vínculo da Prévia (Worker)", () => {
         }
         if (table === "leads_extraidos") {
           return {
-            update: vi.fn((payload) => ({
-              eq: vi.fn(() => {
-                expect(payload.previa_ping_enviado_em).toBeDefined();
-                expect(payload.previa_link_enviado_em).toBeUndefined();
-                return Promise.resolve({ error: null });
-              }),
-            })),
+            update: vi.fn((payload) => {
+              expect(payload.previa_ping_enviado_em).toBeDefined();
+              expect(payload.previa_link_enviado_em).toBeUndefined();
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => chain),
+                maybeSingle: vi.fn().mockResolvedValue({ data: { id: 123 }, error: null }),
+                then: (resolve: (v: unknown) => void) => resolve({ error: null }),
+              };
+              return chain;
+            }),
           };
         }
         if (table === "automations" || table === "automation_logs") {
@@ -124,17 +129,23 @@ describe("Fluxo de Envio e Duplo Vínculo da Prévia (Worker)", () => {
         }
         if (table === "leads_extraidos") {
           return {
-            update: vi.fn((payload) => ({
-              eq: vi.fn(() => {
-                capturedUpdates = payload;
-                return Promise.resolve({ error: null });
-              }),
-            })),
+            update: vi.fn((payload) => {
+              capturedUpdates = { ...(capturedUpdates || {}), ...payload };
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => chain),
+                maybeSingle: vi.fn().mockResolvedValue({ data: { id: 456 }, error: null }),
+                then: (resolve: (v: unknown) => void) => resolve({ error: null }),
+              };
+              return chain;
+            }),
           };
         }
         if (table === "automations" || table === "automation_logs") {
           return {
             select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
             limit: vi.fn().mockReturnThis(),
             maybeSingle: vi.fn().mockResolvedValue({ data: { id: "auto-2" } }),
             insert: vi.fn().mockResolvedValue({ error: null }),

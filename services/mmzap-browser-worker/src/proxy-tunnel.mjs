@@ -1,3 +1,4 @@
+import dns from "node:dns/promises";
 import http from "node:http";
 import net from "node:net";
 
@@ -66,6 +67,101 @@ function safeDestroy(socket) {
   }
 }
 
+function isPrivateIpv4Quad(quad) {
+  const [a, b] = quad;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export function isPrivateOrLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase().trim().replace(/^\[|\]$/g, "").split("%")[0];
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h === "localhost." ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h === "metadata"
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(h);
+  if (ipVer === 4) {
+    const parts = h.split(".").map(Number);
+    return isPrivateIpv4Quad(parts);
+  }
+  if (ipVer === 6) {
+    if (h === "::1" || h === "::" || /^0+:0+:0+:0+:0+:0+:0+:[01]$/.test(h)) return true;
+    if (/^f[cd][0-9a-f]{2}:/i.test(h) || /^fe[89ab][0-9a-f]:/i.test(h)) return true;
+    if (h.startsWith("::ffff:")) {
+      const rest = h.slice(7);
+      if (net.isIP(rest) === 4) {
+        return isPrivateIpv4Quad(rest.split(".").map(Number));
+      }
+      const hexParts = rest.split(":");
+      if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        return isPrivateIpv4Quad([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+      }
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+async function resolvePublicUpstreamHost(hostname, options = {}) {
+  const allowLoopback =
+    Boolean(options.allowLoopbackForTest) &&
+    (process.env.VITEST === "true" || process.env.NODE_ENV === "test") &&
+    (hostname === "127.0.0.1" || hostname === "::1");
+  if (!allowLoopback && isPrivateOrLoopbackHost(hostname)) {
+    throw new Error(`Host de proxy privado ou loopback bloqueado: ${hostname}`);
+  }
+  if (net.isIP(hostname) !== 0) {
+    return hostname;
+  }
+  const resolved = await dns.lookup(hostname, { all: true });
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error(`Não foi possível resolver host de proxy: ${hostname}`);
+  }
+  for (const addr of resolved) {
+    if (isPrivateOrLoopbackHost(addr.address)) {
+      throw new Error(`Host de proxy resolveu para IP privado/loopback bloqueado (${addr.address})`);
+    }
+  }
+  return resolved[0].address;
+}
+
+function assertNoCrlf(value, label) {
+  if (/[\r\n\0]/.test(String(value || ""))) {
+    throw new Error(`Caractere inválido (CRLF/NUL) em ${label}`);
+  }
+}
+
+function parseConnectTarget(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean || /[\r\n\0\s]/.test(clean)) return null;
+  const ipv6Match = clean.match(/^\[([^\]]+)\]:(\d{1,5})$/);
+  if (ipv6Match) {
+    const port = Number(ipv6Match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host: ipv6Match[1], port, authority: `[${ipv6Match[1]}]:${port}` };
+  }
+  const colonIdx = clean.lastIndexOf(":");
+  if (colonIdx <= 0) return null;
+  const host = clean.slice(0, colonIdx);
+  const port = Number(clean.slice(colonIdx + 1));
+  if (!host || host.includes(":") || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port, authority: `${host}:${port}` };
+}
+
 /**
  * Cria um túnel proxy HTTP/HTTPS local em 127.0.0.1 que injeta
  * `Proxy-Authorization: Basic ...` antes de repassar para o proxy upstream
@@ -84,15 +180,27 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
     throw new Error(`URL de proxy inválida: ${proxyConfig.server}`);
   }
 
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Protocolo de proxy não suportado pelo túnel HTTP: ${parsed.protocol}`);
+  }
+
   const upstreamHost = parsed.hostname;
   const upstreamPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
-  const username = proxyConfig.username || parsed.username || "";
-  const password = proxyConfig.password || parsed.password || "";
+  if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+    throw new Error(`Porta de proxy inválida: ${parsed.port}`);
+  }
+  const pinnedUpstreamIp = await resolvePublicUpstreamHost(upstreamHost, {
+    allowLoopbackForTest: proxyConfig.allowLoopbackForTest,
+  });
+
+  const username = safeDecodeURIComponent(proxyConfig.username || parsed.username || "");
+  const password = safeDecodeURIComponent(proxyConfig.password || parsed.password || "");
+  assertNoCrlf(username, "proxy username");
+  assertNoCrlf(password, "proxy password");
+
   const authHeader =
     username || password
-      ? `Basic ${Buffer.from(
-          `${safeDecodeURIComponent(username)}:${safeDecodeURIComponent(password)}`
-        ).toString("base64")}`
+      ? `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
       : null;
 
   const activeSockets = new Set();
@@ -132,6 +240,19 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
     const startedAt = Date.now();
     let settled = false;
 
+    try {
+      const targetUrl = new URL(clientReq.url || "");
+      if (isPrivateOrLoopbackHost(targetUrl.hostname) || /[\r\n\0]/.test(String(clientReq.url || ""))) {
+        clientRes.writeHead(403, { "Content-Type": "text/plain" });
+        safeEnd(clientRes, "Forbidden proxy target");
+        return;
+      }
+    } catch {
+      clientRes.writeHead(400, { "Content-Type": "text/plain" });
+      safeEnd(clientRes, "Invalid proxy request URL");
+      return;
+    }
+
     const headers = { ...clientReq.headers };
     if (authHeader) {
       headers["proxy-authorization"] = authHeader;
@@ -139,7 +260,7 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
 
     const upstreamReq = http.request(
       {
-        host: upstreamHost,
+        host: pinnedUpstreamIp,
         port: upstreamPort,
         method: clientReq.method,
         path: clientReq.url,
@@ -238,6 +359,13 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
       return;
     }
 
+    const target = parseConnectTarget(req.url);
+    if (!target || isPrivateOrLoopbackHost(target.host)) {
+      safeEnd(clientSocket, "HTTP/1.1 403 Forbidden\r\n\r\n");
+      safeDestroy(clientSocket);
+      return;
+    }
+
     activeSockets.add(clientSocket);
     clientSocket.on("close", () => activeSockets.delete(clientSocket));
     clientSocket.setNoDelay(true);
@@ -248,7 +376,7 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
     let established = false;
     let headerBuffer = Buffer.alloc(0);
 
-    const upstreamSocket = net.connect(upstreamPort, upstreamHost);
+    const upstreamSocket = net.connect(upstreamPort, pinnedUpstreamIp);
     activeSockets.add(upstreamSocket);
     upstreamSocket.on("close", () => activeSockets.delete(upstreamSocket));
     upstreamSocket.setNoDelay(true);
@@ -268,7 +396,7 @@ export async function createAuthenticatedProxyTunnel(proxyConfig) {
         teardown();
         return;
       }
-      const connectLines = [`CONNECT ${req.url} HTTP/1.1`, `Host: ${req.url}`];
+      const connectLines = [`CONNECT ${target.authority} HTTP/1.1`, `Host: ${target.authority}`];
       if (authHeader) {
         connectLines.push(`Proxy-Authorization: ${authHeader}`);
       }
