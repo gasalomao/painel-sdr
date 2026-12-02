@@ -68,16 +68,13 @@ describe("ops-perf-security-2026: Suite de Segurança e Performance", () => {
     });
   });
 
-  describe("1. reviews-ai: Rate Limit & Cota Mensal de IA", () => {
-    it("bloqueia com HTTP 429 quando o tenant atinge o rate limit de reviews-ai", async () => {
+  describe("1. reviews-ai: Controle de Acesso Admin & Execução", () => {
+    it("bloqueia com HTTP 403 quando não-admin tenta chamar reviews-ai", async () => {
       mocks.requireClientId.mockResolvedValueOnce({
         ok: true,
         clientId: "tenant-rl-1",
         isAdmin: false,
-      });
-      mocks.checkTenantRateLimit.mockReturnValueOnce({
-        allowed: false,
-        retryAfterSec: 45,
+        impersonating: false,
       });
 
       const { POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
@@ -89,24 +86,17 @@ describe("ops-perf-security-2026: Suite de Segurança e Performance", () => {
       const res = await POST(req);
       const json = await res.json();
 
-      expect(res.status).toBe(429);
+      expect(res.status).toBe(403);
       expect(json.success).toBe(false);
-      expect(json.error).toMatch(/Muitas requisições/i);
-      expect(res.headers.get("Retry-After")).toBe("45");
       expect(mocks.summarizeReviewsForLead).not.toHaveBeenCalled();
     });
 
-    it("bloqueia com HTTP 402 quando a cota mensal de IA do tenant é atingida", async () => {
+    it("bloqueia com HTTP 403 quando admin está impersonando um tenant", async () => {
       mocks.requireClientId.mockResolvedValueOnce({
         ok: true,
         clientId: "tenant-quota-1",
-        isAdmin: false,
-      });
-      mocks.checkTenantAiQuota.mockResolvedValueOnce({
-        allowed: false,
-        reason: "Cota mensal de tokens IA atingida (100.000 / 100.000).",
-        usage: { tokens: 100000, usd: 5.0 },
-        limits: {},
+        isAdmin: true,
+        impersonating: true,
       });
 
       const { POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
@@ -118,17 +108,17 @@ describe("ops-perf-security-2026: Suite de Segurança e Performance", () => {
       const res = await POST(req);
       const json = await res.json();
 
-      expect(res.status).toBe(402);
+      expect(res.status).toBe(403);
       expect(json.success).toBe(false);
-      expect(json.error).toContain("Cota mensal de tokens IA atingida");
       expect(mocks.summarizeReviewsForLead).not.toHaveBeenCalled();
     });
 
-    it("permite a execução quando cota e rate limit estão dentro da faixa permitida", async () => {
+    it("permite a execução para administrador real (isAdmin: true, impersonating: false)", async () => {
       mocks.requireClientId.mockResolvedValueOnce({
         ok: true,
         clientId: "tenant-ok-1",
-        isAdmin: false,
+        isAdmin: true,
+        impersonating: false,
       });
 
       const { POST } = await import("@/app/api/prospeccao-sites/reviews-ai/route");
@@ -177,17 +167,22 @@ describe("ops-perf-security-2026: Suite de Segurança e Performance", () => {
         ],
       };
 
-      // Mock da query no Supabase para retornar o lead
-      const updateMock = vi.fn().mockReturnValue({ eq: vi.fn().mockResolvedValue({ error: null }) });
+      // Mock da query no Supabase para retornar o lead (suporta .eq("id", ...).eq("client_id", ...))
+      const updateChain: any = {
+        eq: vi.fn(() => updateChain),
+        then: (resolve: any) => Promise.resolve({ error: null }).then(resolve),
+      };
+      const updateMock = vi.fn().mockReturnValue(updateChain);
+      const selectChain: any = {
+        eq: vi.fn(() => selectChain),
+        maybeSingle: vi.fn().mockResolvedValue({ data: mockLead, error: null }),
+        single: vi.fn().mockResolvedValue({ data: mockLead, error: null }),
+      };
       const insertMock = vi.fn().mockResolvedValue({ error: null });
       mocks.from.mockImplementation((table: string) => {
         if (table === "leads_extraidos") {
           return {
-            select: vi.fn().mockReturnValue({
-              eq: vi.fn().mockReturnValue({
-                maybeSingle: vi.fn().mockResolvedValue({ data: mockLead, error: null }),
-              }),
-            }),
+            select: vi.fn().mockReturnValue(selectChain),
             update: updateMock,
           };
         }

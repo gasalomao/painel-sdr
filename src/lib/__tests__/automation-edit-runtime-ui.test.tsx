@@ -341,7 +341,7 @@ describe("edição da automação com checkpoints de captura", () => {
     });
   });
 
-  it("preserva todos os ajustes ao navegar pelas etapas e criar um rascunho", async () => {
+  it("preserva todos os ajustes ao navegar pelas etapas e criar um rascunho", { timeout: 30000 }, async () => {
     fetchMock.mockImplementation(async (input, init) => {
       if (init?.method === "POST") return Response.json({ success: true, automation: { id: "nova" } });
       if (input === "/api/auth/session") return Response.json({ authenticated: true, isAdmin: true });

@@ -116,6 +116,7 @@ vi.mock("@/lib/evolution", () => ({
 vi.mock("@/lib/channel", () => ({
   sendMessage: vi.fn(async () => ({ ok: true, messageId: "m-1" })),
   sendMedia: state.sendMedia,
+  invalidateChannelCache: vi.fn(),
 }));
 
 vi.mock("@/lib/manual-send-registry", () => ({

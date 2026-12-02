@@ -91,6 +91,14 @@ function makeDbChain(table: string) {
     gte: () => chain,
     lte: () => chain,
     lt: () => chain,
+    gt: (col: string, val: any) => {
+      filters.push((r) => {
+        const rv = r[col];
+        if (typeof rv === "number" && typeof val === "number") return rv > val;
+        return String(rv ?? "") > String(val ?? "");
+      });
+      return chain;
+    },
     order: () => chain,
     limit: () => chain,
     single: async () => {

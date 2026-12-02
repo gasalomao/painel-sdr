@@ -392,6 +392,23 @@ describe("V2.5 End-to-End API, Security (SSRF/Tenant) e Latência de Avaliadores
   });
 
   it("POST /api/prospeccao-sites/campaigns e POST /api/campaigns ordenam fila por Score ICP e suportam fallback PGRST204", async () => {
+    const blockedProspec = await prospecCampaignsPost(
+      new NextRequest("http://localhost/api/prospeccao-sites/campaigns", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Camp Sites Score",
+          instance_name: "inst-e2e",
+          message_template: "{{abertura_inteligente}}",
+          lead_ids: [10, 11, 12],
+          order_by: "qualification",
+          order_dir: "desc",
+        }),
+      }),
+    );
+    expect(blockedProspec.status).toBe(403);
+
+    state.auth.isAdmin = true;
     const resProspec = await prospecCampaignsPost(
       new NextRequest("http://localhost/api/prospeccao-sites/campaigns", {
         method: "POST",
@@ -413,6 +430,7 @@ describe("V2.5 End-to-End API, Security (SSRF/Tenant) e Latência de Avaliadores
       "5511900000010@s.whatsapp.net", // Score 60 + recepcao -> 600
     ]);
 
+    state.auth.isAdmin = false;
     state.upsertedTargets = [];
     state.simulatePriorityColumnMissingOnce = true;
     const resDisparo = await campaignsPost(

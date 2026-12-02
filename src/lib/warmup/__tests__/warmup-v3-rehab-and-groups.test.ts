@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state: Record<string, Array<Record<string, unknown>>> = {
   whatsapp_warmup_configs: [],
@@ -237,6 +237,10 @@ describe("Aquecedor Blindado 3.0 — Reabilitação Pós-Ban, Grupos v2 & Proxy 
     resetPendingWarmupActionsForTests();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("ativa reabilitação pós-ban 401/403 preservando days_active/stage, trava disparo frio 96h e gera blacklist do proxy", async () => {
     const nowMs = Date.now();
     state.whatsapp_warmup_configs.push(
@@ -311,6 +315,7 @@ describe("Aquecedor Blindado 3.0 — Reabilitação Pós-Ban, Grupos v2 & Proxy 
   });
 
   it("grupos v2: cooldown de leitura 120s, descobre grupos, cria grupo interno de colmeia e limpa grupos mortos", async () => {
+    vi.useFakeTimers({ now: new Date("2026-11-26T17:00:00Z").getTime(), toFake: ["Date"] });
     state.whatsapp_warmup_configs.push(
       baseChip({ instance_name: "chip_a", phone_number: "5511999990001", stage: 4, days_active: 20 }),
       baseChip({ instance_name: "chip_b", phone_number: "5511999990002", stage: 3, days_active: 10 }),

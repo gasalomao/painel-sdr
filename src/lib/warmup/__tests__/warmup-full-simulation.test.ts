@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // ============================================================
 // MOCKS PARA SIMULAÇÃO COMPLETA
@@ -222,6 +222,10 @@ describe("Validação Ponta a Ponta: Colmeia N-Chips & Grupos de Aquecimento", (
     mockEvolutionCalls.messages = [];
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   describe("1. Importação em Lote de Grupos e Entrada Escalonada", () => {
     it("importa múltiplos links de grupos de uma vez só", async () => {
       const { importWarmupGroups } = await import("../warmup-groups");
@@ -383,6 +387,7 @@ describe("Validação Ponta a Ponta: Colmeia N-Chips & Grupos de Aquecimento", (
     });
 
     it("hidrata automaticamente perfis de chips novos no Dia 1", async () => {
+      vi.useFakeTimers({ now: new Date("2026-11-26T17:00:00Z").getTime(), toFake: ["Date"] });
       const { hydrateChipProfile } = await import("../warmup-groups");
 
       mockDb.whatsapp_warmup_configs.push({
