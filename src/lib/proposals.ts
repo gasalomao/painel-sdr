@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+import { isClientAdminCached } from "@/lib/saas-limits";
 import {
   calculateProposalPricing,
   createDefaultProposalTemplate,
@@ -35,9 +36,18 @@ function safeJsonParse<T>(raw: unknown): T | null {
   }
 }
 
-export async function getProposalTemplateForClient(clientId: string): Promise<ProposalStudioTemplate> {
+export async function getProposalTemplateForClient(
+  clientId: string,
+  opts?: { isGenericTenant?: boolean },
+): Promise<ProposalStudioTemplate> {
+  const resolveGenericFlag = async (): Promise<boolean> => {
+    if (opts?.isGenericTenant !== undefined) return opts.isGenericTenant;
+    const isAdmin = clientId ? await isClientAdminCached(clientId).catch(() => false) : false;
+    return !isAdmin;
+  };
+
   if (!supabaseAdmin || !clientId) {
-    return createDefaultProposalTemplate();
+    return createDefaultProposalTemplate({ isGenericTenant: await resolveGenericFlag() });
   }
   const { data, error } = await supabaseAdmin
     .from("app_settings")
@@ -45,18 +55,24 @@ export async function getProposalTemplateForClient(clientId: string): Promise<Pr
     .eq("key", proposalTemplateKey(clientId))
     .maybeSingle();
 
+  const isGenericTenant = await resolveGenericFlag();
   if (error || !data?.value) {
-    return createDefaultProposalTemplate();
+    return createDefaultProposalTemplate({ isGenericTenant });
   }
   const parsed = safeJsonParse<unknown>(data.value);
-  return normalizeProposalTemplate(parsed);
+  return normalizeProposalTemplate(parsed, { isGenericTenant });
 }
 
 export async function saveProposalTemplateForClient(
   clientId: string,
   templateInput: unknown,
+  opts?: { isGenericTenant?: boolean },
 ): Promise<ProposalStudioTemplate> {
-  const normalized = normalizeProposalTemplate(templateInput);
+  const isGenericTenant =
+    opts?.isGenericTenant !== undefined
+      ? opts.isGenericTenant
+      : !(clientId ? await isClientAdminCached(clientId).catch(() => false) : false);
+  const normalized = normalizeProposalTemplate(templateInput, { isGenericTenant });
   if (!supabaseAdmin) {
     throw new Error("Banco de dados indisponível");
   }
@@ -74,25 +90,63 @@ export async function saveProposalTemplateForClient(
   return normalized;
 }
 
+function proposalIndexItemKey(clientId: string, token: string): string {
+  return `proposal_idx:${clientId}:${token}`;
+}
+
 export async function getProposalIndexForClient(clientId: string): Promise<ProposalIndexEntry[]> {
   if (!supabaseAdmin || !clientId) return [];
+  const byToken = new Map<string, ProposalIndexEntry>();
+
+  try {
+    type LikeChain = {
+      order?: (col: string, opts?: { ascending?: boolean }) => LikeChain;
+      limit?: (n: number) => Promise<{ data?: Array<{ value?: string }> | null; error?: unknown }>;
+      then?: PromiseLike<{ data?: Array<{ value?: string }> | null; error?: unknown }>["then"];
+    };
+    const baseSelect = supabaseAdmin.from("app_settings").select("key, value") as unknown as {
+      like?: (col: string, pat: string) => LikeChain;
+    };
+    if (typeof baseSelect.like === "function") {
+      let q: LikeChain = baseSelect.like("key", `proposal_idx:${clientId}:%`);
+      if (typeof q.order === "function") q = q.order("updated_at", { ascending: false });
+      const res = typeof q.limit === "function" ? await q.limit(500) : await (q as unknown as Promise<{ data?: Array<{ value?: string }> | null }>);
+      for (const row of res?.data || []) {
+        const entry = safeJsonParse<ProposalIndexEntry>(row?.value);
+        if (entry && typeof entry.token === "string") {
+          byToken.set(entry.token, entry);
+        }
+      }
+    }
+  } catch {
+    // fallback para índice legado abaixo
+  }
+
   const { data, error } = await supabaseAdmin
     .from("app_settings")
     .select("value")
     .eq("key", proposalIndexKey(clientId))
     .maybeSingle();
-  if (error || !data?.value) return [];
-  const parsed = safeJsonParse<unknown>(data.value);
-  if (!Array.isArray(parsed)) return [];
-  return parsed.filter(
-    (entry): entry is ProposalIndexEntry =>
-      Boolean(entry) && typeof entry === "object" && typeof (entry as ProposalIndexEntry).token === "string",
+  if (!error && data?.value) {
+    const parsed = safeJsonParse<unknown>(data.value);
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (entry && typeof entry === "object" && typeof (entry as ProposalIndexEntry).token === "string") {
+          if (!byToken.has((entry as ProposalIndexEntry).token)) {
+            byToken.set((entry as ProposalIndexEntry).token, entry as ProposalIndexEntry);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(byToken.values()).sort(
+    (a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""),
   );
 }
 
 async function upsertProposalIndexEntry(clientId: string, doc: ProposalDocument): Promise<void> {
   if (!supabaseAdmin) return;
-  const existing = await getProposalIndexForClient(clientId);
   const entry: ProposalIndexEntry = {
     token: doc.token,
     leadId: doc.leadId,
@@ -106,15 +160,32 @@ async function upsertProposalIndexEntry(clientId: string, doc: ProposalDocument)
     status: doc.status,
     updatedAt: doc.updatedAt,
   };
-  const next = [entry, ...existing.filter((item) => item.token !== doc.token)].slice(0, 200);
+
+  // Grava cada entrada em chave própria (proposal_idx:<clientId>:<token>) evitando
+  // race conditions e truncamento silencioso de blobs JSON de 200 itens.
   await supabaseAdmin.from("app_settings").upsert(
     {
-      key: proposalIndexKey(clientId),
-      value: JSON.stringify(next),
+      key: proposalIndexItemKey(clientId, doc.token),
+      value: JSON.stringify(entry),
       updated_at: doc.updatedAt,
     },
     { onConflict: "key" },
   );
+
+  // Fallback apenas para ambientes/mocks sem suporte a `.like()`
+  const probe = supabaseAdmin.from("app_settings").select("key") as unknown as { like?: unknown };
+  if (typeof probe.like !== "function") {
+    const existing = await getProposalIndexForClient(clientId);
+    const next = [entry, ...existing.filter((item) => item.token !== doc.token)];
+    await supabaseAdmin.from("app_settings").upsert(
+      {
+        key: proposalIndexKey(clientId),
+        value: JSON.stringify(next),
+        updated_at: doc.updatedAt,
+      },
+      { onConflict: "key" },
+    );
+  }
 }
 
 export async function getProposalDocumentByToken(token: string): Promise<ProposalDocument | null> {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 
 /**
  * POST /api/leads/save
@@ -25,6 +26,8 @@ export async function POST(req: NextRequest) {
   if (!session.ok) {
     return NextResponse.json({ error: "Não autorizado" }, { status: 401 });
   }
+  const denied = requireFeatureAccess(session, ["leads", "chat"]);
+  if (denied) return denied;
   if (!supabase) {
     return NextResponse.json({ error: "DB indisponível" }, { status: 500 });
   }

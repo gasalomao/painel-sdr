@@ -9,6 +9,14 @@ type DbRow = Record<string, unknown>;
 const TENANT_A = "00000000-0000-0000-0000-0000000000a1";
 const TENANT_B = "00000000-0000-0000-0000-0000000000b2";
 
+vi.hoisted(() => {
+  process.env.EVOLUTION_API_URL ||= "http://evo.local:8080";
+  process.env.EVOLUTION_API_KEY ||= "evo-test-key";
+  process.env.EVOLUTION_WEBHOOK_SECRET ||= "evo-webhook-secret-test";
+  process.env.EVOLUTION_GO_URL ||= "http://evogo.local:4000";
+  process.env.EVOLUTION_GO_KEY ||= "go-test-key";
+});
+
 const dbTables = vi.hoisted(
   (): Record<string, DbRow[]> => ({
     app_settings: [],
@@ -531,6 +539,7 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -1047,6 +1056,7 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
 
   it("C6 + C7 + C8: agent-followup-worker respeita governador + composing + pacing; evolution-go filtra shield/@g.us/ACK; channel.sendMedia fallback único", async () => {
     const nowMs = Date.parse("2026-11-30T15:00:00Z");
+    vi.useFakeTimers({ now: nowMs, toFake: ["Date"] });
 
     // 1. C6: agent-followup-worker adia chip bloqueado e envia com composing quando saudável
     process.env.AGENT_FOLLOWUP_WORKER_ENABLED = "true";

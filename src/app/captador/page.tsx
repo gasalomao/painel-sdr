@@ -565,12 +565,30 @@ export default function CaptadorPage() {
     });
   }
 
+  function sanitizeCsvCell(raw: unknown): string {
+    const str = raw === null || raw === undefined ? "" : String(raw);
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+
+  function downloadCsvFile(filename: string, matrix: unknown[][]) {
+    const csvBody = matrix.map((row) => row.map(sanitizeCsvCell).join(",")).join("\r\n");
+    const blob = new Blob(["\uFEFF" + csvBody], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function handleExport() {
-    const XLSX = await import("xlsx");
     const niche = niches.split("\n")[0]?.trim().replace(/\s+/g, "_") || "Leads";
     const region = regions.split("\n")[0]?.trim().replace(/\s+/g, "_") || "Exportados";
 
-    // ---- ABA 1: Leads (linha por lead, todas as colunas principais) ----
+    // ---- Leads (linha por lead, todas as colunas principais) ----
     const header = [
       "Nome", "Telefone", "Categoria", "Endereço", "CEP", "Avaliação", "Nº Reviews",
       "Faixa Preço", "Aberto Agora", "Website", "Instagram", "Facebook",
@@ -631,49 +649,9 @@ export default function CaptadorPage() {
         enrich?.managementTools?.length ? enrich.managementTools.join(", ") : "",
       ];
     });
-    const wsLeads = XLSX.utils.aoa_to_sheet([header, ...rows]);
 
-    // ---- ABA 2: Reviews detalhadas (uma linha por review) ----
-    const reviewsHeader = ["Negócio", "Autor", "Nota", "Data", "Texto", "Qtd Fotos Review", "Resposta Dono", "Útil"];
-    const reviewsRows: (string | number)[][] = [];
-    for (const l of leads) {
-      if (!l.reviewsDetalhes?.length) continue;
-      for (const r of l.reviewsDetalhes) {
-        reviewsRows.push([
-          l.name, r.autor || "", r.nota || "", r.data || "",
-          (r.texto || "").slice(0, 32000),
-          r.fotos?.length || 0,
-          r.respostaDono ? r.respostaDono.slice(0, 32000) : "",
-          r.util || 0,
-        ]);
-      }
-    }
-    const wsReviews = reviewsRows.length > 0
-      ? XLSX.utils.aoa_to_sheet([reviewsHeader, ...reviewsRows])
-      : XLSX.utils.aoa_to_sheet([reviewsHeader, ["—", "Nenhuma review capturada", "", "", "", "", "", ""]]);
-
-    // ---- ABA 3: Fotos (todas as URLs, com referência ao negócio) ----
-    const fotosHeader = ["Negócio", "URL Foto"];
-    const fotosRows: string[][] = [];
-    for (const l of leads) {
-      if (!l.photos?.length) continue;
-      for (const url of l.photos) fotosRows.push([l.name, url]);
-    }
-    const wsFotos = fotosRows.length > 0
-      ? XLSX.utils.aoa_to_sheet([fotosHeader, ...fotosRows])
-      : XLSX.utils.aoa_to_sheet([fotosHeader, ["—", "Nenhuma foto capturada"]]);
-
-    // Larguras amigáveis
-    wsLeads["!cols"] = Array(header.length).fill({ wch: 22 });
-    wsReviews["!cols"] = Array(reviewsHeader.length).fill({ wch: 28 });
-    wsFotos["!cols"] = [{ wch: 30 }, { wch: 80 }];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, wsLeads, "Leads");
-    XLSX.utils.book_append_sheet(wb, wsReviews, "Reviews");
-    XLSX.utils.book_append_sheet(wb, wsFotos, "Fotos");
-    XLSX.writeFile(wb, `${niche}_${region}.xlsx`);
-    addLog(`Exportado: ${leads.length} leads, ${reviewsRows.length} reviews, ${fotosRows.length} fotos.`, "success");
+    downloadCsvFile(`${niche}_${region}.csv`, [header, ...rows]);
+    addLog(`Exportado CSV: ${leads.length} leads.`, "success");
   }
 
   // Estatísticas calculadas dinamicamente

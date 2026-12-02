@@ -7,6 +7,7 @@ import {
   type CrmServiceTagKey,
 } from "@/lib/proposals";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export const dynamic = "force-dynamic";
@@ -130,6 +131,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "leads");
+    if (denied) return denied;
 
     const db = supabaseAdmin;
     if (!db) {
@@ -251,18 +254,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       return query;
     };
 
-    const sentTargetsPromise = db
-      .from("campaign_targets")
-      .select("remote_jid")
-      .eq("status", "sent")
-      .eq("client_id", auth.clientId);
-
-    const [sentTargetsRes, initialLeadsRes] = await Promise.all([
-      sentTargetsPromise,
-      buildLeadsQuery(LEAD_LIST_COLUMNS, false),
-    ]);
-
-    let leadsRes = initialLeadsRes;
+    let leadsRes = await buildLeadsQuery(LEAD_LIST_COLUMNS, false);
     if (leadsRes?.error) {
       leadsRes = await buildLeadsQuery("*", true);
     }
@@ -271,15 +263,33 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ error: leadsRes.error.message }, { status: 500 });
     }
 
-    const sentJids = Array.isArray(sentTargetsRes?.data)
-      ? (sentTargetsRes.data as { remote_jid?: string }[])
-          .map((t) => t.remote_jid)
-          .filter((jid): jid is string => typeof jid === "string" && jid.length > 0)
-      : [];
-
     const rawLeads = Array.isArray(leadsRes?.data)
       ? (leadsRes.data as unknown as Record<string, unknown>[])
       : [];
+
+    const pageJids = Array.from(
+      new Set(
+        rawLeads
+          .map((l) => (typeof l.remoteJid === "string" ? l.remoteJid.trim() : ""))
+          .filter(Boolean),
+      ),
+    );
+
+    let sentJids: string[] = [];
+    if (pageJids.length > 0) {
+      const sentTargetsRes = await db
+        .from("campaign_targets")
+        .select("remote_jid")
+        .eq("status", "sent")
+        .eq("client_id", auth.clientId)
+        .in("remote_jid", pageJids);
+      sentJids = Array.isArray(sentTargetsRes?.data)
+        ? (sentTargetsRes.data as { remote_jid?: string }[])
+            .map((t) => t.remote_jid)
+            .filter((jid): jid is string => typeof jid === "string" && jid.length > 0)
+        : [];
+    }
+
     const projectedLeads = rawLeads.map(projectLightweightLeadRow);
 
     return NextResponse.json({

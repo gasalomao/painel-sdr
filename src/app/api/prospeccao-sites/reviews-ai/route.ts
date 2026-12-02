@@ -21,6 +21,9 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requireClientId(req);
     if (!ctx.ok) return ctx.response;
+    if (!ctx.isAdmin || ctx.impersonating) {
+      return NextResponse.json({ success: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+    }
     const denied = requireFeatureAccess(ctx, "prospeccao_sites");
     if (denied) return denied;
 
@@ -29,7 +32,7 @@ export async function POST(req: NextRequest) {
       ? body.lead_ids.map((x: any) => Number(x)).filter((n: number) => Number.isInteger(n) && n > 0).slice(0, 50)
       : [];
     const requestedModel = String(body?.model || "").trim();
-    const model = ctx.isAdmin ? requestedModel : await resolveModelForClient(ctx.clientId);
+    const model = requestedModel || (await resolveModelForClient(ctx.clientId));
     if (!leadIds.length) return NextResponse.json({ success: false, error: "lead_ids é obrigatório (máx 50)" }, { status: 400 });
     if (!model) return NextResponse.json({ success: false, error: "model é obrigatório" }, { status: 400 });
 
@@ -76,6 +79,9 @@ export async function GET(req: NextRequest) {
   try {
     const ctx = await requireClientId(req);
     if (!ctx.ok) return ctx.response;
+    if (!ctx.isAdmin || ctx.impersonating) {
+      return NextResponse.json({ success: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+    }
     const denied = requireFeatureAccess(ctx, "prospeccao_sites");
     if (denied) return denied;
 
@@ -85,29 +91,24 @@ export async function GET(req: NextRequest) {
 
     // Resumo cacheado do lead (coluna) — com fallback pra reviews_ai_logs
     if (leadId && !logs) {
-      if (!ctx.isAdmin) {
-        const { data: leadOwned } = await supabase
-          .from("leads_extraidos")
-          .select("id")
-          .eq("id", leadId)
-          .eq("client_id", ctx.clientId)
-          .maybeSingle();
-        if (!leadOwned) {
-          return NextResponse.json({ success: false, error: "Lead não encontrado" }, { status: 404 });
-        }
+      const { data: leadOwned } = await supabase
+        .from("leads_extraidos")
+        .select("id")
+        .eq("id", leadId)
+        .eq("client_id", ctx.clientId)
+        .maybeSingle();
+      if (!leadOwned) {
+        return NextResponse.json({ success: false, error: "Lead não encontrado" }, { status: 404 });
       }
       const { getCachedReviewsSummary } = await import("@/lib/reviews-ai");
-      const resumo = await getCachedReviewsSummary({ leadId });
-      let leadLogsQ = supabase
+      const resumo = await getCachedReviewsSummary({ leadId, clientId: ctx.clientId });
+      const { data: leadLogs, error } = await supabase
         .from("reviews_ai_logs")
         .select("*")
         .eq("lead_id", leadId)
+        .eq("client_id", ctx.clientId)
         .order("created_at", { ascending: false })
         .limit(20);
-      if (!ctx.isAdmin) {
-        leadLogsQ = leadLogsQ.eq("client_id", ctx.clientId);
-      }
-      const { data: leadLogs, error } = await leadLogsQ;
       return NextResponse.json({
         success: true,
         resumo,
@@ -117,9 +118,12 @@ export async function GET(req: NextRequest) {
     }
 
     // Últimos logs globais do cliente
-    let q = supabase.from("reviews_ai_logs").select("*").order("created_at", { ascending: false }).limit(limit);
-    if (!ctx.isAdmin) q = q.eq("client_id", ctx.clientId);
-    const { data, error } = await q;
+    const { data, error } = await supabase
+      .from("reviews_ai_logs")
+      .select("*")
+      .eq("client_id", ctx.clientId)
+      .order("created_at", { ascending: false })
+      .limit(limit);
     if (error) {
       // 42P01 = tabela da migração ainda não criada
       return NextResponse.json({ success: true, logs: [], logsAvailable: false, needsMigration: true });

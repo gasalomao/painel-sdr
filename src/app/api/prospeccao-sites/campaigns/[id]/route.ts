@@ -13,6 +13,9 @@ export const dynamic = "force-dynamic";
 async function ownsProspeccaoCampaign(req: NextRequest, id: string) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return { ok: false as const, res: ctx.response };
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return { ok: false as const, res: NextResponse.json({ success: false, error: "Acesso restrito ao administrador." }, { status: 403 }) };
+  }
   const denied = requireFeatureAccess(ctx, "prospeccao_sites");
   if (denied) return { ok: false as const, res: denied };
   const { data } = await supabase

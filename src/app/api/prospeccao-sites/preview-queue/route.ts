@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { validateCampaignInstanceAccess } from "@/lib/campaign-instance-access";
 import {
   cancelScheduledPreviewDelivery,
@@ -14,6 +15,11 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  if (!auth.isAdmin || auth.impersonating) {
+    return NextResponse.json({ ok: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+  }
+  const denied = requireFeatureAccess(auth, "prospeccao_sites");
+  if (denied) return denied;
 
   const { searchParams } = new URL(req.url);
   const status = searchParams.get("status");
@@ -24,6 +30,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
+  if (!auth.isAdmin || auth.impersonating) {
+    return NextResponse.json({ ok: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+  }
+  const denied = requireFeatureAccess(auth, "prospeccao_sites");
+  if (denied) return denied;
 
   let body: Record<string, unknown>;
   try {

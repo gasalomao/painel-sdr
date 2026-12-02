@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { formatChatMessageLine, hashChatContent } from "@/lib/organizer-hash";
 
@@ -12,6 +13,8 @@ export async function PATCH(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, ["leads", "chat"]);
+    if (denied) return denied;
 
     const db = supabaseAdmin;
     if (!db) {

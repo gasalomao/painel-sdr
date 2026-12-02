@@ -5,11 +5,18 @@ import { NextRequest } from "next/server";
 const state = vi.hoisted(() => ({
   clientId: "tenant-1",
   ownedCampaign: true,
+  disparoEnabled: true,
   deletedCampaignIds: [] as string[],
 }));
 
 vi.mock("@/lib/tenant", () => ({
-  requireClientId: vi.fn(async () => ({ ok: true, clientId: state.clientId, isAdmin: false })),
+  requireClientId: vi.fn(async () => ({
+    ok: true,
+    clientId: state.clientId,
+    isAdmin: false,
+    impersonating: false,
+    claims: { features: { disparo: state.disparoEnabled } },
+  })),
 }));
 vi.mock("@/lib/supabase_admin", () => ({
   supabaseAdmin: {
@@ -51,7 +58,17 @@ vi.mock("@/lib/supabase_admin", () => ({
 describe("/api/campaigns/logs BFF", () => {
   beforeEach(() => {
     state.ownedCampaign = true;
+    state.disparoEnabled = true;
     state.deletedCampaignIds = [];
+  });
+
+  it("bloqueia acesso com 403 quando nenhuma feature de disparo/automacao/prospeccao está liberada", async () => {
+    state.disparoEnabled = false;
+    const { GET, DELETE } = await import("../route");
+    const getRes = await GET(new NextRequest("http://localhost/api/campaigns/logs?campaign_id=camp-1"));
+    const delRes = await DELETE(new NextRequest("http://localhost/api/campaigns/logs?campaign_id=camp-1", { method: "DELETE" }));
+    expect(getRes.status).toBe(403);
+    expect(delRes.status).toBe(403);
   });
 
   it("bloqueia leitura e deleção cross-tenant com 404", async () => {

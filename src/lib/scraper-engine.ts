@@ -236,13 +236,62 @@ type RunContext = {
   niche: string;
   region: string;
   validationInstance?: string;
+  activeBrowser?: any;
+  activeDetailsPage?: any;
 };
 
-let activeRun: RunContext | null = null;
+const MAX_CONCURRENT_BROWSERS = 2;
+const MAX_MANUAL_RETRIES = 3;
+const OWNER_CACHE_TTL_MS = 30 * 60_000;
+const OWNER_CACHE_MAX_ENTRIES = 100;
+
+const activeRunsByClient = new Map<string, RunContext>();
 let runGeneration = 0;
+let stealthPluginConfigured = false;
 const leadsByOwner = new Map<string, Lead[]>();
 const searchByOwner = new Map<string, { niche: string; region: string }>();
+const ownerLastTouchedAt = new Map<string, number>();
 const sseClients = new Map<ReadableStreamDefaultController, string | null>();
+
+function evictStaleOwnerCaches(): void {
+  const now = Date.now();
+  const activeKeys = new Set(
+    Array.from(activeRunsByClient.values()).map((r) => ownerKey(r.clientId, r.automationId))
+  );
+  for (const [key, touchedAt] of ownerLastTouchedAt) {
+    if (activeKeys.has(key)) continue;
+    if (now - touchedAt > OWNER_CACHE_TTL_MS) {
+      ownerLastTouchedAt.delete(key);
+      leadsByOwner.delete(key);
+      searchByOwner.delete(key);
+    }
+  }
+  if (ownerLastTouchedAt.size > OWNER_CACHE_MAX_ENTRIES) {
+    const oldestFirst = Array.from(ownerLastTouchedAt.entries()).sort((a, b) => a[1] - b[1]);
+    for (const [key] of oldestFirst) {
+      if (ownerLastTouchedAt.size <= OWNER_CACHE_MAX_ENTRIES) break;
+      if (activeKeys.has(key)) continue;
+      ownerLastTouchedAt.delete(key);
+      leadsByOwner.delete(key);
+      searchByOwner.delete(key);
+    }
+  }
+}
+
+function touchOwnerCache(key: string): void {
+  ownerLastTouchedAt.set(key, Date.now());
+  evictStaleOwnerCaches();
+}
+
+async function getConfiguredPuppeteer() {
+  const puppeteerExtra = (await import("puppeteer-extra")).default;
+  if (!stealthPluginConfigured) {
+    const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
+    puppeteerExtra.use(StealthPlugin());
+    stealthPluginConfigured = true;
+  }
+  return puppeteerExtra;
+}
 
 function normalizeClientId(clientId?: string | null): string | null {
   const normalized = typeof clientId === "string" ? clientId.trim() : "";
@@ -253,10 +302,16 @@ function ownerKey(clientId: string, automationId: string | null): string {
   return `${clientId}:${automationId || "manual"}`;
 }
 
-function hasRunAccess(clientId?: string | null, automationId: string | null = null): boolean {
+function getActiveRun(clientId?: string | null): RunContext | null {
   const normalized = normalizeClientId(clientId);
-  if (!normalized || !activeRun || activeRun.clientId !== normalized) return false;
-  return activeRun.automationId === automationId;
+  if (!normalized) return null;
+  return activeRunsByClient.get(normalized) || null;
+}
+
+function hasRunAccess(clientId?: string | null, automationId: string | null = null): boolean {
+  const run = getActiveRun(clientId);
+  if (!run) return false;
+  return run.automationId === automationId;
 }
 
 export function attachSseClient(ctrl: ReadableStreamDefaultController, clientId: string | null): void {
@@ -525,7 +580,8 @@ async function preloadCrmDedupeCache(clientId: string): Promise<CrmDedupeCache> 
       if (identity.phone) addPhone(identity.phone);
     },
     hasPlace(placeKey: string) {
-      return !!placeKey && places.has(placeKey);
+      const normalized = placeUrlKey(placeKey) || placeKey;
+      return !!normalized && places.has(normalized);
     },
   };
 }
@@ -741,7 +797,7 @@ function captureCount(row: AutomationCaptureRow): number {
 }
 
 async function checkpointCapture(run: RunContext, savedLeadId?: number, searchCursor?: CaptureSearchCursor): Promise<boolean> {
-  if (!run.keepRunning || activeRun !== run) return false;
+  if (!run.keepRunning || activeRunsByClient.get(run.clientId) !== run) return false;
   if (!run.automationId) {
     if (searchCursor) run.searchCursor = searchCursor;
     return true;
@@ -749,7 +805,7 @@ async function checkpointCapture(run: RunContext, savedLeadId?: number, searchCu
   if (!run.captureAttemptId) { run.keepRunning = false; return false; }
   const now = Date.now();
   const row = await updateAutomationCapture(run.clientId, run.automationId, current => {
-    if (!run.keepRunning || activeRun !== run || !captureMatches(run, current)) return null;
+    if (!run.keepRunning || activeRunsByClient.get(run.clientId) !== run || !captureMatches(run, current)) return null;
     const ids = readCaptureIds(current.scrape_filters);
     const goal = Number(current.scrape_max_leads) || 0;
     if (savedLeadId && goal > 0 && captureCount(current) >= goal && !ids.includes(savedLeadId)) return null;
@@ -791,7 +847,7 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
       sendRunLog(run, `⏭️ "${lead.name}" já estava no CRM (${dupSource}) — pulando`, "info");
       return null;
     }
-    if (!run.keepRunning || activeRun !== run || run.captureGoal > 0 && run.captureCount >= run.captureGoal) return null;
+    if (!run.keepRunning || activeRunsByClient.get(run.clientId) !== run || run.captureGoal > 0 && run.captureCount >= run.captureGoal) return null;
 
     // Schema do leads_extraidos: avaliacao (NUMERIC), reviews (INT). Notas:
     //   - O nome correto da coluna é `avaliacao`, NÃO `rating` — bug histórico
@@ -849,7 +905,7 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
       updated_at: new Date().toISOString(),
     };
 
-    if (!run.keepRunning || activeRun !== run || (run.captureGoal > 0 && run.captureCount >= run.captureGoal)) return null;
+    if (!run.keepRunning || activeRunsByClient.get(run.clientId) !== run || (run.captureGoal > 0 && run.captureCount >= run.captureGoal)) return null;
 
     let savedId: number | null = null;
 
@@ -917,7 +973,7 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
     }
 
     // Webhook realtime (best-effort): falha aqui não derruba o save.
-    if (!run.automationId && run.keepRunning && activeRun === run && settings.webhookEnabled && settings.mode === "realtime" && settings.webhookUrl) {
+    if (!run.automationId && run.keepRunning && activeRunsByClient.get(run.clientId) === run && settings.webhookEnabled && settings.mode === "realtime" && settings.webhookUrl) {
       try {
         const payload = formatLeadForN8n(lead, { niche: run.niche, region: run.region });
         await fetchPublicHttpUrl(settings.webhookUrl, {
@@ -943,7 +999,7 @@ async function saveLeadAndSync(lead: Lead, settings: ScraperSettings, run: RunCo
 
 async function runScraper(niches: string[], regions: string[], rawSettings: ScraperSettings, run: RunContext) {
   const settings = normalizeScraperSettingsForBackend(rawSettings as unknown as Record<string, unknown>) as unknown as ScraperSettings;
-  const isCurrentRun = () => activeRun === run && run.generation === runGeneration;
+  const isCurrentRun = () => activeRunsByClient.get(run.clientId) === run;
   const leadsStore = run.leads;
   const currentClientId = run.clientId;
   broadcastToClient(run.clientId, { event: "status", isScraping: true, isPaused: false, leadCount: 0 });
@@ -951,6 +1007,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
 
   let crmSkipped = 0;
   let manualFailures = 0;
+  let manualRetries = 0;
   const manualGoal = Number(settings.maxLeads) || 0;
   // ponytail: sessão manual vive neste processo; retomada após restart usa a automação persistida.
   while (isCurrentRun()) {
@@ -958,7 +1015,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
   let retryDelay = 0;
   let scraperError: string | null = null;
   let searchFailed = false;
-  let browser;
+  let browser: any;
   let reusableDetailsPage: any = null;
   let reusableDetailsHits = 0;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -977,9 +1034,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       }, 30_000);
       heartbeat.unref?.();
     }
-    const puppeteerExtra = (await import("puppeteer-extra")).default;
-    const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
-    puppeteerExtra.use(StealthPlugin());
+    const puppeteerExtra = await getConfiguredPuppeteer();
 
     let executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
     if (!executablePath) {
@@ -1065,6 +1120,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
     );
 
     browser = await puppeteerExtra.launch(launchOptions);
+    run.activeBrowser = browser;
     const page = await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     await page.setExtraHTTPHeaders({ "Accept-Language": "pt-BR,pt;q=0.9" });
@@ -1350,7 +1406,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       let lastCursorSave = 0;
       let unsavedSeenCount = 0;
       const saveSearchCursor = async (force = false): Promise<void> => {
-        if (!run.keepRunning || activeRun !== run) return;
+        if (!run.keepRunning || activeRunsByClient.get(run.clientId) !== run) return;
         const now = Date.now();
         if (!force && unsavedSeenCount < 5 && now - lastCursorSave < 10000) return;
         lastCursorSave = now;
@@ -2709,7 +2765,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
 
                   let semNovidade = 0;
                   let cachedCountAnterior = 0;
-                  const MAX_ROLAGENS = settings.captureAllReviews ? 1000 : hasYearFilter ? 60 : 25;
+                  const MAX_ROLAGENS = settings.captureAllReviews ? 60 : hasYearFilter ? 40 : 25;
                   // "Capturar todas" = paciência maior: o Maps carrega reviews
                   // em lazy chunks; 3 rodadas sem novidade (~3,5s) cortava
                   // listas longas no meio. 6 rodadas (~7s) cobre chunks lentos.
@@ -2963,7 +3019,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   if (total > 0) cardData.averageRating = (sum / total).toFixed(1);
                 } else if (reviewsDetalhes.length > 0) {
                   const rates = reviewsDetalhes
-                    .map((r: any) => parseFloat(String(r?.rating || "").replace(",", ".")))
+                    .map((r: any) => parseFloat(String(r?.nota ?? r?.rating ?? "").replace(",", ".")))
                     .filter((n: number) => !isNaN(n) && n > 0);
                   if (rates.length > 0) cardData.averageRating = (rates.reduce((a: number, b: number) => a + b, 0) / rates.length).toFixed(1);
                 }
@@ -3199,13 +3255,15 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
     scraperError = (err as Error).message || String(err);
     sendRunLog(run, `❌ Erro no scraper: ${scraperError}`, "error");
   } finally {
-    while (run.isPaused && run.keepRunning && isCurrentRun()) await sleep(1000);
-    const retryManual = !run.automationId && manualGoal > leadsStore.length && run.keepRunning && isCurrentRun();
+    const canRetryManual = !run.automationId && manualGoal > leadsStore.length && run.keepRunning && isCurrentRun();
+    const retryManual = canRetryManual && manualRetries < MAX_MANUAL_RETRIES;
     if (!retryManual) run.isStopping = true;
     if (heartbeat) clearInterval(heartbeat);
     if (heartbeatPending) await heartbeatPending;
     if (reusableDetailsPage) await reusableDetailsPage.close().catch(() => {});
     if (browser) await browser.close().catch(() => {});
+    run.activeDetailsPage = undefined;
+    run.activeBrowser = undefined;
     while (run.isPaused && run.keepRunning && isCurrentRun()) await sleep(1000);
     // Run SUBSTITUÍDO por forceRestart: só fecha o próprio browser e sai.
     // Resetar isScraping/marcar automação em erro aqui matava o run novo
@@ -3243,14 +3301,16 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       }
     }
     if (retryManual && run.keepRunning) {
+      manualRetries += 1;
       manualFailures = leadsStore.length > initialLeadCount ? 0 : manualFailures + 1;
       retryDelay = manualFailures === 0 ? 5_000 : Math.min(15 * 60_000, 15_000 * 2 ** Math.min(manualFailures - 1, 6));
-      sendRunLog(run, `Captura em ${leadsStore.length}/${manualGoal}. Nova tentativa em ${retryDelay / 1000}s; progresso e filtros preservados.`, "warning");
+      sendRunLog(run, `Captura em ${leadsStore.length}/${manualGoal}. Nova tentativa (${manualRetries}/${MAX_MANUAL_RETRIES}) em ${retryDelay / 1000}s; progresso e filtros preservados.`, "warning");
     } else {
     run.isScraping = false;
     run.isStopping = false;
     run.isPaused = false;
-    if (isCurrentRun()) activeRun = null;
+    if (isCurrentRun()) activeRunsByClient.delete(run.clientId);
+    touchOwnerCache(ownerKey(run.clientId, run.automationId));
     if (!run.automationId) {
       broadcastToClient(run.clientId, { event: "status", isScraping: false, isPaused: false, leadCount: leadsStore.length });
     }
@@ -3403,21 +3463,30 @@ export function startScraperRun(opts: StartOpts): { ok: boolean; error?: string;
   if (siteFilterMode === null) return { ok: false, error: "Modo de filtro de site inválido." };
   const minCapitalSocial = parseMinCapitalSocial(opts.minCapitalSocial);
   if (minCapitalSocial === null) return { ok: false, error: "Capital social mínimo deve ser um número >= 0." };
-  if (activeRun) {
-    if (!hasRunAccess(clientId, automationId)) {
-      return { ok: false, busy: true, error: "O extrator está ocupado por outra captura." };
+  const existingRun = activeRunsByClient.get(clientId);
+  if (existingRun) {
+    if (existingRun.automationId !== automationId) {
+      return { ok: false, busy: true, error: "Você já possui outra captura em andamento." };
     }
-    if (activeRun.isStopping) {
+    if (existingRun.isStopping) {
       return { ok: false, busy: true, error: "O extrator ainda está encerrando a captura anterior." };
     }
     if (!opts.forceRestart) return { ok: true, alreadyRunning: true };
-    if (automationId && activeRun.captureAttemptId === opts.captureAttemptId) {
+    if (automationId && existingRun.captureAttemptId === opts.captureAttemptId) {
       return { ok: false, busy: true, error: "Reinício exige uma nova tentativa persistida pelo worker." };
     }
-    activeRun.keepRunning = false;
-    activeRun.isScraping = false;
-    activeRun.isStopping = false;
-    activeRun.isPaused = false;
+    existingRun.keepRunning = false;
+    existingRun.isScraping = false;
+    existingRun.isStopping = false;
+    existingRun.isPaused = false;
+    void existingRun.activeDetailsPage?.close?.().catch?.(() => {});
+    void existingRun.activeBrowser?.close?.().catch?.(() => {});
+  } else if (activeRunsByClient.size >= MAX_CONCURRENT_BROWSERS) {
+    return {
+      ok: false,
+      busy: true,
+      error: `Limite global de ${MAX_CONCURRENT_BROWSERS} extrações simultâneas atingido. Aguarde uma concluir.`,
+    };
   }
 
   const generation = ++runGeneration;
@@ -3440,9 +3509,11 @@ export function startScraperRun(opts: StartOpts): { ok: boolean; error?: string;
     niche: opts.niches[0],
     region: opts.regions[0],
   };
-  activeRun = run;
-  leadsByOwner.set(ownerKey(clientId, automationId), leads);
-  searchByOwner.set(ownerKey(clientId, automationId), { niche: run.niche, region: run.region });
+  activeRunsByClient.set(clientId, run);
+  const key = ownerKey(clientId, automationId);
+  leadsByOwner.set(key, leads);
+  searchByOwner.set(key, { niche: run.niche, region: run.region });
+  touchOwnerCache(key);
   void runScraper(opts.niches, opts.regions, {
     webhookUrl: opts.webhookUrl,
     webhookEnabled: opts.webhookEnabled,
@@ -3482,39 +3553,45 @@ export function startScraperRun(opts: StartOpts): { ok: boolean; error?: string;
 }
 
 export function stopScraper(clientId: string | null, automationId: string | null = null): boolean {
-  if (!hasRunAccess(clientId, automationId) || !activeRun) return false;
-  const run = activeRun;
+  const run = getActiveRun(clientId);
+  if (!hasRunAccess(clientId, automationId) || !run) return false;
   run.keepRunning = false;
   run.isScraping = false;
   run.isStopping = true;
   run.isPaused = false;
+  void run.activeDetailsPage?.close?.().catch?.(() => {});
+  void run.activeBrowser?.close?.().catch?.(() => {});
   sendRunLog(run, "Parando robô...", "warning");
   return true;
 }
 
 export function pauseScraper(clientId: string | null, automationId: string | null = null): boolean {
-  if (!hasRunAccess(clientId, automationId) || !activeRun?.isScraping || activeRun.isStopping) return false;
-  activeRun.isPaused = true;
-  sendRunLog(activeRun, "Extração pausada.", "warning");
-  broadcastToClient(activeRun.clientId, { event: "status", isScraping: true, isPaused: true, leadCount: activeRun.leads.length });
+  const run = getActiveRun(clientId);
+  if (!hasRunAccess(clientId, automationId) || !run?.isScraping || run.isStopping) return false;
+  run.isPaused = true;
+  sendRunLog(run, "Extração pausada.", "warning");
+  broadcastToClient(run.clientId, { event: "status", isScraping: true, isPaused: true, leadCount: run.leads.length });
   return true;
 }
 
 export function resumeScraper(clientId: string | null, automationId: string | null = null): boolean {
-  if (!hasRunAccess(clientId, automationId) || !activeRun?.isScraping || !activeRun.isPaused || activeRun.isStopping) return false;
-  activeRun.isPaused = false;
-  sendRunLog(activeRun, "Extração retomada.", "info");
-  broadcastToClient(activeRun.clientId, { event: "status", isScraping: true, isPaused: false, leadCount: activeRun.leads.length });
+  const run = getActiveRun(clientId);
+  if (!hasRunAccess(clientId, automationId) || !run?.isScraping || !run.isPaused || run.isStopping) return false;
+  run.isPaused = false;
+  sendRunLog(run, "Extração retomada.", "info");
+  broadcastToClient(run.clientId, { event: "status", isScraping: true, isPaused: false, leadCount: run.leads.length });
   return true;
 }
 
 export function clearLeads(clientId: string | null, automationId: string | null = null): boolean {
   const normalized = normalizeClientId(clientId);
   if (!normalized) return false;
-  if (activeRun?.clientId === normalized) return false;
-  const leads = leadsByOwner.get(ownerKey(normalized, automationId)) || [];
+  if (activeRunsByClient.has(normalized)) return false;
+  const key = ownerKey(normalized, automationId);
+  const leads = leadsByOwner.get(key) || [];
   leads.length = 0;
-  leadsByOwner.set(ownerKey(normalized, automationId), leads);
+  leadsByOwner.set(key, leads);
+  touchOwnerCache(key);
   broadcastToClient(normalized, { event: "leads_update", leads: [], count: 0 });
   return true;
 }
@@ -3522,25 +3599,32 @@ export function clearLeads(clientId: string | null, automationId: string | null 
 export function getLeads(clientId: string | null, automationId: string | null = null): { leads: Lead[]; count: number } {
   const normalized = normalizeClientId(clientId);
   if (!normalized) return { leads: [], count: 0 };
-  if (activeRun?.clientId === normalized && activeRun.automationId !== automationId) return { leads: [], count: 0 };
-  const leads = leadsByOwner.get(ownerKey(normalized, automationId)) || [];
+  const run = activeRunsByClient.get(normalized);
+  if (run && run.automationId !== automationId) return { leads: [], count: 0 };
+  const key = ownerKey(normalized, automationId);
+  const leads = leadsByOwner.get(key) || [];
+  if (leadsByOwner.has(key)) touchOwnerCache(key);
   return { leads, count: leads.length };
 }
 
 export function getStatus(clientId: string | null, automationId: string | null = null): { isScraping: boolean; isPaused: boolean; leadCount: number; automationId?: string | null } {
   const normalized = normalizeClientId(clientId);
   if (!normalized) return { isScraping: false, isPaused: false, leadCount: 0 };
-  const leads = leadsByOwner.get(ownerKey(normalized, automationId)) || [];
-  if (!hasRunAccess(normalized, automationId) || !activeRun) return { isScraping: false, isPaused: false, leadCount: leads.length };
-  return { isScraping: activeRun.isScraping || activeRun.isStopping, isPaused: activeRun.isPaused, leadCount: leads.length, automationId: activeRun.automationId };
+  const key = ownerKey(normalized, automationId);
+  const leads = leadsByOwner.get(key) || [];
+  const run = activeRunsByClient.get(normalized);
+  if (!hasRunAccess(normalized, automationId) || !run) return { isScraping: false, isPaused: false, leadCount: leads.length };
+  return { isScraping: run.isScraping || run.isStopping, isPaused: run.isPaused, leadCount: leads.length, automationId: run.automationId };
 }
 
 export async function sendLeadsBatch(webhookUrl: string, clientId: string | null, automationId: string | null = null) {
   const normalized = normalizeClientId(clientId);
   if (!normalized) return { ok: false, error: "Extrator indisponível." };
-  if (activeRun?.clientId === normalized && activeRun.automationId !== automationId) return { ok: false, error: "Extrator indisponível." };
+  const run = activeRunsByClient.get(normalized);
+  if (run && run.automationId !== automationId) return { ok: false, error: "Extrator indisponível." };
   const key = ownerKey(normalized, automationId);
   const leads = [...(leadsByOwner.get(key) || [])];
+  if (leadsByOwner.has(key)) touchOwnerCache(key);
   if (!webhookUrl || leads.length === 0) return { ok: false, error: "Sem leads ou URL" };
   const search = searchByOwner.get(key);
   try {

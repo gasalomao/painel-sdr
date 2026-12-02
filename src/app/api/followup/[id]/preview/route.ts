@@ -122,26 +122,37 @@ export async function POST(
     const should_ai = force_ai === true || (camp.ai_enabled && camp.ai_model);
 
     if (should_ai) {
-      const { data: cfg } = await supabase
-        .from("ai_organizer_config")
-        .select("api_key")
-        .eq("id", 1)
-        .maybeSingle();
-      const apiKey = cfg?.api_key;
-      if (!apiKey) {
-        ai_error = "API key Gemini não configurada.";
+      const { getAiKeys } = await import("@/lib/ai-keys");
+      const { resolveModel } = await import("@/lib/ai-default-model");
+      const { providerOf } = await import("@/lib/ai-provider");
+      const keys = await getAiKeys();
+      const resolvedModel = (await resolveModel(camp.ai_model, auth.clientId)) || "gemini-2.5-flash";
+      const provider = providerOf(resolvedModel);
+      const hasProviderKey = Boolean(
+        (provider === "gemini" && keys.gemini) ||
+        (provider === "openrouter" && (keys.openrouter || keys.openrouterKeys?.length)) ||
+        (provider === "nvidia" && (keys.nvidia || keys.nvidiaAccounts?.length)) ||
+        (provider === "gateway" && (keys.gatewayBaseUrl || keys.gatewayEndpoints?.length)) ||
+        keys.gemini ||
+        keys.openrouter ||
+        keys.nvidia ||
+        keys.gatewayBaseUrl,
+      );
+      if (!hasProviderKey) {
+        ai_error = "Nenhuma API key de IA configurada para este provedor.";
       } else {
         try {
           ai_message = await personalizeFollowupWithAI({
             baseMessage: rendered,
             customPrompt: camp.ai_prompt || "",
-            model: camp.ai_model || "gemini-1.5-flash",
+            model: resolvedModel,
             nome_empresa: target.nome_negocio || "",
             ramo: target.ramo_negocio || "",
             history,
-            apiKey,
+            apiKey: keys.gemini || null,
             stepNumber: stepIdx + 1,
             campaignId: id,
+            campaignName: camp.name,
             clientId: auth.clientId,
             remoteJid: target.remote_jid,
           });

@@ -585,9 +585,14 @@ export default function LeadsPage() {
     return num;
   }
 
-  async function exportXLSX() {
+  function sanitizeCsvCell(raw: unknown): string {
+    const str = raw === null || raw === undefined ? "" : String(raw);
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+
+  async function exportCSV() {
     if (!clientId) return;
-    const XLSX = await import("xlsx");
 
     const res = await fetch("/api/leads?view=export");
     if (!res.ok) return;
@@ -595,33 +600,61 @@ export default function LeadsPage() {
     const data = Array.isArray(payload.leads) ? (payload.leads as Lead[]) : null;
     if (!data) return;
 
+    const headers = [
+      "Nome do Negócio",
+      "Sócio / Decisor",
+      "Canal WhatsApp",
+      "Telefone Principal",
+      "Telefone Reserva",
+      "CNPJ",
+      "Porte",
+      "E-mail",
+      "Categoria",
+      "Especialidade",
+      "Saúde do Site",
+      "Website",
+      "Score ICP",
+      "Avaliação",
+      "Etapa",
+      "Endereço",
+      "Data Extração",
+    ];
+
     const rows = data.map((l: Lead) => {
       const d = extractFullLeadCrmDossier(l as unknown as Record<string, unknown>);
-      return {
-        "Nome do Negócio": l.nome_negocio || "",
-        "Sócio / Decisor": d.socioDecisor || "",
-        "Canal WhatsApp": d.canalLabel || "",
-        "Telefone Principal": l.telefone || formatPhone(l.remoteJid),
-        "Telefone Reserva": d.telefoneAlternativoFormatted || "",
-        "CNPJ": d.cnpj || "",
-        "Porte": d.porte || "",
-        "E-mail": d.emailValidado || l.email || "",
-        "Categoria": l.ramo_negocio || "",
-        "Especialidade": d.servicoPrincipal || "",
-        "Saúde do Site": d.siteStatusLabel || (l.website ? "Com site" : "Sem site"),
-        "Website": l.website || d.discoveredRealWebsite || "",
-        "Score ICP": d.qualificationScore ?? "",
-        "Avaliação": l.rating || "",
-        "Etapa": statusLabel(l.status),
-        "Endereço": l.endereco || "",
-        "Data Extração": new Date(l.created_at).toLocaleDateString("pt-BR"),
-      };
+      return [
+        l.nome_negocio || "",
+        d.socioDecisor || "",
+        d.canalLabel || "",
+        l.telefone || formatPhone(l.remoteJid),
+        d.telefoneAlternativoFormatted || "",
+        d.cnpj || "",
+        d.porte || "",
+        d.emailValidado || l.email || "",
+        l.ramo_negocio || "",
+        d.servicoPrincipal || "",
+        d.siteStatusLabel || (l.website ? "Com site" : "Sem site"),
+        l.website || d.discoveredRealWebsite || "",
+        d.qualificationScore ?? "",
+        l.rating || "",
+        statusLabel(l.status),
+        l.endereco || "",
+        new Date(l.created_at).toLocaleDateString("pt-BR"),
+      ];
     });
 
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Leads CRM");
-    XLSX.writeFile(wb, `crm_leads_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    const csvBody = [headers, ...rows]
+      .map((row) => row.map(sanitizeCsvCell).join(","))
+      .join("\r\n");
+    const blob = new Blob(["\uFEFF" + csvBody], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `crm_leads_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   const handleDeleteLead = async (mode: "lead_only" | "all") => {
@@ -848,7 +881,7 @@ export default function LeadsPage() {
               <span>{syncProgress?.inFlight ? "Sincronizando..." : "Sincronizar fotos"}</span>
             </Button>
             
-            <Button variant="outline" size="sm" onClick={exportXLSX} className={styles.secondaryAction} aria-label="Exportar clientes para Excel">
+            <Button variant="outline" size="sm" onClick={exportCSV} className={styles.secondaryAction} aria-label="Exportar clientes para CSV">
               <Download className="size-3.5" /> Exportar
             </Button>
             </div>

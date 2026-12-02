@@ -31,9 +31,12 @@ export async function GET(req: NextRequest) {
     if (denied) return denied;
 
     const source = req.nextUrl.searchParams.get("source");
-    let q = supabase.from("automations").select("*").order("created_at", { ascending: false });
-    if (!ctx.isAdmin) q = q.eq("client_id", ctx.clientId);
-    if (source) q = q.filter("scrape_filters->>_source", "eq", source);
+    const qBase = supabase
+      .from("automations")
+      .select("*")
+      .eq("client_id", ctx.clientId)
+      .order("created_at", { ascending: false });
+    const q = source ? qBase.filter("scrape_filters->>_source", "eq", source) : qBase;
     const { data, error } = await q;
     if (error) throw error;
     return NextResponse.json({ success: true, automations: data || [] });
@@ -269,7 +272,7 @@ export async function POST(req: NextRequest) {
       dispatch_media_file_name: body.dispatch_media_file_name || null,
       dispatch_media_mimetype: body.dispatch_media_mimetype || null,
       lead_intelligence_enabled: !!body.lead_intelligence_enabled,
-      site_generation_enabled: body.site_generation_enabled !== undefined ? !!body.site_generation_enabled : true,
+      site_generation_enabled: body.site_generation_enabled !== undefined ? !!body.site_generation_enabled : false,
       site_generation_mode: typeof body.site_generation_mode === "string" ? body.site_generation_mode : "imediato",
       site_generation_prompt: typeof body.site_generation_prompt === "string" ? body.site_generation_prompt : null,
       followup_enabled: body.followup_enabled !== false, // default TRUE; só FALSE se vier explicitamente

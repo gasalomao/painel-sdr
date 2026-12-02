@@ -184,15 +184,18 @@ export interface ReviewsAiResult {
 }
 
 /** Lê o resumo cacheado do lead (coluna nova ou intelligence) com fallback pra reviews_ai_logs. */
-export async function getCachedReviewsSummary(leadIdOrJid: { leadId?: number; remoteJid?: string }): Promise<string | null> {
+export async function getCachedReviewsSummary(leadIdOrJid: { leadId?: number; remoteJid?: string; clientId?: string | null }): Promise<string | null> {
+  const scopedClientId = typeof leadIdOrJid.clientId === "string" && leadIdOrJid.clientId.trim() ? leadIdOrJid.clientId.trim() : null;
   try {
     let q = supabaseAdmin.from("leads_extraidos").select("resumo_avaliacoes, resumo_avaliacoes_at, intelligence");
     q = leadIdOrJid.leadId != null ? q.eq("id", leadIdOrJid.leadId) : q.eq("remoteJid", leadIdOrJid.remoteJid!);
+    if (scopedClientId) q = q.eq("client_id", scopedClientId);
     const { data, error } = await q.maybeSingle();
     if (error && isMissingColumn(error)) {
       // Fallback sem colunas novas
       let qRetry = supabaseAdmin.from("leads_extraidos").select("intelligence");
       qRetry = leadIdOrJid.leadId != null ? qRetry.eq("id", leadIdOrJid.leadId) : qRetry.eq("remoteJid", leadIdOrJid.remoteJid!);
+      if (scopedClientId) qRetry = qRetry.eq("client_id", scopedClientId);
       const { data: retryData } = await qRetry.maybeSingle();
       const intelResumo = (retryData?.intelligence as any)?.resumo_avaliacoes;
       const intelAt = (retryData?.intelligence as any)?.resumo_avaliacoes_at;
@@ -217,6 +220,7 @@ export async function getCachedReviewsSummary(leadIdOrJid: { leadId?: number; re
   try {
     let q = supabaseAdmin.from("reviews_ai_logs").select("response, created_at");
     q = leadIdOrJid.leadId != null ? q.eq("lead_id", leadIdOrJid.leadId) : q.eq("remote_jid", leadIdOrJid.remoteJid!);
+    if (scopedClientId) q = q.eq("client_id", scopedClientId);
     const { data, error } = await q.order("created_at", { ascending: false }).limit(1).maybeSingle();
     if (!error && data?.response) {
       const fresh = !data.created_at || Date.now() - new Date(data.created_at).getTime() < CACHE_TTL_MS;
@@ -242,23 +246,27 @@ export async function summarizeReviewsForLead(opts: {
   source?: "manual" | "automation" | "campaign" | "capture";
   automationId?: string | null;
 }): Promise<ReviewsAiResult | { error: string }> {
+  const scopedClientId = typeof opts.clientId === "string" && opts.clientId.trim() ? opts.clientId.trim() : null;
+
   // 1) Tentativa completa com todas as colunas novas + clássicas
-  const { data: lead, error } = await supabaseAdmin
+  let primaryQuery = supabaseAdmin
     .from("leads_extraidos")
     .select(`id, client_id, "remoteJid", nome_negocio, ramo_negocio, categoria, avaliacao, reviews,
              intelligence, observacoes,
              reviews_detalhes, featured_reviews, review_topics, distribuicao_estrelas,
              resumo_avaliacoes, resumo_avaliacoes_at`)
-    .eq("id", opts.leadId)
-    .maybeSingle();
+    .eq("id", opts.leadId);
+  if (scopedClientId) primaryQuery = primaryQuery.eq("client_id", scopedClientId);
+  const { data: lead, error } = await primaryQuery.maybeSingle();
 
   if (error && isMissingColumn(error)) {
     // 2) Fallback para schema sem migração (apenas colunas originais seguras)
-    const retry = await supabaseAdmin
+    let retryQuery = supabaseAdmin
       .from("leads_extraidos")
       .select(`id, client_id, "remoteJid", nome_negocio, ramo_negocio, categoria, avaliacao, reviews, intelligence, observacoes`)
-      .eq("id", opts.leadId)
-      .maybeSingle();
+      .eq("id", opts.leadId);
+    if (scopedClientId) retryQuery = retryQuery.eq("client_id", scopedClientId);
+    const retry = await retryQuery.maybeSingle();
     if (retry.error || !retry.data) return { error: retry.error?.message || "Lead não encontrado" };
 
     // Cache hit no intelligence?
@@ -371,24 +379,32 @@ async function processLead(
 
   // Persistência: tenta coluna nova, se falhar salva dentro de intelligence.resumo_avaliacoes
   let persisted = false;
+  const effectiveClientId =
+    (typeof opts.clientId === "string" && opts.clientId.trim()) ||
+    (typeof lead.client_id === "string" && lead.client_id.trim()) ||
+    null;
   try {
-    const { error: updErr } = await supabaseAdmin
-      .from("leads_extraidos")
-      .update({ resumo_avaliacoes: resumo, resumo_avaliacoes_at: new Date().toISOString() })
-      .eq("id", lead.id);
-    if (!updErr) {
-      persisted = true;
-    } else if (isMissingColumn(updErr)) {
-      const mergedIntel = {
-        ...(typeof lead.intelligence === "object" && lead.intelligence ? lead.intelligence : {}),
-        resumo_avaliacoes: resumo,
-        resumo_avaliacoes_at: new Date().toISOString(),
-      };
-      const { error: intelErr } = await supabaseAdmin
+    if (effectiveClientId) {
+      const { error: updErr } = await supabaseAdmin
         .from("leads_extraidos")
-        .update({ intelligence: mergedIntel })
-        .eq("id", lead.id);
-      persisted = !intelErr;
+        .update({ resumo_avaliacoes: resumo, resumo_avaliacoes_at: new Date().toISOString() })
+        .eq("id", lead.id)
+        .eq("client_id", effectiveClientId);
+      if (!updErr) {
+        persisted = true;
+      } else if (isMissingColumn(updErr)) {
+        const mergedIntel = {
+          ...(typeof lead.intelligence === "object" && lead.intelligence ? lead.intelligence : {}),
+          resumo_avaliacoes: resumo,
+          resumo_avaliacoes_at: new Date().toISOString(),
+        };
+        const { error: intelErr } = await supabaseAdmin
+          .from("leads_extraidos")
+          .update({ intelligence: mergedIntel })
+          .eq("id", lead.id)
+          .eq("client_id", effectiveClientId);
+        persisted = !intelErr;
+      }
     }
   } catch {
     persisted = false;

@@ -23,6 +23,9 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return NextResponse.json({ ok: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+  }
   const denied = requireFeatureAccess(ctx, "prospeccao_sites");
   if (denied) return denied;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
@@ -51,15 +54,26 @@ export async function GET(req: NextRequest) {
     sort === "reviews" ? "reviews" :
     "created_at";
 
-  const baseSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, instagram, ig_scoped_id, instagram_confidence, instagram_source, maps_url, place_id, year_established, owner_name, business_details, created_at, opt_out, primeiro_contato_source, primeiro_contato_at, resumo_avaliacoes, previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em";
+  const baseSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, status, avaliacao, reviews, website, instagram, ig_scoped_id, instagram_confidence, instagram_source, maps_url, place_id, year_established, owner_name, business_details, created_at, opt_out, primeiro_contato_source, primeiro_contato_at, resumo_avaliacoes, previa_status, link_previa, previa_qa_score, previa_error, reuniao_horario_confirmado, reuniao_resumo, previa_pronta_em";
 
-  // Disparo status: return set of remote_jids that received a sent disparo
+  // Disparo status: return set of remote_jids that received a sent disparo (bounded / optionally scoped to ?jids=)
   if (url.searchParams.get("disparo_status")) {
-    const { data: sentTargets } = await supabaseAdmin
+    const jidsParam = (url.searchParams.get("jids") || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 200);
+    let dtq = supabaseAdmin
       .from("campaign_targets")
       .select("remote_jid")
       .eq("status", "sent")
       .eq("client_id", ctx.clientId);
+    if (jidsParam.length > 0) {
+      dtq = dtq.in("remote_jid", jidsParam);
+    } else {
+      dtq = dtq.limit(2000);
+    }
+    const { data: sentTargets } = await dtq;
     return NextResponse.json({
       ok: true,
       disparoJids: (sentTargets || []).map((t: any) => t.remote_jid),
@@ -78,7 +92,9 @@ export async function GET(req: NextRequest) {
     if (channelFilter === "owner_direct") qq = qq.in("business_details->enrichment->>whatsappChannelType", ["socio_direto", "provavel_socio"]);
     else if (channelFilter === "reception") qq = qq.eq("business_details->enrichment->>whatsappChannelType", "recepcao_comercial");
     else if (channelFilter === "paid_traffic") qq = qq.eq("business_details->enrichment->>hasPaidTrafficTag", "true");
-    else if (channelFilter === "com_instagram") qq = qq.not("instagram", "is", null).neq("instagram", "");
+    else if (channelFilter === "com_instagram" || channelFilter === "instagram") qq = qq.not("instagram", "is", null).neq("instagram", "");
+    else if (channelFilter === "whatsapp") qq = qq.not("remoteJid", "is", null).neq("remoteJid", "").not("remoteJid", "like", "ig%");
+    else if (channelFilter === "cascade") qq = qq.or("and(remoteJid.not.is.null,remoteJid.neq.),and(instagram.not.is.null,instagram.neq.)");
     if (ignoreOptOut) qq = qq.eq("opt_out", false);
     if (ratingMin > 0) qq = qq.gte("avaliacao", ratingMin);
     if (ratingMax > 0) qq = qq.lte("avaliacao", ratingMax);
@@ -116,7 +132,7 @@ export async function GET(req: NextRequest) {
   }
   // ponytail: se coluna maps_url/place_id/year_established/business_details/owner_name não existe no DB, retry sem elas
   if (error && /maps_url|place_id|year_established|business_details|owner_name|instagram/.test(error.message)) {
-    const fallbackSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, avaliacao, reviews, website, instagram, created_at, opt_out, primeiro_contato_source, primeiro_contato_at";
+    const fallbackSelect = "id, remoteJid, nome_negocio, telefone, ramo_negocio, endereco, status, avaliacao, reviews, website, instagram, created_at, opt_out, primeiro_contato_source, primeiro_contato_at";
     const r2 = await buildQuery(fallbackSelect, false);
     data = r2.data; error = r2.error; count = r2.count;
   }
@@ -148,6 +164,9 @@ export async function GET(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return NextResponse.json({ ok: false, error: "Acesso restrito ao administrador." }, { status: 403 });
+  }
   const denied = requireFeatureAccess(ctx, "prospeccao_sites");
   if (denied) return denied;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });

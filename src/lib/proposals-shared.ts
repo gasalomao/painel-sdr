@@ -237,6 +237,7 @@ export interface ProposalIndexEntry {
 export interface PublicProposalView {
   token: string;
   status: ProposalStatus;
+  expired?: boolean;
   selectedPlan: ProposalPlanChoice;
   paymentMode: ProposalPaymentMode;
   applyReferralDiscount: boolean;
@@ -324,9 +325,104 @@ CONTRATANTE: {{contratante_nome}} ({{contratante_empresa}})
 _________________________________________________
 CONTRATADA: {{contratada_responsavel}} ({{contratada_nome}})`;
 
-export function createDefaultProposalTemplate(): ProposalStudioTemplate {
+export const DEFAULT_GENERIC_CONTRACT_TEMPLATE = `CONTRATO DE PRESTAÇÃO DE SERVIÇOS
+
+1. IDENTIFICAÇÃO DAS PARTES
+CONTRATANTE: {{contratante_empresa}}, representada por {{contratante_nome}}, inscrita no CPF/CNPJ sob o nº {{contratante_documento}}, telefone {{contratante_telefone}}, e-mail {{contratante_email}}, localizada em {{contratante_endereco}}.
+CONTRATADA: {{contratada_nome}}, representada por {{contratada_responsavel}}, inscrita no CPF/CNPJ sob o nº {{contratada_documento}}, com sede em {{contratada_cidade}}.
+
+2. OBJETO E ESCOPO DO SERVIÇO
+2.1. A CONTRATADA compromete-se a entregar o escopo acordado para a CONTRATANTE, incluindo:
+{{escopo_resumo}}
+{{addons_clausula}}
+
+3. INVESTIMENTO E CONDIÇÕES DE PAGAMENTO
+3.1. Valor base da contratação: {{valor_base}}.
+3.2. Condição selecionada nesta proposta: {{condicao_pagamento_escolhida}}.
+3.3. Dados para pagamento: {{dados_pagamento}}.
+{{manutencao_clausula}}
+
+4. PRAZO DE ENTREGA
+4.1. Prazo estimado de entrega: até {{prazo_dias_uteis}} dias úteis após confirmação da contratação e envio das informações necessárias.
+
+5. ASSINATURA DIGITAL COM VALIDADE JURÍDICA (GOV.BR)
+5.1. As partes reconhecem a validade jurídica deste documento assinado eletronicamente nos termos da Lei nº 14.063/2020.
+
+Emitido em {{data_emissao}} — {{contratada_cidade}}.
+
+_________________________________________________
+CONTRATANTE: {{contratante_nome}} ({{contratante_empresa}})
+
+_________________________________________________
+CONTRATADA: {{contratada_responsavel}} ({{contratada_nome}})`;
+
+export interface CreateDefaultProposalTemplateOptions {
+  studioName?: string;
+  isGenericTenant?: boolean;
+  siteBasePrice?: number;
+}
+
+export function createDefaultProposalTemplate(
+  studioNameOrOpts?: string | CreateDefaultProposalTemplateOptions,
+): ProposalStudioTemplate {
+  const opts: CreateDefaultProposalTemplateOptions =
+    typeof studioNameOrOpts === "string"
+      ? { studioName: studioNameOrOpts }
+      : studioNameOrOpts || {};
+  const resolvedStudioName =
+    typeof opts.studioName === "string" && opts.studioName.trim()
+      ? opts.studioName.trim()
+      : BRAND.name;
+  const isGenericTenant = Boolean(opts.isGenericTenant);
+  const defaultBasePrice =
+    typeof opts.siteBasePrice === "number" && Number.isFinite(opts.siteBasePrice)
+      ? Math.max(0, opts.siteBasePrice)
+      : isGenericTenant
+        ? 0
+        : 1200;
+
+  if (isGenericTenant) {
+    return {
+      studioName: resolvedStudioName,
+      specialistName: "Especialista Comercial",
+      studioWhatsapp: "",
+      studioDocument: "",
+      studioCity: "Brasil",
+      pixKey: "",
+      paymentLinkUrl: "",
+      optionATitle: "Proposta Comercial (Entrega Única)",
+      optionADescription:
+        "Escopo personalizado conforme necessidade do cliente, com condições transparentes de investimento e entrega.",
+      siteBasePrice: defaultBasePrice,
+      pixDiscountPercent: 10,
+      interestFreeInstallments: 3,
+      maxInstallments: 12,
+      maxInstallmentMonthlyRatePercent: 2.49,
+      splitEntryPercent: 50,
+      contractDeliveryBusinessDays: 7,
+      typicalDeliveryRange: "a combinar",
+      domainOwnershipNote: "Condições comerciais e entregáveis pertencem integralmente ao contratante após quitação.",
+      optionAIncludes: [
+        "Escopo principal personalizado para o negócio",
+        "Atendimento e alinhamento comercial dedicados",
+      ],
+      optionBTitle: "Plano com Acompanhamento Mensal Opcional",
+      optionBDescription: "Inclui acompanhamento contínuo e suporte recorrente opcional, sem fidelidade.",
+      maintenanceMonthlyPrice: 0,
+      maintenanceMonthlyRevisionsLimit: 4,
+      maintenanceScopeItems: ["Suporte e ajustes mensais conforme escopo contratado"],
+      addons: [],
+      referralReferrerCreditPercent: 10,
+      referralReferredDiscountPercent: 10,
+      adjustmentsPolicyNote: "Inclui rodadas de alinhamento conforme combinado em proposta.",
+      validityDays: 7,
+      contractTemplate: DEFAULT_GENERIC_CONTRACT_TEMPLATE,
+      whatsappMessageTemplate: "",
+    };
+  }
+
   return {
-    studioName: BRAND.name,
+    studioName: resolvedStudioName,
     specialistName: "Especialista Digital",
     studioWhatsapp: "",
     studioDocument: "",
@@ -336,7 +432,7 @@ export function createDefaultProposalTemplate(): ProposalStudioTemplate {
     optionATitle: "Site Sob Medida (Pagamento Único)",
     optionADescription:
       "Site profissional desenvolvido sob medida para gerar contatos diretos no WhatsApp, sem mensalidade obrigatória e com domínio registrado no seu próprio CPF ou CNPJ.",
-    siteBasePrice: 1200,
+    siteBasePrice: defaultBasePrice,
     pixDiscountPercent: 10,
     interestFreeInstallments: 3,
     maxInstallments: 12,
@@ -456,8 +552,11 @@ export function sanitizePhoneDigits(raw: unknown): string {
   return raw.replace(/\D/g, "").slice(0, 15);
 }
 
-export function normalizeProposalTemplate(input: unknown): ProposalStudioTemplate {
-  const defaults = createDefaultProposalTemplate();
+export function normalizeProposalTemplate(
+  input: unknown,
+  studioNameOrOpts?: string | CreateDefaultProposalTemplateOptions,
+): ProposalStudioTemplate {
+  const defaults = createDefaultProposalTemplate(studioNameOrOpts);
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return defaults;
   }
@@ -863,31 +962,45 @@ export function generateProposalWhatsAppCopy(params: {
   return lines.join("\n");
 }
 
+export function isProposalExpired(
+  doc: Pick<ProposalDocument, "expiresAt">,
+  nowMs = Date.now(),
+): boolean {
+  if (!doc?.expiresAt) return false;
+  const exp = Date.parse(doc.expiresAt);
+  return Number.isFinite(exp) && exp < nowMs;
+}
+
 export function isValidProposalToken(token: string): boolean {
   return PROPOSAL_TOKEN_REGEX.test(token);
 }
 
-export function toPublicProposalView(doc: ProposalDocument): PublicProposalView {
+export function toPublicProposalView(
+  doc: ProposalDocument,
+  nowMs = Date.now(),
+): PublicProposalView {
+  const expired = isProposalExpired(doc, nowMs);
   return {
     token: doc.token,
     status: doc.status,
+    ...(expired ? { expired: true } : {}),
     selectedPlan: doc.selectedPlan,
     paymentMode: doc.paymentMode,
     applyReferralDiscount: doc.applyReferralDiscount,
     referredByName: doc.referredByName,
     clientInfo: {
-      contactName: doc.clientInfo.contactName,
+      contactName: expired ? "" : doc.clientInfo.contactName,
       companyName: doc.clientInfo.companyName,
       niche: doc.clientInfo.niche,
     },
     studio: {
       studioName: doc.template.studioName,
       specialistName: doc.template.specialistName,
-      studioWhatsapp: doc.template.studioWhatsapp,
-      studioDocument: doc.template.studioDocument,
-      studioCity: doc.template.studioCity,
-      pixKey: doc.template.pixKey,
-      paymentLinkUrl: sanitizeHttpUrl(doc.template.paymentLinkUrl),
+      studioWhatsapp: expired ? "" : doc.template.studioWhatsapp,
+      studioDocument: expired ? "" : doc.template.studioDocument,
+      studioCity: expired ? "" : doc.template.studioCity,
+      pixKey: expired ? "" : doc.template.pixKey,
+      paymentLinkUrl: expired ? "" : sanitizeHttpUrl(doc.template.paymentLinkUrl),
     },
     offer: {
       optionATitle: doc.template.optionATitle,
@@ -907,7 +1020,7 @@ export function toPublicProposalView(doc: ProposalDocument): PublicProposalView 
       addons: doc.template.addons,
     },
     pricing: doc.pricing,
-    contractText: doc.contractText,
+    contractText: expired ? "" : doc.contractText,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
     expiresAt: doc.expiresAt,
