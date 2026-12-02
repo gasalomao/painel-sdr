@@ -10,11 +10,13 @@ const TENANT_A = "00000000-0000-0000-0000-0000000000a1";
 const TENANT_B = "00000000-0000-0000-0000-0000000000b2";
 
 vi.hoisted(() => {
-  process.env.EVOLUTION_API_URL ||= "http://evo.local:8080";
-  process.env.EVOLUTION_API_KEY ||= "evo-test-key";
-  process.env.EVOLUTION_WEBHOOK_SECRET ||= "evo-webhook-secret-test";
-  process.env.EVOLUTION_GO_URL ||= "http://evogo.local:4000";
-  process.env.EVOLUTION_GO_KEY ||= "go-test-key";
+  process.env.EVOLUTION_API_URL = "http://evo.local:8080";
+  process.env.EVOLUTION_API_KEY = "evo-test-key";
+  process.env.EVOLUTION_WEBHOOK_SECRET = "evo-webhook-secret-test";
+  process.env.EVOLUTION_GO_URL = "http://evogo.local:4000";
+  process.env.EVOLUTION_GO_KEY = "go-test-key";
+  process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:1";
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "offline-placeholder";
 });
 
 const dbTables = vi.hoisted(
@@ -534,6 +536,16 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
     delete process.env.AGENT_FOLLOWUP_WORKER_ENABLED;
     vi.spyOn(evolution, "fetchInstances").mockResolvedValue([]);
     vi.spyOn(evolution, "findProxy").mockResolvedValue(null);
+    vi.spyOn(evolution, "findWebhook").mockResolvedValue({
+      enabled: true,
+      url: "http://localhost:3000/api/webhooks/whatsapp",
+      events: ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE"],
+    });
+    vi.spyOn(evolution, "setWebhook").mockResolvedValue({ ok: true });
+    vi.spyOn(evolution, "setSettings").mockResolvedValue({ ok: true });
+    vi.spyOn(evolution, "updateProfileStatus").mockResolvedValue(true);
+    vi.spyOn(evolution, "markMessageAsRead").mockResolvedValue({ ok: true });
+    vi.spyOn(evolution, "restartInstance").mockResolvedValue({ ok: true });
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as unknown as typeof fetch;
   });
 
@@ -661,8 +673,16 @@ describe("Aquecedor Meta-Aware v4 — Suíte QA Completa (C1..C8, M4, A1..A7, Is
 
     // Auto-reset / self-healing > 48h depois NÃO desbane D4_RETIRED_BANNED
     chip403.quarantine_until = new Date(nowMs - 48 * 3_600_000).toISOString();
+    process.env.EVOLUTION_API_URL = "http://evo.local:8080";
+    process.env.EVOLUTION_API_KEY = "evo-test-key";
     vi.spyOn(evolution, "getStatus").mockResolvedValue({ state: "close" } as Awaited<ReturnType<typeof evolution.getStatus>>);
     vi.spyOn(evolution, "findProxy").mockResolvedValue(null);
+    vi.spyOn(evolution, "findWebhook").mockResolvedValue({
+      enabled: true,
+      url: "http://localhost:3000/api/webhooks/whatsapp",
+      events: ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE"],
+    });
+    vi.spyOn(evolution, "setWebhook").mockResolvedValue({ ok: true });
     await runWarmupSelfHealingForTenant(TENANT_A, { force: true, nowMs: nowMs + 48 * 3_600_000 });
     await tickWarmupWorker();
     expect(chip403.permanently_banned).toBe(true);
