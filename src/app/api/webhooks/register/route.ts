@@ -33,7 +33,8 @@ async function resolveTenantDefaultInstance(clientId: string, isAdmin: boolean):
 async function requireInstanceAccess(req: NextRequest, requestedInstance?: string) {
   const ctx = await requireClientId(req);
   if (!ctx.ok) return ctx.response;
-  const instanceName = requestedInstance?.trim() || (await resolveTenantDefaultInstance(ctx.clientId, ctx.isAdmin));
+  const isRealAdmin = Boolean(ctx.isAdmin) && !ctx.impersonating;
+  const instanceName = requestedInstance?.trim() || (await resolveTenantDefaultInstance(ctx.clientId, isRealAdmin));
   if (!instanceName) {
     return NextResponse.json(
       { success: false, error: "Sem instância vinculada a este tenant. Informe instance/instanceName ou conecte uma instância." },
@@ -41,7 +42,7 @@ async function requireInstanceAccess(req: NextRequest, requestedInstance?: strin
     );
   }
   // Admin não-impersonando: bypass — ele administra qualquer instância.
-  if (ctx.isAdmin) {
+  if (isRealAdmin) {
     return { ok: true as const, clientId: ctx.clientId, isAdmin: true, instance: instanceName };
   }
   // Cliente comum (ou admin impersonando): exige vínculo explícito com este tenant (sem adoção cega).
@@ -89,6 +90,14 @@ export async function GET(req: NextRequest) {
         provider: "instagram_browser",
         webhook: null,
         ignored: true,
+      });
+    }
+    if (connInfo?.provider === "evolution_go") {
+      return NextResponse.json({
+        success: true,
+        provider: "evolution_go",
+        webhook: { url: "/api/webhooks/evolution-go" },
+        skippedV2: true,
       });
     }
 
@@ -171,15 +180,17 @@ export async function POST(req: NextRequest) {
     // Normaliza a URL (Remove barra final se existir)
     const baseUrl = url.endsWith("/") ? url.slice(0, -1) : url;
 
-    // SSRF guard: em produção exige HTTPS pública e bloqueia IPs internos.
-    if (process.env.NODE_ENV === "production") {
-      const { isUrlSafeForProd } = await import("@/lib/url-guard");
-      if (!isUrlSafeForProd(baseUrl)) {
-        return NextResponse.json(
-          { success: false, error: "URL pública deve ser HTTPS válida e não apontar pra rede privada." },
-          { status: 400 }
-        );
-      }
+    // SSRF guard: sempre bloqueia hosts privados/loopback/metadata, e em produção exige HTTPS pública.
+    const [{ assertPublicHttpUrl }, { isUrlSafeForProd }] = await Promise.all([
+      import("@/lib/safe-url"),
+      import("@/lib/url-guard"),
+    ]);
+    const ssrfCheck = assertPublicHttpUrl(baseUrl);
+    if (!ssrfCheck.ok || !isUrlSafeForProd(baseUrl)) {
+      return NextResponse.json(
+        { success: false, error: ssrfCheck.ok ? "URL pública deve ser HTTPS válida e não apontar pra rede privada." : ssrfCheck.reason },
+        { status: 400 }
+      );
     }
 
     // Valida agentId com ownership antes de gravar options ou construir query string
@@ -319,8 +330,11 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const isEvolutionGo = provider === "evolution_go";
     // Evolution — URL limpa sem ?agentId= fixo quando channel_connections.agent_id gerencia o vínculo
-    const webhookUrl = `${baseUrl}/api/webhooks/whatsapp`;
+    const webhookUrl = isEvolutionGo
+      ? `${baseUrl}/api/webhooks/evolution-go`
+      : `${baseUrl}/api/webhooks/whatsapp`;
 
     // Gera secret per-instância (32 bytes hex) e salva em provider_config.
     // Quando a Evolution v2 receber esse webhook config, vai mandar o header
@@ -365,7 +379,7 @@ export async function POST(req: NextRequest) {
             .insert({
               instance_name: instance,
               client_id: access.clientId,
-              provider: "evolution",
+              provider: isEvolutionGo ? "evolution_go" : "evolution",
               provider_config: newConfig,
             });
           channelConnectionMutated = true;
@@ -379,7 +393,29 @@ export async function POST(req: NextRequest) {
       }
     } catch (e) {
       console.warn("[register] não consegui persistir webhook_secret:", (e as Error).message);
-      webhookSecret = null;
+      return NextResponse.json(
+        { success: false, error: "Não foi possível gerar/persistir webhook_secret com segurança." },
+        { status: 500 },
+      );
+    }
+
+    if (!webhookSecret) {
+      return NextResponse.json(
+        { success: false, error: "webhook_secret ausente para registro de webhook." },
+        { status: 500 },
+      );
+    }
+
+    if (isEvolutionGo) {
+      return NextResponse.json({
+        success: true,
+        provider: "evolution_go",
+        webhookUrl,
+        appUrl: baseUrl,
+        secured: true,
+        skippedV2: true,
+        message: `Conexão Evolution GO utiliza ${webhookUrl} (webhook v2 ignorado).`,
+      });
     }
 
     console.log(">>> REGISTRANDO WEBHOOK Evolution:", webhookUrl, "para instancia:", instance);

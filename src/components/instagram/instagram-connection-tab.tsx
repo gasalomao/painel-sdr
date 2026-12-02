@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { useClientSession } from "@/lib/use-session";
 import { toast } from "sonner";
 import type {
   InstagramConnectionSummary,
@@ -74,6 +75,8 @@ export function InstagramConnectionTab({
   agents,
   onConnectionsChanged,
 }: InstagramConnectionTabProps) {
+  const { session } = useClientSession();
+  const canUseBrowserWorker = Boolean(session?.isAdmin) && !session?.impersonating;
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<InstagramConnectionSummary[]>([]);
   const [webhookUrl, setWebhookUrl] = useState("");
@@ -462,7 +465,7 @@ export function InstagramConnectionTab({
           verify_token: manualForm.verify_token.trim() || undefined,
           meta_app_secret: manualForm.meta_app_secret.trim() || undefined,
           agent_id: Number(manualForm.agent_id) || defaultAgentId,
-          outreach_mode: outreachMode,
+          outreach_mode: canUseBrowserWorker ? outreachMode : "assisted_1click",
           enabled: true,
         }),
       });
@@ -1041,14 +1044,14 @@ export function InstagramConnectionTab({
             Modo de Abertura Fria (1ª DM)
           </h3>
           <p className="mt-1 text-xs leading-relaxed text-[#a5b1a8] max-w-2xl [text-wrap:pretty]">
-            A API Oficial da Meta não permite enviar a 1ª mensagem fria para desconhecidos. Escolha como sua operação faz o primeiro convite (depois que o lead responde, a Sarah assume na API Oficial gratuita).
+            A API Oficial da Meta não permite enviar a 1ª mensagem fria para desconhecidos. Escolha como sua operação faz o primeiro convite (depois que o lead responde, seu agente assume na API Oficial gratuita).
           </p>
         </div>
 
         <div
           role="radiogroup"
           aria-label="Modo de envio da primeira DM no Instagram"
-          className="grid grid-cols-1 md:grid-cols-2 gap-3"
+          className={cn("grid grid-cols-1 gap-3", canUseBrowserWorker && "md:grid-cols-2")}
         >
           <button
             type="button"
@@ -1076,7 +1079,7 @@ export function InstagramConnectionTab({
                 </span>
               </div>
               <p className="text-xs leading-relaxed text-[#a5b1a8] [text-wrap:pretty]">
-                Já funciona hoje mesmo sem conta Meta! Copia a 1ª DM pronta da Sarah (sem links), abre o perfil do lead e registra no CRM com 1 clique.
+                Já funciona hoje mesmo sem conta Meta! Copia a 1ª DM pronta (sem links), abre o perfil do lead e registra no CRM com 1 clique.
               </p>
             </div>
             <span className="text-[11px] font-medium text-[#6ee7b7]">
@@ -1084,6 +1087,7 @@ export function InstagramConnectionTab({
             </span>
           </button>
 
+          {canUseBrowserWorker && (
           <button
             type="button"
             role="radio"
@@ -1116,6 +1120,7 @@ export function InstagramConnectionTab({
               Bloqueado automaticamente sem proxy BR válido
             </span>
           </button>
+          )}
         </div>
       </section>
     </div>

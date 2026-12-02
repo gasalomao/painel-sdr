@@ -5,8 +5,37 @@ import { checkTenantRateLimit, getTenantSaasLimits } from "@/lib/saas-limits";
 import { indexKnowledgeDocument } from "@/lib/rag";
 import { getAiKeys } from "@/lib/ai-keys";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
+import { assertPublicHttpUrl } from "@/lib/safe-url";
 
 export const dynamic = "force-dynamic";
+
+function extractKnowledgeMediaUrls(content: string): string[] {
+  const urls: string[] = [];
+  const tagRegex = /\[(?:IMAGEM|IMAGE|MEDIA|FOTO)\s*:\s*([^\]]+)\]/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRegex.exec(content)) !== null) {
+    const raw = (m[1] || "").trim();
+    if (raw) urls.push(raw);
+  }
+  const mdImgRegex = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+  while ((m = mdImgRegex.exec(content)) !== null) {
+    const raw = (m[1] || "").trim();
+    if (raw) urls.push(raw);
+  }
+  return urls;
+}
+
+async function validateKnowledgeMediaUrls(content: string): Promise<string | null> {
+  const urls = extractKnowledgeMediaUrls(content);
+  for (const url of urls) {
+    try {
+      await assertPublicHttpUrl(url);
+    } catch (e) {
+      return e instanceof Error ? e.message : "URL de mídia na base de conhecimento não permitida.";
+    }
+  }
+  return null;
+}
 
 export async function POST(req: NextRequest) {
   const auth = await requireClientId(req);
@@ -28,9 +57,17 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const { action, id, agent_id, title, content } = body;
 
-    const numAgentId = Number(agent_id) || 1;
+    const parsedAgentId = Number(agent_id);
+    const numAgentId = Number.isSafeInteger(parsedAgentId) && parsedAgentId > 0 ? parsedAgentId : 0;
     const titleToUse = String(title || "").trim() || "Catálogo de Produtos";
     const contentToUse = String(content || "").trim();
+
+    if ((action === "create" || action === "update") && contentToUse) {
+      const ssrfErr = await validateKnowledgeMediaUrls(contentToUse);
+      if (ssrfErr) {
+        return NextResponse.json({ success: false, error: ssrfErr }, { status: 400 });
+      }
+    }
 
     if (!auth.isAdmin && (action === "create" || action === "update")) {
       const limits = await getTenantSaasLimits(auth.clientId, false);
@@ -61,19 +98,20 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "create") {
+      if (!numAgentId) {
+        return NextResponse.json({ success: false, error: "agent_id obrigatório e válido." }, { status: 400 });
+      }
       if (!contentToUse) {
         return NextResponse.json({ success: false, error: "O conteúdo da base de conhecimento não pode estar vazio." }, { status: 400 });
       }
 
-      // SECURITY (SEC-H4): o agente precisa pertencer ao tenant (ou ser
-      // legado sem dono) — sem isso dava pra anexar conteúdo no agent_id
-      // de outro tenant e envenenar o agente dele.
+      // SECURITY (SEC-H4): o agente precisa pertencer estritamente ao tenant (bloqueia client_id NULL).
       const { data: agentRow } = await supabaseAdmin
         .from("agent_settings")
         .select("id, client_id, options")
         .eq("id", numAgentId)
         .maybeSingle();
-      if (!agentRow || (agentRow.client_id && agentRow.client_id !== auth.clientId)) {
+      if (!agentRow || agentRow.client_id !== auth.clientId) {
         return NextResponse.json({ success: false, error: "Agente inválido para este tenant." }, { status: 403 });
       }
 
@@ -160,6 +198,7 @@ export async function POST(req: NextRequest) {
           .from("agent_settings")
           .select("options")
           .eq("id", data.agent_id)
+          .eq("client_id", auth.clientId)
           .maybeSingle();
         if (agentRowRes?.data && typeof (agentRowRes.data as { options?: unknown }).options === "object") {
           agentOpts = ((agentRowRes.data as { options?: Record<string, unknown> | null }).options || {});

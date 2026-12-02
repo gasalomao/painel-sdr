@@ -25,12 +25,13 @@ export async function GET(req: NextRequest) {
     ? new Date(params.get("to")!)
     : new Date(Date.now() + 30 * 24 * 3600 * 1000);
   const agentIdFilter = params.get("agent_id");
+  const wantAll = params.get("scope") === "all" && auth.isAdmin && !auth.impersonating;
 
   let agentsQuery = supabaseAdmin
     .from("agent_settings")
     .select("id, client_id, name, scheduler_config")
     .eq("is_scheduler", true);
-  if (!auth.isAdmin) agentsQuery = agentsQuery.eq("client_id", auth.clientId);
+  if (!wantAll) agentsQuery = agentsQuery.eq("client_id", auth.clientId);
   if (agentIdFilter) agentsQuery = agentsQuery.eq("id", Number(agentIdFilter));
 
   const { data: agents, error } = await agentsQuery;

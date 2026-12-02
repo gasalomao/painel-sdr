@@ -87,18 +87,6 @@ async function autoDiscoverInstance(): Promise<string> {
     const name = first?.instance?.instanceName || first?.instance?.name || first?.instanceName || first?.name;
     if (!name || typeof name !== "string") return "";
     INSTANCE = name;
-    // Persiste no DB pra próxima chamada não precisar redescobrir.
-    const SUPA_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const SUPA_SR  = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (SUPA_URL && SUPA_SR) {
-      try {
-        const supa = createClient(SUPA_URL, SUPA_SR, { auth: { persistSession: false } });
-        await supa.from("app_settings").upsert(
-          { key: "evolution_instance", value: name, updated_at: new Date().toISOString() },
-          { onConflict: "key" }
-        );
-      } catch { /* ignore */ }
-    }
     return name;
   } catch {
     return "";

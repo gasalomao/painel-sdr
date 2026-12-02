@@ -11,13 +11,37 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
+const tokenMock = vi.hoisted(() => ({
+  evoGoToken: "inst-go-token-123" as string | undefined,
+}));
+
 vi.mock("@/lib/supabase_admin", () => ({
-  supabaseAdmin: null,
+  supabaseAdmin: {
+    from: (table: string) => {
+      if (table === "app_settings") {
+        return {
+          select: () => ({
+            in: async () => ({ data: [] }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: tokenMock.evoGoToken ? { provider_config: { evo_go_token: tokenMock.evoGoToken } } : null,
+            }),
+          }),
+        }),
+      };
+    },
+  },
 }));
 
 describe("Evolution GO — saneamento de número (formatNumberForGo)", () => {
   beforeEach(() => {
     vi.resetModules();
+    tokenMock.evoGoToken = "inst-go-token-123";
     vi.stubEnv("EVOLUTION_GO_URL", "https://go.test");
     vi.stubEnv("EVOLUTION_GO_KEY", "k");
   });
@@ -96,5 +120,22 @@ describe("Evolution GO — saneamento de número (formatNumberForGo)", () => {
 
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.number).toBe("5511991927253");
+  });
+
+  it("bloqueia envio sem evo_go_token dedicado ou igual à chave global", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    tokenMock.evoGoToken = undefined;
+    const { evolutionGo } = await import("../providers/evolution-go");
+    const missingRes = await evolutionGo.sendText("5511991927253", "oi", "inst1");
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.error).toMatch(/evo_go_token exclusivo/i);
+
+    tokenMock.evoGoToken = "k";
+    const globalRes = await evolutionGo.sendText("5511991927253", "oi", "inst1");
+    expect(globalRes.ok).toBe(false);
+    expect(globalRes.error).toMatch(/evo_go_token exclusivo/i);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

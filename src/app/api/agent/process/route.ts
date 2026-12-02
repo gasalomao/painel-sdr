@@ -473,17 +473,30 @@ export async function POST(req: NextRequest) {
       channel?.agent_id && Number.isSafeInteger(Number(channel.agent_id)) && Number(channel.agent_id) > 0
         ? Number(channel.agent_id)
         : null;
-    const resolvedAgentId =
-      explicitHeaderAgentId || sessionAgentId || channelAgentId || (tenantCtx ? null : 1);
+    const clientId: string = tenantCtx
+      ? tenantCtx.clientId
+      : channel?.client_id || "";
+    if (!clientId) {
+      return NextResponse.json({ success: false, error: "Instância sem cliente vinculado." }, { status: 403 });
+    }
+    diagnosticClientId = clientId;
+
+    let resolvedAgentId = explicitHeaderAgentId || sessionAgentId || channelAgentId || null;
+    if (!resolvedAgentId && supabase) {
+      const { data: firstAgent } = await supabase
+        .from("agent_settings")
+        .select("id")
+        .eq("client_id", clientId)
+        .order("id", { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      if (firstAgent?.id) resolvedAgentId = Number(firstAgent.id);
+    }
     if (!resolvedAgentId) {
       return NextResponse.json({ success: false, error: "Instância sem agente vinculado." }, { status: 403 });
     }
     const agentId = resolvedAgentId;
     diagnosticAgentId = agentId;
-    const clientId: string = tenantCtx
-      ? tenantCtx.clientId
-      : channel?.client_id || "00000000-0000-0000-0000-000000000001";
-    diagnosticClientId = clientId;
 
     // Autoriza o agente antes de ler etapas/conhecimento. Nunca usa fallback no sandbox.
     const sandboxAgentRes = isUiSandbox
@@ -741,6 +754,34 @@ export async function POST(req: NextRequest) {
 
     // 3. Horário Comercial — checado ANTES do buffer para não desperdiçar segundos de espera fora do expediente
     if (!isTestMode && !agentConfig.is_24h && checkSchedulesSync(agentConfig.schedules)) {
+      const AWAY_COOLDOWN_MS = 6 * 3600_000;
+      const lastAwayVar = initialSessionData?.variables?._last_away_sent_at;
+      const lastAwayMs = typeof lastAwayVar === "string" ? Date.parse(lastAwayVar) : NaN;
+      let withinAwayCooldown = Number.isFinite(lastAwayMs) && Date.now() - lastAwayMs < AWAY_COOLDOWN_MS;
+      if (!withinAwayCooldown && supabase) {
+        const sixHoursAgoIso = new Date(Date.now() - AWAY_COOLDOWN_MS).toISOString();
+        const { data: recentAwayRows } = await supabase
+          .from("chats_dashboard")
+          .select("id")
+          .eq("client_id", clientId)
+          .eq("remote_jid", remoteJid)
+          .eq("sender_type", "ai")
+          .like("message_id", "away-%")
+          .gte("created_at", sixHoursAgoIso)
+          .limit(1);
+        if (Array.isArray(recentAwayRows) && recentAwayRows.length > 0) {
+          withinAwayCooldown = true;
+        }
+      }
+      if (withinAwayCooldown) {
+        return NextResponse.json({
+          success: true,
+          status: "out_of_office",
+          away_sent: false,
+          reason: "away_cooldown_6h",
+        });
+      }
+
       const { acquireSessionLock } = await import("@/lib/session-lock");
       const lockKey = sessionId || `${clientId}:${remoteJid}`;
       releaseSessionLock = await acquireSessionLock(lockKey);
@@ -831,6 +872,20 @@ export async function POST(req: NextRequest) {
               delivery_status: awayRes?.ok === false ? "error" : "sent",
               created_at: awayIso,
             }).then(() => { }, () => { });
+            if (awayRes?.ok !== false) {
+              const nextAwayVars = {
+                ...(initialSessionData?.variables && typeof initialSessionData.variables === "object"
+                  ? initialSessionData.variables
+                  : {}),
+                _last_away_sent_at: awayIso,
+              };
+              await supabase
+                .from("sessions")
+                .update({ variables: nextAwayVars })
+                .eq("id", sessionId)
+                .eq("client_id", clientId)
+                .then(() => {}, () => {});
+            }
           }
         } finally {
           awaySlot?.release();
@@ -1161,15 +1216,16 @@ export async function POST(req: NextRequest) {
             let hasPending = false;
 
             varsToCapture.forEach((v: { name: string; description?: string; type?: string }) => {
-              const val = currentVariables[v.name];
-              const hasValue = !!val;
+              const rawVal = currentVariables[v.name];
+              const hasValue = !!rawVal;
+              const safeVal = hasValue ? escapePromptDelimiters(String(rawVal), 300) : "";
 
               if (v.type === 'reconfirmar' && hasValue) {
                 hasPending = true;
-                captureInstructions.push(`- ${v.name} (${v.description}): Você JÁ TEM o valor '${val}'. Você DEVE confirmar com o cliente se este valor ainda está correto (se ele corrigir, atualize).`);
+                captureInstructions.push(`- ${v.name} (${v.description}): Você JÁ TEM o valor '${safeVal}'. Você DEVE confirmar com o cliente se este valor ainda está correto (se ele corrigir, atualize).`);
               } else if (v.type === 'volatil' && hasValue) {
                 // Não é pendente, não trava o avanço, mas a IA é instruída a manter os ouvidos abertos
-                captureInstructions.push(`- ${v.name} (${v.description}): O valor atual é '${val}'. (Pode ser atualizado se o cliente mencionar mudança)`);
+                captureInstructions.push(`- ${v.name} (${v.description}): O valor atual é '${safeVal}'. (Pode ser atualizado se o cliente mencionar mudança)`);
               } else if (!hasValue) {
                 hasPending = true;
                 captureInstructions.push(`- ${v.name}: ${v.description}`);
@@ -1543,6 +1599,11 @@ export async function POST(req: NextRequest) {
     // REGRAS AUTO-INJETADAS + PROMPT ESTÁVEL + TURN CONTEXT VOLÁTIL
     // (Prefixo estável em promptMaster maximiza implicit caching; voláteis ficam em turnContextBlock.)
     // ============================================================
+    const hasPreviaOrLink = leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa);
+    const sitePreviewEnabled = Boolean(
+      sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink,
+    );
+
     let channelContext: AgentChannelContext | null = null;
     if (isInstagramChannel) {
       const leadRawPhone = typeof leadRow?.telefone === "string" ? leadRow.telefone.trim() : "";
@@ -1554,6 +1615,7 @@ export async function POST(req: NextRequest) {
         bridgeWhatsappPhone: resolvedWaBridgePhone || null,
         leadHasPhone,
         leadPhoneDisplay: leadHasPhone ? leadRawPhone : null,
+        sitePreviewEnabled,
       };
     }
 
@@ -1561,10 +1623,6 @@ export async function POST(req: NextRequest) {
       ((leadRow || testLeadData || null) as Record<string, unknown> | null),
       agentConfig?.options as Record<string, unknown> | undefined,
     ) !== "off";
-    const hasPreviaOrLink = leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa);
-    const sitePreviewEnabled = Boolean(
-      sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink,
-    );
 
     const { promptMaster, turnContextBlock } = buildAgentPromptBundle({
       agentConfig,
@@ -1960,6 +2018,9 @@ export async function POST(req: NextRequest) {
                 const startDt = !isNaN(parsedDate.getTime()) ? parsedDate : new Date(Date.now() + 24 * 60 * 60 * 1000);
                 const endDt = new Date(startDt.getTime() + 15 * 60 * 1000); // 15 min call rápida
 
+                const agentDisplayName = String(agentConfig?.name || "").trim() || "Atendente";
+                const isSiteAgency = Boolean(agentConfig?.options?.site_preview_auto_detect);
+                const leadLabel = leadRow?.nome_negocio || contactRow?.push_name || "Lead";
                 await supabase.from("appointments").insert({
                   client_id: clientId,
                   agent_id: agentConfig?.id || null,
@@ -1967,9 +2028,11 @@ export async function POST(req: NextRequest) {
                   remote_jid: remoteJid,
                   instance_name: instanceName,
                   calendar_id: "whatsapp",
-                  title: `Reunião Fechamento - ${leadRow?.nome_negocio || "Lead"}`,
-                  description: resumo || `Reunião confirmada pela Sarah: ${horario}`,
-                  service_name: "Fechamento Site / Prévia",
+                  title: isSiteAgency ? `Reunião Fechamento - ${leadLabel}` : `Reunião Agendada - ${leadLabel}`,
+                  description: resumo || `Reunião confirmada (${agentDisplayName}): ${horario}`,
+                  service_name: isSiteAgency
+                    ? "Fechamento / Prévia"
+                    : (agentConfig?.role ? String(agentConfig.role).slice(0, 80) : "Atendimento / Reunião"),
                   start_at: startDt.toISOString(),
                   end_at: endDt.toISOString(),
                   status: "confirmed",
@@ -1984,15 +2047,20 @@ export async function POST(req: NextRequest) {
                 console.warn("[Agent/Appointment] falha ao registrar em appointments (não-fatal):", apptErr?.message);
               }
 
-              // Reaproveita scheduler_config.owner_phone ou fallback env
+              // Reaproveita scheduler_config.owner_phone (env fallback exclusivo para tenant admin)
               const sched = (agentConfig?.scheduler_config || {}) as any;
-              const adminPhone = sched.owner_phone || process.env.ADMIN_WHATSAPP_PHONE || process.env.OWNER_PHONE;
+              const isAdminOwner = clientId ? await isClientAdminCached(clientId) : false;
+              const adminPhone =
+                sched.owner_phone ||
+                (isAdminOwner ? (process.env.ADMIN_WHATSAPP_PHONE || process.env.OWNER_PHONE) : null);
               if (adminPhone) {
                 const adminJid = `${String(adminPhone).replace(/\D/g, "")}@s.whatsapp.net`;
                 const contactChannelLine = isInstagramChannel
                   ? `📸 Instagram: ${contactRow?.push_name || remoteJid}`
                   : `📱 WhatsApp: ${remoteJid.replace(/@.*$/, "")}`;
-                const notifyMsg = `🎉 *REUNIÃO AGENDADA PELA SARAH!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || "Lead"}\n${contactChannelLine}\n⏰ Horário: ${horario}\n🔗 Prévia: ${leadRow?.link_previa || "Ver no painel"}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
+                const agentNotifyName = String(agentConfig?.name || "Atendente").trim();
+                const linkLine = leadRow?.link_previa ? `\n🔗 Link: ${leadRow.link_previa}` : "";
+                const notifyMsg = `🎉 *REUNIÃO AGENDADA (${agentNotifyName.toUpperCase()})!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || contactRow?.push_name || "Lead"}\n${contactChannelLine}\n⏰ Horário: ${horario}${linkLine}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
 
                 // Trap #22: quando a conversa aconteceu no Instagram, resolve explicitamente uma conexão WhatsApp `open` do tenant para avisar o dono!
                 let ownerNotifyInstance: string | null = instanceName;
@@ -2302,8 +2370,19 @@ export async function POST(req: NextRequest) {
                 // Sem timeout, n8n/Make pendurado trava o turno do agente inteiro.
                 signal: AbortSignal.timeout(15_000),
               });
-              const reqJson = await reqWb.json();
-              functionResultRes = { success: true, api_response: reqJson };
+              const rawBody = await reqWb.text();
+              const MAX_CUSTOM_TOOL_BYTES = 8 * 1024;
+              let apiResponse: unknown;
+              if (Buffer.byteLength(rawBody, "utf8") <= MAX_CUSTOM_TOOL_BYTES) {
+                try {
+                  apiResponse = JSON.parse(rawBody);
+                } catch {
+                  apiResponse = rawBody;
+                }
+              } else {
+                apiResponse = rawBody.slice(0, MAX_CUSTOM_TOOL_BYTES) + "...[truncado para 8KB]";
+              }
+              functionResultRes = { success: true, api_response: apiResponse };
             } catch (e: any) {
               functionResultRes = { success: false, error_message: "A automação externa demorou a responder ou falhou: " + e.message };
             }
@@ -3357,7 +3436,7 @@ export async function POST(req: NextRequest) {
           remoteJid,
           companyName: leadRow?.nome_negocio ?? contactRow?.nome_negocio ?? contactRow?.push_name ?? null,
           instanceName,
-          summary: `Prévia aceita durante atendimento (${agentConfig?.name || "Sarah"}).`,
+          summary: `Prévia aceita durante atendimento (${agentConfig?.name || "Agente"}).`,
           sessionId: sessionId ?? null,
         });
       } catch {

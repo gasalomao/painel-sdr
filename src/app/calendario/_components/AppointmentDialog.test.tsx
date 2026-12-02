@@ -33,6 +33,11 @@ const appointment: Appointment = {
   metadata: { custom_reminders: [{ offset_minutes: 30, message: "Em 30 min" }] },
 };
 
+function formatExpectedLocalInput(iso: string): string {
+  const date = new Date(iso);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
 describe("AppointmentDialog", () => {
   it("edita um agendamento existente e envia todos os campos ao Google", async () => {
     const fetchMock = vi.fn().mockResolvedValue({
@@ -57,7 +62,7 @@ describe("AppointmentDialog", () => {
     );
 
     expect(screen.getByRole("dialog", { name: "Editar agendamento" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Início")).toHaveValue("2026-11-10T10:00");
+    expect(screen.getByLabelText("Início")).toHaveValue(formatExpectedLocalInput(appointment.start_at));
     await waitFor(() => expect(screen.getByLabelText("Título do agendamento")).toHaveFocus());
     expect(screen.getByLabelText("Repetição")).toHaveTextContent("Semanalmente");
     expect(screen.getByLabelText("Agente responsável")).toHaveTextContent("Agente 7");

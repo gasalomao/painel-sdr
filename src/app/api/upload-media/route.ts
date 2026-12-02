@@ -8,16 +8,24 @@ export const dynamic = "force-dynamic";
 
 const MEDIA_BUCKET = "chat-media";
 const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB — limite máximo WhatsApp (documentos)
+const BUCKET_CACHE_TTL_MS = 10 * 60 * 1000;
+let bucketEnsuredAt = 0;
 
 async function ensureBucket() {
+  if (bucketEnsuredAt > 0 && Date.now() - bucketEnsuredAt < BUCKET_CACHE_TTL_MS) {
+    return;
+  }
   try {
     const { data: list } = await supabase.storage.listBuckets();
     const exists = list?.some((b) => b.name === MEDIA_BUCKET);
     if (!exists) {
-      await supabase.storage.createBucket(MEDIA_BUCKET, {
+      const { error } = await supabase.storage.createBucket(MEDIA_BUCKET, {
         public: true,
         fileSizeLimit: MAX_FILE_SIZE,
       });
+      if (!error) bucketEnsuredAt = Date.now();
+    } else {
+      bucketEnsuredAt = Date.now();
     }
   } catch (err: any) {
     console.warn("[UploadMedia] Error ensuring bucket:", err?.message);

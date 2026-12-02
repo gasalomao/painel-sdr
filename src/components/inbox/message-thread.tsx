@@ -197,20 +197,23 @@ export function MessageThread({
   });
 
   const conversationId = conversation?.id; // remoteJid
+  const conversationSessionId = conversation?.session_id ?? null;
   const conversationIdRef = useRef<string | null>(conversationId);
   useEffect(() => { conversationIdRef.current = conversationId; }, [conversationId]);
   const convRef = useRef(conversation);
-  useEffect(() => { convRef.current = conversation; }, [conversation]);
+  convRef.current = conversation;
   const contactRef = useRef(contact);
-  useEffect(() => { contactRef.current = contact; }, [contact]);
+  contactRef.current = contact;
   const hasUnread = (conversation?.unread_count ?? 0) > 0;
 
   // Resolve o instanceName de envio da mensagem
-  const getSendInstanceName = useCallback(() => {
+  const getSendInstanceName = useCallback((): string | undefined => {
     if (activeInstance && activeInstance !== "__all__") return activeInstance;
     if (conversation?.last_instance) return conversation.last_instance;
-    if ((conversation as any)?.instance_name) return (conversation as any).instance_name;
-    return "sdr";
+    if ((conversation as { instance_name?: string | null })?.instance_name) {
+      return (conversation as { instance_name?: string | null }).instance_name || undefined;
+    }
+    return undefined;
   }, [activeInstance, conversation]);
 
   // Carrega mensagens do chats_dashboard com busca flexível de JIDs
@@ -221,13 +224,13 @@ export function MessageThread({
     (async () => {
       setLoading(true);
       try {
-        const posiblesJids = getAllConversationJids(conversation, contact);
+        const posiblesJids = getAllConversationJids(convRef.current, contactRef.current);
         const params = new URLSearchParams({
           jids: posiblesJids.join(","),
           conversation_id: conversationId,
           limit: "100",
         });
-        if (conversation?.session_id) params.set("session_id", conversation.session_id);
+        if (conversationSessionId) params.set("session_id", conversationSessionId);
         const res = await fetch(`/api/inbox/messages?${params.toString()}`, { cache: "no-store" });
         const payload = await res.json().catch(() => null);
 
@@ -254,7 +257,7 @@ export function MessageThread({
     return () => {
       cancelled = true;
     };
-  }, [conversationId, clientId, resyncToken, conversation, contact]);
+  }, [conversationId, clientId, resyncToken, conversationSessionId]);
 
   // Polling ultra-leve em background (2.5s) para a conversa ativa.
   // Garante atualização em tempo real mesmo se o WebSocket Realtime reconectar ou atrasar.
@@ -555,16 +558,21 @@ export function MessageThread({
         onStatusChange(conversation.id, newStatus);
         toast.success(`Status da conversa alterado para: ${newStatus === "open" ? "Humano (Aberto)" : (newStatus === "pending" ? "Robô (Aguardando)" : "Fechado")}`);
 
-        // Atualiza na API de controle do agente
+        // Atualiza na API de controle do agente preservando "closed" quando fechado
         const instName = getSendInstanceName();
-        const action = botStatus === "bot_active" ? "resume" : "pause";
+        const action =
+          botStatus === "bot_active"
+            ? "resume"
+            : botStatus === "closed"
+              ? "close"
+              : "pause";
         await fetch("/api/agent/control", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action,
             remoteJid: conversationId,
-            instanceName: instName,
+            ...(instName ? { instanceName: instName } : {}),
           }),
         }).catch(() => { });
       } catch (err: any) {
@@ -733,7 +741,7 @@ export function MessageThread({
                     className="text-xs text-popover-foreground cursor-pointer py-2"
                   >
                     <MessageSquare className="h-3.5 w-3.5 text-[#6ee7b7] mr-2 shrink-0" />
-                    <span>Pré-preencher ponte da Sarah no IG</span>
+                    <span>Pré-preencher convite para WhatsApp</span>
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onClick={handleContinueOnWhatsapp}
@@ -749,7 +757,7 @@ export function MessageThread({
                 type="button"
                 onClick={handlePrefillWhatsappBridge}
                 className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-[#35634a] bg-[#1e3829] px-2.5 text-xs font-semibold text-[#9ce9bc] hover:bg-[#274835] transition-colors cursor-pointer"
-                title="Pré-preencher convite natural da Sarah pedindo o WhatsApp para enviar a prévia"
+                title="Pré-preencher convite natural pedindo o WhatsApp para continuar o atendimento"
               >
                 <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden sm:inline">Puxar p/ WhatsApp</span>
@@ -842,11 +850,11 @@ export function MessageThread({
       {/* Banner de Controle de IA */}
       <AiThreadBanner
         conversationId={conversation.id}
-        botStatus={conversation.bot_status || (conversation.status === "pending" ? "bot_active" : "bot_paused")}
+        botStatus={conversation.bot_status || (conversation.status === "pending" ? "bot_active" : conversation.status === "closed" ? "closed" : "bot_paused")}
         resumeAt={conversation.resume_at || null}
         pausedBy={conversation.paused_by || null}
         pauseReason={conversation.pause_reason || null}
-        instanceName={getSendInstanceName()}
+        instanceName={getSendInstanceName() || ""}
         onChange={(patch) => {
           onStatusChange(
             conversation.id,

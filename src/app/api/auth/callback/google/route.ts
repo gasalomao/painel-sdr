@@ -2,10 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { google } from 'googleapis';
 import { supabaseAdmin as supabase } from '@/lib/supabase_admin';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { resolveGoogleCredentials } from '@/lib/google-calendar';
+import { resolveAppRedirectUri, resolveGoogleCredentials } from '@/lib/google-calendar';
 import { invalidateAgentConfigCache } from '@/lib/agent-config-cache';
 
 export const dynamic = "force-dynamic";
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 /** Valida HMAC do state e devolve payload — ou null se inválido/expirado. */
 function verifyOauthState(state: string): { agentId: string; clientId: string } | null {
@@ -36,23 +45,30 @@ function verifyOauthState(state: string): { agentId: string; clientId: string } 
  * janela-mãe (postMessage) e fecha o popup sozinho. Se foi aberto em aba cheia,
  * o botão "Voltar ao sistema" cobre o caso.
  */
-function resultPage(ok: boolean, title: string, message: string): NextResponse {
+function resultPage(
+  ok: boolean,
+  title: string,
+  messageHtml: string,
+  targetOrigin: string,
+): NextResponse {
   const icon = ok ? "✅" : "⚠️";
   const accent = ok ? "#22c55e" : "#ef4444";
+  const safeTitle = escapeHtml(title);
+  const safeOriginJson = JSON.stringify(targetOrigin);
   const html = `<!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title}</title></head>
+<title>${safeTitle}</title></head>
 <body style="margin:0;background:#0a0a0f;color:#fff;font-family:system-ui,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh">
 <div style="text-align:center;max-width:400px;padding:32px">
   <div style="font-size:56px;line-height:1">${icon}</div>
-  <h1 style="font-size:20px;margin:18px 0 8px;color:${accent}">${title}</h1>
-  <p style="color:#9ca3af;font-size:14px;margin:0 0 22px;line-height:1.5">${message}</p>
+  <h1 style="font-size:20px;margin:18px 0 8px;color:${accent}">${safeTitle}</h1>
+  <p style="color:#9ca3af;font-size:14px;margin:0 0 22px;line-height:1.5">${messageHtml}</p>
   <a href="/agente?tab=ajustes" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:11px 22px;border-radius:10px;font-weight:600;font-size:14px">Voltar ao sistema</a>
   <p id="auto" style="color:#6b7280;font-size:12px;margin-top:18px"></p>
 </div>
 <script>
-  try { if (window.opener) { window.opener.postMessage({ type: "google-calendar", ok: ${ok ? "true" : "false"} }, "*"); } } catch (e) {}
+  try { if (window.opener) { window.opener.postMessage({ type: "google-calendar", ok: ${ok ? "true" : "false"} }, ${safeOriginJson}); } } catch (e) {}
   if (window.opener) {
     var el = document.getElementById("auto");
     if (el) el.textContent = "Esta janela fecha sozinha em instantes...";
@@ -64,21 +80,28 @@ function resultPage(ok: boolean, title: string, message: string): NextResponse {
 }
 
 export async function GET(req: NextRequest) {
+  let targetOrigin = req.nextUrl.origin;
+  try {
+    const redirectUri = await resolveAppRedirectUri();
+    targetOrigin = new URL(redirectUri).origin;
+  } catch {
+    targetOrigin = req.nextUrl.origin;
+  }
   try {
     const { searchParams } = new URL(req.url);
     const code = searchParams.get('code');
     const stateRaw = searchParams.get('state');
 
     if (!code || !stateRaw) {
-      return resultPage(false, "Falha ao conectar", "Faltou o código de autorização do Google. Tente conectar novamente.");
+      return resultPage(false, "Falha ao conectar", "Faltou o código de autorização do Google. Tente conectar novamente.", targetOrigin);
     }
     const state = verifyOauthState(stateRaw);
     if (!state) {
-      return resultPage(false, "Sessão expirada", "O link de autorização expirou (vale 10 min). Clique em \"Testar conexão\" de novo.");
+      return resultPage(false, "Sessão expirada", "O link de autorização expirou (vale 10 min). Clique em \"Testar conexão\" de novo.", targetOrigin);
     }
     const { agentId, clientId } = state;
 
-    // Ownership: o agent precisa pertencer ao clientId do state.
+    // Ownership: o agent precisa pertencer ao clientId do state (bloqueia client_id IS NULL).
     const { data: agent, error } = await supabase
       .from('agent_settings')
       .select('options, client_id')
@@ -86,17 +109,20 @@ export async function GET(req: NextRequest) {
       .single();
 
     if (error || !agent) {
-      return resultPage(false, "Falha ao conectar", "Agente não encontrado. Recarregue a página e tente de novo.");
+      return resultPage(false, "Falha ao conectar", "Agente não encontrado. Recarregue a página e tente de novo.", targetOrigin);
     }
-    if (agent.client_id && agent.client_id !== clientId) {
-      return resultPage(false, "Acesso negado", "Esse agente não pertence à sua conta.");
+    if (agent.client_id !== clientId) {
+      return resultPage(false, "Acesso negado", "Esse agente não pertence à sua conta.", targetOrigin);
     }
 
     const creds = await resolveGoogleCredentials(agent.options);
     if (!creds) {
-      return resultPage(false, "Credenciais ausentes", "Credenciais do Google OAuth não configuradas no servidor nem no agente.");
+      return resultPage(false, "Credenciais ausentes", "Credenciais do Google OAuth não configuradas no servidor nem no agente.", targetOrigin);
     }
     const { client_id, client_secret, redirect_uri } = creds;
+    try {
+      targetOrigin = new URL(redirect_uri).origin;
+    } catch { /* mantém targetOrigin */ }
 
     const oauth2Client = new google.auth.OAuth2(
       client_id,
@@ -127,18 +153,20 @@ export async function GET(req: NextRequest) {
 
     if (errorUpd) {
       console.error("Token save error:", errorUpd);
-      return resultPage(false, "Quase lá...", "Conectamos no Google mas falhou ao salvar o acesso. Tente novamente.");
+      return resultPage(false, "Quase lá...", "Conectamos no Google mas falhou ao salvar o acesso. Tente novamente.", targetOrigin);
     }
 
     invalidateAgentConfigCache(Number(agentId));
 
+    const safeEmail = escapeHtml(String(userInfo.data.email || "sua conta Google"));
     return resultPage(
       true,
       "Google Calendar conectado!",
-      `Conectado como <strong style="color:#fff">${userInfo.data.email || "sua conta Google"}</strong>. A IA já pode agendar reuniões. Pode fechar esta janela.`
+      `Conectado como <strong style="color:#fff">${safeEmail}</strong>. A IA já pode agendar reuniões. Pode fechar esta janela.`,
+      targetOrigin,
     );
   } catch (error: any) {
     console.error("OAuth Callback Error:", error?.message);
-    return resultPage(false, "Falha ao conectar", "Ocorreu um erro ao finalizar a conexão com o Google. Tente novamente.");
+    return resultPage(false, "Falha ao conectar", "Ocorreu um erro ao finalizar a conexão com o Google. Tente novamente.", targetOrigin);
   }
 }

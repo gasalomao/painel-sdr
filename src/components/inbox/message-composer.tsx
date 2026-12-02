@@ -736,7 +736,7 @@ export function MessageComposer({
             )}
             {isInstagram && (
               <div className="mt-1 rounded-md border border-[#303a32] bg-[#101411] px-2.5 py-2 text-[10px] leading-relaxed text-muted-foreground">
-                No Instagram, envie PDF/prévia via link ou puxe para o WhatsApp.
+                No Instagram, envie arquivos via link ou continue a conversa pelo WhatsApp.
               </div>
             )}
           </DropdownMenuContent>

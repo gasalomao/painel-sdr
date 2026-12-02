@@ -215,6 +215,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   const autoProxyRequested = body?.auto_proxy === true;
+  if (body?.auto_proxy !== undefined && (!auth.isAdmin || auth.impersonating)) {
+    return NextResponse.json(
+      { ok: false, error: "Apenas administradores podem gerenciar proxy automático." },
+      { status: 403 },
+    );
+  }
   const { data: created, error: insErr } = await supabaseAdmin
     .from("channel_connections")
     .insert({
@@ -266,6 +272,12 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
   const patch: Record<string, unknown> = {};
   const hasAutoProxyPatch = typeof body?.auto_proxy === "boolean";
   const nextAutoProxy = hasAutoProxyPatch ? Boolean(body?.auto_proxy) : undefined;
+  if (hasAutoProxyPatch && (!auth.isAdmin || auth.impersonating)) {
+    return NextResponse.json(
+      { ok: false, error: "Apenas administradores podem gerenciar proxy automático." },
+      { status: 403 },
+    );
+  }
 
   if (typeof body?.status === "string" && (body.status === "open" || body.status === "close")) {
     patch.status = body.status;

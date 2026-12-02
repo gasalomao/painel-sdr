@@ -5,7 +5,7 @@ import { isInstagramProvider } from "@/lib/providers/types";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { registerManualSend } from "@/lib/manual-send-registry";
 import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
-import { checkTenantRateLimit, isClientActiveCached } from "@/lib/saas-limits";
+import { checkTenantAiQuota, checkTenantRateLimit, getTenantSaasLimits, isClientActiveCached } from "@/lib/saas-limits";
 import { isInstagramJid, isInstagramPendingJid, normalizeJid } from "@/lib/jid-utils";
 import { isInstagramWindowOpen } from "@/lib/instagram-official";
 
@@ -187,11 +187,31 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // === 1.5 (pré-upload para Instagram quando houver imagem em base64, pois Graph exige URL HTTPS pública) ===
+    // === 1.5 (validação de tamanho max_upload_mb + pré-upload para Instagram/storage quando houver mídia base64) ===
     let outMediaUrl: string | null = null;
     let outMimetype: string | null = null;
     let outMediaType: string | null = null;
     if (media && media.base64) {
+      const cleanBase64 = String(media.base64).replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+      const padChars = cleanBase64.endsWith("==") ? 2 : cleanBase64.endsWith("=") ? 1 : 0;
+      const decodedBytes = Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padChars);
+      const HARD_MAX_BYTES = 100 * 1024 * 1024;
+      if (decodedBytes > HARD_MAX_BYTES) {
+        return NextResponse.json(
+          { success: false, error: "Arquivo excede o limite máximo de 100MB do WhatsApp." },
+          { status: 413 },
+        );
+      }
+      if (!ctx.isAdmin) {
+        const limits = await getTenantSaasLimits(ctx.clientId, false);
+        const planMaxBytes = limits.max_upload_mb * 1024 * 1024;
+        if (decodedBytes > planMaxBytes) {
+          return NextResponse.json(
+            { success: false, error: `Arquivo excede o limite de ${limits.max_upload_mb}MB do seu plano.` },
+            { status: 413 },
+          );
+        }
+      }
       outMimetype = inferMimeForType(media.type, media.mimetype);
       outMediaType = media.type === "document" ? "document" : media.type;
       const { uploadMediaBase64 } = await import("@/app/api/webhooks/shared-helpers");
@@ -271,13 +291,36 @@ export async function POST(req: NextRequest) {
           sessionId = session.id;
           sessionAgentId = (session as any).agent_id ?? null;
         } else {
+          let resolvedAgentId: number | null = resolvedChannel?.agent_id ?? null;
+          if (!resolvedAgentId) {
+            const { data: connAgent } = await supabase
+              .from("channel_connections")
+              .select("agent_id")
+              .eq("client_id", ctx.clientId)
+              .eq("instance_name", String(instanceName))
+              .maybeSingle();
+            if (connAgent?.agent_id) {
+              resolvedAgentId = Number(connAgent.agent_id);
+            } else {
+              const { data: firstAgent } = await supabase
+                .from("agent_settings")
+                .select("id")
+                .eq("client_id", ctx.clientId)
+                .order("id", { ascending: true })
+                .limit(1)
+                .maybeSingle();
+              if (firstAgent?.id) resolvedAgentId = Number(firstAgent.id);
+            }
+          }
           const { data: ns } = await supabase.from("sessions").insert({
             client_id: ctx.clientId,
             contact_id: contactId,
             instance_name: instanceName,
             bot_status: 'bot_active',
-          }).select("id").single();
+            ...(resolvedAgentId ? { agent_id: resolvedAgentId } : {}),
+          }).select("id, agent_id").single();
           sessionId = ns?.id || null;
+          sessionAgentId = (ns as { agent_id?: number | null } | null)?.agent_id ?? resolvedAgentId;
         }
       }
     } catch (persistErr: any) {
@@ -297,18 +340,21 @@ export async function POST(req: NextRequest) {
         if (!skipGroup) {
           const { method, models } = await resolveTranscriptionConfig(sessionAgentId, ctx.clientId);
           if (method !== "disabled") {
-            const { transcribeAudioDetailed } = await import("@/app/api/webhooks/shared-helpers");
-            const det = await transcribeAudioDetailed(
-              media.base64,
-              outMimetype || "audio/ogg",
-              msgId,
-              method,
-              { models },
-            );
-            if (det?.text) {
-              persistedContent = `🎤 ${det.text}`;
-              const { encodeTranscriptionMime } = await import("@/lib/transcription-label");
-              outMimetype = encodeTranscriptionMime(outMimetype || "audio/ogg", det.provider);
+            const quota = await checkTenantAiQuota(ctx.clientId, ctx.isAdmin);
+            if (quota.allowed) {
+              const { transcribeAudioDetailed } = await import("@/app/api/webhooks/shared-helpers");
+              const det = await transcribeAudioDetailed(
+                media.base64,
+                outMimetype || "audio/ogg",
+                msgId,
+                method,
+                { models, clientId: ctx.clientId },
+              );
+              if (det?.text) {
+                persistedContent = `🎤 ${det.text}`;
+                const { encodeTranscriptionMime } = await import("@/lib/transcription-label");
+                outMimetype = encodeTranscriptionMime(outMimetype || "audio/ogg", det.provider);
+              }
             }
           }
         } else {
@@ -371,7 +417,13 @@ export async function POST(req: NextRequest) {
     if (outMediaType) dashPayload.media_type = outMediaType;
     if (outMimetype) dashPayload.mimetype = outMimetype;
 
-    let { error: dashErr } = await supabase.from("chats_dashboard").insert(dashPayload);
+    const dashQuery = supabase.from("chats_dashboard").insert(dashPayload);
+    const dashInsertRes =
+      typeof (dashQuery as { select?: unknown }).select === "function"
+        ? await dashQuery.select("id").maybeSingle()
+        : await dashQuery;
+    let dashErr = dashInsertRes.error;
+    let insertedDashId: unknown = (dashInsertRes.data as { id?: unknown } | null)?.id ?? null;
 
     // Se a tabela não tem as colunas extras de mídia, cai pra payload mínimo
     if (dashErr?.code === "PGRST204") {
@@ -385,8 +437,13 @@ export async function POST(req: NextRequest) {
         status_envio: finalStatus,
         created_at: now,
       };
-      const retry = await supabase.from("chats_dashboard").insert(minimal);
+      const retryQ = supabase.from("chats_dashboard").insert(minimal);
+      const retry =
+        typeof (retryQ as { select?: unknown }).select === "function"
+          ? await retryQ.select("id").maybeSingle()
+          : await retryQ;
       dashErr = retry.error as any;
+      insertedDashId = (retry.data as { id?: unknown } | null)?.id ?? insertedDashId;
       if (!dashErr && outMediaUrl) {
         console.warn("[SEND-MESSAGE] chats_dashboard sem colunas de mídia. Rode criar_chats_dashboard_extras.sql.");
       }
@@ -424,6 +481,7 @@ export async function POST(req: NextRequest) {
       import("@/lib/realtime-hub")
         .then((m) => {
           m.publishTenantRealtimeEvent?.(ctx.clientId, "chats_dashboard", "INSERT", {
+            id: insertedDashId ?? msgId,
             client_id: ctx.clientId,
             instance_name: instanceName,
             message_id: msgId,

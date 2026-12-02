@@ -5,8 +5,8 @@
  * Como decide:
  *  - Lê `channel_connections` por instance_name.
  *  - provider === "whatsapp_cloud"  → usa lib/whatsapp-cloud.ts com config em provider_config (JSONB).
- *  - provider === "evolution_go"    → tenta lib/providers/evolution-go.ts com fallback para evolution-v2.ts.
- *  - provider === "evolution" (def) → usa lib/providers/evolution-v2.ts com fallback para evolution-go.ts.
+ *  - provider === "evolution_go"    → usa estritamente lib/providers/evolution-go.ts (sem fallback cruzado).
+ *  - provider === "evolution" (def) → usa estritamente lib/providers/evolution-v2.ts (sem fallback cruzado).
  *
  * O resto do sistema (agent/process, send-message, follow-up, disparo, workers) chama estes helpers
  * sem se importar com o provider. A chave estável é "instanceName".
@@ -254,13 +254,13 @@ async function resolveInstagramSessionWindowExpiresAt(
   }
 }
 
-/** Helper para obter os provedores primário e secundário (fallback) para a instância. */
+/** Helper para obter o provedor estrito para a instância (sem fallback cruzado entre v2 e GO). */
 export async function getProvider(instanceName: string): Promise<{ primary: WhatsAppProvider; fallback?: WhatsAppProvider }> {
   const ch = await resolveChannel(instanceName);
   if (ch.provider === "evolution_go") {
-    return { primary: evolutionGo, fallback: evolutionV2 };
+    return { primary: evolutionGo };
   }
-  return { primary: evolutionV2, fallback: evolutionGo };
+  return { primary: evolutionV2 };
 }
 
 /* ============================================================
@@ -610,7 +610,7 @@ async function resolveEvolutionGoCredentials(instanceName: string): Promise<Evol
   const cleanUrl = goUrl.trim().replace(/\/+$/, "");
   if (!cleanUrl) return null;
 
-  let token = goKey;
+  let dedicated = "";
   try {
     const { data: connData } = await supabase
       .from("channel_connections")
@@ -618,13 +618,16 @@ async function resolveEvolutionGoCredentials(instanceName: string): Promise<Evol
       .eq("instance_name", instanceName)
       .maybeSingle();
     const cfg = (connData as { provider_config?: Record<string, unknown> } | null)?.provider_config;
-    const dedicated = typeof cfg?.evo_go_token === "string" ? cfg.evo_go_token.trim() : "";
-    if (dedicated) token = dedicated;
+    dedicated = typeof cfg?.evo_go_token === "string" ? cfg.evo_go_token.trim() : "";
   } catch {
-    /* fallback para goKey */
+    return null;
   }
 
-  return { url: cleanUrl, apiKey: goKey, token: token || goKey };
+  if (!dedicated || (goKey && dedicated === goKey)) {
+    return null;
+  }
+
+  return { url: cleanUrl, apiKey: goKey, token: dedicated };
 }
 
 function formatGoNumberTarget(remoteJid: string): string {
@@ -708,12 +711,10 @@ export async function sendPresence(
   };
 
   if (ch.provider === "evolution_go") {
-    if (await tryGo()) return true;
-    return tryV2();
+    return tryGo();
   }
 
-  if (await tryV2()) return true;
-  return tryGo();
+  return tryV2();
 }
 
 /**
@@ -763,12 +764,10 @@ export async function markAsRead(
   };
 
   if (ch.provider === "evolution_go") {
-    if (await tryGo()) return true;
-    return tryV2();
+    return tryGo();
   }
 
-  if (await tryV2()) return true;
-  return tryGo();
+  return tryV2();
 }
 
 /**
@@ -824,12 +823,10 @@ export async function sendReaction(
   };
 
   if (ch.provider === "evolution_go") {
-    if (await tryGo()) return true;
-    return tryV2();
+    return tryGo();
   }
 
-  if (await tryV2()) return true;
-  return tryGo();
+  return tryV2();
 }
 
 /**
@@ -912,16 +909,10 @@ export async function sendWhatsAppAudio(
   };
 
   if (ch.provider === "evolution_go") {
-    const primaryRes = await sendViaGo();
-    if (primaryRes.ok) return primaryRes;
-    const fallbackRes = await sendViaV2();
-    return fallbackRes.ok ? fallbackRes : primaryRes;
+    return sendViaGo();
   }
 
-  const primaryRes = await sendViaV2();
-  if (primaryRes.ok) return primaryRes;
-  const fallbackRes = await sendViaGo();
-  return fallbackRes.ok ? fallbackRes : primaryRes;
+  return sendViaV2();
 }
 
 export async function checkWhatsAppNumbers(numbers: string[], instanceName: string): Promise<Record<string, boolean>> {

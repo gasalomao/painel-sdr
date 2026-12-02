@@ -1,6 +1,4 @@
 import React from "react";
-import fs from "fs";
-import path from "path";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 
@@ -35,6 +33,29 @@ vi.mock("@/components/ui/scroll-area", () => ({
   ScrollArea: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 
+vi.mock("@/lib/supabase_admin", () => ({
+  supabaseAdmin: {
+    from: (table: string) => {
+      if (table === "app_settings") {
+        return {
+          select: () => ({
+            in: async () => ({ data: [] }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { provider_config: { evo_go_token: "inst-go-token-123" } },
+            }),
+          }),
+        }),
+      };
+    },
+  },
+}));
+
 vi.mock("@/lib/supabase", () => ({
   supabase: {
     from: () => ({
@@ -54,13 +75,24 @@ vi.mock("@/lib/supabase", () => ({
 }));
 
 describe("Teste Completo com Áudio Real (Sara SDR - Prévia de Site)", () => {
-  const audioFilePath = "C:/Users/Salomão/.gemini/antigravity/brain/e1801311-c0d1-4cb7-bdce-66b4253eb99a/.user_uploaded/uploaded_media_1793994868370.mp3";
+  const SAMPLE_MP3_BYTE_LENGTH = 364332;
   let audioBuffer: Buffer;
   let audioBase64: string;
 
   beforeEach(() => {
-    expect(fs.existsSync(audioFilePath)).toBe(true);
-    audioBuffer = fs.readFileSync(audioFilePath);
+    // Buffer MP3 determinístico em memória (header ID3v2 + frames MPEG válidos) — independe de disco local/CI
+    audioBuffer = Buffer.alloc(SAMPLE_MP3_BYTE_LENGTH, 0);
+    // ID3v2.3 header ('ID3', v2.3, flags=0, syncsafe size)
+    audioBuffer[0] = 0x49;
+    audioBuffer[1] = 0x44;
+    audioBuffer[2] = 0x33;
+    audioBuffer[3] = 0x03;
+    audioBuffer[4] = 0x00;
+    // MPEG1 Layer III frame sync header após ID3 header
+    audioBuffer[10] = 0xff;
+    audioBuffer[11] = 0xfb;
+    audioBuffer[12] = 0x90;
+    audioBuffer[13] = 0x00;
     audioBase64 = audioBuffer.toString("base64");
 
     axiosMock.mockReset();
@@ -71,6 +103,8 @@ describe("Teste Completo com Áudio Real (Sara SDR - Prévia de Site)", () => {
     vi.stubEnv("EVOLUTION_API_URL", "https://evo.test");
     vi.stubEnv("EVOLUTION_API_KEY", "test-key");
     vi.stubEnv("EVOLUTION_INSTANCE", "inst1");
+    vi.stubEnv("EVOLUTION_GO_URL", "https://evo-go.test");
+    vi.stubEnv("EVOLUTION_GO_KEY", "go-test-key");
   });
 
   afterEach(() => {

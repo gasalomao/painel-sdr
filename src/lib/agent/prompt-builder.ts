@@ -6,6 +6,7 @@ export interface AgentChannelContext {
   bridgeWhatsappLink?: string | null;
   leadHasPhone?: boolean;
   leadPhoneDisplay?: string | null;
+  sitePreviewEnabled?: boolean;
   customInstructions?: string | null;
 }
 
@@ -40,24 +41,32 @@ export function buildChannelContextBlock(channelContext?: AgentChannelContext | 
   }
 
   const maxChars = Math.max(200, Math.min(950, Number(channelContext.maxChars) || 950));
+  const isSitePreview = Boolean(channelContext.sitePreviewEnabled);
   const lines: string[] = [
     "Canal ativo nesta conversa: Instagram Direct (DM via API Oficial Meta).",
     `- Responda em mensagens curtas, naturais de DM (2-3 linhas, no máximo ${maxChars} caracteres por balão).`,
     "- RESPOSTA SEMPRE EM TEXTO: nunca prometa nem tente enviar áudio/voz no Instagram (mesmo quando o cliente enviar áudio transcrito, responda em texto natural).",
     "- Janela de atendimento de 24h da Meta: seja direto, cordial e objetivo para avançar o atendimento dentro da janela ativa.",
-    "- Não envie arquivos PDF/documentos diretamente pela DM (se precisar enviar prévia interativa ou proposta completa, use link ou convide para o WhatsApp).",
+    isSitePreview
+      ? "- Não envie arquivos PDF/documentos diretamente pela DM (se precisar enviar prévia interativa ou proposta completa, use link ou convide para o WhatsApp)."
+      : "- Não envie arquivos PDF/documentos diretamente pela DM (se precisar enviar material completo ou proposta, use link ou convide para o WhatsApp).",
   ];
 
   if (channelContext.bridgeToWhatsapp) {
     const cleanPhone = String(channelContext.bridgeWhatsappPhone || "").replace(/\D/g, "");
+    const bridgePrefillText = isSitePreview
+      ? "Oi! Vim do Instagram sobre a prévia do site"
+      : "Oi! Vim do Instagram para continuar nosso atendimento";
     const bridgeLink =
       String(channelContext.bridgeWhatsappLink || "").trim() ||
       (cleanPhone.length >= 10
-        ? `https://wa.me/${cleanPhone.startsWith("55") || cleanPhone.length > 11 ? cleanPhone : `55${cleanPhone}`}?text=${encodeURIComponent("Oi! Vim do Instagram sobre a prévia do site")}`
+        ? `https://wa.me/${cleanPhone.startsWith("55") || cleanPhone.length > 11 ? cleanPhone : `55${cleanPhone}`}?text=${encodeURIComponent(bridgePrefillText)}`
         : "");
 
     lines.push(
-      "- PONTE ESTRATÉGICA INSTAGRAM -> WHATSAPP ATIVA: quando o lead aceitar ver a prévia gratuita ou demonstrar interesse em avançar para material/proposta, convide-o com naturalidade a continuar no WhatsApp (onde a prévia interativa/vídeo abre melhor).",
+      isSitePreview
+        ? "- PONTE ESTRATÉGICA INSTAGRAM -> WHATSAPP ATIVA: quando o lead aceitar ver a prévia gratuita ou demonstrar interesse em avançar para material/proposta, convide-o com naturalidade a continuar no WhatsApp (onde a prévia interativa/vídeo abre melhor)."
+        : "- PONTE ESTRATÉGICA INSTAGRAM -> WHATSAPP ATIVA: quando o lead demonstrar interesse em avançar para catálogo, orçamento, material ou proposta, convide-o com naturalidade a continuar no WhatsApp.",
     );
     if (bridgeLink) {
       lines.push(
@@ -66,11 +75,15 @@ export function buildChannelContextBlock(channelContext?: AgentChannelContext | 
     }
     if (channelContext.leadHasPhone && channelContext.leadPhoneDisplay) {
       lines.push(
-        `  - O CRM já possui o telefone ${channelContext.leadPhoneDisplay} deste lead: você pode confirmar se pode enviar a prévia nesse WhatsApp ou se ele prefere outro número.`,
+        isSitePreview
+          ? `  - O CRM já possui o telefone ${channelContext.leadPhoneDisplay} deste lead: você pode confirmar se pode enviar a prévia nesse WhatsApp ou se ele prefere outro número.`
+          : `  - O CRM já possui o telefone ${channelContext.leadPhoneDisplay} deste lead: você pode confirmar se pode enviar os detalhes nesse WhatsApp ou se ele prefere outro número.`,
       );
     } else if (!bridgeLink) {
       lines.push(
-        "  - Peça de forma leve o número de WhatsApp do cliente para enviar a prévia assim que ficar pronta.",
+        isSitePreview
+          ? "  - Peça de forma leve o número de WhatsApp do cliente para enviar a prévia assim que ficar pronta."
+          : "  - Peça de forma leve o número de WhatsApp do cliente para continuar o atendimento por lá.",
       );
     }
     lines.push(

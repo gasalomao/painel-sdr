@@ -4,16 +4,23 @@ import https from "https";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { invalidateEvolutionCache, getEvolutionConfig, evolution } from "@/lib/evolution";
 import { requireClientId } from "@/lib/tenant";
+import { assertPublicHttpUrl } from "@/lib/safe-url";
+import { isUrlSafeForProd } from "@/lib/url-guard";
 
 export const dynamic = "force-dynamic";
 
-async function requireAdmin(req: NextRequest) {
+async function requireAdmin(req: NextRequest): Promise<
+  { ok: true; clientId: string } | { ok: false; response: NextResponse }
+> {
   const ctx = await requireClientId(req);
-  if (!ctx.ok) return ctx.response;
-  if (!ctx.isAdmin) {
-    return NextResponse.json({ success: false, error: "Apenas admin pode mexer nas credenciais da Evolution" }, { status: 403 });
+  if (!ctx.ok) return { ok: false, response: ctx.response };
+  if (!ctx.isAdmin || ctx.impersonating) {
+    return {
+      ok: false,
+      response: NextResponse.json({ success: false, error: "Apenas admin pode mexer nas credenciais da Evolution" }, { status: 403 }),
+    };
   }
-  return null;
+  return { ok: true, clientId: ctx.clientId };
 }
 
 /**
@@ -52,16 +59,18 @@ async function writeSetting(key: string, value: string) {
   if (error) throw new Error(error.message);
 }
 
-const httpsAgent = new https.Agent({ rejectUnauthorized: false, family: 4 });
+const httpsAgent = new https.Agent({ family: 4 });
 
 async function probe(url: string, apiKey: string): Promise<{ ok: boolean; instances?: any[]; error?: string; status?: number; }> {
   try {
-    // SSRF guard: em produção, recusa probe contra hosts privados/localhost.
-    if (process.env.NODE_ENV === "production") {
-      const { isPrivateOrLocalUrl } = await import("@/lib/url-guard");
-      if (isPrivateOrLocalUrl(url)) {
-        return { ok: false, error: "URL aponta pra rede privada/localhost — não permitido em produção." };
-      }
+    const ssrfCheck = assertPublicHttpUrl(url);
+    if (!ssrfCheck.ok || !isUrlSafeForProd(url)) {
+      return {
+        ok: false,
+        error: ssrfCheck.ok
+          ? "URL aponta pra rede privada/localhost ou não usa HTTPS em produção."
+          : ssrfCheck.reason,
+      };
     }
     const base = url.endsWith("/") ? url.slice(0, -1) : url;
     const r = await axios({
@@ -95,7 +104,7 @@ async function probe(url: string, apiKey: string): Promise<{ ok: boolean; instan
 }
 
 export async function GET(req: NextRequest) {
-  const denied = await requireAdmin(req); if (denied) return denied;
+  const admin = await requireAdmin(req); if (!admin.ok) return admin.response;
   try {
     const map = await readSettings();
     const cfg = await getEvolutionConfig(true); // valor efetivo (DB > env)
@@ -147,7 +156,7 @@ const INSTANCE_TABLES = [
  *
  * Idempotente: se rodar duas vezes, a segunda não acha nada para mover.
  */
-async function migrateInstanceData(oldInstance: string, newInstance: string) {
+async function migrateInstanceData(oldInstance: string, newInstance: string, clientId: string) {
   const report: Record<string, { ok: boolean; error?: string }> = {};
   if (!oldInstance || !newInstance || oldInstance === newInstance) return report;
 
@@ -155,59 +164,71 @@ async function migrateInstanceData(oldInstance: string, newInstance: string) {
     const { error } = await supabaseAdmin
       .from(t)
       .update({ instance_name: newInstance })
-      .eq("instance_name", oldInstance);
+      .eq("instance_name", oldInstance)
+      .eq("client_id", clientId);
     report[t] = { ok: !error, error: error?.message };
   }
 
-  // channel_connections: tem UNIQUE em instance_name — não dá pra simplesmente
-  // renomear se já existe linha com o nome novo. Lógica em 3 passos:
+  // channel_connections: tem UNIQUE em instance_name — sempre escopado por client_id.
   try {
     const { data: oldRow } = await supabaseAdmin
       .from("channel_connections")
       .select("agent_id, status, provider, provider_config")
       .eq("instance_name", oldInstance)
+      .eq("client_id", clientId)
       .maybeSingle();
 
     const { data: newRow } = await supabaseAdmin
       .from("channel_connections")
-      .select("instance_name")
+      .select("instance_name, agent_id")
       .eq("instance_name", newInstance)
+      .eq("client_id", clientId)
       .maybeSingle();
 
     if (!newRow) {
-      // Não tem linha nova: pode ser INSERT puro OU rename. Tenta rename primeiro.
       if (oldRow) {
         const { error } = await supabaseAdmin
           .from("channel_connections")
           .update({ instance_name: newInstance })
-          .eq("instance_name", oldInstance);
+          .eq("instance_name", oldInstance)
+          .eq("client_id", clientId);
         report["channel_connections"] = { ok: !error, error: error?.message };
       } else {
-        // Nem velha nem nova existe — cria a nova com defaults.
+        const { data: firstAgent } = await supabaseAdmin
+          .from("agent_settings")
+          .select("id")
+          .eq("client_id", clientId)
+          .order("id", { ascending: true })
+          .limit(1)
+          .maybeSingle();
         const { error } = await supabaseAdmin
           .from("channel_connections")
           .insert({
             instance_name: newInstance,
+            client_id: clientId,
             provider: "evolution",
-            agent_id: 1,
+            agent_id: firstAgent?.id ?? null,
             status: "open",
           });
         report["channel_connections"] = { ok: !error, error: error?.message };
       }
     } else if (oldRow) {
-      // Ambas existem: copia metadata útil da antiga pra nova (se a nova tiver default)
-      // e remove a antiga.
       const merged = {
-        agent_id: newRow && (newRow as any).agent_id ? (newRow as any).agent_id : oldRow.agent_id,
+        agent_id: newRow.agent_id ? newRow.agent_id : oldRow.agent_id,
         status: oldRow.status || "open",
         provider: oldRow.provider || "evolution",
         provider_config: oldRow.provider_config || {},
       };
-      await supabaseAdmin.from("channel_connections").update(merged).eq("instance_name", newInstance);
+      await supabaseAdmin
+        .from("channel_connections")
+        .update(merged)
+        .eq("instance_name", newInstance)
+        .eq("client_id", clientId);
       const { error: delErr } = await supabaseAdmin
         .from("channel_connections")
         .delete()
-        .eq("instance_name", oldInstance);
+        .eq("instance_name", oldInstance)
+        .eq("client_id", clientId);
       report["channel_connections"] = { ok: !delErr, error: delErr?.message };
     } else {
       report["channel_connections"] = { ok: true };
@@ -220,7 +241,7 @@ async function migrateInstanceData(oldInstance: string, newInstance: string) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const denied = await requireAdmin(req); if (denied) return denied;
+  const admin = await requireAdmin(req); if (!admin.ok) return admin.response;
   try {
     const body = await req.json().catch(() => ({}));
     const url      = (body.url      ?? "").trim();
@@ -229,6 +250,16 @@ export async function PATCH(req: NextRequest) {
     // body.migrate === false desliga a migração de histórico (caso o user prefira
     // manter os 2 mundos isolados). Default = true.
     const shouldMigrate = body.migrate !== false;
+
+    if (url) {
+      const ssrfCheck = assertPublicHttpUrl(url);
+      if (!ssrfCheck.ok || !isUrlSafeForProd(url)) {
+        return NextResponse.json(
+          { success: false, error: ssrfCheck.ok ? "URL deve ser HTTPS pública válida." : ssrfCheck.reason },
+          { status: 400 },
+        );
+      }
+    }
 
     // Lê o estado atual ANTES de gravar — pra saber qual era o `instance` antigo.
     const before = await getEvolutionConfig(true);
@@ -244,7 +275,7 @@ export async function PATCH(req: NextRequest) {
     // pro novo. Assim não se perde nada quando o user troca de "sdr" → "minha".
     let migration: Record<string, { ok: boolean; error?: string }> | null = null;
     if (shouldMigrate && instance && instance !== oldInstance) {
-      migration = await migrateInstanceData(oldInstance, instance);
+      migration = await migrateInstanceData(oldInstance, instance, admin.clientId);
     }
 
     invalidateEvolutionCache();
@@ -323,7 +354,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const denied = await requireAdmin(req); if (denied) return denied;
+  const admin = await requireAdmin(req); if (!admin.ok) return admin.response;
   // POST /api/evolution/config?test=1  → probe sem salvar.
   // Se body vier vazio, testa as credenciais atuais (DB+env).
   try {

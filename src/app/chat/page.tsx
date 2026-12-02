@@ -63,7 +63,7 @@ function ChatPageContent() {
   const [resyncToken, setResyncToken] = useState(0);
   const [proposalDrawerOpen, setProposalDrawerOpen] = useState(false);
 
-  // ConfiguraÃ§Ãµes do layout desktop/mobile
+  // Configurações do layout desktop/mobile
   const [contactPanelOpen, setContactPanelOpen] = useState(true);
 
   const handleToggleContactPanel = useCallback(() => {
@@ -77,9 +77,9 @@ function ChatPageContent() {
     activeConvRef.current = activeConversation;
   }, [activeConversation]);
 
-  // 1. Carrega as instÃ¢ncias (channel_connections) e Agentes de IA (agent_settings) do SDR
-  // Roda uma ÃšNICA vez por clientId â€” agentes/instÃ¢ncias raramente mudam durante
-  // a sessÃ£o. O botÃ£o manual de refresh (resyncToken) dispara sÃ³ o reload de
+  // 1. Carrega as instâncias (channel_connections) e Agentes de IA (agent_settings) do SDR
+  // Roda uma ÚNICA vez por clientId — agentes/instâncias raramente mudam durante
+  // a sessão. O botão manual de refresh (resyncToken) dispara só o reload de
   // conversas/mensagens, evitando travamento do chat a cada troca de aba.
   const instancesLoadedRef = useRef(false);
   useEffect(() => {
@@ -115,8 +115,8 @@ function ChatPageContent() {
   }, [clientId]);
 
   // 2. Realtime Event Handlers
-  // ObservaÃ§Ã£o: o hook use-realtime.ts jÃ¡ normaliza o sender_type pra
-  // "bot" | "customer" | "agent". NÃ£o duplicar a lÃ³gica aqui.
+  // Observação: o hook use-realtime.ts já normaliza o sender_type pra
+  // "bot" | "customer" | "agent". Não duplicar a lógica aqui.
   const handleMessageEvent = useCallback(
     (event: any) => {
       const msg = event.new;
@@ -287,11 +287,11 @@ function ChatPageContent() {
     enabled: !!clientId,
   });
 
-  // ANTES: visibilitychange disparava resyncToken a cada foco na aba â†’ recarregava
-  // TODAS as queries (instances, agents, sessions, msgs) â†’ chat piscava / travava.
-  // AGORA: debounce de 800ms + sÃ³ dispara se a aba ficou fora por >30s.
-  // Realtime (Supabase) jÃ¡ entrega novidades instantaneamente â€” refresh manual
-  // via botÃ£o continua disponÃ­vel para o usuÃ¡rio.
+  // ANTES: visibilitychange disparava resyncToken a cada foco na aba → recarregava
+  // TODAS as queries (instances, agents, sessions, msgs) → chat piscava / travava.
+  // AGORA: debounce de 800ms + só dispara se a aba ficou fora por >30s.
+  // Realtime (Supabase) já entrega novidades instantaneamente — refresh manual
+  // via botão continua disponível para o usuário.
   const lastBlurRef = useRef<number | null>(null);
   useEffect(() => {
     const handleVisibility = () => {
@@ -300,13 +300,13 @@ function ChatPageContent() {
         lastBlurRef.current = now;
         return;
       }
-      // VisÃ­vel de novo: sÃ³ refresh se ficou fora por >30s (evita microflickers
-      // quando o usuÃ¡rio sÃ³ dÃ¡ alt-tab rapidamente).
+      // Visível de novo: só refresh se ficou fora por >30s (evita microflickers
+      // quando o usuário só dá alt-tab rapidamente).
       const wasAway = lastBlurRef.current && now - lastBlurRef.current > 30_000;
       lastBlurRef.current = null;
       if (!wasAway) return;
 
-      // Debounce: se o usuÃ¡rio trocar de aba rapidamente, sÃ³ dispara 1x.
+      // Debounce: se o usuário trocar de aba rapidamente, só dispara 1x.
       if (visibilityDebounceRef.current) clearTimeout(visibilityDebounceRef.current);
       visibilityDebounceRef.current = setTimeout(() => {
         setResyncToken((n) => n + 1);
@@ -501,9 +501,9 @@ function ChatPageContent() {
   const handleMessagesLoaded = useCallback((loaded: Message[]) => {
     setMessages((prev) => {
       if (prev.length === 0) return loaded;
-      // Preserva a identidade dos objetos que nÃ£o mudaram â€” evita re-render
+      // Preserva a identidade dos objetos que não mudaram — evita re-render
       // (e "pisca") de todos os bubbles quando um resync/poll recarrega o
-      // histÃ³rico com dados idÃªnticos.
+      // histórico com dados idênticos.
       const prevById = new Map(prev.map((m) => [m.id, m]));
       return loaded.map((m) => {
         const old = prevById.get(m.id);
@@ -563,7 +563,7 @@ function ChatPageContent() {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `HTTP ${res.status}`);
       }
-      // Atualiza Ãºltima mensagem da conversa na sidebar
+      // Atualiza última mensagem da conversa na sidebar
       setConversations((prev) =>
         prev.map((c) =>
           c.id === activeConversation?.id
@@ -578,7 +578,7 @@ function ChatPageContent() {
     } catch (err) {
       console.error("[chat] delete message error:", err);
       alert("Falha ao deletar mensagem: " + (err as Error).message);
-      // Revert: forÃ§a reload das mensagens
+      // Revert: força reload das mensagens
       setResyncToken((t) => t + 1);
     }
   }, [activeConversation]);
@@ -621,7 +621,7 @@ function ChatPageContent() {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `HTTP ${res.status}`);
       }
-      toast.success("Conversa excluÃ­da com sucesso!");
+      toast.success("Conversa excluída com sucesso!");
     } catch (err: any) {
       console.error("[chat] delete conversation error:", err);
       toast.error("Falha ao apagar conversa: " + err.message);
@@ -685,7 +685,14 @@ function ChatPageContent() {
       const instanceName =
         activeInstance && activeInstance !== "__all__"
           ? activeInstance
-          : conv.last_instance || conv.instance_name || "sdr";
+          : conv.last_instance ||
+            conv.instance_name ||
+            instances.find((i) => !isInstagramProviderClient(i?.provider))?.instance_name ||
+            instances[0]?.instance_name ||
+            undefined;
+      if (!instanceName) {
+        throw new Error("Nenhuma instância disponível para envio.");
+      }
 
       const res = await fetch("/api/send-message", {
         method: "POST",
@@ -932,7 +939,7 @@ function ChatPageContent() {
         </div>
       </div>
 
-      {/* Ãrea Principal de Layout Grid Inbox */}
+      {/* Área Principal de Layout Grid Inbox */}
       <div className="flex flex-1 overflow-hidden relative">
         {/* Painel Esquerdo: Lista de Conversas */}
         <div
@@ -954,6 +961,7 @@ function ChatPageContent() {
             activeChannel={activeChannel}
             instances={instances}
             initialFilter={deepLinkFilter}
+            realtimeConnected={isConnected}
           />
         </div>
 

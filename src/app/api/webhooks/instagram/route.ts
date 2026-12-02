@@ -560,21 +560,28 @@ async function updateSessionInstagramWindow(params: {
   }
 }
 
-async function insertChatDashboardSafe(payload: Record<string, unknown>): Promise<{ duplicate: boolean; error: string | null }> {
+async function insertChatDashboardSafe(payload: Record<string, unknown>): Promise<{ duplicate: boolean; error: string | null; id?: unknown }> {
   if (!supabase) return { duplicate: false, error: "DB indisponível" };
-  let { error } = await supabase.from("chats_dashboard").insert(payload);
+  const query = supabase.from("chats_dashboard").insert(payload);
+  let res = typeof (query as { select?: unknown }).select === "function"
+    ? await query.select("id").maybeSingle()
+    : await query;
+  let error = res.error;
   if (error && isMissingColumnError(error)) {
     const fallback = { ...payload };
     delete fallback.channel;
     delete fallback.is_from_me;
-    const retry = await supabase.from("chats_dashboard").insert(fallback);
-    error = retry.error;
+    const retryQ = supabase.from("chats_dashboard").insert(fallback);
+    res = typeof (retryQ as { select?: unknown }).select === "function"
+      ? await retryQ.select("id").maybeSingle()
+      : await retryQ;
+    error = res.error;
   }
   if (error) {
     if (isUniqueViolation(error)) return { duplicate: true, error: null };
     return { duplicate: false, error: error.message };
   }
-  return { duplicate: false, error: null };
+  return { duplicate: false, error: null, id: (res.data as { id?: unknown } | null)?.id ?? null };
 }
 
 /**
@@ -708,7 +715,7 @@ async function handleIncomingDmEvent(
         })
       : null;
 
-    await insertChatDashboardSafe({
+    const echoDashRes = await insertChatDashboardSafe({
       client_id: clientId,
       instance_name: instanceName,
       message_id: messageId,
@@ -766,6 +773,7 @@ async function handleIncomingDmEvent(
       import("@/lib/realtime-hub")
         .then((m) => {
           m.publishTenantRealtimeEvent?.(clientId, "chats_dashboard", "INSERT", {
+            id: echoDashRes.id ?? messageId,
             client_id: clientId,
             instance_name: instanceName,
             message_id: messageId,
@@ -974,6 +982,7 @@ async function handleIncomingDmEvent(
   import("@/lib/realtime-hub")
     .then((m) => {
       m.publishTenantRealtimeEvent?.(clientId, "chats_dashboard", "INSERT", {
+        id: dashRes.id ?? messageId,
         client_id: clientId,
         instance_name: instanceName,
         message_id: messageId,
@@ -1076,7 +1085,7 @@ async function handleIncomingDmEvent(
 
   // 10. Dispara motor da IA (/api/agent/process interno) com orçamento rápido para devolver 200 OK à Meta
   try {
-    const effectiveAgentId = session?.agent_id != null ? String(session.agent_id) : null;
+    const overrideAgentId = effectiveAgentId != null ? String(effectiveAgentId) : null;
     let dispatchedViaQueue = false;
     if (process.env.AGENT_ASYNC_QUEUE_ENABLED === "true") {
       try {
@@ -1094,7 +1103,7 @@ async function handleIncomingDmEvent(
               sessionId: session.id,
               inboundMessageType: mediaType || "text",
               messageId: messageId || null,
-              ...(effectiveAgentId ? { overrideAgentId: effectiveAgentId } : {}),
+              ...(overrideAgentId ? { overrideAgentId } : {}),
             },
           });
           if (qRes.queued && !qRes.fallbackInline) {
@@ -1111,7 +1120,7 @@ async function handleIncomingDmEvent(
         headers: {
           "Content-Type": "application/json",
           [INTERNAL_SECRET_HEADER]: getInternalSecret(),
-          ...(effectiveAgentId ? { "x-test-agent-id": effectiveAgentId } : {}),
+          ...(overrideAgentId ? { "x-test-agent-id": overrideAgentId } : {}),
         },
         body: JSON.stringify({
           instanceName,
@@ -1176,6 +1185,13 @@ async function handleCommentEvent(
     return;
   }
 
+  const clientActive = await isClientActiveCached(clientId);
+  if (!clientActive) return;
+
+  const adminTenant = await isClientAdminCached(clientId);
+  const aiQuota = adminTenant ? { allowed: true } : await checkTenantAiQuota(clientId, false);
+  if (!aiQuota.allowed) return;
+
   const agentRow = await loadAgentForConnection(conn.agentId, clientId);
   if (!agentRow || agentRow.is_active === false) return;
 
@@ -1188,33 +1204,6 @@ async function handleCommentEvent(
     : [];
   const normalizedComment = normalizeForKeywordMatch(comment.text);
   if (keywords.length > 0 && !keywords.some((kw) => normalizedComment.includes(kw))) {
-    return;
-  }
-
-  // Dedup estrito por comment_id (Meta permite exatamente 1 Private Reply por comentário em 7d)
-  const replyMessageId = `ig_comment_reply:${comment.commentId}`;
-  const { data: alreadyReplied } = await supabase
-    .from("chats_dashboard")
-    .select("id")
-    .eq("client_id", clientId)
-    .eq("message_id", replyMessageId)
-    .maybeSingle();
-  if (alreadyReplied) return;
-
-  const customTemplate =
-    typeof channelSettings.instagram_comment_reply_text === "string" &&
-    channelSettings.instagram_comment_reply_text.trim()
-      ? channelSettings.instagram_comment_reply_text.trim()
-      : "Oi! Vi seu comentário no post e vim te chamar aqui no Direct 😊 Como posso te ajudar?";
-
-  const sendRes = await sendInstagramPrivateReply(conn.config, comment.commentId, customTemplate);
-  if (!sendRes.ok) {
-    await logWebhookEvent({
-      clientId,
-      instanceName,
-      event: "IG_COMMENT_PRIVATE_REPLY_FAIL",
-      payload: { comment_id: comment.commentId, error: sendRes.error || "falha ao enviar" },
-    });
     return;
   }
 
@@ -1236,6 +1225,68 @@ async function handleCommentEvent(
         })()
       : `ig-pending:comment_${comment.commentId}`;
 
+  // Checa opt-out antes de enviar Private Reply
+  try {
+    const { isLeadOptedOut } = await import("@/lib/opt-out");
+    if (await isLeadOptedOut(clientId, targetJid)) return;
+  } catch {
+    /* não-fatal */
+  }
+
+  // Dedup estrito por comment_id ANTES de enviar (evita race sending duplicate Private Reply)
+  const replyMessageId = `ig_comment_reply:${comment.commentId}`;
+  const { data: alreadyReplied } = await supabase
+    .from("chats_dashboard")
+    .select("id")
+    .eq("client_id", clientId)
+    .eq("message_id", replyMessageId)
+    .maybeSingle();
+  if (alreadyReplied) return;
+
+  const customTemplate =
+    typeof channelSettings.instagram_comment_reply_text === "string" &&
+    channelSettings.instagram_comment_reply_text.trim()
+      ? channelSettings.instagram_comment_reply_text.trim()
+      : "Oi! Vi seu comentário no post e vim te chamar aqui no Direct 😊 Como posso te ajudar?";
+
+  const dashPreRes = await insertChatDashboardSafe({
+    client_id: clientId,
+    instance_name: instanceName,
+    message_id: replyMessageId,
+    remote_jid: targetJid,
+    sender_type: "ai",
+    is_from_me: true,
+    channel: "instagram",
+    content: `[Comentou no post: "${comment.text.slice(0, 120)}"]\n${customTemplate}`,
+    status_envio: "sending",
+    created_at: new Date().toISOString(),
+  });
+  if (dashPreRes.duplicate) return;
+
+  const sendRes = await sendInstagramPrivateReply(conn.config, comment.commentId, customTemplate);
+  if (!sendRes.ok) {
+    await supabase
+      .from("chats_dashboard")
+      .delete()
+      .eq("client_id", clientId)
+      .eq("message_id", replyMessageId)
+      .then(() => {}, () => {});
+    await logWebhookEvent({
+      clientId,
+      instanceName,
+      event: "IG_COMMENT_PRIVATE_REPLY_FAIL",
+      payload: { comment_id: comment.commentId, error: sendRes.error || "falha ao enviar" },
+    });
+    return;
+  }
+
+  await supabase
+    .from("chats_dashboard")
+    .update({ status_envio: "sent" })
+    .eq("client_id", clientId)
+    .eq("message_id", replyMessageId)
+    .then(() => {}, () => {});
+
   const contact = await findOrCreateInstagramContact({
     clientId,
     remoteJid: targetJid,
@@ -1250,19 +1301,6 @@ async function handleCommentEvent(
       agentId: conn.agentId,
     });
   }
-
-  await insertChatDashboardSafe({
-    client_id: clientId,
-    instance_name: instanceName,
-    message_id: replyMessageId,
-    remote_jid: targetJid,
-    sender_type: "ai",
-    is_from_me: true,
-    channel: "instagram",
-    content: `[Comentou no post: "${comment.text.slice(0, 120)}"]\n${customTemplate}`,
-    status_envio: "sent",
-    created_at: new Date().toISOString(),
-  });
 }
 
 // ============================================================================
@@ -1295,24 +1333,22 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
   }
 
-  // 2) Verifica com timingSafeEqual contra todas as conexões instagram_official cadastradas
-  if (supabase) {
+  // 2) Verifica verify_token direto no Postgres sem carregar provider_config/secrets de todos os tenants
+  if (supabase && verifyToken) {
     const { data: rows } = await supabase
       .from("channel_connections")
-      .select("instance_name, provider_config")
-      .eq("provider", "instagram_official");
+      .select("instance_name")
+      .eq("provider", "instagram_official")
+      .eq("provider_config->>verify_token", verifyToken)
+      .limit(1);
 
-    for (const row of (rows || []) as Array<{ instance_name?: string; provider_config?: Record<string, unknown> | null }>) {
-      const expected =
-        row.provider_config && typeof row.provider_config.verify_token === "string"
-          ? row.provider_config.verify_token.trim()
-          : "";
-      if (!expected) continue;
+    const matched = Array.isArray(rows) ? rows[0] : rows;
+    if ((matched as { instance_name?: string } | null)?.instance_name) {
       const check = verifyInstagramWebhookHandshake({
         mode,
         verifyToken,
         challenge,
-        expectedVerifyToken: expected,
+        expectedVerifyToken: verifyToken,
       });
       if (check.ok) {
         return new NextResponse(check.challenge, {
@@ -1353,7 +1389,7 @@ function extractInstagramAccountIdsPreAuth(body: unknown): Set<string> {
         const rid = ev?.recipient?.id;
         if (typeof rid === "string" || typeof rid === "number") {
           const s = String(rid).trim();
-          if (s && accountIds.size === 0) accountIds.add(s);
+          if (s) accountIds.add(s);
         }
       }
     }
@@ -1437,6 +1473,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // Resolve quaisquer igAccountIds adicionais revelados após parse (ex.: changes/postbacks sem entry.id)
+  // e valida obrigatoriamente a assinatura X-Hub-Signature-256 contra o meta_app_secret de CADA um deles.
   const extraAccountIds = new Set<string>();
   for (const m of parsed.messages) if (m.igAccountId && !connectionsByAccount.has(m.igAccountId)) extraAccountIds.add(m.igAccountId);
   for (const r of parsed.reactions) if (r.igAccountId && !connectionsByAccount.has(r.igAccountId)) extraAccountIds.add(r.igAccountId);
@@ -1444,12 +1481,48 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   for (const rd of parsed.reads) if (rd.igAccountId && !connectionsByAccount.has(rd.igAccountId)) extraAccountIds.add(rd.igAccountId);
   for (const c of parsed.comments) if (c.igAccountId && !connectionsByAccount.has(c.igAccountId)) extraAccountIds.add(c.igAccountId);
   if (extraAccountIds.size > 0) {
+    const extraConnections = new Map<string, ResolvedIgConnection | null>();
     await Promise.all(
       Array.from(extraAccountIds).map(async (igAccountId) => {
         const conn = await resolveConnectionFromIgAccountId(igAccountId);
-        connectionsByAccount.set(igAccountId, conn);
+        extraConnections.set(igAccountId, conn);
       }),
     );
+
+    // Valida individualmente cada conta extra — descarta contas não verificadas e rejeita 401 se alguma falhar
+    const envMetaSecret = getEnvMetaAppSecret();
+    let anyExtraFailed = false;
+    for (const [extraId, extraConn] of extraConnections.entries()) {
+      if (!extraConn) continue;
+      const singleMap = new Map<string, ResolvedIgConnection | null>([[extraId, extraConn]]);
+      const extraCheck = verifyWebhookRequestSignature({
+        rawBuf,
+        sigHeader,
+        connectionsByAccount: singleMap,
+      });
+      const hasSecret = Boolean(extraConn.config.meta_app_secret?.trim() || envMetaSecret);
+      if (!extraCheck.ok || (process.env.NODE_ENV === "production" && !hasSecret)) {
+        anyExtraFailed = true;
+        connectionsByAccount.set(extraId, null);
+      } else {
+        connectionsByAccount.set(extraId, extraConn);
+      }
+    }
+    if (anyExtraFailed) {
+      await logWebhookEvent({
+        instanceName: "instagram_official",
+        event: "IG_SIGNATURE_INVALID",
+        payload: {
+          reason: "extra_account_signature_invalid",
+          has_header: Boolean(sigHeader),
+          accounts: Array.from(extraAccountIds),
+        },
+      });
+      return NextResponse.json(
+        { success: false, error: "Assinatura X-Hub-Signature-256 inválida para conta alvo do payload." },
+        { status: 401 },
+      );
+    }
   }
 
   // 4. Processa DMs recebidas/echos

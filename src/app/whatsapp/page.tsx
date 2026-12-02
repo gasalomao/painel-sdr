@@ -43,9 +43,375 @@ type InstanceData = {
   agent_id: number;
   status: string;
   provider?: string;
+  phone_number_id?: string | null;
   provider_config?: any;
   proxy_summary?: ProxySummary;
 };
+
+// ============================================================
+// Gerador local de QR Code (SVG Data URL, EC-L, Byte mode, v1..v15)
+// Evita vazar tokens de pareamento WhatsApp para serviços externos.
+// ============================================================
+const QR_GF_EXP = new Uint8Array(512);
+const QR_GF_LOG = new Uint8Array(256);
+(() => {
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    QR_GF_EXP[i] = x;
+    QR_GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) QR_GF_EXP[i] = QR_GF_EXP[i - 255];
+})();
+
+function qrGfMul(a: number, b: number): number {
+  if (a === 0 || b === 0) return 0;
+  return QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]];
+}
+
+function qrRsPoly(ecLen: number): Uint8Array {
+  let poly = new Uint8Array([1]);
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Uint8Array(poly.length + 1);
+    const factor = QR_GF_EXP[i];
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= qrGfMul(poly[j], factor);
+    }
+    poly = next;
+  }
+  return poly;
+}
+
+function qrRsEncode(data: Uint8Array, ecLen: number): Uint8Array {
+  const gen = qrRsPoly(ecLen);
+  const res = new Uint8Array(data.length + ecLen);
+  res.set(data);
+  for (let i = 0; i < data.length; i++) {
+    const coef = res[i];
+    if (coef !== 0) {
+      for (let j = 0; j < gen.length; j++) {
+        res[i + j] ^= qrGfMul(gen[j], coef);
+      }
+    }
+  }
+  return res.slice(data.length);
+}
+
+// [ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data] para EC-L v1..v15
+const QR_L_SPECS: ReadonlyArray<[number, number, number, number, number]> = [
+  [7, 1, 19, 0, 0],
+  [10, 1, 34, 0, 0],
+  [15, 1, 55, 0, 0],
+  [20, 1, 80, 0, 0],
+  [26, 1, 108, 0, 0],
+  [18, 2, 68, 0, 0],
+  [20, 2, 78, 0, 0],
+  [24, 2, 97, 0, 0],
+  [30, 2, 116, 0, 0],
+  [18, 2, 68, 2, 69],
+  [20, 4, 81, 0, 0],
+  [24, 2, 92, 2, 93],
+  [26, 4, 107, 0, 0],
+  [30, 3, 115, 1, 116],
+  [22, 5, 87, 1, 88],
+];
+
+const QR_ALIGN_CENTERS: ReadonlyArray<ReadonlyArray<number>> = [
+  [],
+  [6, 18],
+  [6, 22],
+  [6, 26],
+  [6, 30],
+  [6, 34],
+  [6, 22, 38],
+  [6, 24, 42],
+  [6, 26, 46],
+  [6, 28, 50],
+  [6, 30, 54],
+  [6, 32, 58],
+  [6, 34, 62],
+  [6, 26, 46, 66],
+  [6, 26, 48, 70],
+];
+
+function qrFormatBits(mask: number): number {
+  // EC-L = 01
+  const data = (1 << 3) | mask;
+  let rem = data << 10;
+  const gen = 0x537;
+  for (let i = 14; i >= 10; i--) {
+    if (rem & (1 << i)) rem ^= gen << (i - 10);
+  }
+  return ((data << 10) | rem) ^ 0x5412;
+}
+
+function qrVersionBits(version: number): number {
+  let rem = version << 12;
+  const gen = 0x1f25;
+  for (let i = 17; i >= 12; i--) {
+    if (rem & (1 << i)) rem ^= gen << (i - 12);
+  }
+  return (version << 12) | rem;
+}
+
+function encodeQrSvgDataUrl(raw: string): string {
+  const bytes = new TextEncoder().encode(raw);
+  let version = -1;
+  for (let v = 1; v <= QR_L_SPECS.length; v++) {
+    const [, g1b, g1d, g2b, g2d] = QR_L_SPECS[v - 1];
+    const totalDataBytes = g1b * g1d + g2b * g2d;
+    const countBits = v <= 9 ? 8 : 16;
+    const headerBits = 4 + countBits;
+    const neededBits = headerBits + bytes.length * 8;
+    if (neededBits <= totalDataBytes * 8) {
+      version = v;
+      break;
+    }
+  }
+  if (version === -1) {
+    // Fallback seguro sem chamadas externas caso payload exceda 520 bytes
+    return "";
+  }
+
+  const [ecLen, g1b, g1d, g2b, g2d] = QR_L_SPECS[version - 1];
+  const totalDataBytes = g1b * g1d + g2b * g2d;
+  const bitBuf: number[] = [];
+  const pushBits = (val: number, len: number) => {
+    for (let i = len - 1; i >= 0; i--) bitBuf.push((val >> i) & 1);
+  };
+
+  pushBits(0b0100, 4); // Byte mode
+  pushBits(bytes.length, version <= 9 ? 8 : 16);
+  for (const b of bytes) pushBits(b, 8);
+  const maxBits = totalDataBytes * 8;
+  const termLen = Math.min(4, maxBits - bitBuf.length);
+  pushBits(0, termLen);
+  while (bitBuf.length % 8 !== 0) bitBuf.push(0);
+  const dataBytes = new Uint8Array(totalDataBytes);
+  let byteIdx = 0;
+  for (let i = 0; i < bitBuf.length; i += 8) {
+    let v = 0;
+    for (let j = 0; j < 8; j++) v = (v << 1) | bitBuf[i + j];
+    dataBytes[byteIdx++] = v;
+  }
+  const pads = [0xec, 0x11];
+  let padIdx = 0;
+  while (byteIdx < totalDataBytes) {
+    dataBytes[byteIdx++] = pads[padIdx++ & 1];
+  }
+
+  const dataBlocks: Uint8Array[] = [];
+  const ecBlocks: Uint8Array[] = [];
+  let offset = 0;
+  for (let b = 0; b < g1b; b++) {
+    const blk = dataBytes.slice(offset, offset + g1d);
+    offset += g1d;
+    dataBlocks.push(blk);
+    ecBlocks.push(qrRsEncode(blk, ecLen));
+  }
+  for (let b = 0; b < g2b; b++) {
+    const blk = dataBytes.slice(offset, offset + g2d);
+    offset += g2d;
+    dataBlocks.push(blk);
+    ecBlocks.push(qrRsEncode(blk, ecLen));
+  }
+
+  const interleaved: number[] = [];
+  const maxDataLen = Math.max(g1d, g2d);
+  for (let i = 0; i < maxDataLen; i++) {
+    for (const blk of dataBlocks) if (i < blk.length) interleaved.push(blk[i]);
+  }
+  for (let i = 0; i < ecLen; i++) {
+    for (const ec of ecBlocks) interleaved.push(ec[i]);
+  }
+
+  const size = version * 4 + 17;
+  const modules: number[][] = Array.from({ length: size }, () => Array(size).fill(-1));
+  const isFunc: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
+
+  const setMod = (r: number, c: number, dark: boolean) => {
+    if (r >= 0 && r < size && c >= 0 && c < size) {
+      modules[r][c] = dark ? 1 : 0;
+      isFunc[r][c] = true;
+    }
+  };
+
+  const drawFinder = (tr: number, tc: number) => {
+    for (let r = -1; r <= 7; r++) {
+      for (let c = -1; c <= 7; c++) {
+        const rr = tr + r;
+        const cc = tc + c;
+        if (rr < 0 || rr >= size || cc < 0 || cc >= size) continue;
+        const inOuter = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+        const inBorder = r === 0 || r === 6 || c === 0 || c === 6;
+        const inInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+        setMod(rr, cc, inOuter && (inBorder || inInner));
+      }
+    }
+  };
+
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+
+  for (let i = 8; i < size - 8; i++) {
+    setMod(6, i, i % 2 === 0);
+    setMod(i, 6, i % 2 === 0);
+  }
+
+  const centers = QR_ALIGN_CENTERS[version - 1];
+  for (const r of centers) {
+    for (const c of centers) {
+      if ((r === 6 && c === 6) || (r === 6 && c === size - 7) || (r === size - 7 && c === 6)) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+          setMod(r + dr, c + dc, dark);
+        }
+      }
+    }
+  }
+
+  setMod(size - 8, 8, true); // dark module
+
+  // Reserva bits de formato
+  for (let i = 0; i < 9; i++) {
+    if (i !== 6) {
+      isFunc[8][i] = true;
+      isFunc[i][8] = true;
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    isFunc[8][size - 1 - i] = true;
+    if (i < 7) isFunc[size - 1 - i][8] = true;
+  }
+
+  if (version >= 7) {
+    const vBits = qrVersionBits(version);
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vBits >> i) & 1) === 1;
+      const a = Math.floor(i / 3);
+      const b = (i % 3) + size - 11;
+      setMod(a, b, bit);
+      setMod(b, a, bit);
+    }
+  }
+
+  // Coloca os dados em zigue-zague
+  let totalBitsIdx = 0;
+  const totalDataBits = interleaved.length * 8;
+  let dirUp = true;
+  for (let col = size - 1; col >= 1; col -= 2) {
+    if (col === 6) col--;
+    for (let step = 0; step < size; step++) {
+      const r = dirUp ? size - 1 - step : step;
+      for (let dc = 0; dc < 2; dc++) {
+        const c = col - dc;
+        if (isFunc[r][c]) continue;
+        let bit = false;
+        if (totalBitsIdx < totalDataBits) {
+          bit = ((interleaved[totalBitsIdx >> 3] >> (7 - (totalBitsIdx & 7))) & 1) === 1;
+          totalBitsIdx++;
+        }
+        modules[r][c] = bit ? 1 : 0;
+      }
+    }
+    dirUp = !dirUp;
+  }
+
+  const maskFn = (mask: number, r: number, c: number): boolean => {
+    switch (mask) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+    }
+  };
+
+  let bestMask = 0;
+  let bestScore = Infinity;
+  let bestGrid: number[][] = modules;
+
+  for (let m = 0; m < 8; m++) {
+    const g = modules.map((row, r) =>
+      row.map((val, c) => (isFunc[r][c] ? val : val ^ (maskFn(m, r, c) ? 1 : 0))),
+    );
+    const fmt = qrFormatBits(m);
+    for (let i = 0; i < 15; i++) {
+      const bit = (fmt >> i) & 1;
+      if (i < 6) g[8][i] = bit;
+      else if (i < 8) g[8][i + 1] = bit;
+      else g[8][size - 15 + i] = bit;
+
+      if (i < 8) g[size - 1 - i][8] = bit;
+      else if (i < 9) g[15 - i][8] = bit;
+      else g[14 - i][8] = bit;
+    }
+    let score = 0;
+    for (let r = 0; r < size; r++) {
+      let run = 1;
+      for (let c = 1; c < size; c++) {
+        if (g[r][c] === g[r][c - 1]) {
+          run++;
+          if (run === 5) score += 3;
+          else if (run > 5) score += 1;
+        } else {
+          run = 1;
+        }
+      }
+    }
+    for (let c = 0; c < size; c++) {
+      let run = 1;
+      for (let r = 1; r < size; r++) {
+        if (g[r][c] === g[r - 1][c]) {
+          run++;
+          if (run === 5) score += 3;
+          else if (run > 5) score += 1;
+        } else {
+          run = 1;
+        }
+      }
+    }
+    for (let r = 0; r < size - 1; r++) {
+      for (let c = 0; c < size - 1; c++) {
+        const s = g[r][c] + g[r][c + 1] + g[r + 1][c] + g[r + 1][c + 1];
+        if (s === 0 || s === 4) score += 3;
+      }
+    }
+    if (score < bestScore) {
+      bestScore = score;
+      bestMask = m;
+      bestGrid = g;
+    }
+  }
+  void bestMask;
+
+  const quiet = 4;
+  const totalSize = size + quiet * 2;
+  let path = "";
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (bestGrid[r][c] === 1) {
+        path += `M${c + quiet},${r + quiet}h1v1h-1z`;
+      }
+    }
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalSize} ${totalSize}" shape-rendering="crispEdges"><rect width="${totalSize}" height="${totalSize}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function resolveQrImageSrc(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("data:image/")) return trimmed;
+  return encodeQrSvgDataUrl(trimmed);
+}
 
 type CloudForm = {
   instance_name: string;
@@ -63,7 +429,8 @@ function WhatsAppPageContent() {
   const searchParams = useSearchParams();
   const initialTab = searchParams.get("tab") === "instagram" ? "instagram" : "whatsapp";
   const [activeChannelTab, setActiveChannelTab] = useState<"whatsapp" | "instagram">(initialTab);
-  const { clientId } = useClientSession();
+  const { clientId, session } = useClientSession();
+  const canManageAutoProxy = Boolean(session?.isAdmin) && !session?.impersonating;
   const [connections, setConnections] = useState<InstanceData[]>([]);
   const [instagramConnectionsCount, setInstagramConnectionsCount] = useState(0);
   const [agents, setAgents] = useState<any[]>([]);
@@ -71,12 +438,14 @@ function WhatsAppPageContent() {
   const [actionLoading, setActionLoading] = useState<Record<string, boolean>>({});
   const [qrCodes, setQrCodes] = useState<Record<string, string>>({});
   const [statusMap, setStatusMap] = useState<Record<string, { state: string; owner?: string; profileName?: string }>>({});
+  const statusMapRef = useRef(statusMap);
   const [novaInstancia, setNovaInstancia] = useState("");
   const [createAutoProxy, setCreateAutoProxy] = useState(true);
   const [hotswapOld, setHotswapOld] = useState<string | null>(null);
   const [hotswapNew, setHotswapNew] = useState("");
   const [hotswapBusy, setHotswapBusy] = useState(false);
   const connectionsRef = useRef(connections);
+  useEffect(() => { statusMapRef.current = statusMap; }, [statusMap]);
 
   // === WHATSAPP CLOUD API (Meta oficial) ===
   const [cloudOpen, setCloudOpen] = useState<null | string>(null); // null=fechado, ""=criar, "<name>"=editar
@@ -239,7 +608,7 @@ function WhatsAppPageContent() {
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyMsg, setProxyMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
-  const loadProxy = async (instanceName: string) => {
+  const loadProxy = async (instanceName: string): Promise<ProxyConfig | null> => {
     try {
       const r = await fetch(`/api/whatsapp/proxy?instance=${encodeURIComponent(instanceName)}`, { cache: "no-store" });
       const d = await r.json();
@@ -248,15 +617,17 @@ function WhatsAppPageContent() {
         // OU às vezes embrulha em `proxy: {...}`. Cobre os dois.
         const cfg: ProxyConfig = d.proxy?.proxy || d.proxy || { enabled: false };
         setProxyMap(prev => ({ ...prev, [instanceName]: cfg }));
+        return cfg;
       }
     } catch { }
+    return null;
   };
 
   const openProxyDialog = async (instanceName: string) => {
     setProxyOpen(instanceName);
     setProxyMsg(null);
-    await loadProxy(instanceName);
-    const cur = proxyMap[instanceName];
+    const loaded = await loadProxy(instanceName);
+    const cur = loaded || proxyMap[instanceName];
     setProxyForm({
       enabled: true,
       host: cur?.host || "",
@@ -321,7 +692,7 @@ function WhatsAppPageContent() {
   // Abre o dialog manual de proxy para o Admin (sem N+1 na listagem inicial).
 
   // Check status de uma instancia na Evolution API
-  const checkStatus = async (instanceName: string) => {
+  const checkStatus = useCallback(async (instanceName: string) => {
     try {
       const res = await fetch(`/api/whatsapp?instance=${instanceName}`);
       const data = await res.json();
@@ -336,8 +707,10 @@ function WhatsAppPageContent() {
 
       // Estado igual ao anterior → nem atualiza estado nem bate no banco
       // (o poll roda a cada 15s por instância; sem isso é 1 UPDATE ocioso por tick).
-      if (statusMap[instanceName]?.state === state) return;
-      setStatusMap(prev => ({ ...prev, [instanceName]: { state, owner, profileName } }));
+      if (statusMapRef.current[instanceName]?.state === state) return;
+      const nextEntry = { state, owner, profileName };
+      statusMapRef.current = { ...statusMapRef.current, [instanceName]: nextEntry };
+      setStatusMap(prev => ({ ...prev, [instanceName]: nextEntry }));
 
       // Persiste status no servidor — escopado por client_id na sessão
       if (state === "open" || state === "close") {
@@ -348,9 +721,11 @@ function WhatsAppPageContent() {
         }).catch(() => { });
       }
     } catch {
-      setStatusMap(prev => ({ ...prev, [instanceName]: { state: "error" } }));
+      const errEntry = { state: "error" };
+      statusMapRef.current = { ...statusMapRef.current, [instanceName]: errEntry };
+      setStatusMap(prev => ({ ...prev, [instanceName]: errEntry }));
     }
-  };
+  }, []);
 
   // Load URL pública salva
   const loadPublicUrl = async () => {
@@ -509,7 +884,7 @@ function WhatsAppPageContent() {
       stop();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, []);
+  }, [checkStatus]);
 
   // ============================================================
   // AUTO-SYNC do webhook: assim que a instância fica "open"
@@ -567,7 +942,7 @@ function WhatsAppPageContent() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         raw_name: novaInstancia,
-        auto_proxy: createAutoProxy,
+        ...(canManageAutoProxy ? { auto_proxy: createAutoProxy } : {}),
       }),
     });
     const data = await res.json().catch(() => null);
@@ -842,13 +1217,13 @@ function WhatsAppPageContent() {
         }),
       });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.ok) {
+      if (!res.ok || !data?.success) {
         setToast({ kind: "err", text: data?.error || "Falha no hotswap." });
         return;
       }
       setToast({
         kind: "ok",
-        text: `Hotswap concluído: ${data.movedCampaigns || 0} campanha(s), ${data.movedFollowups || 0} follow-up(s) e ${data.movedLeads || 0} lead(s) movidos para "${hotswapNew}".`,
+        text: `Hotswap concluído: ${data.migrated_campaigns || 0} campanha(s), ${data.migrated_followups || 0} follow-up(s) e ${data.migrated_automations || 0} automação(ões) movidas para "${hotswapNew}".`,
       });
       setHotswapOld(null);
       loadData();
@@ -1030,7 +1405,7 @@ function WhatsAppPageContent() {
                 <div key={c.id} className="flex items-center justify-between gap-2 p-3 rounded-xl bg-black/30 border border-emerald-500/10">
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-white truncate">{c.instance_name}</div>
-                    <div className="text-[10px] text-emerald-300/80 font-mono truncate">PNID: {c.provider_config?.phone_number_id || "—"}</div>
+                    <div className="text-[10px] text-emerald-300/80 font-mono truncate">PNID: {c.phone_number_id || c.provider_config?.phone_number_id || "—"}</div>
                   </div>
                   <div className="flex gap-1">
                     <Button size="sm" variant="ghost" onClick={() => openCloudDialog(c.instance_name)} className="h-8 text-[11px]">Editar</Button>
@@ -1115,6 +1490,7 @@ function WhatsAppPageContent() {
                   <Button type="submit" className={styles.primaryAction}><Plus className="w-4 h-4" aria-hidden="true" /> Criar conexão</Button>
                 </div>
                 <p id="connection-name-help">Use um nome sem espaços para identificar este número.</p>
+                {canManageAutoProxy && (
                 <div className="mt-3 rounded-lg border border-[#303a32] bg-[#141d17] px-3 py-2.5">
                   <label htmlFor="create-auto-proxy" className="cursor-pointer select-none">
                     <input
@@ -1135,6 +1511,7 @@ function WhatsAppPageContent() {
                       : "Desativado: o chip conectará direto pelo IP da VPS. Para evitar troca de IP depois, recomenda-se manter o proxy dedicado ligado desde o 1º QR."}
                   </p>
                 </div>
+                )}
               </form>
             </section>
 
@@ -1207,8 +1584,19 @@ function WhatsAppPageContent() {
                           <div className={styles.qrPanel}>
                             <strong>Escaneie com o WhatsApp do celular</strong>
                             <div className={styles.qrImage}>
-                              <img src={qrCodes[conn.instance_name]?.startsWith("data:image") ? qrCodes[conn.instance_name] : `https://api.qrserver.com/v1/create-qr-code/?size=256x256&data=${encodeURIComponent(qrCodes[conn.instance_name])}`}
-                                width={200} height={200} alt={`QR Code para conectar ${conn.instance_name}`} />
+                              {(() => {
+                                const qrSrc = resolveQrImageSrc(qrCodes[conn.instance_name]);
+                                return qrSrc ? (
+                                  <img
+                                    src={qrSrc}
+                                    width={200}
+                                    height={200}
+                                    alt={`QR Code para conectar ${conn.instance_name}`}
+                                  />
+                                ) : (
+                                  <p className="text-xs text-red-300">QR Code inválido para renderização local.</p>
+                                );
+                              })()}
                             </div>
                             <p>Abra <strong>Aparelhos conectados</strong> no WhatsApp e toque em <strong>Conectar aparelho</strong>.</p>
                           </div>
@@ -1229,6 +1617,7 @@ function WhatsAppPageContent() {
                           <Button onClick={() => handleDiagnose(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_diagnose`]} variant="outline" className={styles.secondaryAction}>
                             {actionLoading[`${conn.instance_name}_diagnose`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Stethoscope className="w-4 h-4" />} Diagnosticar webhook
                           </Button>
+                          {canManageAutoProxy && (
                           <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-black/25 border border-white/10 text-xs text-muted-foreground cursor-pointer col-span-full">
                             <span className="flex items-center gap-2">
                               <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
@@ -1249,6 +1638,7 @@ function WhatsAppPageContent() {
                               onChange={e => handleToggleAutoProxy(conn.instance_name, e.target.checked)}
                             />
                           </label>
+                          )}
                           <Button onClick={() => openProxyDialog(conn.instance_name)} variant="outline" className={styles.secondaryAction}>
                             <Shield className="w-4 h-4" aria-hidden="true" /> {(proxyMap[conn.instance_name]?.enabled && proxyMap[conn.instance_name]?.host) || conn.proxy_summary?.protected ? "Proxy ativo · Configurar" : "Configurar proxy"}
                           </Button>

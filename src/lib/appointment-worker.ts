@@ -41,12 +41,15 @@ async function safeRegisterAiSend(msgId: string): Promise<void> {
 }
 import {
   calculateFreeSlots,
+  parseAgendaDateTime,
   reminderKey,
   resolveDayScheduleForDate,
   shouldSendReminder,
 } from "@/lib/agenda-logic";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
 import { buildLeadJidCandidates } from "@/lib/jid-utils";
+import { isClientActiveCached } from "@/lib/saas-limits";
+import { isLeadOptedOut } from "@/lib/opt-out";
 import {
   canDispatchOnInstance,
   recordMessageAck,
@@ -308,6 +311,8 @@ async function persistAppointmentAttendanceState(params: {
   attendanceStatus: string;
   attendanceConfirmedAt?: string | null;
   noteTag: string;
+  extraMetadata?: Record<string, unknown>;
+  extraColumns?: Record<string, unknown>;
 }): Promise<void> {
   if (!supabase) return;
   const nowIso = new Date().toISOString();
@@ -322,6 +327,7 @@ async function persistAppointmentAttendanceState(params: {
     ...(params.attendanceConfirmedAt
       ? { attendance_confirmed_at: params.attendanceConfirmedAt }
       : {}),
+    ...(params.extraMetadata || {}),
   };
 
   const fullPayload: Record<string, unknown> = {
@@ -331,6 +337,7 @@ async function persistAppointmentAttendanceState(params: {
     ...(params.attendanceConfirmedAt
       ? { attendance_confirmed_at: params.attendanceConfirmedAt }
       : {}),
+    ...(params.extraColumns || {}),
   };
 
   const first = await supabase
@@ -351,6 +358,7 @@ async function persistAppointmentAttendanceState(params: {
       notes: mergedNotes,
       metadata: mergedMeta,
       updated_at: nowIso,
+      ...(params.extraColumns || {}),
     })
     .eq("id", params.appointmentId)
     .eq("client_id", params.clientId);
@@ -363,9 +371,28 @@ async function persistAppointmentAttendanceState(params: {
     .update({
       metadata: mergedMeta,
       updated_at: nowIso,
+      ...(params.extraColumns || {}),
     })
     .eq("id", params.appointmentId)
     .eq("client_id", params.clientId);
+}
+
+function parseRescheduleSlotChoice(rawText: string): 0 | 1 | null {
+  const normalized = String(rawText || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[!?.:,;]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (/^(?:1|1\)|opcao 1|primeiro|primeiro horario|horario 1)$/.test(normalized)) {
+    return 0;
+  }
+  if (/^(?:2|2\)|opcao 2|segundo|segundo horario|horario 2)$/.test(normalized)) {
+    return 1;
+  }
+  return null;
 }
 
 /**
@@ -551,14 +578,19 @@ export async function handleInboundAppointmentReply(params: {
   sessionId?: string | null;
   nowDate?: Date;
 }): Promise<InboundAppointmentReplyResult> {
+  if (!supabase || !params.clientId || !params.remoteJid) {
+    return { handled: false };
+  }
+
+  const slotChoice = parseRescheduleSlotChoice(params.text);
   const intent = classifyAppointmentReplyIntent(params.text);
-  if (!intent || !supabase || !params.clientId || !params.remoteJid) {
+  if (slotChoice === null && !intent) {
     return { handled: false };
   }
 
   const nowDate = params.nowDate ?? new Date();
   const nowMs = nowDate.getTime();
-  const minStartIso = new Date(nowMs - 15 * 60_000).toISOString();
+  const minStartIso = new Date(nowMs - 24 * 3600_000).toISOString();
   const maxStartIso = new Date(nowMs + 36 * 3600_000).toISOString();
   const jidCandidates = buildLeadJidCandidates(params.remoteJid, params.alternateJid);
 
@@ -577,9 +609,9 @@ export async function handleInboundAppointmentReply(params: {
     .gte("start_at", minStartIso)
     .lte("start_at", maxStartIso)
     .order("start_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
+    .limit(5);
 
+  let candidates: AppointmentRow[] = [];
   if (firstQuery.error) {
     const fallbackQuery = await supabase
       .from("appointments")
@@ -590,19 +622,126 @@ export async function handleInboundAppointmentReply(params: {
       .gte("start_at", minStartIso)
       .lte("start_at", maxStartIso)
       .order("start_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-    appt = (fallbackQuery.data as AppointmentRow | null) || null;
+      .limit(5);
+    candidates = Array.isArray(fallbackQuery.data) ? (fallbackQuery.data as AppointmentRow[]) : [];
   } else {
-    appt = (firstQuery.data as AppointmentRow | null) || null;
+    candidates = Array.isArray(firstQuery.data) ? (firstQuery.data as AppointmentRow[]) : [];
   }
+
+  // Somente intercepta respostas curtas ("1", "2", "sim", etc.) quando há
+  // expectativa explícita (`metadata.awaiting_reply_type`) pendente.
+  appt =
+    candidates.find((row) => {
+      const meta = row.metadata && typeof row.metadata === "object" ? row.metadata : null;
+      const awaiting = typeof meta?.awaiting_reply_type === "string" ? meta.awaiting_reply_type.trim() : "";
+      if (!awaiting) return false;
+      if (awaiting === "reschedule_slot") return true;
+      return new Date(row.start_at).getTime() >= nowMs - 15 * 60_000;
+    }) || null;
 
   if (!appt) {
     return { handled: false };
   }
 
+  const metaObj = appt.metadata && typeof appt.metadata === "object" ? appt.metadata : {};
+  const awaitingType = typeof metaObj.awaiting_reply_type === "string" ? metaObj.awaiting_reply_type.trim() : "";
   const targetInstance = params.instanceName || appt.instance_name || "";
   const nowIso = nowDate.toISOString();
+
+  if (awaitingType === "reschedule_slot") {
+    const offeredSlots = Array.isArray(metaObj.offered_slots)
+      ? (metaObj.offered_slots as SuggestedSlot[])
+      : [];
+    const chosenSlot = slotChoice !== null ? offeredSlots[slotChoice] : undefined;
+    if (!chosenSlot || !chosenSlot.date || !chosenSlot.time) {
+      return { handled: false };
+    }
+
+    const newStartDate = parseAgendaDateTime(`${chosenSlot.date}T${chosenSlot.time}:00`);
+    const prevDurationMs = new Date(appt.end_at).getTime() - new Date(appt.start_at).getTime();
+    const durationMs = Number.isFinite(prevDurationMs) && prevDurationMs >= 15 * 60_000 ? prevDurationMs : 30 * 60_000;
+    const newStartIso = newStartDate.toISOString();
+    const newEndIso = new Date(newStartDate.getTime() + durationMs).toISOString();
+
+    await persistAppointmentAttendanceState({
+      appointmentId: appt.id,
+      clientId: params.clientId,
+      existingMetadata: appt.metadata,
+      existingNotes: appt.notes,
+      attendanceStatus: "confirmed_by_lead",
+      attendanceConfirmedAt: nowIso,
+      noteTag: "[REMARCADO_LEAD]",
+      extraMetadata: {
+        awaiting_reply_type: null,
+        offered_slots: null,
+        rescheduled_from: appt.start_at,
+        rescheduled_at: nowIso,
+      },
+      extraColumns: {
+        start_at: newStartIso,
+        end_at: newEndIso,
+        reminders_sent: [],
+      },
+    });
+
+    const dataBr = fmtDateBR(newStartIso);
+    const horaBr = fmtTimeBR(newStartIso);
+    const replyText = `Perfeito! Remarcado e confirmado para ${dataBr} às ${horaBr}. Te esperamos lá!`;
+
+    if (targetInstance) {
+      const slot = await acquireAppointmentDispatchSlot({
+        clientId: params.clientId,
+        instanceName: targetInstance,
+        kind: "inbound_reply",
+        remoteJid: params.remoteJid,
+      });
+      if (slot.allowed) {
+        try {
+          registerPendingAutomatedSend(targetInstance, params.remoteJid, replyText);
+          const sendRes = await channel.sendMessage(params.remoteJid, replyText, targetInstance);
+          const msgId =
+            sendRes?.messageId ||
+            `appt-rescheduled-${appt.id}-${Date.now()}`;
+          if (slot.governed && sendRes?.ok !== false) {
+            await recordMessageAck({
+              clientId: params.clientId,
+              instanceName: targetInstance,
+              messageId: msgId,
+              remoteJid: params.remoteJid,
+              ackLevel: "sent",
+            }).catch(() => null);
+          }
+          await safeRegisterAiSend(msgId);
+          const sess = params.sessionId
+            ? { sessionId: params.sessionId }
+            : await findOrCreateContactSession(params.clientId, params.remoteJid, targetInstance);
+          await persistOutgoingMessage({
+            sessionId: sess?.sessionId || null,
+            remoteJid: params.remoteJid,
+            instanceName: targetInstance,
+            msgId,
+            text: replyText,
+            clientId: params.clientId,
+          });
+        } catch (err: unknown) {
+          console.warn("[appointment-worker] falha ao responder remarcação confirmada:", err instanceof Error ? err.message : String(err));
+        } finally {
+          slot.release();
+        }
+      }
+    }
+
+    return {
+      handled: true,
+      action: "confirmed",
+      appointmentId: appt.id,
+      replyText,
+    };
+  }
+
+  if (!intent) {
+    return { handled: false };
+  }
 
   if (intent === "confirm") {
     await persistAppointmentAttendanceState({
@@ -613,6 +752,10 @@ export async function handleInboundAppointmentReply(params: {
       attendanceStatus: "confirmed_by_lead",
       attendanceConfirmedAt: nowIso,
       noteTag: "[CONFIRMADO_LEAD]",
+      extraMetadata: {
+        awaiting_reply_type: null,
+        offered_slots: null,
+      },
     });
 
     const dataBr = fmtDateBR(appt.start_at);
@@ -673,6 +816,12 @@ export async function handleInboundAppointmentReply(params: {
   }
 
   // intent === "reschedule"
+  const slots = await suggestTwoFreeSlotsForAppointment({
+    clientId: params.clientId,
+    agentId: appt.agent_id,
+    nowDate,
+  });
+
   await persistAppointmentAttendanceState({
     appointmentId: appt.id,
     clientId: params.clientId,
@@ -680,12 +829,10 @@ export async function handleInboundAppointmentReply(params: {
     existingNotes: appt.notes,
     attendanceStatus: "reschedule_requested",
     noteTag: "[REMARCAR_SOLICITADO]",
-  });
-
-  const slots = await suggestTwoFreeSlotsForAppointment({
-    clientId: params.clientId,
-    agentId: appt.agent_id,
-    nowDate,
+    extraMetadata: {
+      awaiting_reply_type: slots.length > 0 ? "reschedule_slot" : null,
+      offered_slots: slots,
+    },
   });
 
   const replyText =
@@ -866,13 +1013,25 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
   let errors = 0;
   const checked = appts?.length || 0;
   const agentCfgCache = new Map<number, SchedulerConfig>();
+  const activeClientCache = new Map<string, boolean>();
 
   for (const appt of appts || []) {
     if (!appt.remote_jid || appt.remote_jid.startsWith("google:")) continue;
     if (!appt.instance_name) continue;
+    if (appt.client_id) {
+      let active = activeClientCache.get(appt.client_id);
+      if (active === undefined) {
+        active = await isClientActiveCached(appt.client_id);
+        activeClientCache.set(appt.client_id, active);
+      }
+      if (!active) continue;
+    }
     if (!(await isInstanceOwnedByClient(appt.instance_name, appt.client_id))) {
       errors++;
       console.error(`[appointment-worker] instância "${appt.instance_name}" não pertence ao client_id do appointment ${appt.id}`);
+      continue;
+    }
+    if (await isLeadOptedOut(appt.client_id, appt.remote_jid)) {
       continue;
     }
 
@@ -954,6 +1113,22 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
           appt.reminders_sent = newSent;
           sentAlready.add(key);
           sent++;
+          if (
+            rem.offset_minutes >= CONFIRMATION_WINDOW_MIN_MINUTES &&
+            rem.offset_minutes <= CONFIRMATION_WINDOW_MAX_MINUTES
+          ) {
+            const nextMeta = {
+              ...(appt.metadata && typeof appt.metadata === "object" ? appt.metadata : {}),
+              awaiting_reply_type: "confirm_or_reschedule",
+            };
+            appt.metadata = nextMeta;
+            await supabase
+              .from("appointments")
+              .update({ metadata: nextMeta })
+              .eq("id", appt.id)
+              .eq("client_id", appt.client_id)
+              .then(() => {}, () => {});
+          }
           console.log(`[REMINDER] enviado ${key} pra ${appt.remote_jid} (appt ${appt.id})`);
 
           try {
@@ -1137,10 +1312,19 @@ export async function tickAutoPromote(): Promise<{ promoted: number; pendingRevi
   let errors = 0;
   const schedCache = new Map<number, SchedulerConfig>();
   const colsCache = new Map<string, Array<{ status_key: string; label: string; order_index: number }>>();
+  const activeClientCache = new Map<string, boolean>();
 
   for (const appt of appts || []) {
     try {
       if (isAppointmentPendingReview(appt)) continue;
+      if (appt.client_id) {
+        let active = activeClientCache.get(appt.client_id);
+        if (active === undefined) {
+          active = await isClientActiveCached(appt.client_id);
+          activeClientCache.set(appt.client_id, active);
+        }
+        if (!active) continue;
+      }
 
       let sched: SchedulerConfig = {};
       if (appt.agent_id) {
@@ -1164,23 +1348,103 @@ export async function tickAutoPromote(): Promise<{ promoted: number; pendingRevi
 
       // Proteção Anti-No-Show: NÃO promove cegamente agendamentos não confirmados para "Fechado/Ganho"
       if (!isAppointmentConfirmedByLead(appt)) {
-        await persistAppointmentAttendanceState({
-          appointmentId: appt.id,
-          clientId: appt.client_id,
-          existingMetadata: appt.metadata,
-          existingNotes: appt.notes,
-          attendanceStatus: "pending_review",
-          noteTag: "[PENDING_REVIEW]",
-        });
+        const claimNowIso = new Date(nowMs).toISOString();
+        const baseMeta =
+          appt.metadata && typeof appt.metadata === "object" ? { ...appt.metadata } : {};
+        const claimMeta: Record<string, unknown> = {
+          ...baseMeta,
+          attendance_status: "pending_review",
+          attendance_updated_at: claimNowIso,
+        };
+
+        // Claim atômico para impedir recuperação duplicada por workers concorrentes
+        let claimedRecovery = false;
+        const claimBase = supabase
+          .from("appointments")
+          .update({
+            attendance_status: "pending_review",
+            metadata: claimMeta,
+            updated_at: claimNowIso,
+          })
+          .eq("id", appt.id)
+          .eq("client_id", appt.client_id)
+          .eq("status", "confirmed");
+        interface GuardedClaimChain {
+          or?: (expr: string) => GuardedClaimChain;
+          neq?: (col: string, val: unknown) => GuardedClaimChain;
+          select: (cols: string) => {
+            maybeSingle: () => Promise<{
+              data?: { id?: unknown } | null;
+              error?: { message?: string } | null;
+            }>;
+          };
+        }
+        const claimChain = claimBase as unknown as GuardedClaimChain;
+        const claimGuarded =
+          typeof claimChain.or === "function"
+            ? claimChain.or("attendance_status.is.null,attendance_status.neq.pending_review")
+            : typeof claimChain.neq === "function"
+              ? claimChain.neq("attendance_status", "pending_review")
+              : claimChain;
+        const claimRes = await claimGuarded.select("id").maybeSingle();
+        if (!claimRes.error) {
+          claimedRecovery = Boolean(claimRes.data);
+        } else {
+          // Fallback quando coluna `attendance_status` ainda não existe
+          const prevNotes = String(appt.notes || "").trim();
+          if (/\[PENDING_REVIEW/i.test(prevNotes) || baseMeta.attendance_status === "pending_review") {
+            claimedRecovery = false;
+          } else {
+            const noteEntry = `[PENDING_REVIEW] ${claimNowIso}`;
+            const mergedNotes = prevNotes ? `${prevNotes}\n${noteEntry}` : noteEntry;
+            const fb1 = await supabase
+              .from("appointments")
+              .update({ notes: mergedNotes, metadata: claimMeta, updated_at: claimNowIso })
+              .eq("id", appt.id)
+              .eq("client_id", appt.client_id)
+              .eq("status", "confirmed")
+              .select("id")
+              .maybeSingle();
+            if (!fb1.error) {
+              claimedRecovery = Boolean(fb1.data);
+            } else {
+              const fb2 = await supabase
+                .from("appointments")
+                .update({ metadata: claimMeta, updated_at: claimNowIso })
+                .eq("id", appt.id)
+                .eq("client_id", appt.client_id)
+                .eq("status", "confirmed")
+                .select("id")
+                .maybeSingle();
+              claimedRecovery = !fb2.error && Boolean(fb2.data);
+            }
+          }
+        }
+        if (!claimedRecovery) continue;
 
         if (appt.remote_jid && !appt.remote_jid.startsWith("google:") && appt.instance_name) {
-          const owned = await isInstanceOwnedByClient(appt.instance_name, appt.client_id);
+          const optedOut = await isLeadOptedOut(appt.client_id, appt.remote_jid);
+          const owned = !optedOut && (await isInstanceOwnedByClient(appt.instance_name, appt.client_id));
           if (owned) {
             const slots = await suggestTwoFreeSlotsForAppointment({
               clientId: appt.client_id,
               agentId: appt.agent_id,
               nowDate: new Date(nowMs),
             });
+            if (slots.length > 0) {
+              await supabase
+                .from("appointments")
+                .update({
+                  metadata: {
+                    ...claimMeta,
+                    awaiting_reply_type: "reschedule_slot",
+                    offered_slots: slots,
+                  },
+                })
+                .eq("id", appt.id)
+                .eq("client_id", appt.client_id)
+                .then(() => {}, () => {});
+            }
             const tz = sched.business_hours?.tz || "America/Sao_Paulo";
             const horaOriginal = fmtTimeBR(appt.start_at, tz);
             const recoveryMsg =
