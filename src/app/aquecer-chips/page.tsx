@@ -92,6 +92,65 @@ interface WarmupGroupRow {
   members?: Array<{ instance_name: string }>;
 }
 
+interface GroupJoinQueueSummaryView {
+  pendingLinks: number;
+  activeGroups: number;
+  discarded: Array<{ id: string; name: string | null; status: string; reason: string | null }>;
+  chips: Array<{
+    instance_name: string;
+    eligible: boolean;
+    reason: string | null;
+    days_active: number;
+    total_groups: number;
+    next_slot_at: string | null;
+  }>;
+  autoJoinOff: string[];
+}
+
+const GROUP_JOIN_REASON_LABELS: Record<string, string> = {
+  chip_muito_novo: "Chip com menos de 4 dias",
+  conexao_instavel: "Conexão instável nas últimas 24h",
+  recuperacao_suave: "Em recuperação",
+  saude_baixa: "Saúde abaixo de 70%",
+  erros_hoje: "Erros hoje",
+  limite_total: "Limite de grupos atingido",
+  limite_diario: "Já entrou hoje",
+  intervalo_minimo: "Aguardando intervalo",
+  provedor_sem_suporte_a_convite: "Provedor não suporta entrar por link",
+  fora_do_horario: "Fora do horário",
+  aguardando_horario: "Aguardando horário sorteado",
+  auto_join_desligado: "Auto-entrada desligada",
+  chip_pausado: "Chip pausado",
+  em_quarentena: "Em quarentena",
+  mmzap_ativo: "MMZap ativo",
+  em_reabilitacao: "Em reabilitação",
+  banido: "Chip banido",
+  desconectado: "Desconectado",
+  campanha_ativa: "Em campanha ativa",
+  estado_meta_bloqueado: "Em proteção Meta",
+  "preview:grupo_grande_demais": "Grupo grande demais (900+)",
+  "preview:grupo_pequeno_demais": "Grupo pequeno demais (<20)",
+  "preview:somente_admins": "Somente administradores falam",
+};
+
+function translateGroupJoinReason(reason: string | null): string {
+  if (!reason) return "Motivo não informado";
+  return GROUP_JOIN_REASON_LABELS[reason] || reason;
+}
+
+function formatGroupSlotBr(iso: string | null): string {
+  if (!iso) return "—";
+  try {
+    return new Date(iso).toLocaleTimeString("pt-BR", {
+      timeZone: "America/Sao_Paulo",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "—";
+  }
+}
+
 const DEFAULT_GLOBAL_SETTINGS: GlobalSettings = {
   ai_model: "fallback",
   ai_theme: "dia_a_dia",
@@ -217,6 +276,7 @@ export default function AquecerChipsPage() {
   const [activeTab, setActiveTab] = useState<"chips" | "meta" | "autonomy" | "groups" | "logs">("chips");
   const [selectedPreflightChip, setSelectedPreflightChip] = useState<string | null>(null);
   const [groups, setGroups] = useState<WarmupGroupRow[]>([]);
+  const [groupQueue, setGroupQueue] = useState<GroupJoinQueueSummaryView | null>(null);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [importLinksInput, setImportLinksInput] = useState("");
   const [importingGroups, setImportingGroups] = useState(false);
@@ -364,6 +424,7 @@ export default function AquecerChipsPage() {
       const data = await res.json();
       if (data.success && Array.isArray(data.groups)) {
         setGroups(data.groups);
+        setGroupQueue(data.queue ?? null);
       }
     } catch {
       /* silencioso */
@@ -1811,6 +1872,93 @@ export default function AquecerChipsPage() {
                     </div>
                   </div>
                 </section>
+
+                {groupQueue && (
+                  <section className="p-5 border-b border-white/[0.06] space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-[#edf2ee]">
+                          Fila de entrada (anti-banimento)
+                        </h3>
+                        <p className="text-xs text-[#a5b1a8]">
+                          1 chip por grupo, entrada lenta e sorteada para evitar banimento.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-xs">
+                        <Badge variant="outline" className="border-amber-500/30 bg-amber-500/10 text-amber-200">
+                          {groupQueue.pendingLinks} na fila
+                        </Badge>
+                        <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-emerald-200">
+                          {groupQueue.activeGroups} ativos
+                        </Badge>
+                        <Badge variant="outline" className="border-white/15 bg-white/5 text-[#d3ded6]">
+                          {groupQueue.discarded.length} descartados
+                        </Badge>
+                      </div>
+                    </div>
+
+                    {groupQueue.autoJoinOff.length > 0 && (
+                      <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                        <span className="font-medium">Auto-entrada desligada:</span>{" "}
+                        {groupQueue.autoJoinOff.join(", ")}. Ative nos ajustes do chip para que ele entre nos links da fila.
+                      </div>
+                    )}
+
+                    {groupQueue.chips.length > 0 && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {groupQueue.chips.map((c) => (
+                          <div
+                            key={c.instance_name}
+                            className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-[#edf2ee] truncate">
+                                {c.instance_name}
+                              </div>
+                              <div className="text-[11px] text-[#95a499]">
+                                {c.days_active}d ativo · {c.total_groups} grupo(s) · horário: {formatGroupSlotBr(c.next_slot_at)}
+                              </div>
+                            </div>
+                            <Badge
+                              variant="outline"
+                              className={cn(
+                                "text-[10px] shrink-0",
+                                c.eligible
+                                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                                  : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                              )}
+                            >
+                              {c.eligible ? "Apto hoje" : translateGroupJoinReason(c.reason)}
+                            </Badge>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {groupQueue.discarded.length > 0 && (
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium text-[#a5b1a8]">
+                          Links descartados ({groupQueue.discarded.length})
+                        </p>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                          {groupQueue.discarded.map((d) => (
+                            <div
+                              key={d.id}
+                              className="flex items-center justify-between gap-2 rounded border border-white/[0.05] bg-white/[0.015] px-2.5 py-1.5 text-[11px]"
+                            >
+                              <span className="text-[#d3ded6] truncate">
+                                {d.name || d.id}
+                              </span>
+                              <span className="text-amber-300/90 shrink-0">
+                                {d.status} · {translateGroupJoinReason(d.reason)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
 
                 <section className="p-5 space-y-3">
                   <h3 className="text-sm font-semibold text-[#edf2ee]">

@@ -260,12 +260,14 @@ describe("Validação Ponta a Ponta: Colmeia N-Chips & Grupos de Aquecimento", (
     });
 
     it("sincroniza adesão aos grupos respeitando teto lento Anti-Ban (MAX_JOINS_PER_RUN = 1)", async () => {
-      const { importWarmupGroups, syncGroupMembershipForChips } = await import("../warmup-groups");
+      vi.useFakeTimers({ now: new Date("2026-12-03T23:30:00-03:00").getTime(), toFake: ["Date"] });
+      const { importWarmupGroups, resetGroupReceiveBufferForTests, syncGroupMembershipForChips } = await import("../warmup-groups");
+      resetGroupReceiveBufferForTests();
 
       // Adiciona 2 chips na colmeia
       mockDb.whatsapp_warmup_configs.push(
-        { client_id: CLIENT_ID, instance_name: "chip-1", enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 },
-        { client_id: CLIENT_ID, instance_name: "chip-2", enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 }
+        { client_id: CLIENT_ID, instance_name: "chip-1", days_active: 15, health_score: 100, error_count_today: 0, enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 },
+        { client_id: CLIENT_ID, instance_name: "chip-2", days_active: 15, health_score: 100, error_count_today: 0, enabled: true, is_quarantined: false, group_auto_join: true, allowed_start_hour: 0, allowed_end_hour: 24 }
       );
 
       // Importa 2 grupos

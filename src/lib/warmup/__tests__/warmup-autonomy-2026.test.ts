@@ -796,7 +796,9 @@ describe("Aquecedor Autônomo 2026 — Passaporte por Telefone, Anti-Ban e Escal
         status: "pending",
       });
     }
+    vi.useFakeTimers({ now: new Date("2026-12-03T23:30:00-03:00").getTime(), toFake: ["Date"] });
     const syncRes = await syncGroupMembershipForChips(clientId);
+    vi.useRealTimers();
     expect(syncRes.joinedCount).toBe(1);
 
     // Radar de Rede / Proxy / Flaps (> 8 quedas em 24h + IP compartilhado + datacenter estrangeiro)

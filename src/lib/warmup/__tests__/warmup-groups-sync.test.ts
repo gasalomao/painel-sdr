@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Row = Record<string, unknown>;
 
@@ -112,19 +112,26 @@ describe("syncGroupMembershipForChips — Prioridade Berçário & Links Mortos",
     }
   });
 
-  it("prioriza chips Berçário (stage 1) antes de veteranos com slow-join (1/rodada) e marca convite revogado como invalid sem insistir", async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("prioriza chips Berçário (stage 1) antes de veteranos com slow-join (1/rodada), 1 chip por grupo externo e marca convite revogado como invalid sem insistir", async () => {
+    vi.useFakeTimers({ now: new Date("2026-12-03T23:30:00-03:00").getTime(), toFake: ["Date"] });
     const clientId = "tenant-groups";
     tables.whatsapp_warmup_configs.push(
-      { client_id: clientId, instance_name: "veterano-1", stage: 3, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 },
-      { client_id: clientId, instance_name: "bercario-1", stage: 1, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 }
+      { client_id: clientId, instance_name: "veterano-1", stage: 3, days_active: 20, health_score: 100, error_count_today: 0, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 },
+      { client_id: clientId, instance_name: "bercario-1", stage: 1, days_active: 5, health_score: 100, error_count_today: 0, enabled: true, is_quarantined: false, allowed_start_hour: 0, allowed_end_hour: 24 }
     );
     tables.whatsapp_warmup_groups.push(
-      { id: "g-ok", client_id: clientId, invite_code: "VALID123", name: "Grupo Bom", status: "pending" },
-      { id: "g-dead", client_id: clientId, invite_code: "DEAD404", name: "Grupo Morto", status: "pending" }
+      { id: "g-ok-1", client_id: clientId, invite_code: "VALID123", name: "Grupo Bom 1", status: "pending", created_at: "2026-12-01T10:00:00Z" },
+      { id: "g-ok-2", client_id: clientId, invite_code: "VALID456", name: "Grupo Bom 2", status: "pending", created_at: "2026-12-01T11:00:00Z" },
+      { id: "g-dead", client_id: clientId, invite_code: "DEAD404", name: "Grupo Morto", status: "pending", created_at: "2026-12-01T12:00:00Z" }
     );
 
     mocks.acceptGroupInvite.mockImplementation(async (code: string) => {
       if (code === "VALID123") return { success: true, groupJid: "1203630001@g.us" };
+      if (code === "VALID456") return { success: true, groupJid: "1203630002@g.us" };
       return { success: false, error: "Invite link revoked (404)" };
     });
 
@@ -134,19 +141,20 @@ describe("syncGroupMembershipForChips — Prioridade Berçário & Links Mortos",
     expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(1, "VALID123", "bercario-1");
     expect(mocks.acceptGroupInvite).toHaveBeenCalledTimes(1);
 
-    // 2ª rodada: berçário respeita cooldown (>= 6h), então veterano-1 entra em VALID123 (1 adesão)
+    // 2ª rodada: berçário respeita intervalo, e veterano-1 entra em VALID456 (1 chip por grupo externo, não repete VALID123)
     const res2 = await syncGroupMembershipForChips(clientId);
     expect(res2.joinedCount).toBe(1);
-    expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(2, "VALID123", "veterano-1");
+    expect(mocks.acceptGroupInvite).toHaveBeenNthCalledWith(2, "VALID456", "veterano-1");
     expect(mocks.acceptGroupInvite).toHaveBeenCalledTimes(2);
 
-    // 3ª rodada (novo grupo morto após expirar cooldown em novo tenant): link revogado falha 1 vez e vira invalid sem insistir
-    tables.whatsapp_warmup_groups[0].status = "archived";
-    tables.whatsapp_warmup_configs[0].allowed_start_hour = 0;
+    // 3ª rodada (novo tenant só com link morto): link revogado falha 1 vez e vira invalid sem insistir
     tables.whatsapp_warmup_configs.unshift({
       client_id: "tenant-dead-link",
       instance_name: "chip-dead-check",
       stage: 2,
+      days_active: 10,
+      health_score: 100,
+      error_count_today: 0,
       enabled: true,
       is_quarantined: false,
       allowed_start_hour: 0,

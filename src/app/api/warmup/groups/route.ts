@@ -4,12 +4,14 @@ import { requireWarmupAdminAccess } from "@/lib/warmup/warmup-admin-guard";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { evolution } from "@/lib/evolution";
 import {
+  buildGroupJoinQueueSummary,
   cleanupDeadWarmupGroups,
   discoverExistingGroupsForChip,
   importWarmupGroups,
   isWarmupGroupDead,
   runInternalSwarmGroupCycle,
   syncGroupMembershipForChips,
+  type GroupJoinQueueSummary,
 } from "@/lib/warmup/warmup-groups";
 import type { WarmupGroupMember } from "@/lib/warmup/warmup-types";
 
@@ -55,7 +57,14 @@ export async function GET(req: NextRequest) {
       members: membersByGroup.get(g.id) || [],
     }));
 
-    return NextResponse.json({ success: true, groups: enriched });
+    let queue: GroupJoinQueueSummary | null = null;
+    try {
+      queue = await buildGroupJoinQueueSummary(clientId);
+    } catch {
+      queue = null;
+    }
+
+    return NextResponse.json({ success: true, groups: enriched, queue });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return NextResponse.json({ success: false, error: msg }, { status: 500 });
