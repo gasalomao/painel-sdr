@@ -36,6 +36,7 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { ReplyQuote } from "./reply-quote";
 import { X1ModelSelector } from "./x1-model-selector";
+import { useClientSession } from "@/lib/use-session";
 import {
   buildInstagramOpenUrlClient,
   cleanInstagramHandleClient,
@@ -128,6 +129,15 @@ export function MessageComposer({
   onClearReply,
   onCancelReply,
 }: MessageComposerProps) {
+  const { session } = useClientSession();
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
+  const canUseSites =
+    isRealAdmin ||
+    (!session?.impersonating &&
+      (session?.features?.prospeccao_sites === true ||
+        session?.features?.sarah_sites_closer === true));
+  const canUseProposals =
+    isRealAdmin || (!session?.impersonating && session?.features?.proposals === true);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [suggestingX1, setSuggestingX1] = useState(false);
@@ -194,20 +204,31 @@ export function MessageComposer({
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok || !data?.suggestion) {
-        throw new Error(data?.error || "Não foi possível gerar sugestão X1.");
+        throw new Error(
+          data?.error ||
+            (canUseSites ? "Não foi possível gerar sugestão X1." : "Não foi possível gerar sugestão."),
+        );
       }
       setText(String(data.suggestion));
       requestAnimationFrame(() => {
         adjustHeight();
         textareaRef.current?.focus();
       });
-      toast.success("Sugestão X1 pronta — revise e envie!");
+      toast.success(
+        canUseSites ? "Sugestão X1 pronta — revise e envie!" : "Sugestão pronta — revise e envie!",
+      );
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Erro ao gerar sugestão X1.");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : canUseSites
+            ? "Erro ao gerar sugestão X1."
+            : "Erro ao gerar sugestão.",
+      );
     } finally {
       setSuggestingX1(false);
     }
-  }, [conversationId, sessionId, suggestingX1, sessionExpired, text, adjustHeight]);
+  }, [conversationId, sessionId, suggestingX1, sessionExpired, text, adjustHeight, canUseSites]);
 
   // Enviar mensagem de texto
   const handleSend = useCallback(async () => {
@@ -655,25 +676,35 @@ export function MessageComposer({
                 ) : (
                   <Sparkles className="h-3 w-3" aria-hidden="true" />
                 )}
-                <span>{suggestingX1 ? "Gerando sugestão X1..." : "Sugerir resposta X1"}</span>
+                <span>
+                  {suggestingX1
+                    ? canUseSites
+                      ? "Gerando sugestão X1..."
+                      : "Gerando sugestão..."
+                    : canUseSites
+                      ? "Sugerir resposta X1"
+                      : "Sugerir resposta"}
+                </span>
               </button>
             ) : null}
 
-            <button
-              type="button"
-              onClick={() => {
-                if (onOpenProposal) {
-                  onOpenProposal();
-                } else if (typeof window !== "undefined") {
-                  window.dispatchEvent(new CustomEvent("open-proposal-studio"));
-                }
-              }}
-              disabled={inputsDisabled}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#274d3c] bg-[#142920] px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7] hover:bg-[#1d382b] transition-colors cursor-pointer disabled:opacity-50"
-            >
-              <FileText className="h-3 w-3" aria-hidden="true" />
-              <span>Proposta & Contrato</span>
-            </button>
+            {canUseProposals && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenProposal) {
+                    onOpenProposal();
+                  } else if (typeof window !== "undefined") {
+                    window.dispatchEvent(new CustomEvent("open-proposal-studio"));
+                  }
+                }}
+                disabled={inputsDisabled}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#274d3c] bg-[#142920] px-2.5 py-1 text-[11px] font-medium text-[#6ee7b7] hover:bg-[#1d382b] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <FileText className="h-3 w-3" aria-hidden="true" />
+                <span>Proposta &amp; Contrato</span>
+              </button>
+            )}
           </div>
 
           {((isInstagram && text.length > 750) || canConfigureAiModels) && (

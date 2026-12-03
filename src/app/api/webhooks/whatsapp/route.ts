@@ -8,6 +8,7 @@ import { DEFAULT_CLIENT_ID } from "@/lib/tenant";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { maskJid, truncForLog } from "@/lib/pii";
 import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 import { describeDocument, describeImage, refreshProfilePicIfStale, sanitizeLogPayload, uploadMediaBase64 } from "../shared-helpers";
 import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
@@ -1383,20 +1384,13 @@ export async function POST(req: NextRequest) {
                 const cancelReason = optedOutInTurn
                   ? "Lead solicitou opt-out ou recusa."
                   : `Bot externo institucional (${externalBotBlocked?.matchedBrand || externalBotBlocked?.reason || "bloqueado"}).`;
-                await Promise.all([
-                  supabase
-                    .from("followup_targets")
-                    .update({ status: "skipped", error_message: cancelReason, updated_at: replyNowIso })
-                    .eq("client_id", clientId)
-                    .in("remote_jid", variantList)
-                    .in("status", ["pending", "waiting", "failed"]),
-                  supabase
-                    .from("agent_followups")
-                    .update({ status: "cancelled", error_message: cancelReason, updated_at: replyNowIso })
-                    .eq("client_id", clientId)
-                    .in("remote_jid", variantList)
-                    .in("status", ["pending", "processing"]),
-                ]);
+                await cancelPendingFollowupsOnInbound(supabase, clientId, remoteJid, {
+                  alternateJid: altWhatsappJid,
+                  targetStatus: "skipped",
+                  includeFailedTargets: true,
+                  reason: cancelReason,
+                  updatedAtIso: replyNowIso,
+                });
                 if (hostileOptOut) {
                   await recordColdOutcome({
                     clientId,
@@ -1416,18 +1410,12 @@ export async function POST(req: NextRequest) {
                     .in("remote_jid", variantList)
                     .in("status", ["sent", "delivered"])
                     .select("id"),
-                  supabase
-                    .from("followup_targets")
-                    .update({ status: "responded", updated_at: replyNowIso })
-                    .eq("client_id", clientId)
-                    .in("remote_jid", variantList)
-                    .in("status", ["pending", "waiting"]),
-                  supabase
-                    .from("agent_followups")
-                    .update({ status: "cancelled", error_message: "Lead respondeu no WhatsApp.", updated_at: replyNowIso })
-                    .eq("client_id", clientId)
-                    .in("remote_jid", variantList)
-                    .in("status", ["pending", "processing"]),
+                  cancelPendingFollowupsOnInbound(supabase, clientId, remoteJid, {
+                    alternateJid: altWhatsappJid,
+                    targetStatus: "responded",
+                    reason: "Lead respondeu no WhatsApp.",
+                    updatedAtIso: replyNowIso,
+                  }),
                 ]);
                 if (hostileOptOut || (Array.isArray(campReplyRes?.data) && campReplyRes.data.length > 0)) {
                   await recordColdOutcome({

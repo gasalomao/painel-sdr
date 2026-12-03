@@ -29,14 +29,26 @@ export async function GET(req: NextRequest) {
 
   let agentsQuery = supabaseAdmin
     .from("agent_settings")
-    .select("id, client_id, name, scheduler_config")
-    .eq("is_scheduler", true);
+    .select("id, client_id, name, is_scheduler, scheduler_config, options");
   if (!wantAll) agentsQuery = agentsQuery.eq("client_id", auth.clientId);
   if (agentIdFilter) agentsQuery = agentsQuery.eq("id", Number(agentIdFilter));
 
-  const { data: agents, error } = await agentsQuery;
+  const { data: rawAgents, error } = await agentsQuery;
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-  if (!agents?.length) {
+
+  const agents = ((rawAgents || []) as Array<{
+    id: number;
+    client_id: string | null;
+    name: string | null;
+    is_scheduler?: boolean | null;
+    scheduler_config?: { calendar_id?: string } | null;
+    options?: { google_tokens?: { refresh_token?: string } | null } | null;
+  }>).filter((agent) => {
+    const hasTokens = Boolean(agent.options?.google_tokens?.refresh_token);
+    return Boolean(agent.is_scheduler) || hasTokens;
+  });
+
+  if (!agents.length) {
     return NextResponse.json({
       ok: true,
       synced: 0,

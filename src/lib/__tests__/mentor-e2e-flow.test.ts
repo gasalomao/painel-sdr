@@ -207,7 +207,7 @@ describe("Método Mentor End-to-End (2-Step, Entrega Natural, X1 Manual, Freio e
     const ticked = await tickScheduledPreviewDeliveries(baseNow.getTime() + 1000);
     expect(ticked.sent).toBe(1);
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
-    expect(state.sessions[0].bot_status).toBe("paused_manual");
+    expect(state.sessions[0].bot_status).toBe("bot_paused");
     expect(state.contacts[0].preview_delivered_at).toBeTruthy();
     expect(state.scheduled_preview_deliveries[0].status).toBe("sent");
 

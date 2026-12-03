@@ -16,7 +16,24 @@
 
 import { google } from "googleapis";
 import type { calendar_v3 } from "googleapis";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
+
+export const GOOGLE_CALENDAR_SCOPES = [
+  "https://www.googleapis.com/auth/calendar.events",
+  "https://www.googleapis.com/auth/calendar",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+] as const;
+
+export type GoogleCalendarReturnTo = "/calendario" | "/agente";
+
+export type GoogleOAuthStatePayload = {
+  agentId: string;
+  clientId: string;
+  applyAllAgents: boolean;
+  returnTo: GoogleCalendarReturnTo;
+};
 
 export type GoogleCalendarEvent = {
   id: string;
@@ -53,6 +70,14 @@ type AgentOptions = {
     expiry_date?: number;
   };
   calendar_connected_email?: string;
+  calendar_enabled?: boolean;
+  calendar_default_duration?: number;
+  calendar_auto_capture?: {
+    telefone?: boolean;
+    empresa?: boolean;
+    necessidade?: boolean;
+    necessidade_label?: string;
+  };
   app_url?: string;
 };
 
@@ -63,11 +88,145 @@ export type ResolvedGoogleCredentials = {
   isCustom: boolean;
 };
 
+function parseSafeOrigin(raw: string | null | undefined): string | undefined {
+  if (!raw || typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLocal)) {
+      return parsed.origin;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isLocalOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extrai com segurança a origem pública da requisição HTTP (respeitando proxies HTTPS).
+ */
+export function getSafeRequestOrigin(req: {
+  headers?: Headers | { get(name: string): string | null };
+  nextUrl?: { origin?: string };
+}): string | undefined {
+  const fwdHost = req.headers?.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const fwdProtoRaw = req.headers?.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const host = fwdHost || req.headers?.get("host")?.split(",")[0]?.trim() || "";
+  if (host) {
+    const hostWithoutPort = host.split(":")[0]?.toLowerCase() || "";
+    const isLocalHost = hostWithoutPort === "localhost" || hostWithoutPort === "127.0.0.1";
+    const proto = fwdProtoRaw === "http" && isLocalHost ? "http" : "https";
+    const candidate = parseSafeOrigin(`${proto}://${host}`);
+    if (candidate) return candidate;
+  }
+  return parseSafeOrigin(req.nextUrl?.origin);
+}
+
+export function sanitizeGoogleReturnTo(raw: unknown): GoogleCalendarReturnTo {
+  return raw === "/calendario" ? "/calendario" : "/agente";
+}
+
+function resolveOAuthStateSecret(): string {
+  return process.env.AUTH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+}
+
+/**
+ * Assina um state OAuth com HMAC-SHA256 para prevenir CSRF e IDOR (validade: 10 min).
+ */
+export function signGoogleOAuthState(params: {
+  agentId: string | number;
+  clientId: string;
+  applyAllAgents?: boolean;
+  returnTo?: GoogleCalendarReturnTo;
+}): string {
+  const secret = resolveOAuthStateSecret();
+  if (!secret) throw new Error("AUTH_SECRET não configurado — OAuth Google indisponível");
+  const payload = {
+    a: String(params.agentId),
+    c: String(params.clientId),
+    t: Date.now(),
+    n: randomBytes(8).toString("hex"),
+    all: Boolean(params.applyAllAgents),
+    r: sanitizeGoogleReturnTo(params.returnTo),
+  };
+  const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const mac = createHmac("sha256", secret).update(b64).digest("hex");
+  return `${b64}.${mac}`;
+}
+
+/**
+ * Valida HMAC do state OAuth e devolve payload tipado (ou null se inválido/expirado).
+ */
+export function verifyGoogleOAuthState(state: string): GoogleOAuthStatePayload | null {
+  const secret = resolveOAuthStateSecret();
+  if (!secret || !state) return null;
+  const dot = state.lastIndexOf(".");
+  if (dot < 0) return null;
+  const b64 = state.slice(0, dot);
+  const macHex = state.slice(dot + 1);
+  if (!macHex || macHex.length % 2 !== 0) return null;
+  const expected = createHmac("sha256", secret).update(b64).digest("hex");
+  if (macHex.length !== expected.length || !/^[0-9a-f]+$/i.test(macHex)) return null;
+  const a = Buffer.from(macHex, "hex");
+  const b = Buffer.from(expected, "hex");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(b64, "base64url").toString("utf8")) as {
+      a?: unknown;
+      c?: unknown;
+      t?: unknown;
+      all?: unknown;
+      r?: unknown;
+    };
+    if (!payload.a || !payload.c || !payload.t) return null;
+    if (Date.now() - Number(payload.t) > 10 * 60 * 1000) return null;
+    return {
+      agentId: String(payload.a),
+      clientId: String(payload.c),
+      applyAllAgents: Boolean(payload.all),
+      returnTo: sanitizeGoogleReturnTo(payload.r),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Resolve a URL base da aplicação para o redirect_uri do OAuth Google.
  */
-export async function resolveAppRedirectUri(): Promise<string> {
-  let appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL;
+export async function resolveAppRedirectUri(requestOrigin?: string): Promise<string> {
+  const explicitRedirect = process.env.GOOGLE_CALENDAR_REDIRECT_URI?.trim();
+  if (explicitRedirect) {
+    try {
+      const parsed = new URL(explicitRedirect);
+      const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+      if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLocal)) {
+        return explicitRedirect.replace(/\/+$/, "");
+      }
+    } catch {
+      // Ignora override inválido
+    }
+  }
+
+  const safeRequestOrigin = parseSafeOrigin(requestOrigin);
+  const envOrigin = parseSafeOrigin(process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL);
+  const hasRemoteRequestOrigin = Boolean(safeRequestOrigin && !isLocalOrigin(safeRequestOrigin));
+
+  let appUrl: string | undefined =
+    envOrigin && (!isLocalOrigin(envOrigin) || !hasRemoteRequestOrigin) ? envOrigin : undefined;
+
   if (!appUrl && supabaseAdmin) {
     try {
       const { data: pubSetting } = await supabaseAdmin
@@ -75,8 +234,8 @@ export async function resolveAppRedirectUri(): Promise<string> {
         .select("value")
         .eq("key", "public_url")
         .maybeSingle();
-      if (typeof pubSetting?.value === "string" && pubSetting.value.trim()) {
-        appUrl = pubSetting.value.trim();
+      if (typeof pubSetting?.value === "string") {
+        appUrl = parseSafeOrigin(pubSetting.value);
       }
     } catch { }
   }
@@ -87,10 +246,15 @@ export async function resolveAppRedirectUri(): Promise<string> {
         .select("app_url")
         .eq("id", 1)
         .maybeSingle();
-      if (config?.app_url) appUrl = config.app_url;
+      if (typeof config?.app_url === "string") {
+        appUrl = parseSafeOrigin(config.app_url);
+      }
     } catch { }
   }
-  if (!appUrl) appUrl = "http://localhost:3000";
+  if (!appUrl && safeRequestOrigin) {
+    appUrl = safeRequestOrigin;
+  }
+  if (!appUrl) appUrl = envOrigin || "http://localhost:3000";
   return `${appUrl.replace(/\/+$/, "")}/api/auth/callback/google`;
 }
 
@@ -106,16 +270,49 @@ function formatAllDayDateInTz(value: Date | string, timeZone: string): string {
   }).format(new Date(value));
 }
 
+async function lookupDbGoogleOAuthCredentials(table: "app_settings" | "system_config"): Promise<{
+  client_id: string;
+  client_secret: string;
+} | null> {
+  if (!supabaseAdmin) return null;
+  try {
+    const query = supabaseAdmin.from(table).select("key, value") as unknown as {
+      in?: (col: string, vals: string[]) => Promise<{ data?: Array<{ key?: string; value?: string }> | null }>;
+    };
+    if (typeof query.in !== "function") return null;
+    const { data } = await query.in("key", ["google_client_id", "google_client_secret"]);
+    const map: Record<string, string> = {};
+    for (const row of data || []) {
+      if (row?.key && typeof row?.value === "string") {
+        map[row.key] = row.value.trim();
+      }
+    }
+    if (map.google_client_id && map.google_client_secret) {
+      return {
+        client_id: map.google_client_id,
+        client_secret: map.google_client_secret,
+      };
+    }
+  } catch {
+    // Tabela ou mock indisponível
+  }
+  return null;
+}
+
 /**
  * Resolve as credenciais do Google OAuth.
  * Prioridade:
  *   1. Credenciais customizadas do próprio agente (se o usuário colou JSON).
  *   2. Variáveis de ambiente globais do servidor (GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET) -> 1 clique sem JSON!
- *   3. Configuração central em `system_config` no banco de dados.
+ *   3. Configuração central em `app_settings` no banco de dados (admin).
+ *   4. Fallback legado em `system_config` caso exista no ambiente.
  */
 export async function resolveGoogleCredentials(
-  agentOptions?: AgentOptions | null
+  agentOptions?: AgentOptions | null,
+  opts?: { requestOrigin?: string },
 ): Promise<ResolvedGoogleCredentials | null> {
+  const requestOrigin = opts?.requestOrigin;
+
   // 1. JSON customizado no agente (compatibilidade total com agentes já existentes)
   if (agentOptions?.google_credentials) {
     try {
@@ -124,11 +321,11 @@ export async function resolveGoogleCredentials(
         : agentOptions.google_credentials;
       const creds = parsed?.web || parsed?.installed;
       if (creds?.client_id && creds?.client_secret) {
-        const appUrl = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || "").replace(/\/+$/, "");
+        const appUrl = (process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || requestOrigin || "").replace(/\/+$/, "");
         const redirect_uris: string[] = Array.isArray(creds.redirect_uris) ? creds.redirect_uris : [];
         const redirect_uri = appUrl
-          ? redirect_uris.find((r) => r.startsWith(appUrl)) || redirect_uris[0] || await resolveAppRedirectUri()
-          : redirect_uris[0] || await resolveAppRedirectUri();
+          ? redirect_uris.find((r) => r.startsWith(appUrl)) || redirect_uris[0] || await resolveAppRedirectUri(requestOrigin)
+          : redirect_uris[0] || await resolveAppRedirectUri(requestOrigin);
         return {
           client_id: creds.client_id,
           client_secret: creds.client_secret,
@@ -143,7 +340,7 @@ export async function resolveGoogleCredentials(
   const envClientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const envClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   if (envClientId && envClientSecret) {
-    const redirect_uri = await resolveAppRedirectUri();
+    const redirect_uri = await resolveAppRedirectUri(requestOrigin);
     return {
       client_id: envClientId,
       client_secret: envClientSecret,
@@ -152,28 +349,158 @@ export async function resolveGoogleCredentials(
     };
   }
 
-  // 3. system_config no banco de dados
-  if (supabaseAdmin) {
-    try {
-      const { data } = await supabaseAdmin
-        .from("system_config")
-        .select("key, value")
-        .in("key", ["google_client_id", "google_client_secret"]);
-      const map: Record<string, string> = {};
-      data?.forEach((row: { key: string; value: string }) => { map[row.key] = row.value; });
-      if (map.google_client_id && map.google_client_secret) {
-        const redirect_uri = await resolveAppRedirectUri();
-        return {
-          client_id: map.google_client_id.trim(),
-          client_secret: map.google_client_secret.trim(),
-          redirect_uri,
-          isCustom: false,
-        };
-      }
-    } catch { }
+  // 3 & 4. app_settings (oficial) e fallback legado system_config no banco
+  const dbCreds =
+    (await lookupDbGoogleOAuthCredentials("app_settings")) ||
+    (await lookupDbGoogleOAuthCredentials("system_config"));
+  if (dbCreds) {
+    const redirect_uri = await resolveAppRedirectUri(requestOrigin);
+    return {
+      client_id: dbCreds.client_id,
+      client_secret: dbCreds.client_secret,
+      redirect_uri,
+      isCustom: false,
+    };
   }
 
   return null;
+}
+
+/**
+ * Gera a URL de autorização OAuth do Google para o agente informado.
+ */
+export async function buildGoogleCalendarAuthUrl(params: {
+  agentId: string | number;
+  clientId: string;
+  agentOptions?: AgentOptions | null;
+  applyAllAgents?: boolean;
+  returnTo?: GoogleCalendarReturnTo;
+  requestOrigin?: string;
+}): Promise<{ url: string; redirectUri: string; isCustom: boolean } | null> {
+  const creds = await resolveGoogleCredentials(params.agentOptions, {
+    requestOrigin: params.requestOrigin,
+  });
+  if (!creds) return null;
+
+  const oauth2Client = new google.auth.OAuth2(
+    creds.client_id,
+    creds.client_secret,
+    creds.redirect_uri,
+  );
+  const state = signGoogleOAuthState({
+    agentId: params.agentId,
+    clientId: params.clientId,
+    applyAllAgents: params.applyAllAgents,
+    returnTo: params.returnTo,
+  });
+
+  const url = oauth2Client.generateAuthUrl({
+    access_type: "offline",
+    prompt: "consent",
+    include_granted_scopes: true,
+    scope: [...GOOGLE_CALENDAR_SCOPES],
+    state,
+  });
+
+  return {
+    url,
+    redirectUri: creds.redirect_uri,
+    isCustom: creds.isCustom,
+  };
+}
+
+/**
+ * Monta atualização completa do agente quando Google Calendar é conectado:
+ * preserva refresh_token anterior se omitido, ativa MCP (`calendar_enabled: true`)
+ * e ativa sincronização (`is_scheduler: true` + defaults em `scheduler_config`).
+ */
+export function buildConnectedCalendarUpdate(
+  existingAgent: {
+    options?: Record<string, unknown> | null;
+    scheduler_config?: Record<string, unknown> | null;
+  },
+  tokens: Record<string, unknown>,
+  email?: string | null,
+): {
+  options: Record<string, unknown>;
+  is_scheduler: true;
+  scheduler_config: Record<string, unknown>;
+  refreshToken: string | null;
+} {
+  const existingOpts =
+    existingAgent.options && typeof existingAgent.options === "object"
+      ? { ...existingAgent.options }
+      : {};
+  const existingTokens =
+    existingOpts.google_tokens && typeof existingOpts.google_tokens === "object"
+      ? (existingOpts.google_tokens as Record<string, unknown>)
+      : {};
+  const existingSched =
+    existingAgent.scheduler_config && typeof existingAgent.scheduler_config === "object"
+      ? { ...existingAgent.scheduler_config }
+      : {};
+
+  const incomingRefresh =
+    typeof tokens.refresh_token === "string" && tokens.refresh_token.trim()
+      ? tokens.refresh_token.trim()
+      : null;
+  const fallbackRefresh =
+    typeof existingTokens.refresh_token === "string" && existingTokens.refresh_token.trim()
+      ? existingTokens.refresh_token.trim()
+      : null;
+  const refreshToken = incomingRefresh || fallbackRefresh;
+
+  const mergedTokens: Record<string, unknown> = {
+    ...existingTokens,
+    ...tokens,
+    ...(refreshToken ? { refresh_token: refreshToken } : {}),
+  };
+
+  const defaultDuration = Number(existingOpts.calendar_default_duration) || 30;
+  const existingAutoCapture =
+    existingOpts.calendar_auto_capture && typeof existingOpts.calendar_auto_capture === "object"
+      ? (existingOpts.calendar_auto_capture as Record<string, unknown>)
+      : {};
+
+  const existingEmail =
+    typeof existingOpts.calendar_connected_email === "string" && existingOpts.calendar_connected_email.trim()
+      ? existingOpts.calendar_connected_email.trim()
+      : null;
+  const cleanEmail =
+    typeof email === "string" && email.trim() ? email.trim() : existingEmail;
+
+  const options: Record<string, unknown> = {
+    ...existingOpts,
+    google_tokens: mergedTokens,
+    calendar_connected_email: cleanEmail,
+    calendar_enabled: true,
+    calendar_default_duration: defaultDuration,
+    calendar_auto_capture: {
+      telefone: existingAutoCapture.telefone ?? true,
+      empresa: existingAutoCapture.empresa ?? true,
+      necessidade: existingAutoCapture.necessidade ?? true,
+      ...(typeof existingAutoCapture.necessidade_label === "string"
+        ? { necessidade_label: existingAutoCapture.necessidade_label }
+        : {}),
+    },
+  };
+
+  const scheduler_config: Record<string, unknown> = {
+    calendar_id:
+      typeof existingSched.calendar_id === "string" && existingSched.calendar_id.trim()
+        ? existingSched.calendar_id.trim()
+        : "primary",
+    default_duration_minutes:
+      Number(existingSched.default_duration_minutes) || defaultDuration,
+    ...existingSched,
+  };
+
+  return {
+    options,
+    is_scheduler: true,
+    scheduler_config,
+    refreshToken,
+  };
 }
 
 export function isInvalidGrantError(err: unknown): boolean {

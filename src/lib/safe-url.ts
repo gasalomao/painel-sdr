@@ -157,6 +157,118 @@ function responseHeaders(response: IncomingMessage): Headers {
   return headers;
 }
 
+function createBoundedWebStream(
+  incoming: IncomingMessage,
+  maxBytes?: number,
+): ReadableStream<Uint8Array> {
+  if (maxBytes === undefined) {
+    return Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+  }
+  let received = 0;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      incoming.on("data", (chunk: Buffer) => {
+        if (received >= maxBytes) return;
+        const remaining = maxBytes - received;
+        if (chunk.byteLength <= remaining) {
+          received += chunk.byteLength;
+          controller.enqueue(new Uint8Array(chunk));
+        } else {
+          received += remaining;
+          controller.enqueue(new Uint8Array(chunk.subarray(0, remaining)));
+          incoming.destroy();
+          controller.close();
+        }
+      });
+      incoming.on("end", () => {
+        try {
+          controller.close();
+        } catch {
+          // stream já encerrada
+        }
+      });
+      incoming.on("error", (err) => {
+        try {
+          controller.error(err);
+        } catch {
+          // stream já encerrada
+        }
+      });
+    },
+    cancel() {
+      incoming.destroy();
+    },
+  });
+}
+
+function attachResponseUrl(res: Response, url: string): Response {
+  try {
+    Object.defineProperty(res, "url", {
+      value: url,
+      configurable: true,
+      enumerable: true,
+    });
+  } catch {
+    // non-fatal caso runtime torne url não configurável
+  }
+  return res;
+}
+
+async function performPinnedHttpRequest(params: {
+  resolved: Extract<SafeResolution, { ok: true }>;
+  method: string;
+  headers: Headers;
+  body: string | Uint8Array | undefined;
+  signal?: AbortSignal | null;
+  maxBytes?: number;
+  allowRedirectRaw?: boolean;
+}): Promise<{ status: number; headers: Headers; response: Response }> {
+  const { resolved, method, headers, body, signal, maxBytes, allowRedirectRaw } = params;
+  const request = resolved.url.protocol === "https:" ? httpsRequest : httpRequest;
+
+  return new Promise((resolve, reject) => {
+    const req = request(
+      resolved.url,
+      {
+        method,
+        headers: Object.fromEntries(headers.entries()),
+        lookup: pinnedLookup(resolved.addresses),
+        servername: resolved.url.hostname.replace(/^\[|\]$/g, ""),
+        signal: signal || AbortSignal.timeout(15_000),
+      },
+      (incoming) => {
+        const status = incoming.statusCode || 500;
+        const resHeaders = responseHeaders(incoming);
+        if (status >= 300 && status < 400) {
+          incoming.resume();
+          const redirectRes = allowRedirectRaw
+            ? new Response(null, { status, statusText: incoming.statusMessage, headers: resHeaders })
+            : new Response("Redirect bloqueado por política de segurança", { status: 502 });
+          resolve({
+            status,
+            headers: resHeaders,
+            response: attachResponseUrl(redirectRes, resolved.url.toString()),
+          });
+          return;
+        }
+        const stream = createBoundedWebStream(incoming, maxBytes);
+        const res = new Response(stream, {
+          status,
+          statusText: incoming.statusMessage,
+          headers: resHeaders,
+        });
+        resolve({
+          status,
+          headers: resHeaders,
+          response: attachResponseUrl(res, resolved.url.toString()),
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 export async function fetchPublicHttpUrl(raw: string, init: RequestInit = {}): Promise<Response> {
   const resolved = await resolvePublicHttpUrl(raw);
   if (!resolved.ok) throw new Error(`URL bloqueada por política de segurança (${resolved.reason})`);
@@ -164,30 +276,89 @@ export async function fetchPublicHttpUrl(raw: string, init: RequestInit = {}): P
   const headers = new Headers(init.headers);
   headers.delete("host");
   const body = await normalizeRequestBody(init.body);
-  const request = resolved.url.protocol === "https:" ? httpsRequest : httpRequest;
-
-  return new Promise<Response>((resolve, reject) => {
-    const req = request(resolved.url, {
-      method: init.method || "GET",
-      headers: Object.fromEntries(headers.entries()),
-      lookup: pinnedLookup(resolved.addresses),
-      servername: resolved.url.hostname.replace(/^\[|\]$/g, ""),
-      signal: init.signal || AbortSignal.timeout(15_000),
-    }, (incoming) => {
-      const status = incoming.statusCode || 500;
-      if (status >= 300 && status < 400) {
-        incoming.resume();
-        resolve(new Response("Redirect bloqueado por política de segurança", { status: 502 }));
-        return;
-      }
-      const stream = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
-      resolve(new Response(stream, {
-        status,
-        statusText: incoming.statusMessage,
-        headers: responseHeaders(incoming),
-      }));
-    });
-    req.on("error", reject);
-    req.end(body);
+  const { response } = await performPinnedHttpRequest({
+    resolved,
+    method: init.method || "GET",
+    headers,
+    body,
+    signal: init.signal,
+    allowRedirectRaw: false,
   });
+  return response;
+}
+
+export interface FetchPublicRedirectsOptions extends RequestInit {
+  maxRedirects?: number;
+  maxBytes?: number;
+}
+
+/**
+ * Executa fetch HTTP/HTTPS seguindo até `maxRedirects` (máximo 4 hops), revalidando
+ * URL pública e resolução DNS/IP em cada hop contra SSRF/DNS rebinding e limitando `maxBytes`.
+ */
+export async function fetchPublicHttpUrlWithRedirects(
+  raw: string,
+  opts: FetchPublicRedirectsOptions = {},
+): Promise<Response> {
+  const maxRedirects = Math.min(4, Math.max(0, Math.floor(opts.maxRedirects ?? 4)));
+  const maxBytes =
+    typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.floor(opts.maxBytes)
+      : undefined;
+
+  let currentUrl = String(raw || "").trim();
+  let method = (opts.method || "GET").toUpperCase();
+  let body = await normalizeRequestBody(opts.body);
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const basic = assertPublicHttpUrl(currentUrl);
+    if (!basic.ok) {
+      throw new Error(`URL bloqueada por política de segurança (${basic.reason})`);
+    }
+    const resolved = await resolvePublicHttpUrl(currentUrl);
+    if (!resolved.ok) {
+      throw new Error(`URL bloqueada por política de segurança (${resolved.reason})`);
+    }
+
+    const headers = new Headers(opts.headers);
+    headers.delete("host");
+
+    const { status, headers: resHeaders, response } = await performPinnedHttpRequest({
+      resolved,
+      method,
+      headers,
+      body,
+      signal: opts.signal,
+      maxBytes,
+      allowRedirectRaw: true,
+    });
+
+    if (status >= 300 && status < 400) {
+      const location = resHeaders.get("location");
+      if (!location) {
+        return response;
+      }
+      if (hop >= maxRedirects) {
+        return attachResponseUrl(
+          new Response("Limite de redirects excedido", { status: 502 }),
+          currentUrl,
+        );
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      if (status === 301 || status === 302 || status === 303) {
+        if (method !== "GET" && method !== "HEAD") {
+          method = "GET";
+          body = undefined;
+        }
+      }
+      continue;
+    }
+
+    return response;
+  }
+
+  return attachResponseUrl(
+    new Response("Limite de redirects excedido", { status: 502 }),
+    currentUrl,
+  );
 }

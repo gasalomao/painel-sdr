@@ -20,6 +20,7 @@ export const SAAS_CORE_FEATURES = [
 export const SAAS_ADMIN_ONLY_FEATURES = [
   "sites",
   "prospeccao_sites",
+  "sarah_sites_closer",
   "aquecer_chips",
   "configuracoes",
 ] as const;
@@ -29,6 +30,10 @@ export const SAAS_RESTRICTED_FEATURES = [
   "automacao",
   "prospeccao_sites",
   "sites",
+  "sarah_sites_closer",
+  "proposals",
+  "referrals",
+  "b2b_enrichment",
   "aquecer_chips",
   "disparo",
   "organizador",

@@ -22,6 +22,7 @@ export function AgentSwitcher({
   loadAgent,
   allInstances = [],
   onApplyMentorPreset,
+  canUseSitesCloser = false,
 }: {
   activeAgentId: number;
   agentsList: AgentRow[];
@@ -31,6 +32,7 @@ export function AgentSwitcher({
   clientId?: string | null;
   allInstances?: InstanceOption[];
   onApplyMentorPreset?: () => void;
+  canUseSitesCloser?: boolean;
 }) {
   const [cloneOpen, setCloneOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
@@ -171,7 +173,7 @@ export function AgentSwitcher({
         >
           <Copy className="w-3.5 h-3.5" /> Duplicar Agente
         </Button>
-        {onApplyMentorPreset && (
+        {canUseSitesCloser && onApplyMentorPreset && (
           <Button
             onClick={onApplyMentorPreset}
             variant="secondary"

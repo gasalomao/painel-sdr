@@ -1,0 +1,397 @@
+// @vitest-environment node
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { NextRequest } from "next/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runWorkerPreflightCheck } from "../../../scripts/autonomous-site-worker";
+
+const mocks = vi.hoisted(() => ({
+  requireClientId: vi.fn(),
+  isSitePreviewAllowedForLead: vi.fn(async () => true),
+  processSingleLeadPreview: vi.fn(async () => true),
+  startAutonomousSiteWorker: vi.fn(async () => undefined),
+  tickScheduledPreviewDeliveries: vi.fn(async () => undefined),
+  acquireDistributedTickLock: vi.fn(async () => ({ acquired: true, ownerId: "lock-1" })),
+  releaseDistributedTickLock: vi.fn(async () => undefined),
+}));
+
+const dbState = {
+  leadRow: null as Record<string, unknown> | null,
+  updates: [] as Array<{ table: string; payload: Record<string, unknown>; eqs: Array<[string, unknown]> }>,
+};
+
+function makeSupabaseChain(table: string) {
+  let op: "select" | "update" = "select";
+  let payload: Record<string, unknown> = {};
+  const eqs: Array<[string, unknown]> = [];
+
+  const commit = () => {
+    if (op === "update") {
+      dbState.updates.push({ table, payload, eqs: [...eqs] });
+      return { data: null, error: null };
+    }
+    if (table === "leads_extraidos") {
+      return { data: dbState.leadRow, error: null };
+    }
+    return { data: null, error: null };
+  };
+
+  const chain: Record<string, unknown> = {
+    select: () => chain,
+    update: (p: Record<string, unknown>) => {
+      op = "update";
+      payload = p;
+      return chain;
+    },
+    eq: (col: string, val: unknown) => {
+      eqs.push([col, val]);
+      return chain;
+    },
+    neq: () => chain,
+    lt: () => chain,
+    maybeSingle: async () => commit(),
+    then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) =>
+      Promise.resolve(commit()).then(resolve, reject),
+  };
+  return chain;
+}
+
+vi.mock("@/lib/supabase_admin", () => ({
+  supabaseAdmin: {
+    from: (table: string) => makeSupabaseChain(table),
+  },
+}));
+
+vi.mock("@/lib/tenant", () => ({
+  requireClientId: mocks.requireClientId,
+}));
+
+vi.mock("@/lib/sites/preview-policy", () => ({
+  isSitePreviewAllowedForLead: mocks.isSitePreviewAllowedForLead,
+}));
+
+vi.mock("@/lib/sites/autonomous-worker-engine", () => ({
+  processSingleLeadPreview: mocks.processSingleLeadPreview,
+  startAutonomousSiteWorker: mocks.startAutonomousSiteWorker,
+}));
+
+vi.mock("@/lib/preview-delivery-queue", () => ({
+  tickScheduledPreviewDeliveries: mocks.tickScheduledPreviewDeliveries,
+}));
+
+vi.mock("@/lib/tick-lock", () => ({
+  acquireDistributedTickLock: mocks.acquireDistributedTickLock,
+  releaseDistributedTickLock: mocks.releaseDistributedTickLock,
+}));
+
+const repoRoot = process.cwd();
+
+function readRepoFile(relPath: string): string {
+  return fs.readFileSync(path.join(repoRoot, relPath), "utf-8");
+}
+
+describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
+  it("aprova quando opencode, impeccable engine-probe, chromium e 9Router respondem", async () => {
+    const logs: string[] = [];
+    const report = await runWorkerPreflightCheck({
+      platform: "linux",
+      env: {
+        PUPPETEER_EXECUTABLE_PATH: "/usr/bin/chromium",
+        ROUTER_BASE_URL: "http://9router:20128/v1",
+      },
+      fileExists: (p) => p === "/usr/bin/chromium",
+      resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
+      execCommand: async (cmd, args) => {
+        if (cmd === "opencode" && args[0] === "--version") {
+          return { exitCode: 0, stdout: "opencode 2.4.1\n", stderr: "" };
+        }
+        if (cmd.endsWith("impeccable") && args[0] === "engine-probe") {
+          return { exitCode: 0, stdout: "impeccable-engine 0.1.18\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      fetchFn: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+      logger: {
+        info: (m) => logs.push(m),
+        warn: (m) => logs.push(m),
+        error: (m) => logs.push(m),
+      },
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.errors).toHaveLength(0);
+    expect(report.opencode).toEqual({ ok: true, path: "opencode", version: "opencode 2.4.1" });
+    expect(report.impeccable.ok).toBe(true);
+    expect(report.impeccable.engineVersion).toBe("0.1.18");
+    expect(report.chromium).toEqual({
+      ok: true,
+      path: "/usr/bin/chromium",
+      detail: "PUPPETEER_EXECUTABLE_PATH",
+    });
+    expect(report.router.reachable).toBe(true);
+    expect(logs.some((l) => l.includes("preflight_ok"))).toBe(true);
+  });
+
+  it("aborta fail-fast se opencode, impeccable ou chromium estiverem ausentes/quebrados", async () => {
+    const errorsLogged: string[] = [];
+    const report = await runWorkerPreflightCheck({
+      platform: "linux",
+      env: { ROUTER_BASE_URL: "http://9router:20128/v1" },
+      fileExists: () => false,
+      resolveImpeccable: () => null,
+      execCommand: async () => ({ exitCode: 127, stdout: "", stderr: "not found" }),
+      fetchFn: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      logger: {
+        info: () => undefined,
+        warn: () => undefined,
+        error: (m) => errorsLogged.push(m),
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.opencode.ok).toBe(false);
+    expect(report.impeccable.ok).toBe(false);
+    expect(report.chromium.ok).toBe(false);
+    expect(report.router.reachable).toBe(false);
+    expect(report.errors.length).toBe(3);
+    expect(errorsLogged.some((m) => m.includes("preflight_failed"))).toBe(true);
+  });
+
+  it("loga router offline de forma estruturada sem derrubar boot quando binários críticos estão ok", async () => {
+    const warnings: string[] = [];
+    const report = await runWorkerPreflightCheck({
+      platform: "linux",
+      env: { ROUTER_BASE_URL: "http://9router:20128/v1" },
+      fileExists: (p) => p === "/usr/bin/chromium",
+      resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
+      execCommand: async (_cmd, args) => {
+        if (args[0] === "--version") return { exitCode: 0, stdout: "2.4.1", stderr: "" };
+        return { exitCode: 0, stdout: "impeccable-engine 0.1.18", stderr: "" };
+      },
+      fetchFn: async () => {
+        throw new Error("connect ECONNREFUSED");
+      },
+      logger: {
+        info: () => undefined,
+        warn: (m) => warnings.push(m),
+        error: () => undefined,
+      },
+    });
+
+    expect(report.ok).toBe(true);
+    expect(report.router.reachable).toBe(false);
+    expect(warnings.some((w) => w.includes("preflight_router_offline"))).toBe(true);
+  });
+});
+
+describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
+  it(".dockerignore permite apenas .opencode/skills/impeccable e .opencode/opencode.json mantendo outras skills ignoradas", () => {
+    const dockerignore = readRepoFile(".dockerignore");
+    expect(dockerignore).toContain(".opencode/*");
+    expect(dockerignore).toContain("!.opencode/opencode.json");
+    expect(dockerignore).toContain("!.opencode/skills");
+    expect(dockerignore).toContain(".opencode/skills/*");
+    expect(dockerignore).toContain("!.opencode/skills/impeccable");
+    expect(dockerignore).toContain("!.opencode/skills/impeccable/**");
+
+    const nextConfig = readRepoFile("next.config.ts");
+    expect(nextConfig).toContain('"./.opencode/**"');
+  });
+
+  it("Dockerfile preserva runner web e define stage autonomous-site-worker UID 1002 com checksums e template seguro", () => {
+    const dockerfile = readRepoFile("Dockerfile");
+    expect(dockerfile).toContain("FROM runtime-base AS autonomous-site-worker");
+    expect(dockerfile).toContain("--uid 1002");
+    expect(dockerfile).toContain("USER 1002");
+    expect(dockerfile).toContain("ARG INSTALL_OPENCODE=true");
+    expect(dockerfile).toContain("ARG OPENCODE_VERSION=2.4.1");
+    expect(dockerfile).toContain("ARG OPENCODE_TARBALL_SHA512=");
+    expect(dockerfile).toContain("engine-checksums.txt");
+    expect(dockerfile).toContain("sha256sum -c");
+    expect(dockerfile).toContain("COPY --chown=worker:worker .opencode/skills/impeccable");
+    expect(dockerfile).toContain("COPY --chown=worker:worker .opencode/opencode.json");
+    expect(dockerfile).toContain("{env:ROUTER_BASE_URL}");
+    expect(dockerfile).toContain('CMD ["npm", "run", "sites:autonomous-worker"]');
+
+    // Preserva runner como stage final da aplicação web
+    const workerIdx = dockerfile.indexOf("AS autonomous-site-worker");
+    const runnerIdx = dockerfile.indexOf("AS runner");
+    expect(workerIdx).toBeGreaterThan(-1);
+    expect(runnerIdx).toBeGreaterThan(workerIdx);
+    expect(dockerfile).toContain("USER nextjs");
+    expect(dockerfile).toContain('CMD ["node", "server.js"]');
+  });
+
+  it("docker-compose.yml dimensiona autonomous-site-worker para VPS 7.8GB (~3.5GB livres) com hardening e flag externa no app", () => {
+    const compose = readRepoFile("docker-compose.yml");
+    expect(compose).toContain("autonomous-site-worker:");
+    expect(compose).toContain("target: autonomous-site-worker");
+    expect(compose).toContain("OPENCODE_MAX_CONCURRENCY=${OPENCODE_MAX_CONCURRENCY:-1}");
+    expect(compose).toContain("BROWSER_MAX_CONCURRENCY=${BROWSER_MAX_CONCURRENCY:-1}");
+    expect(compose).toContain("AUTONOMOUS_SITE_WORKER_ENABLED=true");
+    expect(compose).toContain("AUTONOMOUS_SITE_WORKER_EXTERNAL=true");
+    expect(compose).toContain("AUTONOMOUS_LEGACY_3H_24H_FOLLOWUP_ENABLED=false");
+    expect(compose).toContain("ROUTER_BASE_URL=${ROUTER_BASE_URL:-http://9router:20128/v1}");
+    expect(compose).toContain("VERCEL_TOKEN=${VERCEL_TOKEN:-}");
+    expect(compose).toContain("memory: 2048M");
+    expect(compose).toContain('cpus: "1.5"');
+    expect(compose).toContain('shm_size: "512m"');
+    expect(compose).toContain("init: true");
+    expect(compose).toContain("no-new-privileges:true");
+    expect(compose).toContain("cap_drop:");
+    expect(compose).toContain("- ALL");
+    expect(compose).toContain("pids_limit: 256");
+    expect(compose).toContain("restart: unless-stopped");
+    expect(compose).toContain("AUTONOMOUS_SITE_WORKER_EXTERNAL=${AUTONOMOUS_SITE_WORKER_EXTERNAL:-true}");
+  });
+
+  it(".github/workflows/opencode-canary.yml valida release, SHA-512, engine-checksums, Smoke Gate e promoção imutável", () => {
+    const canary = readRepoFile(".github/workflows/opencode-canary.yml");
+    expect(canary).toContain("schedule:");
+    expect(canary).toContain("workflow_dispatch:");
+    expect(canary).toContain("@opencode/cli-linux-x64");
+    expect(canary).toContain("sha512");
+    expect(canary).toContain("engine-checksums.txt");
+    expect(canary).toContain("target: autonomous-site-worker");
+    expect(canary).toContain("opencode --version");
+    expect(canary).toContain("engine-probe");
+    expect(canary).toContain("impeccable detect");
+    expect(canary).toContain('fotos/*');
+    expect(canary).toContain("--standalone");
+    expect(canary).toContain("--auto");
+    expect(canary).toContain("--format");
+  });
+});
+
+describe("Wave 3 — Guard no container web (previa/route.ts & instrumentation.ts)", () => {
+  const prevExternal = process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbState.updates = [];
+    dbState.leadRow = {
+      id: 42,
+      client_id: "client-admin",
+      remoteJid: "5511999999999@s.whatsapp.net",
+      nome_negocio: "Clínica Modelo",
+      business_details: { existingFlag: true },
+    };
+  });
+
+  afterEach(() => {
+    if (prevExternal === undefined) {
+      delete process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL;
+    } else {
+      process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL = prevExternal;
+    }
+  });
+
+  it("previa/route.ts mantém 403 para não-admin e impersonating mesmo com AUTONOMOUS_SITE_WORKER_EXTERNAL=true", async () => {
+    process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL = "true";
+    const { POST } = await import("@/app/api/prospeccao-sites/previa/route");
+
+    mocks.requireClientId.mockResolvedValueOnce({
+      ok: true,
+      clientId: "tenant-1",
+      isAdmin: false,
+      impersonating: false,
+      claims: { features: { prospeccao_sites: true } },
+    });
+    const nonAdminRes = await POST(
+      new NextRequest("http://localhost/api/prospeccao-sites/previa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: 42, action: "executar_agora" }),
+      }),
+    );
+    expect(nonAdminRes.status).toBe(403);
+    expect(mocks.processSingleLeadPreview).not.toHaveBeenCalled();
+
+    mocks.requireClientId.mockResolvedValueOnce({
+      ok: true,
+      clientId: "tenant-1",
+      isAdmin: true,
+      impersonating: true,
+      claims: { features: { prospeccao_sites: true } },
+    });
+    const impersonatedRes = await POST(
+      new NextRequest("http://localhost/api/prospeccao-sites/previa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: 42, action: "executar_agora" }),
+      }),
+    );
+    expect(impersonatedRes.status).toBe(403);
+    expect(mocks.processSingleLeadPreview).not.toHaveBeenCalled();
+  });
+
+  it("previa/route.ts enfileira PREVIA_SOLICITADA com priority immediate quando AUTONOMOUS_SITE_WORKER_EXTERNAL=true", async () => {
+    process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL = "true";
+    mocks.requireClientId.mockResolvedValue({
+      ok: true,
+      clientId: "client-admin",
+      isAdmin: true,
+      impersonating: false,
+      claims: { features: { prospeccao_sites: true } },
+    });
+
+    const { POST } = await import("@/app/api/prospeccao-sites/previa/route");
+    const res = await POST(
+      new NextRequest("http://localhost/api/prospeccao-sites/previa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: 42, action: "executar_agora" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as Record<string, unknown>;
+    expect(json).toEqual({
+      ok: true,
+      queuedForExternalWorker: true,
+      leadId: 42,
+      status: "PREVIA_SOLICITADA",
+    });
+    expect(mocks.processSingleLeadPreview).not.toHaveBeenCalled();
+
+    expect(dbState.updates).toHaveLength(1);
+    const updatePayload = dbState.updates[0].payload;
+    expect(updatePayload.previa_status).toBe("PREVIA_SOLICITADA");
+    expect(updatePayload.status).toBe("PREVIA_SOLICITADA");
+    const details = updatePayload.business_details as Record<string, unknown>;
+    expect(details.existingFlag).toBe(true);
+    const previewJob = details.preview_job as Record<string, unknown>;
+    expect(previewJob.priority).toBe("immediate");
+  });
+
+  it("previa/route.ts executa processSingleLeadPreview síncrono quando AUTONOMOUS_SITE_WORKER_EXTERNAL !== 'true'", async () => {
+    process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL = "false";
+    mocks.requireClientId.mockResolvedValue({
+      ok: true,
+      clientId: "client-admin",
+      isAdmin: true,
+      impersonating: false,
+      claims: { features: { prospeccao_sites: true } },
+    });
+
+    const { POST } = await import("@/app/api/prospeccao-sites/previa/route");
+    const res = await POST(
+      new NextRequest("http://localhost/api/prospeccao-sites/previa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: 42, action: "executar_agora" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(mocks.processSingleLeadPreview).toHaveBeenCalledTimes(1);
+  });
+
+  it("instrumentation.ts bloqueia worker in-process com AUTONOMOUS_SITE_WORKER_EXTERNAL=true preservando tickScheduledPreviewDeliveries", () => {
+    const instrumentation = readRepoFile("src/instrumentation.ts");
+    expect(instrumentation).toContain('process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL === "true"');
+    expect(instrumentation).toContain('acquireDistributedTickLock("preview:deliveries"');
+    expect(instrumentation).toContain("tickScheduledPreviewDeliveries");
+    expect(instrumentation).toContain("startAutonomousSiteWorker");
+  });
+});

@@ -5,6 +5,7 @@ import { Sparkles, Hand, Play, Loader2, Timer, ChevronDown, Clock, Bot, UserChec
 import { cn } from "@/lib/utils";
 import styles from "./inbox.module.css";
 import { toast } from "sonner";
+import { useClientSession } from "@/lib/use-session";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -20,6 +21,7 @@ interface AiThreadBannerProps {
   pausedBy?: string | null;
   pauseReason?: string | null;
   instanceName: string;
+  isSiteSeller?: boolean;
   onChange?: (patch: { bot_status: string; resume_at: string | null }) => void;
 }
 
@@ -42,8 +44,18 @@ export function AiThreadBanner({
   pausedBy,
   pauseReason,
   instanceName,
+  isSiteSeller,
   onChange,
 }: AiThreadBannerProps) {
+  const { session } = useClientSession();
+  const effectiveIsSiteSeller =
+    isSiteSeller ??
+    (session?.authenticated
+      ? Boolean(session.isAdmin && !session.impersonating) ||
+        (!session.impersonating &&
+          (session.features?.prospeccao_sites === true ||
+            session.features?.sarah_sites_closer === true))
+      : true);
   const [busy, setBusy] = useState(false);
   const [countdown, setCountdown] = useState<string | null>(null);
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -271,7 +283,11 @@ export function AiThreadBanner({
             <>
               <UserCheck className="h-3.5 w-3.5" />
               <span>
-                {isPausedManual ? "Pausado para Handoff Humano / X1" : "Atendimento humano"}
+                {isPausedManual
+                  ? effectiveIsSiteSeller
+                    ? "Pausado para Handoff Humano / X1"
+                    : "Atendimento humano"
+                  : "Atendimento humano"}
               </span>
             </>
           ) : (
@@ -304,7 +320,9 @@ export function AiThreadBanner({
                 {pauseReason
                   ? `IA pausada: ${pauseReason}`
                   : isPausedManual
-                    ? "Pausado para Handoff Humano / X1. Atendimento mantido pelo operador humano até você reativar a IA."
+                    ? effectiveIsSiteSeller
+                      ? "Pausado para Handoff Humano / X1. Atendimento mantido pelo operador humano até você reativar a IA."
+                      : "Pausado para atendimento humano. Atendimento mantido pelo operador humano até você reativar a IA."
                     : formatPauseOrigin(pausedBy)
                       ? `IA pausada (${formatPauseOrigin(pausedBy)}). Atendimento mantido pelo operador humano.`
                       : "IA silenciada indefinidamente. Atendimento mantido pelo operador humano."}

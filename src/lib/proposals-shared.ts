@@ -1,4 +1,5 @@
 import { BRAND } from "@/lib/brand";
+import { maskAddress, maskCnpj, maskCpf, maskEmail, maskJid } from "@/lib/pii";
 
 export const CRM_SERVICE_TAG_OPTIONS = [
   { key: "site", label: "Site" },
@@ -127,6 +128,16 @@ export type ProposalPlanChoice = "option_a" | "option_b";
 export type ProposalPaymentMode = "pix" | "split_50_50" | "installments";
 export type ProposalStatus = "draft" | "sent" | "approved";
 
+export interface ProposalTier {
+  id: string;
+  name: string;
+  badge?: string;
+  isRecommended?: boolean;
+  fullPriceBrl: number;
+  summary: string;
+  highlights: string[];
+}
+
 export interface ProposalStudioTemplate {
   studioName: string;
   specialistName: string;
@@ -153,6 +164,9 @@ export interface ProposalStudioTemplate {
   maintenanceMonthlyRevisionsLimit: number;
   maintenanceScopeItems: string[];
   addons: ProposalAddonItem[];
+  selectedAddonIds?: string[];
+  tiers?: ProposalTier[];
+  visualMenuImageUrl?: string | null;
   referralReferrerCreditPercent: number;
   referralReferredDiscountPercent: number;
   adjustmentsPolicyNote: string;
@@ -234,6 +248,12 @@ export interface ProposalIndexEntry {
   updatedAt: string;
 }
 
+export interface PublicProposalSecurity {
+  requiresVerification: boolean;
+  contractUnlocked: boolean;
+  verificationFailed?: boolean;
+}
+
 export interface PublicProposalView {
   token: string;
   status: ProposalStatus;
@@ -246,7 +266,12 @@ export interface PublicProposalView {
     contactName: string;
     companyName: string;
     niche: string;
+    document?: string;
+    phone?: string;
+    email?: string;
+    address?: string;
   };
+  security?: PublicProposalSecurity;
   studio: {
     studioName: string;
     specialistName: string;
@@ -272,6 +297,9 @@ export interface PublicProposalView {
     referralReferrerCreditPercent: number;
     referralReferredDiscountPercent: number;
     addons: ProposalAddonItem[];
+    selectedAddonIds?: string[];
+    tiers?: ProposalTier[];
+    visualMenuImageUrl?: string | null;
   };
   pricing: ProposalPricingSummary;
   contractText: string;
@@ -362,6 +390,192 @@ export interface CreateDefaultProposalTemplateOptions {
   siteBasePrice?: number;
 }
 
+const STARTING_FROM_REGEX = /\ba\s+partir\s+de\b/i;
+const STARTING_FROM_GLOBAL_REGEX = /\ba\s+partir\s+de\s*(?:r\$\s*)?/gi;
+
+export const CONSOLIDATED_PRICING_ERROR_MESSAGE =
+  'Valor comercial inválido: utilize sempre o valor cheio consolidado exato, nunca "a partir de".';
+
+export function containsStartingFromPhrase(text: string | null | undefined): boolean {
+  if (typeof text !== "string" || !text.trim()) return false;
+  return STARTING_FROM_REGEX.test(text);
+}
+
+export function stripStartingFromPhrase(text: string): string {
+  if (!text) return "";
+  return text.replace(STARTING_FROM_GLOBAL_REGEX, "").replace(/\s{2,}/g, " ").trim();
+}
+
+export function assertConsolidatedTierPricing(tiers: unknown): ProposalTier[] {
+  if (!Array.isArray(tiers) || tiers.length === 0) {
+    throw new Error("Informe os 3 Caminhos comerciais com valor cheio consolidado.");
+  }
+
+  const validated: ProposalTier[] = [];
+  for (let i = 0; i < tiers.length; i++) {
+    const item = tiers[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`Caminho #${i + 1} inválido.`);
+    }
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+    const badge = typeof obj.badge === "string" ? obj.badge.trim() : undefined;
+    const summary = typeof obj.summary === "string" ? obj.summary.trim() : "";
+    const highlights = Array.isArray(obj.highlights)
+      ? obj.highlights.filter((h): h is string => typeof h === "string").map((h) => h.trim())
+      : [];
+
+    if (
+      containsStartingFromPhrase(name) ||
+      containsStartingFromPhrase(badge) ||
+      containsStartingFromPhrase(summary) ||
+      highlights.some((h) => containsStartingFromPhrase(h))
+    ) {
+      throw new Error(CONSOLIDATED_PRICING_ERROR_MESSAGE);
+    }
+
+    const price = Number(obj.fullPriceBrl);
+    if (!Number.isFinite(price) || price < 0) {
+      throw new Error(
+        `Preço inválido no caminho "${name || i + 1}": informe um valor cheio consolidado numérico não negativo.`,
+      );
+    }
+
+    validated.push({
+      id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim().slice(0, 64) : `tier_${i + 1}`,
+      name: name || `Caminho ${i + 1}`,
+      ...(badge ? { badge: badge.slice(0, 48) } : {}),
+      isRecommended: Boolean(obj.isRecommended),
+      fullPriceBrl: roundMoney(price),
+      summary: summary.slice(0, 320),
+      highlights: highlights.filter(Boolean).slice(0, 10),
+    });
+  }
+
+  return validated;
+}
+
+export function assertNoStartingFromInTemplateInput(raw: unknown): void {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const obj = raw as Record<string, unknown>;
+  if (obj.tiers !== undefined) {
+    assertConsolidatedTierPricing(obj.tiers);
+  }
+  const fieldsToCheck = [
+    obj.optionATitle,
+    obj.optionADescription,
+    obj.optionBTitle,
+    obj.optionBDescription,
+  ];
+  for (const field of fieldsToCheck) {
+    if (typeof field === "string" && containsStartingFromPhrase(field)) {
+      throw new Error(CONSOLIDATED_PRICING_ERROR_MESSAGE);
+    }
+  }
+}
+
+export function createDefaultProposalTiers(opts?: {
+  isGenericTenant?: boolean;
+  siteBasePrice?: number;
+}): ProposalTier[] {
+  const isGenericTenant = Boolean(opts?.isGenericTenant);
+  const basePrice =
+    typeof opts?.siteBasePrice === "number" && Number.isFinite(opts.siteBasePrice)
+      ? roundMoney(Math.max(0, opts.siteBasePrice))
+      : isGenericTenant
+        ? 0
+        : 1200;
+
+  if (isGenericTenant) {
+    return [
+      {
+        id: "essencial",
+        name: "Essencial",
+        badge: "Base",
+        isRecommended: false,
+        fullPriceBrl: basePrice,
+        summary: "Escopo essencial sob medida para iniciar com previsibilidade e entrega rápida.",
+        highlights: [
+          "Escopo principal personalizado para o negócio",
+          "Alinhamento comercial e entrega garantida em 7 dias úteis",
+          "Pagamento à vista no Pix (-10%) ou parcelamento em até 12x",
+        ],
+      },
+      {
+        id: "profissional",
+        name: "Profissional",
+        badge: "RECOMENDADO",
+        isRecommended: true,
+        fullPriceBrl: basePrice,
+        summary: "Equilíbrio ideal com escopo ampliado, ajustes inclusos e acompanhamento dedicado.",
+        highlights: [
+          "Tudo do caminho Essencial",
+          "Entregáveis complementares e revisão dedicada",
+          "Melhor relação custo-benefício com entrega em 7 dias úteis",
+        ],
+      },
+      {
+        id: "completo",
+        name: "Completo",
+        badge: "Escala",
+        isRecommended: false,
+        fullPriceBrl: basePrice,
+        summary: "Solução completa para máxima conversão, suporte prioritário e expansão.",
+        highlights: [
+          "Tudo do caminho Profissional",
+          "Escopo estendido e atendimento prioritário",
+          "Condições comerciais consolidadas em contrato",
+        ],
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "essencial",
+      name: "Essencial",
+      badge: "Entrada",
+      isRecommended: false,
+      fullPriceBrl: basePrice,
+      summary: "Presença profissional imediata para transformar buscas em conversas no WhatsApp.",
+      highlights: [
+        "Layout exclusivo responsivo para celular e computador",
+        "Botões estratégicos de conversão direta para o WhatsApp",
+        "Domínio próprio 100% no seu CPF ou CNPJ",
+        "Prazo formal em contrato de 7 dias úteis",
+      ],
+    },
+    {
+      id: "profissional",
+      name: "Profissional",
+      badge: "RECOMENDADO",
+      isRecommended: true,
+      fullPriceBrl: roundMoney(basePrice > 0 ? basePrice + 600 : 1800),
+      summary: "Site sob medida completo + Google Meu Negócio otimizado para captação local.",
+      highlights: [
+        "Tudo do caminho Essencial",
+        "Otimização da ficha Google Meu Negócio e SEO local",
+        "Copy estratégica focada em autoridade e WhatsApp",
+        "2 rodadas completas de ajustes incluídas",
+      ],
+    },
+    {
+      id: "completo",
+      name: "Completo",
+      badge: "Escala",
+      isRecommended: false,
+      fullPriceBrl: roundMoney(basePrice > 0 ? basePrice + 1500 : 2700),
+      summary: "Estrutura completa com páginas dedicadas por serviço, rastreamento e suporte inicial.",
+      highlights: [
+        "Tudo do caminho Profissional",
+        "Páginas dedicadas por especialidade ou serviço",
+        "Configuração de Pixel Meta e Google Analytics",
+        "Suporte prioritário pós-publicação",
+      ],
+    },
+  ];
+}
+
 export function createDefaultProposalTemplate(
   studioNameOrOpts?: string | CreateDefaultProposalTemplateOptions,
 ): ProposalStudioTemplate {
@@ -380,6 +594,11 @@ export function createDefaultProposalTemplate(
       : isGenericTenant
         ? 0
         : 1200;
+
+  const defaultTiers = createDefaultProposalTiers({
+    isGenericTenant,
+    siteBasePrice: defaultBasePrice,
+  });
 
   if (isGenericTenant) {
     return {
@@ -412,6 +631,9 @@ export function createDefaultProposalTemplate(
       maintenanceMonthlyRevisionsLimit: 4,
       maintenanceScopeItems: ["Suporte e ajustes mensais conforme escopo contratado"],
       addons: [],
+      selectedAddonIds: [],
+      tiers: defaultTiers,
+      visualMenuImageUrl: null,
       referralReferrerCreditPercent: 10,
       referralReferredDiscountPercent: 10,
       adjustmentsPolicyNote: "Inclui rodadas de alinhamento conforme combinado em proposta.",
@@ -420,6 +642,48 @@ export function createDefaultProposalTemplate(
       whatsappMessageTemplate: "",
     };
   }
+
+  const defaultAddons: ProposalAddonItem[] = [
+    {
+      id: "trafego_pago",
+      serviceTag: "trafego_pago",
+      title: "Gestão de Tráfego Pago",
+      description:
+        "Campanhas no Google Ads e Meta Ads estruturadas para atrair clientes prontos para chamar no WhatsApp.",
+      price: 1200,
+      billingCycle: "monthly",
+      selected: false,
+    },
+    {
+      id: "instagram_social",
+      serviceTag: "instagram_social",
+      title: "Social Media / Instagram",
+      description:
+        "Planejamento editorial e produção mensal de 8 posts + 4 reels alinhados ao posicionamento da marca.",
+      price: 900,
+      billingCycle: "monthly",
+      selected: false,
+    },
+    {
+      id: "google_meu_negocio",
+      serviceTag: "google_meu_negocio",
+      title: "Otimização Google Meu Negócio",
+      description:
+        "Otimização completa da ficha no Google Maps, categorias, serviços, fotos e roteiro de avaliações 5 estrelas.",
+      price: 350,
+      billingCycle: "one_time",
+      selected: false,
+    },
+    {
+      id: "programa_indicacao",
+      title: "Programa de Indicação",
+      description:
+        "Indique outro empresário: você recebe 20% em crédito e o negócio indicado ganha 10% de desconto na contratação.",
+      price: 0,
+      billingCycle: "credit",
+      selected: true,
+    },
+  ];
 
   return {
     studioName: resolvedStudioName,
@@ -461,47 +725,10 @@ export function createDefaultProposalTemplate(
       "Atendimento prioritário pelo WhatsApp em horário comercial",
       "Opcional e sem fidelidade: cancele quando quiser",
     ],
-    addons: [
-      {
-        id: "trafego_pago",
-        serviceTag: "trafego_pago",
-        title: "Gestão de Tráfego Pago",
-        description:
-          "Campanhas no Google Ads e Meta Ads estruturadas para atrair clientes prontos para chamar no WhatsApp.",
-        price: 1200,
-        billingCycle: "monthly",
-        selected: false,
-      },
-      {
-        id: "instagram_social",
-        serviceTag: "instagram_social",
-        title: "Social Media / Instagram",
-        description:
-          "Planejamento editorial e produção mensal de 8 posts + 4 reels alinhados ao posicionamento da marca.",
-        price: 900,
-        billingCycle: "monthly",
-        selected: false,
-      },
-      {
-        id: "google_meu_negocio",
-        serviceTag: "google_meu_negocio",
-        title: "Otimização Google Meu Negócio",
-        description:
-          "Otimização completa da ficha no Google Maps, categorias, serviços, fotos e roteiro de avaliações 5 estrelas.",
-        price: 350,
-        billingCycle: "one_time",
-        selected: false,
-      },
-      {
-        id: "programa_indicacao",
-        title: "Programa de Indicação",
-        description:
-          "Indique outro empresário: você recebe 20% em crédito e o negócio indicado ganha 10% de desconto na contratação.",
-        price: 0,
-        billingCycle: "credit",
-        selected: true,
-      },
-    ],
+    addons: defaultAddons,
+    selectedAddonIds: defaultAddons.filter((item) => item.selected).map((item) => item.id),
+    tiers: defaultTiers,
+    visualMenuImageUrl: null,
     referralReferrerCreditPercent: 20,
     referralReferredDiscountPercent: 10,
     adjustmentsPolicyNote:
@@ -552,6 +779,86 @@ export function sanitizePhoneDigits(raw: unknown): string {
   return raw.replace(/\D/g, "").slice(0, 15);
 }
 
+export function sanitizeVisualMenuImageUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/api/proposals/menu-image")) {
+    return trimmed.slice(0, 600);
+  }
+  const safeHttp = sanitizeHttpUrl(trimmed);
+  return safeHttp || null;
+}
+
+export function normalizeProposalTiers(
+  rawTiers: unknown,
+  fallbackTiers: ProposalTier[],
+): ProposalTier[] {
+  const baseDefaults =
+    fallbackTiers.length >= 3
+      ? fallbackTiers.slice(0, 3)
+      : createDefaultProposalTiers({ isGenericTenant: true });
+
+  if (!Array.isArray(rawTiers) || rawTiers.length === 0) {
+    return baseDefaults.map((tier, idx) => ({
+      ...tier,
+      isRecommended: idx === 1,
+      highlights: [...tier.highlights],
+    }));
+  }
+
+  const normalized: ProposalTier[] = [];
+  for (let i = 0; i < 3; i++) {
+    const entry = rawTiers[i];
+    const fallback = baseDefaults[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      normalized.push({
+        ...fallback,
+        isRecommended: i === 1,
+        highlights: [...fallback.highlights],
+      });
+      continue;
+    }
+
+    const obj = entry as Record<string, unknown>;
+    const rawName = typeof obj.name === "string" ? stripStartingFromPhrase(obj.name).slice(0, 80) : "";
+    const rawBadge = typeof obj.badge === "string" ? stripStartingFromPhrase(obj.badge).slice(0, 40) : "";
+    const rawSummary =
+      typeof obj.summary === "string" ? stripStartingFromPhrase(obj.summary).slice(0, 320) : "";
+    const rawPrice = Number(obj.fullPriceBrl);
+    const highlights = Array.isArray(obj.highlights)
+      ? obj.highlights
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => stripStartingFromPhrase(item).slice(0, 180))
+          .filter(Boolean)
+          .slice(0, 8)
+      : [...fallback.highlights];
+
+    normalized.push({
+      id:
+        typeof obj.id === "string" && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : fallback.id,
+      name: rawName || fallback.name,
+      ...(rawBadge || fallback.badge ? { badge: rawBadge || fallback.badge } : {}),
+      isRecommended: Boolean(obj.isRecommended),
+      fullPriceBrl: Number.isFinite(rawPrice)
+        ? roundMoney(clampNumber(rawPrice, 0, 1_000_000))
+        : fallback.fullPriceBrl,
+      summary: rawSummary || fallback.summary,
+      highlights: highlights.length > 0 ? highlights : [...fallback.highlights],
+    });
+  }
+
+  const recommendedIndex = normalized.findIndex((tier) => tier.isRecommended);
+  const resolvedRecommendedIdx = recommendedIndex === 1 || recommendedIndex === -1 ? 1 : recommendedIndex;
+  return normalized.map((tier, idx) => ({
+    ...tier,
+    isRecommended: idx === resolvedRecommendedIdx,
+    ...(idx === resolvedRecommendedIdx && !tier.badge ? { badge: "RECOMENDADO" } : {}),
+  }));
+}
+
 export function normalizeProposalTemplate(
   input: unknown,
   studioNameOrOpts?: string | CreateDefaultProposalTemplateOptions,
@@ -581,7 +888,7 @@ export function normalizeProposalTemplate(
     return cleaned.length > 0 ? cleaned : fallback;
   };
 
-  let addons: ProposalAddonItem[] = defaults.addons;
+  let addons: ProposalAddonItem[] = defaults.addons.map((item) => ({ ...item }));
   if (Array.isArray(raw.addons)) {
     const normalizedAddons: ProposalAddonItem[] = [];
     for (let i = 0; i < Math.min(raw.addons.length, 15); i++) {
@@ -614,6 +921,37 @@ export function normalizeProposalTemplate(
     }
   }
 
+  let selectedAddonIds: string[];
+  if (Array.isArray(raw.selectedAddonIds)) {
+    const cleanedIds = Array.from(
+      new Set(
+        raw.selectedAddonIds
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim().slice(0, 64))
+          .filter(Boolean),
+      ),
+    );
+    const idSet = new Set(cleanedIds);
+    addons = addons.map((addon) => ({
+      ...addon,
+      selected: idSet.has(addon.id),
+    }));
+    selectedAddonIds = addons.filter((addon) => addon.selected).map((addon) => addon.id);
+  } else {
+    selectedAddonIds = addons.filter((addon) => addon.selected).map((addon) => addon.id);
+  }
+
+  const normalizedSiteBasePrice = roundMoney(num("siteBasePrice", defaults.siteBasePrice, 0, 1_000_000));
+  const fallbackTiers = createDefaultProposalTiers({
+    isGenericTenant:
+      typeof studioNameOrOpts === "object" && studioNameOrOpts !== null
+        ? Boolean(studioNameOrOpts.isGenericTenant)
+        : false,
+    siteBasePrice: normalizedSiteBasePrice,
+  });
+  const tiers = normalizeProposalTiers(raw.tiers, fallbackTiers);
+  const visualMenuImageUrl = sanitizeVisualMenuImageUrl(raw.visualMenuImageUrl);
+
   return {
     studioName: str("studioName", defaults.studioName, 120) || defaults.studioName,
     specialistName: str("specialistName", defaults.specialistName, 120) || defaults.specialistName,
@@ -622,9 +960,10 @@ export function normalizeProposalTemplate(
     studioCity: str("studioCity", defaults.studioCity, 120) || defaults.studioCity,
     pixKey: str("pixKey", defaults.pixKey, 160),
     paymentLinkUrl: sanitizeHttpUrl(raw.paymentLinkUrl),
-    optionATitle: str("optionATitle", defaults.optionATitle, 140) || defaults.optionATitle,
-    optionADescription: str("optionADescription", defaults.optionADescription, 600),
-    siteBasePrice: roundMoney(num("siteBasePrice", defaults.siteBasePrice, 0, 1_000_000)),
+    optionATitle:
+      stripStartingFromPhrase(str("optionATitle", defaults.optionATitle, 140)) || defaults.optionATitle,
+    optionADescription: stripStartingFromPhrase(str("optionADescription", defaults.optionADescription, 600)),
+    siteBasePrice: normalizedSiteBasePrice,
     pixDiscountPercent: roundMoney(num("pixDiscountPercent", defaults.pixDiscountPercent, 0, 80)),
     interestFreeInstallments: Math.round(
       num("interestFreeInstallments", defaults.interestFreeInstallments, 1, 24),
@@ -642,8 +981,9 @@ export function normalizeProposalTemplate(
     domainOwnershipNote:
       str("domainOwnershipNote", defaults.domainOwnershipNote, 500) || defaults.domainOwnershipNote,
     optionAIncludes: strList("optionAIncludes", defaults.optionAIncludes),
-    optionBTitle: str("optionBTitle", defaults.optionBTitle, 140) || defaults.optionBTitle,
-    optionBDescription: str("optionBDescription", defaults.optionBDescription, 600),
+    optionBTitle:
+      stripStartingFromPhrase(str("optionBTitle", defaults.optionBTitle, 140)) || defaults.optionBTitle,
+    optionBDescription: stripStartingFromPhrase(str("optionBDescription", defaults.optionBDescription, 600)),
     maintenanceMonthlyPrice: roundMoney(
       num("maintenanceMonthlyPrice", defaults.maintenanceMonthlyPrice, 0, 100_000),
     ),
@@ -652,6 +992,9 @@ export function normalizeProposalTemplate(
     ),
     maintenanceScopeItems: strList("maintenanceScopeItems", defaults.maintenanceScopeItems),
     addons,
+    selectedAddonIds,
+    tiers,
+    visualMenuImageUrl,
     referralReferrerCreditPercent: roundMoney(
       num("referralReferrerCreditPercent", defaults.referralReferrerCreditPercent, 0, 100),
     ),
@@ -789,8 +1132,9 @@ export function renderGovBrContract(params: {
   selectedPlan: ProposalPlanChoice;
   paymentMode: ProposalPaymentMode;
   issuedAtIso?: string;
+  isGenericTenant?: boolean;
 }): string {
-  const { template, clientInfo, pricing, selectedPlan, paymentMode } = params;
+  const { template, clientInfo, pricing, selectedPlan, paymentMode, isGenericTenant } = params;
   const issuedDate = params.issuedAtIso ? new Date(params.issuedAtIso) : new Date();
   const formattedDate = Number.isFinite(issuedDate.getTime())
     ? issuedDate.toLocaleDateString("pt-BR")
@@ -821,8 +1165,11 @@ export function renderGovBrContract(params: {
         ? `Parcelamento no cartão em ${pricing.interestFreeInstallments}x de ${formatBrl(pricing.interestFreeInstallmentValue)} sem juros (total ${formatBrl(pricing.oneTimeTotal)})`
         : `${pricing.splitEntryPercent}% na assinatura (${formatBrl(pricing.splitEntryAmount)}) + ${100 - pricing.splitEntryPercent}% na entrega (${formatBrl(pricing.splitDeliveryAmount)})`;
 
-  const maintenanceClause =
-    selectedPlan === "option_b"
+  const maintenanceClause = isGenericTenant
+    ? selectedPlan === "option_b" && template.maintenanceMonthlyPrice > 0
+      ? `3.5. Acompanhamento Mensal Opcional ATIVADO: acréscimo de ${formatBrl(template.maintenanceMonthlyPrice)}/mês (${template.maintenanceScopeItems.join("; ")}). Sem fidelidade mínima.`
+      : ""
+    : selectedPlan === "option_b"
       ? `3.5. Plano de Manutenção Mensal Opcional ATIVADO: acréscimo de ${formatBrl(template.maintenanceMonthlyPrice)}/mês, cobrindo até ${template.maintenanceMonthlyRevisionsLimit} solicitações mensais de alterações (${template.maintenanceScopeItems.join("; ")}). Sem fidelidade mínima.`
       : `3.5. Manutenção Mensal: NÃO contratada nesta opção (projeto sem mensalidade obrigatória). A CONTRATANTE poderá aderir posteriormente por ${formatBrl(template.maintenanceMonthlyPrice)}/mês com até ${template.maintenanceMonthlyRevisionsLimit} ajustes mensais, caso deseje.`;
 
@@ -868,7 +1215,11 @@ export function renderGovBrContract(params: {
     data_emissao: formattedDate,
   };
 
-  let rendered = template.contractTemplate || DEFAULT_CONTRACT_TEMPLATE;
+  let rendered =
+    isGenericTenant &&
+    (!template.contractTemplate || template.contractTemplate === DEFAULT_CONTRACT_TEMPLATE)
+      ? DEFAULT_GENERIC_CONTRACT_TEMPLATE
+      : template.contractTemplate || DEFAULT_CONTRACT_TEMPLATE;
   for (const [key, value] of Object.entries(replacements)) {
     rendered = rendered.replaceAll(`{{${key}}}`, value);
   }
@@ -881,8 +1232,9 @@ export function generateProposalWhatsAppCopy(params: {
   pricing: ProposalPricingSummary;
   selectedPlan: ProposalPlanChoice;
   proposalUrl?: string | null;
+  isGenericTenant?: boolean;
 }): string {
-  const { template, clientInfo, pricing, selectedPlan, proposalUrl } = params;
+  const { template, clientInfo, pricing, selectedPlan, proposalUrl, isGenericTenant } = params;
   const greetingName = clientInfo.contactName || clientInfo.companyName || "tudo bem";
   const businessLabel = clientInfo.companyName ? ` para a *${clientInfo.companyName}*` : "";
   const selectedPaidAddons = template.addons.filter(
@@ -891,6 +1243,83 @@ export function generateProposalWhatsAppCopy(params: {
   const referralAddonSelected = template.addons.some(
     (addon) => addon.selected && addon.billingCycle === "credit",
   );
+
+  if (template.whatsappMessageTemplate.trim()) {
+    return template.whatsappMessageTemplate
+      .replaceAll("{{cliente_nome}}", greetingName)
+      .replaceAll("{{empresa}}", clientInfo.companyName || "")
+      .replaceAll("{{valor_base}}", formatBrl(pricing.oneTimeTotal))
+      .replaceAll("{{valor_pix}}", formatBrl(pricing.pixCashTotal))
+      .replaceAll("{{valor_entrada}}", formatBrl(pricing.splitEntryAmount))
+      .replaceAll("{{parcelas_sem_juros}}", `${pricing.interestFreeInstallments}x de ${formatBrl(pricing.interestFreeInstallmentValue)}`)
+      .replaceAll("{{valor_manutencao}}", formatBrl(template.maintenanceMonthlyPrice))
+      .replaceAll("{{link_proposta}}", proposalUrl || "");
+  }
+
+  if (isGenericTenant) {
+    const lines: string[] = [
+      `Olá, ${greetingName}! Preparei a proposta comercial${businessLabel} com as condições detalhadas:`,
+      "",
+      `*Opção A — ${template.optionATitle}*`,
+      `• Investimento: *${formatBrl(pricing.oneTimeTotal)}*`,
+      `• No Pix à vista (${pricing.pixDiscountPercent}% OFF): *${formatBrl(pricing.pixCashTotal)}*`,
+      `• Facilitado: *${pricing.splitEntryPercent}% agora (${formatBrl(pricing.splitEntryAmount)}) + ${100 - pricing.splitEntryPercent}% na entrega (${formatBrl(pricing.splitDeliveryAmount)})*`,
+      `• No cartão: *${pricing.interestFreeInstallments}x de ${formatBrl(pricing.interestFreeInstallmentValue)} sem juros* (ou até ${pricing.maxInstallments}x de ${formatBrl(pricing.maxInstallmentValue)})`,
+    ];
+
+    if (template.maintenanceMonthlyPrice > 0 || selectedPlan === "option_b") {
+      lines.push("");
+      lines.push(`*Opção B — ${template.optionBTitle}*`);
+      lines.push(
+        `• Escopo principal + acompanhamento contínuo por *+ ${formatBrl(template.maintenanceMonthlyPrice)}/mês* (sem fidelidade).`,
+      );
+      if (selectedPlan === "option_b") {
+        lines.push(`• Opção pré-selecionada: *Opção B (acompanhamento mensal)*.`);
+      }
+    }
+
+    if (selectedPaidAddons.length > 0) {
+      lines.push("");
+      lines.push("*Itens complementares incluídos:*");
+      for (const addon of selectedPaidAddons) {
+        const priceText =
+          addon.billingCycle === "monthly"
+            ? `${formatBrl(addon.price)}/mês`
+            : `${formatBrl(addon.price)} (único)`;
+        lines.push(`• ${addon.title}: ${priceText}`);
+      }
+    }
+
+    lines.push("");
+    lines.push("*Condições e transparência:*");
+    const deliveryRangeSuffix =
+      template.typicalDeliveryRange && template.typicalDeliveryRange !== "a combinar"
+        ? ` (previsão prática: ${template.typicalDeliveryRange})`
+        : "";
+    lines.push(`• Prazo estimado: até ${template.contractDeliveryBusinessDays} dias úteis${deliveryRangeSuffix}.`);
+    lines.push(`• Condições registradas em proposta digital.`);
+
+    if (referralAddonSelected) {
+      lines.push(
+        `• Programa de Indicação: ${template.referralReferrerCreditPercent}% de crédito para quem indica e ${template.referralReferredDiscountPercent}% de desconto para o indicado.`,
+      );
+    }
+
+    if (template.pixKey) {
+      lines.push(`• Chave Pix: ${template.pixKey}`);
+    }
+    if (template.paymentLinkUrl) {
+      lines.push(`• Link de pagamento: ${template.paymentLinkUrl}`);
+    }
+    if (proposalUrl) {
+      lines.push("");
+      lines.push(`Acesse a proposta completa aqui: ${proposalUrl}`);
+    }
+
+    lines.push("");
+    lines.push("Qual condição fica melhor para avançarmos?");
+    return lines.join("\n");
+  }
 
   const lines: string[] = [
     `Olá, ${greetingName}! Preparei a proposta comercial${businessLabel} com todas as condições transparentes:`,
@@ -947,18 +1376,6 @@ export function generateProposalWhatsAppCopy(params: {
   lines.push("");
   lines.push("Qual condição fica melhor para começarmos hoje?");
 
-  if (template.whatsappMessageTemplate.trim()) {
-    return template.whatsappMessageTemplate
-      .replaceAll("{{cliente_nome}}", greetingName)
-      .replaceAll("{{empresa}}", clientInfo.companyName || "")
-      .replaceAll("{{valor_base}}", formatBrl(pricing.oneTimeTotal))
-      .replaceAll("{{valor_pix}}", formatBrl(pricing.pixCashTotal))
-      .replaceAll("{{valor_entrada}}", formatBrl(pricing.splitEntryAmount))
-      .replaceAll("{{parcelas_sem_juros}}", `${pricing.interestFreeInstallments}x de ${formatBrl(pricing.interestFreeInstallmentValue)}`)
-      .replaceAll("{{valor_manutencao}}", formatBrl(template.maintenanceMonthlyPrice))
-      .replaceAll("{{link_proposta}}", proposalUrl || "");
-  }
-
   return lines.join("\n");
 }
 
@@ -975,11 +1392,115 @@ export function isValidProposalToken(token: string): boolean {
   return PROPOSAL_TOKEN_REGEX.test(token);
 }
 
+export interface ToPublicProposalViewOptions {
+  nowMs?: number;
+  verificationCode?: string | null;
+}
+
+function maskClientDocument(docValue: string | null | undefined): string {
+  if (!docValue) return "";
+  const digits = docValue.replace(/\D/g, "");
+  if (digits.length > 11) {
+    return maskCnpj(docValue);
+  }
+  return maskCpf(docValue);
+}
+
+function maskClientPhone(phoneValue: string | null | undefined): string {
+  if (!phoneValue) return "";
+  const digits = sanitizePhoneDigits(phoneValue);
+  if (digits.length >= 8) {
+    return maskJid(digits);
+  }
+  return digits.length >= 4 ? `***${digits.slice(-2)}` : "***";
+}
+
+function maskContractTextPii(
+  contractText: string,
+  clientInfo: ProposalClientInfo,
+  masked: {
+    document: string;
+    phone: string;
+    email: string;
+    address: string;
+  },
+): string {
+  if (!contractText) return "";
+  let out = contractText;
+  const replaceRaw = (raw: string | null | undefined, replacement: string) => {
+    const clean = (raw || "").trim();
+    if (clean && clean !== replacement) {
+      out = out.replaceAll(clean, replacement);
+    }
+  };
+  replaceRaw(clientInfo.document, masked.document);
+  const rawDocDigits = (clientInfo.document || "").replace(/\D/g, "");
+  if (rawDocDigits.length >= 8) {
+    replaceRaw(rawDocDigits, masked.document);
+  }
+  replaceRaw(clientInfo.phone, masked.phone);
+  const rawPhoneDigits = sanitizePhoneDigits(clientInfo.phone);
+  if (rawPhoneDigits.length >= 8) {
+    replaceRaw(rawPhoneDigits, masked.phone);
+  }
+  replaceRaw(clientInfo.email, masked.email);
+  replaceRaw(clientInfo.address, masked.address);
+  return out;
+}
+
 export function toPublicProposalView(
   doc: ProposalDocument,
-  nowMs = Date.now(),
+  nowMsOrOpts?: number | ToPublicProposalViewOptions,
 ): PublicProposalView {
+  const nowMs =
+    typeof nowMsOrOpts === "number"
+      ? nowMsOrOpts
+      : typeof nowMsOrOpts?.nowMs === "number"
+        ? nowMsOrOpts.nowMs
+        : Date.now();
+  const rawCode =
+    typeof nowMsOrOpts === "object" && nowMsOrOpts !== null
+      ? (nowMsOrOpts.verificationCode ?? "")
+      : "";
+  const cleanCode = String(rawCode).replace(/\D/g, "").slice(-4);
   const expired = isProposalExpired(doc, nowMs);
+
+  const phoneDigits = sanitizePhoneDigits(doc.clientInfo.phone);
+  const docDigits = String(doc.clientInfo.document || "").replace(/\D/g, "");
+  const phoneLast4 = phoneDigits.length >= 4 ? phoneDigits.slice(-4) : "";
+  const docLast4 = docDigits.length >= 4 ? docDigits.slice(-4) : "";
+  const hasChallengeTargets = Boolean(phoneLast4 || docLast4);
+  const hasAnyPii = Boolean(
+    doc.clientInfo.document ||
+      doc.clientInfo.phone ||
+      doc.clientInfo.email ||
+      doc.clientInfo.address,
+  );
+  const requiresVerification = !expired && (hasChallengeTargets || hasAnyPii);
+
+  let contractUnlocked = false;
+  if (!expired) {
+    if (!requiresVerification) {
+      contractUnlocked = true;
+    } else if (hasChallengeTargets && cleanCode.length === 4) {
+      contractUnlocked = cleanCode === phoneLast4 || cleanCode === docLast4;
+    }
+  }
+  const verificationFailed = Boolean(requiresVerification && cleanCode.length > 0 && !contractUnlocked);
+
+  const maskedFields = {
+    document: maskClientDocument(doc.clientInfo.document),
+    phone: maskClientPhone(doc.clientInfo.phone),
+    email: maskEmail(doc.clientInfo.email),
+    address: maskAddress(doc.clientInfo.address),
+  };
+
+  const exposedContractText = expired
+    ? ""
+    : contractUnlocked
+      ? doc.contractText
+      : maskContractTextPii(doc.contractText, doc.clientInfo, maskedFields);
+
   return {
     token: doc.token,
     status: doc.status,
@@ -992,6 +1513,15 @@ export function toPublicProposalView(
       contactName: expired ? "" : doc.clientInfo.contactName,
       companyName: doc.clientInfo.companyName,
       niche: doc.clientInfo.niche,
+      document: expired ? "" : contractUnlocked ? doc.clientInfo.document : maskedFields.document,
+      phone: expired ? "" : contractUnlocked ? doc.clientInfo.phone : maskedFields.phone,
+      email: expired ? "" : contractUnlocked ? doc.clientInfo.email : maskedFields.email,
+      address: expired ? "" : contractUnlocked ? doc.clientInfo.address : maskedFields.address,
+    },
+    security: {
+      requiresVerification,
+      contractUnlocked,
+      ...(verificationFailed ? { verificationFailed: true } : {}),
     },
     studio: {
       studioName: doc.template.studioName,
@@ -1018,9 +1548,14 @@ export function toPublicProposalView(
       referralReferrerCreditPercent: doc.template.referralReferrerCreditPercent,
       referralReferredDiscountPercent: doc.template.referralReferredDiscountPercent,
       addons: doc.template.addons,
+      selectedAddonIds:
+        doc.template.selectedAddonIds ??
+        doc.template.addons.filter((addon) => addon.selected).map((addon) => addon.id),
+      tiers: doc.template.tiers,
+      visualMenuImageUrl: doc.template.visualMenuImageUrl ?? null,
     },
     pricing: doc.pricing,
-    contractText: expired ? "" : doc.contractText,
+    contractText: exposedContractText,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
     expiresAt: doc.expiresAt,

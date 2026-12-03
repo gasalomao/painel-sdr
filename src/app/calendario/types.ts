@@ -59,6 +59,7 @@ export type Agent = {
   id: number;
   name: string;
   is_scheduler: boolean;
+  calendar_enabled?: boolean;
   google_connected?: boolean;
   google_email?: string | null;
 };

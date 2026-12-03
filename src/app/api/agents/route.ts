@@ -12,7 +12,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { resolveGoogleCredentials } from "@/lib/google-calendar";
+import { getSafeRequestOrigin, resolveGoogleCredentials } from "@/lib/google-calendar";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +20,8 @@ export async function GET(req: NextRequest) {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
+
+  const requestOrigin = getSafeRequestOrigin(req);
 
   // SaaS: sempre escopado pelo client_id do usuário logado. Admin precisa
   // explicitar ?scope=all (sem impersonação) pra ver agentes de outros tenants.
@@ -42,7 +44,7 @@ export async function GET(req: NextRequest) {
     if (!platformCredsChecked) {
       platformCredsChecked = true;
       try {
-        hasPlatformCreds = Boolean(await resolveGoogleCredentials(null));
+        hasPlatformCreds = Boolean(await resolveGoogleCredentials(null, { requestOrigin }));
       } catch {
         hasPlatformCreds = false;
       }
@@ -50,20 +52,23 @@ export async function GET(req: NextRequest) {
     return hasPlatformCreds;
   };
 
+  const platformGoogleConfigured = await checkPlatformCreds();
+
   const enriched = await Promise.all((data || []).map(async (a: any) => {
     const opts = (a.options || {}) as {
       google_tokens?: { refresh_token?: string };
       google_credentials?: string;
       calendar_connected_email?: string;
+      calendar_enabled?: boolean;
     };
     let google_connected = false;
     let google_email: string | null = null;
     if (opts.google_tokens?.refresh_token) {
       try {
         if (opts.google_credentials) {
-          google_connected = Boolean(await resolveGoogleCredentials(opts));
+          google_connected = Boolean(await resolveGoogleCredentials(opts, { requestOrigin }));
         } else {
-          google_connected = await checkPlatformCreds();
+          google_connected = platformGoogleConfigured;
         }
         if (google_connected) {
           google_email = opts.calendar_connected_email || null;
@@ -77,11 +82,16 @@ export async function GET(req: NextRequest) {
       role: a.role,
       is_active: a.is_active,
       is_scheduler: !!a.is_scheduler,
+      calendar_enabled: Boolean(opts.calendar_enabled),
       scheduler_config: a.scheduler_config || null,
       google_connected,
       google_email,
     };
   }));
 
-  return NextResponse.json({ ok: true, agents: enriched });
+  return NextResponse.json({
+    ok: true,
+    agents: enriched,
+    platform_google_configured: platformGoogleConfigured,
+  });
 }

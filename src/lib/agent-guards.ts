@@ -35,7 +35,7 @@ const EXPLICIT_CLOSING_PHRASE_REGEX =
   /(?:respeit(?:o|amos) (?:totalmente )?sua decis[aã]o|n[aã]o (?:te |lhe |vamos )?incomod(?:o|ar|aremos) mais|a gente para por aqui|encerr(?:o|amos)(?: o contato| o atendimento| a conversa)? por aqui|muito sucesso(?: para| pra)? voc[eê]s?|sucesso (?:nos neg[oó]cios|(?:para|pra) voc[eê]s?)|desculp[ae] (?:qualquer |o )?inc[oô]modo|remov(?:i|emos|endo) (?:o )?seu (?:contato|n[uú]mero))/i;
 
 const CUSTOMER_REFUSAL_REGEX =
-  /(?:^|\b)(?:n[aã]o[,.\s!]*(?:tenho interesse|me interesso|quero|precis[ao]|obrigad[oa]|valeu)|sem interesse|agora n[aã]o|no momento n[aã]o|j[aá] temos (?:um )?site|pode (?:tirar|remover|parar)|pare de (?:mandar|enviar)|n[aã]o (?:me )?(?:mande|envie|chame) mais|n[aã]o obrigad[oa])(?:\b|$)/i;
+  /(?:^|\b)(?:n[aã]o[,.\s!]*(?:tenho interesse|me interesso|quero|precis[ao]|obrigad[oa]|valeu)|sem interesse|agora n[aã]o|no momento n[aã]o|pode (?:tirar|remover|parar)|pare de (?:mandar|enviar)|n[aã]o (?:me )?(?:mande|envie|chame) mais|n[aã]o obrigad[oa])(?:\b|$)/i;
 
 /**
  * Pedido explícito de saída / bloqueio (Anti-Denúncia + LGPD).
@@ -174,10 +174,21 @@ export function detectBotOrUraLoop(params: {
  * (sem fazer nova pergunta aberta), permitindo pausar a sessão antes que uma auto-resposta
  * do WhatsApp Business reinicie o funil do zero.
  */
-export function shouldAutoPauseAfterClosing(params: {
-  customerText: string;
-  assistantText: string;
-}): ClosingPauseResult {
+export function shouldAutoPauseAfterClosing(
+  params: {
+    customerText: string;
+    assistantText: string;
+    callbackScheduledInTurn?: boolean;
+  },
+  options?: { callbackScheduledInTurn?: boolean },
+): ClosingPauseResult {
+  const callbackScheduledInTurn = Boolean(
+    params.callbackScheduledInTurn ?? options?.callbackScheduledInTurn,
+  );
+  if (callbackScheduledInTurn) {
+    return { shouldPause: false, reason: null };
+  }
+
   const customerText = (params.customerText || "").trim();
   const assistantText = (params.assistantText || "").trim();
   if (!assistantText) return { shouldPause: false, reason: null };

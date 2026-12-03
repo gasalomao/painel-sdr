@@ -35,6 +35,7 @@ const APPENDED_MIGRATIONS = [
   "037_instagram_channel.sql",
   "038_agent_enterprise_hardening_scale.sql",
   "039_saas_security_and_bugfixes.sql",
+  "040_autonomous_closer_and_followup_hardening.sql",
 ];
 
 let sql = readFileSync(sqlPath, "utf8");

@@ -471,8 +471,11 @@ export async function register() {
   // ============================================================
   // PROSPECÇÃO AUTÔNOMA DE SITES — OpenCode + Impeccable + Vercel + QA
   // ============================================================
-  // Processa a fila de prévias solicitadas apenas quando explicitamente habilitado.
-  if (!globalThis.autonomousSiteWorkerStarted && process.env.AUTONOMOUS_SITE_WORKER_ENABLED === "true") {
+  // Quando delegado ao container dedicado (AUTONOMOUS_SITE_WORKER_EXTERNAL=true),
+  // o container web NÃO sobe o loop pesado de geração OpenCode in-process.
+  if (process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL === "true") {
+    console.info("[SCHEDULER] 🤖 Autonomous Site Worker externo ativo (AUTONOMOUS_SITE_WORKER_EXTERNAL=true); loop in-process desabilitado.");
+  } else if (!globalThis.autonomousSiteWorkerStarted && process.env.AUTONOMOUS_SITE_WORKER_ENABLED === "true") {
     globalThis.autonomousSiteWorkerStarted = true;
     const workerController = new AbortController();
     workerControllers.push(workerController);
@@ -538,8 +541,17 @@ export async function register() {
     if (globalThis.previewQueueTicking) return;
     globalThis.previewQueueTicking = true;
     try {
-      const { tickScheduledPreviewDeliveries } = await import("@/lib/preview-delivery-queue");
-      await tickScheduledPreviewDeliveries();
+      const { acquireDistributedTickLock, releaseDistributedTickLock } = await import("@/lib/tick-lock");
+      const lock = await acquireDistributedTickLock("preview:deliveries", 55_000);
+      if (!lock.acquired) {
+        return;
+      }
+      try {
+        const { tickScheduledPreviewDeliveries } = await import("@/lib/preview-delivery-queue");
+        await tickScheduledPreviewDeliveries();
+      } finally {
+        await releaseDistributedTickLock("preview:deliveries", lock.ownerId);
+      }
     } catch (e) {
       console.error("[PREVIEW QUEUE] tick falhou:", (e as Error).message);
     } finally {

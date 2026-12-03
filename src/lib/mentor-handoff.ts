@@ -1,11 +1,15 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
-import { isInstagramProvider } from "@/lib/providers/types";
 import { isInstagramJid } from "@/lib/jid-utils";
 import { registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 
 function isInstagramProviderSafe(provider: string | null | undefined): boolean {
-  return isInstagramProvider(provider);
+  try {
+    const fn = (channel as { isInstagramProvider?: (p: string | null | undefined) => boolean })
+      .isInstagramProvider;
+    if (typeof fn === "function") return fn(provider);
+  } catch { /* mock parcial de @/lib/channel em testes */ }
+  return String(provider || "").trim().toLowerCase().startsWith("instagram");
 }
 
 function isInstagramJidSafe(jid: string | null | undefined): boolean {
@@ -23,6 +27,7 @@ export interface NotifyOwnerPreviewAcceptedParams {
   summary?: string | null;
   ownerPhone?: string | null;
   sessionId?: string | null;
+  keepAiActive?: boolean;
 }
 
 export interface NotifyOwnerPreviewAcceptedResult {
@@ -136,6 +141,7 @@ export async function notifyOwnerPreviewAccepted(
     summary,
     ownerPhone,
     sessionId,
+    keepAiActive = false,
   } = params;
   const nowIso = new Date().toISOString();
 
@@ -158,8 +164,8 @@ export async function notifyOwnerPreviewAccepted(
     } catch { /* fail-open sem 031 */ }
   }
 
-  // 2. Garante IA pausada para handoff X1 humano
-  if (sessionId) {
+  // 2. Garante IA pausada para handoff X1 humano (ou mantém ativa em modo closer autônomo)
+  if (sessionId && !keepAiActive) {
     try {
       await supabaseAdmin
         .from("sessions")
@@ -186,12 +192,14 @@ export async function notifyOwnerPreviewAccepted(
   const leadIdentifier = remoteJid.replace(/@.*$/, "");
   const labelEmpresa = String(companyName || "").trim() || leadIdentifier;
   const alertLines = [
-    `🔔 *NOVA PRÉVIA ACEITA — MODO X1*`,
+    keepAiActive ? `🤖 *NOVA PRÉVIA ACEITA — MODO AUTÔNOMO*` : `🔔 *NOVA PRÉVIA ACEITA — MODO X1*`,
     `🏢 Empresa: *${labelEmpresa}*`,
     fromInstagram ? `📸 Instagram do Lead: ${leadIdentifier}` : `📱 WhatsApp do Lead: ${leadIdentifier}`,
     fromInstagram ? `📡 Canal origem: Instagram (${instanceName})` : `📡 Chip: ${instanceName}`,
     summary ? `📝 Resumo: ${summary.slice(0, 220)}` : "",
-    `👉 A IA foi pausada neste lead. Gere e agende a prévia no painel (Prospecção Sites) e assuma no X1!`,
+    keepAiActive
+      ? `✅ Prévia colocada na fila autônoma e IA mantida ativa até a entrega/reunião de 15 min.`
+      : `👉 A IA foi pausada neste lead. Gere e agende a prévia no painel (Prospecção Sites) e assuma no X1!`,
   ].filter(Boolean);
 
   const message = alertLines.join("\n");

@@ -40,6 +40,19 @@ function ChatPageContent() {
       (session?.isAdmin && !session?.impersonating),
   );
   const impersonating = Boolean(session?.impersonating);
+  const isRealAdmin = Boolean(session?.isAdmin && !impersonating);
+  const canUseSites =
+    isRealAdmin ||
+    (!impersonating &&
+      (session?.features?.prospeccao_sites === true ||
+        session?.features?.sarah_sites_closer === true));
+  const canUseB2bEnrichment =
+    isRealAdmin ||
+    (!impersonating &&
+      (session?.features?.b2b_enrichment === true ||
+        session?.features?.prospeccao_sites === true));
+  const canUseProposals =
+    isRealAdmin || (!impersonating && session?.features?.proposals === true);
 
   // Estados de conexão/instâncias e Agentes de IA
   const [instances, setInstances] = useState<any[]>([]);
@@ -967,6 +980,7 @@ function ChatPageContent() {
             instances={instances}
             initialFilter={deepLinkFilter}
             realtimeConnected={isConnected}
+            canUseSites={canUseSites}
           />
         </div>
 
@@ -988,7 +1002,7 @@ function ChatPageContent() {
             onDeleteConversation={() => activeConversation && handleDeleteConversation(activeConversation.id)}
             onStatusChange={handleStatusChange}
             onBack={handleCloseConversation}
-            onOpenProposal={() => setProposalDrawerOpen(true)}
+            onOpenProposal={canUseProposals ? () => setProposalDrawerOpen(true) : undefined}
             onOpenWhatsappThread={handleOpenWhatsappThread}
             resyncToken={resyncToken}
             clientId={clientId}
@@ -1012,6 +1026,8 @@ function ChatPageContent() {
               onContactUpdate={handleContactUpdate}
               sessionId={activeConversation.session_id}
               instanceName={activeConversation.instance_name || activeConversation.last_instance || undefined}
+              canUseSites={canUseSites}
+              canUseB2bEnrichment={canUseB2bEnrichment}
               instagramHandle={
                 cleanInstagramHandleClient(
                   activeConversation.instagram_username ||
@@ -1024,24 +1040,27 @@ function ChatPageContent() {
         )}
       </div>
 
-      <ProposalGeneratorDrawer
-        open={proposalDrawerOpen && !!activeConversation}
-        onOpenChange={setProposalDrawerOpen}
-        lead={
-          activeConversation
-            ? {
-              leadId: activeLead?.id ?? null,
-              remoteJid: activeConversation.id,
-              contactName: activeContact?.name || "",
-              companyName: activeLead?.nome_negocio || activeContact?.company || activeContact?.name || "",
-              phone: activeContact?.phone || activeLead?.telefone || "",
-              email: activeContact?.email || "",
-              address: activeLead?.endereco || "",
-            }
-            : null
-        }
-        onSendToWhatsApp={handleSendProposalInChat}
-      />
+      {canUseProposals && (
+        <ProposalGeneratorDrawer
+          open={proposalDrawerOpen && !!activeConversation}
+          onOpenChange={setProposalDrawerOpen}
+          isSiteSeller={canUseSites}
+          lead={
+            activeConversation
+              ? {
+                leadId: activeLead?.id ?? null,
+                remoteJid: activeConversation.id,
+                contactName: activeContact?.name || "",
+                companyName: activeLead?.nome_negocio || activeContact?.company || activeContact?.name || "",
+                phone: activeContact?.phone || activeLead?.telefone || "",
+                email: activeContact?.email || "",
+                address: activeLead?.endereco || "",
+              }
+              : null
+          }
+          onSendToWhatsApp={handleSendProposalInChat}
+        />
+      )}
     </div>
   );
 }

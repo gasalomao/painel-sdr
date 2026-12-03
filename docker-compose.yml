@@ -5,6 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runner
       args:
         NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL}
         NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY}
@@ -27,6 +28,7 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - MMZAP_WORKER_URL=${MMZAP_WORKER_URL:-http://mmzap-browser-worker:3099}
       - MMZAP_WORKER_SECRET=${MMZAP_WORKER_SECRET:-}
+      - AUTONOMOUS_SITE_WORKER_EXTERNAL=${AUTONOMOUS_SITE_WORKER_EXTERNAL:-true}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/api/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
@@ -34,6 +36,47 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  autonomous-site-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: autonomous-site-worker
+      args:
+        INSTALL_OPENCODE: "true"
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.4.1}
+        OPENCODE_TARBALL_SHA512: ${OPENCODE_TARBALL_SHA512:-}
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
+      - NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - REDIS_URL=${REDIS_URL:-}
+      - OPENCODE_MAX_CONCURRENCY=${OPENCODE_MAX_CONCURRENCY:-1}
+      - BROWSER_MAX_CONCURRENCY=${BROWSER_MAX_CONCURRENCY:-1}
+      - AUTONOMOUS_SITE_WORKER_ENABLED=true
+      - AUTONOMOUS_SITE_WORKER_EXTERNAL=true
+      - AUTONOMOUS_LEGACY_3H_24H_FOLLOWUP_ENABLED=false
+      - ROUTER_BASE_URL=${ROUTER_BASE_URL:-http://9router:20128/v1}
+      - ROUTER_API_KEY=${ROUTER_API_KEY:-sk-9router}
+      - VERCEL_TOKEN=${VERCEL_TOKEN:-}
+      - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+      - PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+    volumes:
+      - autonomous_worker_previews:/app/storage/previews
+    shm_size: "512m"
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
+          cpus: "1.5"
+    restart: unless-stopped
 
   mmzap-browser-worker:
     build:
@@ -62,3 +105,4 @@ services:
 
 volumes:
   mmzap_profiles:
+  autonomous_worker_previews:

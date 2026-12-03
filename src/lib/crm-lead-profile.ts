@@ -239,14 +239,51 @@ function parseLeadAiDossierMode(v: unknown): LeadAiDossierMode {
   return "inherit";
 }
 
+export interface ResolveAiDossierContext {
+  isAuthorized?: boolean;
+  isAuthorizedTenant?: boolean;
+  isAdmin?: boolean;
+  impersonating?: boolean;
+  features?: Record<string, boolean> | null;
+  claims?: { features?: Record<string, boolean> | null } | null;
+}
+
 /**
  * Resolve o modo efetivo de injeção de dossiê na IA combinando preferência por lead
  * (`inherit` por padrão) e configuração do agente (`sdr_enrichment_dossier_enabled` / `sdr_enrichment_dossier_mode`).
+ * Nunca habilita `"strategic"` ou `"full"` sem `sdr_enrichment_dossier_enabled === true` e contexto autorizado.
  */
 export function resolveEffectiveAiDossierMode(
   leadRow: Record<string, unknown> | null | undefined,
   agentOptions: Record<string, unknown> | null | undefined,
+  ctx?: ResolveAiDossierContext,
 ): AgentAiDossierMode {
+  if (ctx) {
+    if (ctx.isAuthorized === false || ctx.isAuthorizedTenant === false) {
+      return "off";
+    }
+    if ("isAdmin" in ctx || "features" in ctx || "claims" in ctx) {
+      const isRealAdmin = Boolean(ctx.isAdmin) && !ctx.impersonating;
+      const feats = ctx.claims?.features ?? ctx.features ?? {};
+      const hasB2bAccess =
+        isRealAdmin ||
+        feats.b2b_enrichment === true ||
+        feats.prospeccao_sites === true ||
+        feats.sarah_sites_closer === true;
+      if (!hasB2bAccess) {
+        return "off";
+      }
+    }
+  }
+
+  const opts = asRecord(agentOptions);
+  if (opts.sdr_enrichment_dossier_enabled !== true) {
+    return "off";
+  }
+
+  const explicitAgentMode = opts.sdr_enrichment_dossier_mode;
+  if (explicitAgentMode === "off") return "off";
+
   const bd = asRecord(leadRow?.business_details);
   const overrides = asRecord(bd.crm_overrides);
   const leadMode = parseLeadAiDossierMode(overrides.aiDossierMode);
@@ -254,13 +291,9 @@ export function resolveEffectiveAiDossierMode(
   if (leadMode === "off") return "off";
   if (leadMode === "strategic" || leadMode === "full") return leadMode;
 
-  const opts = asRecord(agentOptions);
-  const explicitAgentMode = opts.sdr_enrichment_dossier_mode;
-  if (explicitAgentMode === "off") return "off";
-  if (opts.sdr_enrichment_dossier_enabled === false) return "off";
   if (explicitAgentMode === "full") return "full";
   if (explicitAgentMode === "strategic") return "strategic";
-  return opts.sdr_enrichment_dossier_enabled === true ? "strategic" : "off";
+  return "strategic";
 }
 
 function formatOpeningHoursCompact(raw: unknown): string | null {

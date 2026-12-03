@@ -113,3 +113,26 @@ export function formatCnpj(raw: string): string {
   return `${d.slice(0, 2)}.${d.slice(2, 5)}.${d.slice(5, 8)}/${d.slice(8, 12)}-${d.slice(12, 14)}`;
 }
 
+/**
+ * Valida CPF brasileiro com o algoritmo oficial Módulo-11 (2 dígitos verificadores)
+ * e rejeita sequências de dígitos repetidos.
+ */
+export function isValidCpf(raw: string): boolean {
+  const cpf = String(raw || "").replace(/\D/g, "");
+  if (cpf.length !== 11) return false;
+  if (/^(\d)\1{10}$/.test(cpf)) return false;
+
+  const calcDigit = (sliceLen: number): number => {
+    let sum = 0;
+    for (let i = 0; i < sliceLen; i++) {
+      sum += Number(cpf[i]) * (sliceLen + 1 - i);
+    }
+    const mod = (sum * 10) % 11;
+    return mod === 10 ? 0 : mod;
+  };
+
+  const d1 = calcDigit(9);
+  const d2 = calcDigit(10);
+  return d1 === Number(cpf[9]) && d2 === Number(cpf[10]);
+}
+

@@ -28,7 +28,7 @@ import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { toast } from "sonner";
 import type { SplitIntensity } from "@/lib/agent-format";
-import { PROMPT_VARIABLES } from "@/lib/template-vars";
+import { getPromptVariables } from "@/lib/template-vars";
 
 // Rótulos da barra "Intensidade do picote" (1 = picota pouco · 5 = picota muito).
 const SPLIT_INTENSITY_LABELS: Record<SplitIntensity, string> = {
@@ -136,6 +136,7 @@ export type InfoTabProps = {
   fallbackModel?: string; setFallbackModel?: (v: string) => void;
   modelOptions: GroupableModel[];
   isAdmin?: boolean;  // privilégios administrativos reais (não impersonando)
+  canUseSites?: boolean;
   canConfigureAiModels?: boolean;  // admin real ou impersonando — libera apenas seletores de modelo/raciocínio
   defaultAiModel?: string | null;  // modelo padrão da conta definido pelo admin
   appUrl: string; setAppUrl: (v: string) => void;
@@ -171,6 +172,9 @@ export type InfoTabProps = {
   isCalendarConnected?: boolean;
   calendarConnectedEmail?: string | null;
   onDisconnectGoogle?: () => void;
+  applyCalendarAllAgents?: boolean;
+  setApplyCalendarAllAgents?: (v: boolean) => void;
+  agentsCount?: number;
   calendarDefaultDuration: number; setCalendarDefaultDuration: (n: number) => void;
   calendarGenerateMeet: boolean; setCalendarGenerateMeet: (v: boolean) => void;
   calendarSendMeetLink: boolean; setCalendarSendMeetLink: (v: boolean) => void;
@@ -499,6 +503,11 @@ function AdvancedSection({ children, label = "Opções avançadas" }: { children
 
 export function InfoTab(p: InfoTabProps) {
   const canEditModels = Boolean(p.canConfigureAiModels ?? p.isAdmin);
+  const canUseSites = Boolean(p.canUseSites ?? p.isAdmin);
+  const promptVariables = getPromptVariables({
+    isAdmin: p.isAdmin,
+    includeSiteVars: canUseSites,
+  });
   const [uploadingImg, setUploadingImg] = useState(false);
   const { savingConfig } = p;
   // Preset de identidade aplicado por último (só pra destaque visual dos cards)
@@ -1033,15 +1042,19 @@ export function InfoTab(p: InfoTabProps) {
                   />
                 </div>
 
-                {/* Toggle 2: Ponte IG -> WhatsApp na hora da Prévia */}
+                {/* Toggle 2: Ponte IG -> WhatsApp */}
                 <div className="rounded-lg border border-white/10 bg-black/25 p-3 space-y-2.5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-xs font-medium text-foreground">
-                        Ponte IG → WhatsApp na hora da Prévia
+                        {canUseSites
+                          ? "Ponte IG → WhatsApp na hora da Prévia"
+                          : "Ponte IG → WhatsApp para Continuidade"}
                       </p>
                       <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
-                        Quando o cliente aceitar ver a prévia, a IA convida para o WhatsApp (gera INBOUND orgânico e sai do limite de 24h).
+                        {canUseSites
+                          ? "Quando o cliente aceitar ver a prévia, a IA convida para o WhatsApp (gera INBOUND orgânico e sai do limite de 24h)."
+                          : "Quando o cliente demonstrar interesse em avançar, a IA convida para continuar no WhatsApp (gera INBOUND orgânico e sai do limite de 24h)."}
                       </p>
                     </div>
                     <Toggle
@@ -1054,7 +1067,11 @@ export function InfoTab(p: InfoTabProps) {
                       }
                       color="green"
                       size="sm"
-                      aria-label="Ponte IG para WhatsApp na hora da Prévia"
+                      aria-label={
+                        canUseSites
+                          ? "Ponte IG para WhatsApp na hora da Prévia"
+                          : "Ponte IG para WhatsApp para continuidade"
+                      }
                     />
                   </div>
                   {channelSettings.instagram_to_whatsapp_bridge && (
@@ -1117,7 +1134,11 @@ export function InfoTab(p: InfoTabProps) {
                               false,
                             )
                           }
-                          placeholder="site, quero, orçamento, prévia"
+                          placeholder={
+                            canUseSites
+                              ? "site, quero, orçamento, prévia"
+                              : "quero, orçamento, atendimento, preço"
+                          }
                           className="bg-black/40 border-white/10 h-10 text-xs rounded-lg"
                         />
                       </div>
@@ -1277,7 +1298,9 @@ export function InfoTab(p: InfoTabProps) {
                     "Marcar uma reunião ou ligação com o cliente",
                     "Enviar a chave PIX para pagamento",
                     "Obter o e-mail do cliente",
-                    "Enviar o link da prévia do site e confirmar recebimento",
+                    canUseSites
+                      ? "Enviar o link da prévia do site e confirmar recebimento"
+                      : "Confirmar interesse e encaminhar para atendimento humano",
                   ].map((sample) => (
                     <button
                       key={sample}
@@ -2033,103 +2056,130 @@ export function InfoTab(p: InfoTabProps) {
           <div className="flex items-center gap-3">
             <div className="p-2 bg-blue-500/10 text-blue-400 rounded-xl"><Settings className="w-4 h-4" /></div>
             <div>
-              <h4 className="font-semibold text-sm text-white">Google Calendar</h4>
-              <p className="text-xs text-muted-foreground mt-0.5">Permite que a IA agende reuniões ativamente.</p>
+              <h4 className="font-semibold text-sm text-white">Google Calendar & Agendamento IA (MCP)</h4>
+              <p className="text-xs text-muted-foreground mt-0.5">Permite que a IA consulte horários livres, marque reuniões e gere links do Meet.</p>
             </div>
           </div>
           <Toggle
             checked={p.calendarEnabled}
-            onCheckedChange={p.setCalendarEnabled}
+            onCheckedChange={(next) => {
+              p.setCalendarEnabled(next);
+              if (next && p.isCalendarConnected) {
+                p.setIsScheduler(true);
+              }
+            }}
             color="blue"
             size="lg"
             aria-label="Habilitar Google Calendar"
           />
         </div>
 
-        {p.calendarEnabled && (
-          <div className="bg-white/5 p-4 rounded-xl border border-white/10 space-y-4">
-            {/* Status da Conexão / Conexão em 1 clique */}
-            <div className="rounded-lg border border-white/10 bg-black/30 p-3.5 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className={cn(
-                    "w-3 h-3 rounded-full shrink-0",
-                    p.isCalendarConnected ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" : "bg-white/20"
-                  )} />
-                  <div>
-                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                      {p.isCalendarConnected ? "Conta Google Conectada" : "Conta Google Não Conectada"}
-                    </div>
-                    <div className="text-[11px] text-white/50">
-                      {p.isCalendarConnected && p.calendarConnectedEmail
-                        ? `Conectado como ${p.calendarConnectedEmail}`
-                        : "Conecte sua conta do Google Agenda para a IA verificar horários livres e agendar reuniões."}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {p.isCalendarConnected ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={p.onTestGoogle}
-                        disabled={p.testingGoogle}
-                        className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-white/10 bg-white/5 hover:bg-white/10 text-white/80 transition-colors flex items-center gap-1.5"
-                        title="Reconectar conta do Google"
-                      >
-                        {p.testingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                        Reconectar
-                      </button>
-                      {p.onDisconnectGoogle && (
-                        <button
-                          type="button"
-                          onClick={p.onDisconnectGoogle}
-                          className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-rose-500/20 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 transition-colors"
-                        >
-                          Desconectar
-                        </button>
-                      )}
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={p.onTestGoogle}
-                      disabled={p.testingGoogle}
-                      className="text-xs font-semibold px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors flex items-center gap-2"
-                    >
-                      {p.testingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CalendarDays className="w-4 h-4" />}
-                      Conectar Google Agenda
-                    </button>
+        {/* Status da Conexão / Conexão em 1 clique — sempre visível para facilitar o login */}
+        <div className="rounded-xl border border-white/10 bg-black/30 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className={cn(
+                "w-3 h-3 rounded-full shrink-0",
+                p.isCalendarConnected ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.6)]" : "bg-white/20"
+              )} />
+              <div>
+                <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
+                  <span>{p.isCalendarConnected ? "Conta Google Conectada" : "Conecte sua Conta Google"}</span>
+                  {p.isCalendarConnected && (
+                    <span className={cn(
+                      "text-[10px] font-medium px-2 py-0.5 rounded-full border",
+                      p.calendarEnabled
+                        ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                        : "bg-amber-500/15 border-amber-500/30 text-amber-300"
+                    )}>
+                      {p.calendarEnabled ? "MCP & Agenda ativos" : "Agenda pausada no toggle"}
+                    </span>
                   )}
                 </div>
-              </div>
-
-              {/* Configuração avançada (opcional para quem quiser usar JSON próprio) */}
-              <details className="pt-2 border-t border-white/5">
-                <summary className="text-[10px] text-white/40 hover:text-white/70 cursor-pointer select-none transition-colors">
-                  Configuração avançada (usar credenciais OAuth próprias do Google Cloud)
-                </summary>
-                <div className="mt-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="text-[10px] font-semibold uppercase tracking-wider text-blue-400">OAuth Web Client JSON</label>
-                    <CopyButton text={p.googleJson} />
-                  </div>
-                  <Textarea
-                    value={p.googleJson}
-                    onChange={(e) => p.setGoogleJson(e.target.value)}
-                    placeholder='{"web": {"client_id": "...", "client_secret": "..."}}'
-                    className="h-20 bg-black/40 border-white/10 text-xs font-mono text-white/70"
-                  />
-                  <p className="text-[10px] text-white/40">
-                    Opcional: deixe em branco para conectar com 1 clique usando as credenciais centralizadas do sistema.
-                  </p>
+                <div className="text-[11px] text-white/60 mt-0.5">
+                  {p.isCalendarConnected && p.calendarConnectedEmail
+                    ? `Conectado como ${p.calendarConnectedEmail}`
+                    : "Basta 1 clique para autorizar no Google e ativar agenda, Meet, lembretes e ferramentas MCP automaticamente."}
                 </div>
-              </details>
+              </div>
             </div>
 
+            <div className="flex items-center gap-2 shrink-0">
+              {p.isCalendarConnected ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={p.onTestGoogle}
+                    disabled={p.testingGoogle}
+                    className="text-xs font-semibold px-3 py-2 min-h-[36px] rounded-lg border border-white/10 bg-white/5 hover:bg-white/10 text-white/85 transition-colors flex items-center gap-1.5"
+                    title="Reconectar conta do Google"
+                  >
+                    {p.testingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Reconectar
+                  </button>
+                  {p.onDisconnectGoogle && (
+                    <button
+                      type="button"
+                      onClick={p.onDisconnectGoogle}
+                      className="text-xs font-semibold px-3 py-2 min-h-[36px] rounded-lg border border-rose-500/20 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 transition-colors"
+                    >
+                      Desconectar
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={p.onTestGoogle}
+                  disabled={p.testingGoogle}
+                  className="text-xs font-semibold px-4 py-2 min-h-[38px] rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors flex items-center gap-2"
+                >
+                  {p.testingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CalendarDays className="w-4 h-4" />}
+                  Conectar Google Agenda
+                </button>
+              )}
+            </div>
+          </div>
+
+          {typeof p.agentsCount === "number" && p.agentsCount > 1 && p.setApplyCalendarAllAgents && (
+            <label className="flex items-center gap-2 pt-2 border-t border-white/5 text-[11px] text-white/70 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(p.applyCalendarAllAgents)}
+                onChange={(e) => p.setApplyCalendarAllAgents?.(e.target.checked)}
+                className="w-3.5 h-3.5 accent-blue-500"
+              />
+              Aplicar esta conta Google e ativar MCP em todos os {p.agentsCount} agentes da conta
+            </label>
+          )}
+
+          {/* Configuração avançada (opcional para quem quiser usar JSON próprio) */}
+          <details className="pt-2 border-t border-white/5">
+            <summary className="text-[10px] text-white/45 hover:text-white/75 cursor-pointer select-none transition-colors">
+              Configuração avançada (usar credenciais OAuth próprias do Google Cloud)
+            </summary>
+            <div className="mt-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[10px] font-semibold uppercase tracking-wider text-blue-400">OAuth Web Client JSON</label>
+                <CopyButton text={p.googleJson} />
+              </div>
+              <Textarea
+                value={p.googleJson}
+                onChange={(e) => p.setGoogleJson(e.target.value)}
+                placeholder='{"web": {"client_id": "...", "client_secret": "..."}}'
+                className="h-20 bg-black/40 border-white/10 text-xs font-mono text-white/70"
+              />
+              <p className="text-[10px] text-white/45">
+                Opcional: deixe em branco para conectar com 1 clique usando as credenciais centralizadas do sistema.
+              </p>
+            </div>
+          </details>
+        </div>
+
+        {p.calendarEnabled && (
+          <div className="bg-white/5 p-4 rounded-xl border border-white/10 space-y-4">
             {/* Duração padrão */}
-            <div className="space-y-2 pt-4 border-t border-white/5">
+            <div className="space-y-2">
               <label className="text-[11px] font-semibold uppercase tracking-wider text-blue-400">Duração padrão da reunião</label>
               <div className="flex gap-2 items-center">
                 <NumberInput
@@ -2806,12 +2856,12 @@ export function InfoTab(p: InfoTabProps) {
               <div className="flex items-center gap-2">
                 <span className="text-cyan-400 transition-transform group-open:rotate-90 inline-block w-3 text-center">▶</span>
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-cyan-400">Variáveis dinâmicas</p>
-                <span className="text-[9px] font-mono text-cyan-300/70 bg-cyan-500/10 px-1.5 py-0.5 rounded">{PROMPT_VARIABLES.length}</span>
+                <span className="text-[9px] font-mono text-cyan-300/70 bg-cyan-500/10 px-1.5 py-0.5 rounded">{promptVariables.length}</span>
               </div>
               <p className="text-[9px] text-muted-foreground italic hidden md:block">Trocadas em runtime — saudação muda com a hora</p>
             </summary>
             <div className="flex flex-wrap gap-2 p-3 pt-0">
-              {PROMPT_VARIABLES.map((v) => (
+              {promptVariables.map((v) => (
                 <button
                   key={v.key}
                   type="button"

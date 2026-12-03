@@ -12,6 +12,7 @@ import {
   sanitizeHumanPersonName,
 } from "@/lib/lead-name-hygiene";
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
+import { fetchPublicHttpUrl, fetchPublicHttpUrlWithRedirects } from "@/lib/safe-url";
 import { webSearch, type SearchResult } from "@/lib/web-search";
 import {
   discoverInstagramForLead,
@@ -173,8 +174,95 @@ export interface LeadEnrichmentData {
   qualificationObjective?: QualificationObjective;
   qualificationScore: number;
   qualificationReasons: string[];
+  mapsSearchRank?: number;
+  mapsDiscrepancy?: MapsDiscrepancyResult;
+  paymentCapacityTier?: PaymentCapacityTier;
+  outreachHook?: string;
   enrichedAt: string;
 }
+
+export type PaymentCapacityTier = "high" | "medium" | "low";
+
+export interface MapsDiscrepancyResult {
+  score: number;
+  reasons: string[];
+  hookText: string;
+}
+
+export interface MapsDiscrepancyInput {
+  averageRating?: string | number | null;
+  reviewCount?: string | number | null;
+  mapsSearchRank?: number | null;
+  siteAudit?: Pick<
+    SiteAuditResult,
+    "status" | "issueCode" | "hasSsl" | "hasMobileViewport" | "hasClearCta" | "siteQualityScore" | "diagnosticoComercial"
+  > | null;
+  website?: string | null;
+  companyName?: string | null;
+  category?: string | null;
+}
+
+export interface PaymentCapacityInput {
+  categories?: string | null;
+  reviewCount?: string | number | null;
+  averageRating?: string | number | null;
+  priceRange?: string | null;
+  fullAddress?: string | null;
+  bairro?: string | null;
+  cidade?: string | null;
+  uf?: string | null;
+  hasPaidTrafficTag?: boolean;
+  managementTools?: ReadonlyArray<string>;
+  website?: string | null;
+  hasOwnSite?: boolean;
+  claimed?: boolean | null;
+  totalPhotoCount?: number | null;
+  capitalSocial?: number | null;
+  isMei?: boolean | null;
+}
+
+export interface SerpSaturationLeadSignal {
+  website?: string | null;
+  siteHealth?: SiteHealthStatus | null;
+  siteQualityScore?: number | null;
+  hasPaidTrafficTag?: boolean | null;
+  reviewCount?: string | number | null;
+  averageRating?: string | number | null;
+  claimed?: boolean | null;
+  paymentCapacityTier?: PaymentCapacityTier | null;
+}
+
+export interface SerpSaturationSummary {
+  niche: string;
+  city: string;
+  sampleSize: number;
+  serpSaturationScore: number;
+  opportunityLevel: "high" | "medium" | "low";
+  withoutOwnSitePct: number;
+  weakOrBrokenSitePct: number;
+  paidAdsPct: number;
+  avgReviews: number;
+  avgRating: number;
+  recommendedPitchAngle: string;
+  updatedAt: string;
+}
+
+export interface TenantNichePlaybookEntry {
+  key: string;
+  niche: string;
+  city: string;
+  serpSaturationScore: number;
+  opportunityLevel: "high" | "medium" | "low";
+  sampleSize: number;
+  withoutOwnSitePct: number;
+  weakOrBrokenSitePct: number;
+  paidAdsPct: number;
+  avgReviews: number;
+  recommendedPitchAngle: string;
+  updatedAt: string;
+}
+
+export type TenantNichePlaybookMap = Record<string, TenantNichePlaybookEntry>;
 
 export type FetchLike = typeof fetch;
 export type SearchLike = (query: string, maxResults?: number) => Promise<SearchResult[]>;
@@ -200,6 +288,10 @@ export interface EnrichLeadInput {
   uf?: string;
   averageRating?: string;
   reviewCount?: string;
+  mapsSearchRank?: number;
+  priceRange?: string;
+  bairro?: string;
+  totalPhotoCount?: number;
   claimed?: boolean;
   ownerName?: string;
   services?: ReadonlyArray<string>;
@@ -1260,8 +1352,22 @@ export function extractPersonNameFromLeadSignals(input: {
  */
 export async function auditLeadWebsite(
   rawUrl: string | null | undefined,
-  fetchImpl: FetchLike = fetch,
+  fetchImpl?: FetchLike,
 ): Promise<SiteAuditResult> {
+  const useSafeRedirectFetch =
+    !fetchImpl && typeof fetchPublicHttpUrlWithRedirects === "function";
+  const resolvedFetch: FetchLike = fetchImpl
+    ? fetchImpl
+    : useSafeRedirectFetch
+      ? (url, init) =>
+          fetchPublicHttpUrlWithRedirects(String(url), {
+            ...init,
+            maxRedirects: MAX_REDIRECTS,
+            maxBytes: MAX_SITE_HTML_BYTES,
+          })
+      : typeof fetchPublicHttpUrl === "function"
+        ? (url, init) => fetchPublicHttpUrl(String(url), init)
+        : fetch;
   const raw = String(rawUrl || "").trim();
   if (!raw) {
     return {
@@ -1334,7 +1440,7 @@ export async function auditLeadWebsite(
 
     const hopStart = Date.now();
     try {
-      const res = await fetchImpl(currentUrl, {
+      const res = await resolvedFetch(currentUrl, {
         method: "GET",
         redirect: "manual",
         signal: AbortSignal.timeout(SITE_AUDIT_TIMEOUT_MS),
@@ -1345,6 +1451,9 @@ export async function auditLeadWebsite(
         },
       });
       lastHopMs = Date.now() - hopStart;
+      if (useSafeRedirectFetch && res.url) {
+        currentUrl = res.url;
+      }
 
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get("location");
@@ -1369,6 +1478,18 @@ export async function auditLeadWebsite(
       networkError = err;
       const errDiag = describeNetworkError(err);
       const rawMsg = err instanceof Error ? err.message : String(err || "");
+      if (/URL bloqueada/i.test(rawMsg)) {
+        return {
+          status: isImprovisedHost ? "weak_site" : "active_site",
+          statusLabel: isImprovisedHost ? "Site improvisado/gratuito" : "URL bloqueada",
+          diagnosticoComercial: isImprovisedHost
+            ? "usando página improvisada gratuita em vez de um site profissional próprio"
+            : "",
+          extractedWhatsApps: [],
+          extractedCnpjs: [],
+          siteQualityScore: isImprovisedHost ? 30 : 50,
+        };
+      }
       const isTransientRetryable =
         hop === 0 &&
         (errDiag.code === "timeout" || /ECONNRESET|UND_ERR_CONNECT_TIMEOUT/i.test(rawMsg));
@@ -1386,7 +1507,7 @@ export async function auditLeadWebsite(
 
         try {
           const retryStart = Date.now();
-          const retryRes = await fetchImpl(retryUrl, {
+          const retryRes = await resolvedFetch(retryUrl, {
             method: "GET",
             redirect: "manual",
             signal: AbortSignal.timeout(SITE_AUDIT_TIMEOUT_MS),
@@ -1397,7 +1518,7 @@ export async function auditLeadWebsite(
             },
           });
           lastHopMs = Date.now() - retryStart;
-          currentUrl = retryUrl;
+          currentUrl = useSafeRedirectFetch && retryRes.url ? retryRes.url : retryUrl;
           networkError = null;
           if (retryRes.status >= 300 && retryRes.status < 400) {
             const location = retryRes.headers.get("location");
@@ -1425,7 +1546,7 @@ export async function auditLeadWebsite(
       if (hop === 0 && currentUrl.startsWith("https://")) {
         const httpFallback = `http://${currentUrl.slice("https://".length)}`;
         try {
-          const resHttp = await fetchImpl(httpFallback, {
+          const resHttp = await resolvedFetch(httpFallback, {
             method: "GET",
             redirect: "manual",
             signal: AbortSignal.timeout(SITE_AUDIT_TIMEOUT_MS),
@@ -1441,7 +1562,7 @@ export async function auditLeadWebsite(
                 ? tlsDiag.diag
                 : "abrindo sem cadeado de segurança HTTPS",
               httpStatus: resHttp.status,
-              finalUrl: httpFallback,
+              finalUrl: useSafeRedirectFetch && resHttp.url ? resHttp.url : httpFallback,
               responseTimeMs: Date.now() - startMs,
               extractedWhatsApps: [],
               extractedCnpjs: [],
@@ -1556,7 +1677,7 @@ export async function auditLeadWebsite(
     const subpageUrl = findInternalContactSubpageUrl(html, currentUrl);
     if (subpageUrl && !isPrivateOrLocalUrl(subpageUrl)) {
       try {
-        const subRes = await fetchImpl(subpageUrl, {
+        const subRes = await resolvedFetch(subpageUrl, {
           method: "GET",
           redirect: "manual",
           signal: AbortSignal.timeout(2500),
@@ -2808,6 +2929,428 @@ export function computeLeadQualificationScore(input: {
   };
 }
 
+function parseRatingNumber(raw: string | number | null | undefined): number {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? Math.min(5, raw) : 0;
+  }
+  const parsed = parseFloat(String(raw ?? "").replace(",", "."));
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(5, parsed) : 0;
+}
+
+function parseReviewCountNumber(raw: string | number | null | undefined): number {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 0;
+  }
+  const digits = String(raw ?? "").replace(/\D/g, "");
+  const parsed = digits ? parseInt(digits, 10) : 0;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+/**
+ * Normaliza a posição ordinal no Google Maps (1-indexed).
+ */
+export function computeMapsSearchRank(
+  rankOrIndex: number | null | undefined,
+  opts?: { zeroIndexed?: boolean },
+): number | undefined {
+  if (typeof rankOrIndex !== "number" || !Number.isFinite(rankOrIndex)) return undefined;
+  const normalized = opts?.zeroIndexed ? Math.floor(rankOrIndex) + 1 : Math.floor(rankOrIndex);
+  return normalized >= 1 ? normalized : undefined;
+}
+
+/**
+ * Calcula discrepância comercial R$ 0 entre reputação/posição no Google Maps e presença digital (site).
+ * Gera score (0..100), lista de motivos objetivos e gancho comercial pronto (`hookText`).
+ */
+export function computeMapsDiscrepancy(input: MapsDiscrepancyInput): MapsDiscrepancyResult {
+  const rating = parseRatingNumber(input.averageRating);
+  const reviews = parseReviewCountNumber(input.reviewCount);
+  const rank = computeMapsSearchRank(input.mapsSearchRank);
+  const audit = input.siteAudit || null;
+  const rawWebsite = String(input.website || "").trim();
+  const nonOwnClass = rawWebsite ? classifyNonOwnWebsiteUrl(rawWebsite) : null;
+
+  const hasNoOwnSite = audit
+    ? audit.status === "no_site"
+    : !rawWebsite || nonOwnClass === "social_link_only" || nonOwnClass === "third_party_platform";
+  const isBrokenSite = audit?.status === "broken_site";
+  const missingSsl =
+    audit?.hasSsl === false ||
+    audit?.issueCode === "no_https" ||
+    audit?.issueCode === "ssl_expired" ||
+    audit?.issueCode === "ssl_error";
+  const missingMobile =
+    audit?.hasMobileViewport === false || audit?.issueCode === "not_mobile_friendly";
+  const missingCta = audit?.hasClearCta === false && !hasNoOwnSite && !isBrokenSite;
+  const isWeakSite = audit?.status === "weak_site";
+  const hasHighReputation = rating >= 4.5 && reviews >= 40;
+  const hasSolidReputation = rating >= 4.5 && reviews >= 15;
+  const isBuriedInMaps = rank !== undefined && rank > 10 && rating >= 4.5;
+
+  let score = 0;
+  const reasons: string[] = [];
+  let hookText = "";
+
+  if (hasNoOwnSite) {
+    if (hasHighReputation) {
+      score += 55;
+      reasons.push(`Nota ${rating.toFixed(1)}★ com ${reviews} avaliações no Google sem site próprio`);
+      hookText =
+        rank !== undefined && rank > 10
+          ? `Vi que vocês têm nota ${rating.toFixed(1)} com ${reviews} avaliações no Google, mas ainda aparecem na posição #${rank} e sem site próprio para converter essas buscas`
+          : `Vi que vocês têm nota ${rating.toFixed(1)} com ${reviews} avaliações no Google, mas ainda não têm um site próprio para converter quem pesquisa na região`;
+    } else {
+      score += reviews >= 15 ? 35 : 25;
+      reasons.push("Sem site profissional cadastrado no Google Maps");
+      if (reviews >= 15 && rating > 0) {
+        hookText = `Notei que vocês já têm ${reviews} avaliações (${rating.toFixed(1)}★) no Google, mas ainda estão sem site próprio no perfil`;
+      } else {
+        hookText = "Notei que a ficha de vocês no Google ainda está sem site próprio para captar clientes das buscas locais";
+      }
+    }
+  } else if (isBrokenSite) {
+    score += 55;
+    const diag = audit?.diagnosticoComercial?.trim() || "fora do ar para quem clica no Maps";
+    reasons.push(`Site quebrado no Google Maps (${audit?.issueCode || "broken_site"})`);
+    hookText = `Fui abrir o site de vocês pelo Google Maps e notei que ele está ${diag}`;
+  } else {
+    if (missingSsl) {
+      score += 25;
+      reasons.push("Site sem cadeado HTTPS ou com erro SSL");
+      if (!hookText) {
+        hookText = "Abri o site de vocês pelo Google e vi que ele está aparecendo sem cadeado HTTPS de segurança";
+      }
+    }
+    if (missingMobile) {
+      score += 25;
+      reasons.push("Site sem adaptação mobile (viewport ausente)");
+      if (!hookText) {
+        hookText = "Vi que o site de vocês pelo Google fica desconfigurado no celular, onde quase todo cliente pesquisa";
+      }
+    }
+    if (missingCta) {
+      score += 18;
+      reasons.push("Site sem CTA claro ou botão direto de WhatsApp");
+      if (!hookText) {
+        hookText = "Entrei no site de vocês pelo Google e notei que falta um botão direto de WhatsApp para o cliente chamar na hora";
+      }
+    }
+    if (isWeakSite && !missingSsl && !missingMobile) {
+      score += 25;
+      const diag = audit?.diagnosticoComercial?.trim() || "com estrutura defasada para conversão";
+      reasons.push(`Site fraco (${audit?.issueCode || "weak_site"})`);
+      if (!hookText) {
+        hookText = `Vi o link de vocês no Google e notei que o site atual está ${diag}`;
+      }
+    }
+  }
+
+  if (isBuriedInMaps) {
+    score += reviews >= 40 ? 30 : 22;
+    reasons.push(
+      `Posição #${rank} no Maps apesar de ótima reputação (${rating.toFixed(1)}★${reviews > 0 ? `, ${reviews} avaliações` : ""})`,
+    );
+    if (!hookText) {
+      hookText = `Mesmo com nota ${rating.toFixed(1)} no Google${reviews > 0 ? ` e ${reviews} avaliações` : ""}, vocês ainda aparecem na posição #${rank} das buscas locais`;
+    }
+  } else if (rank !== undefined && rank > 10 && rating >= 4.0 && reviews >= 20) {
+    score += 14;
+    reasons.push(`Posição #${rank} no Maps com margem para subir no ranking local`);
+  }
+
+  if (hasHighReputation && (isBrokenSite || missingSsl || missingMobile || missingCta || isWeakSite)) {
+    score += 15;
+    reasons.push(`Reputação alta (${rating.toFixed(1)}★, ${reviews} avaliações) subaproveitada pelo site`);
+  }
+
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    reasons,
+    hookText: hookText.trim(),
+  };
+}
+
+const HIGH_CAPACITY_NICHE_RE =
+  /\b(?:odont|dentist|implante|ortodont|estetic|harmoniz|dermat|cirurg|medic|clinica|hospital|advoc|advogad|arquitet|engenh|imobili|construtor|concession|energia\s+solar|contabil|laborat|veterin|ortoped|oftalm|psiquiat|nutrolog|fisioterap|pilates|academia|crossfit|hotel|pousada|industria|automot|blindag)\b/i;
+const MEDIUM_CAPACITY_NICHE_RE =
+  /\b(?:restaurante|pizzaria|hamburgueria|salao|barbearia|pet\s*shop|oficina|auto\s*center|otica|farmacia|escola|curso|padaria|buffet|decorac|moveis|loja)\b/i;
+const LOW_CAPACITY_NICHE_RE =
+  /\b(?:ambulante|banca|chaveiro|sapateiro|costureira|lava\s*rapido|lavajato|manicure|marmita|frete|carreto|bicicletaria)\b/i;
+const PRIME_LOCATION_RE =
+  /\b(?:shopping|avenida|av\.|alameda|jardins|itaim|moema|pinheiros|vila\s+olimpia|leblon|ipanema|barra\s+da\s+tijuca|batel|moinhos|savassi|cambui|alphaville|centro\s+empresarial|corporate|tower|medical\s+center|plaza)\b/i;
+const MAJOR_HUB_CITY_RE =
+  /\b(?:sao\s+paulo|rio\s+de\s+janeiro|belo\s+horizonte|curitiba|porto\s+alegre|brasilia|florianopolis|campinas|goiania|recife|salvador|fortaleza|vitoria|balneario\s+camboriu|ribeirao\s+preto|santos|barueri)\b/i;
+
+/**
+ * Infere deterministicamente a capacidade de pagamento (`high | medium | low`) a custo R$ 0
+ * combinando nicho, volume de reviews e sinais de localização/infraestrutura.
+ */
+export function inferPaymentCapacityTier(input: PaymentCapacityInput): PaymentCapacityTier {
+  let score = 40;
+  const nicheNorm = normSearchText(input.categories || "");
+
+  if (HIGH_CAPACITY_NICHE_RE.test(nicheNorm)) {
+    score += 24;
+  } else if (MEDIUM_CAPACITY_NICHE_RE.test(nicheNorm)) {
+    score += 10;
+  } else if (LOW_CAPACITY_NICHE_RE.test(nicheNorm)) {
+    score -= 12;
+  }
+
+  const reviews = parseReviewCountNumber(input.reviewCount);
+  if (reviews >= 200) score += 24;
+  else if (reviews >= 80) score += 17;
+  else if (reviews >= 30) score += 10;
+  else if (reviews >= 10) score += 4;
+  else if (reviews < 5) score -= 8;
+
+  const price = String(input.priceRange || "").trim();
+  const dollarCount = (price.match(/\$/g) || []).length;
+  if (dollarCount >= 3) score += 15;
+  else if (dollarCount === 2) score += 6;
+  else if (dollarCount === 1) score -= 4;
+
+  const locationNorm = normSearchText(
+    [input.fullAddress, input.bairro, input.cidade, input.uf].filter(Boolean).join(" "),
+  );
+  if (PRIME_LOCATION_RE.test(locationNorm)) score += 12;
+  if (MAJOR_HUB_CITY_RE.test(locationNorm)) score += 6;
+
+  if (input.hasPaidTrafficTag) score += 15;
+  if ((input.managementTools?.length ?? 0) > 0) score += 10;
+  if (input.claimed === true) score += 5;
+  if (typeof input.totalPhotoCount === "number" && input.totalPhotoCount >= 20) score += 5;
+  if (input.hasOwnSite || (input.website && !classifyNonOwnWebsiteUrl(input.website))) score += 4;
+
+  if (typeof input.capitalSocial === "number" && Number.isFinite(input.capitalSocial)) {
+    if (input.capitalSocial >= 100_000) score += 12;
+    else if (input.capitalSocial >= 30_000) score += 6;
+  }
+  if (input.isMei === true) score -= 10;
+
+  if (score >= 70) return "high";
+  if (score >= 42) return "medium";
+  return "low";
+}
+
+function buildNichePlaybookKey(niche: string, city: string): string {
+  const n = normSearchText(niche || "geral").replace(/\s+/g, "_") || "geral";
+  const c = normSearchText(city || "regiao").replace(/\s+/g, "_") || "regiao";
+  return `${n}::${c}`;
+}
+
+/**
+ * Calcula `serpSaturationScore` (`0..100`) e resumo acionável por nicho/cidade a partir dos leads observados.
+ */
+export function computeSerpSaturationScore(input: {
+  niche: string;
+  city: string;
+  leads: ReadonlyArray<SerpSaturationLeadSignal>;
+  now?: Date;
+}): SerpSaturationSummary {
+  const niche = String(input.niche || "").trim() || "Geral";
+  const city = String(input.city || "").trim() || "Região";
+  const leads = Array.isArray(input.leads) ? input.leads : [];
+  const sampleSize = leads.length;
+  const nowIso = (input.now || new Date()).toISOString();
+
+  if (sampleSize === 0) {
+    return {
+      niche,
+      city,
+      sampleSize: 0,
+      serpSaturationScore: 0,
+      opportunityLevel: "high",
+      withoutOwnSitePct: 0,
+      weakOrBrokenSitePct: 0,
+      paidAdsPct: 0,
+      avgReviews: 0,
+      avgRating: 0,
+      recommendedPitchAngle: `Mercado ainda sem amostra analisada em ${city}; priorize empresas bem avaliadas sem site próprio.`,
+      updatedAt: nowIso,
+    };
+  }
+
+  let withoutSite = 0;
+  let weakOrBroken = 0;
+  let strongWeightSum = 0;
+  let paidAds = 0;
+  let totalReviews = 0;
+  let ratingSum = 0;
+  let ratingCount = 0;
+
+  for (const lead of leads) {
+    const rawSite = String(lead.website || "").trim();
+    const nonOwn = rawSite ? classifyNonOwnWebsiteUrl(rawSite) : null;
+    const status = lead.siteHealth;
+
+    if (status === "no_site" || (!status && (!rawSite || nonOwn !== null))) {
+      withoutSite++;
+    } else if (status === "broken_site" || status === "weak_site") {
+      weakOrBroken++;
+    } else if (status === "active_site") {
+      const q = typeof lead.siteQualityScore === "number" ? lead.siteQualityScore : 65;
+      strongWeightSum += q >= 65 ? 1 : 0.5;
+    } else if (rawSite && !nonOwn) {
+      strongWeightSum += 0.6;
+    }
+
+    if (lead.hasPaidTrafficTag) paidAds++;
+
+    const rev = parseReviewCountNumber(lead.reviewCount);
+    totalReviews += rev;
+
+    const rat = parseRatingNumber(lead.averageRating);
+    if (rat > 0) {
+      ratingSum += rat;
+      ratingCount++;
+    }
+  }
+
+  const strongShare = strongWeightSum / sampleSize;
+  const adsShare = paidAds / sampleSize;
+  const avgReviews = Math.round(totalReviews / sampleSize);
+  const avgRating = ratingCount > 0 ? Number((ratingSum / ratingCount).toFixed(2)) : 0;
+  const densityFactor = Math.min(1, sampleSize / 40);
+  const reviewMaturityFactor = Math.min(1, avgReviews / 120);
+
+  const serpSaturationScore = Math.round(
+    Math.max(
+      0,
+      Math.min(100, strongShare * 45 + adsShare * 25 + densityFactor * 15 + reviewMaturityFactor * 15),
+    ),
+  );
+
+  const opportunityLevel: "high" | "medium" | "low" =
+    serpSaturationScore <= 40 ? "high" : serpSaturationScore <= 70 ? "medium" : "low";
+
+  const withoutOwnSitePct = Math.round((withoutSite / sampleSize) * 100);
+  const weakOrBrokenSitePct = Math.round((weakOrBroken / sampleSize) * 100);
+  const paidAdsPct = Math.round(adsShare * 100);
+
+  const recommendedPitchAngle =
+    opportunityLevel === "high"
+      ? `Oceano azul em ${city} (${withoutOwnSitePct}% sem site e ${weakOrBrokenSitePct}% com site fraco/quebrado): aborde reputação no Google Maps e conversão local.`
+      : opportunityLevel === "medium"
+        ? `Competição moderada em ${city} (${paidAdsPct}% já anuncia): foque em velocidade mobile, botão direto de WhatsApp e recuperação de posição no Maps.`
+        : `SERP saturada em ${city} (${serpSaturationScore}/100): diferencie com landing page de alta conversão, prova social e atendimento imediato via WhatsApp.`;
+
+  return {
+    niche,
+    city,
+    sampleSize,
+    serpSaturationScore,
+    opportunityLevel,
+    withoutOwnSitePct,
+    weakOrBrokenSitePct,
+    paidAdsPct,
+    avgReviews,
+    avgRating,
+    recommendedPitchAngle,
+    updatedAt: nowIso,
+  };
+}
+
+export function buildTenantNichePlaybookEntry(summary: SerpSaturationSummary): TenantNichePlaybookEntry {
+  return {
+    key: buildNichePlaybookKey(summary.niche, summary.city),
+    niche: summary.niche,
+    city: summary.city,
+    serpSaturationScore: summary.serpSaturationScore,
+    opportunityLevel: summary.opportunityLevel,
+    sampleSize: summary.sampleSize,
+    withoutOwnSitePct: summary.withoutOwnSitePct,
+    weakOrBrokenSitePct: summary.weakOrBrokenSitePct,
+    paidAdsPct: summary.paidAdsPct,
+    avgReviews: summary.avgReviews,
+    recommendedPitchAngle: summary.recommendedPitchAngle,
+    updatedAt: summary.updatedAt,
+  };
+}
+
+export function mergeTenantNichePlaybook(
+  existing: TenantNichePlaybookMap | null | undefined,
+  entry: TenantNichePlaybookEntry,
+): TenantNichePlaybookMap {
+  const base: TenantNichePlaybookMap = existing && typeof existing === "object" ? { ...existing } : {};
+  base[entry.key] = entry;
+  return base;
+}
+
+/**
+ * Extrai o gancho inicial de prospecção (`outreach_hook` / `maps_discrepancy.hookText`) a partir de `business_details`.
+ * Retorna string vazia quando não há gancho confiável.
+ */
+export function extractOutreachHookFromBusinessDetails(
+  businessDetails: unknown,
+  fallbackInput?: MapsDiscrepancyInput,
+): string {
+  if (businessDetails && typeof businessDetails === "object" && !Array.isArray(businessDetails)) {
+    const bd = businessDetails as Record<string, unknown>;
+    if (typeof bd.outreach_hook === "string" && bd.outreach_hook.trim()) {
+      return bd.outreach_hook.trim();
+    }
+    const directDiscrepancy =
+      (bd.maps_discrepancy && typeof bd.maps_discrepancy === "object"
+        ? (bd.maps_discrepancy as Record<string, unknown>)
+        : null) ||
+      (bd.mapsDiscrepancy && typeof bd.mapsDiscrepancy === "object"
+        ? (bd.mapsDiscrepancy as Record<string, unknown>)
+        : null);
+    if (directDiscrepancy && typeof directDiscrepancy.hookText === "string" && directDiscrepancy.hookText.trim()) {
+      return directDiscrepancy.hookText.trim();
+    }
+    const enr =
+      bd.enrichment && typeof bd.enrichment === "object"
+        ? (bd.enrichment as Record<string, unknown>)
+        : null;
+    if (enr) {
+      if (typeof enr.outreachHook === "string" && enr.outreachHook.trim()) {
+        return enr.outreachHook.trim();
+      }
+      const enrDisc =
+        enr.mapsDiscrepancy && typeof enr.mapsDiscrepancy === "object"
+          ? (enr.mapsDiscrepancy as Record<string, unknown>)
+          : null;
+      if (enrDisc && typeof enrDisc.hookText === "string" && enrDisc.hookText.trim()) {
+        return enrDisc.hookText.trim();
+      }
+      if (
+        typeof enr.siteDiagnostico === "string" &&
+        enr.siteDiagnostico.trim() &&
+        (enr.siteHealth === "broken_site" || enr.siteHealth === "weak_site" || enr.siteHealth === "no_site")
+      ) {
+        const computed = computeMapsDiscrepancy({
+          ...(fallbackInput || {}),
+          mapsSearchRank:
+            typeof enr.mapsSearchRank === "number" ? enr.mapsSearchRank : fallbackInput?.mapsSearchRank,
+          siteAudit: {
+            status: enr.siteHealth,
+            issueCode: typeof enr.siteIssueCode === "string" ? enr.siteIssueCode : undefined,
+            siteQualityScore: typeof enr.siteQualityScore === "number" ? enr.siteQualityScore : undefined,
+            diagnosticoComercial: enr.siteDiagnostico.trim(),
+          },
+        });
+        if (computed.hookText) return computed.hookText;
+      }
+    }
+  }
+  if (fallbackInput) {
+    const rating = parseRatingNumber(fallbackInput.averageRating);
+    const reviews = parseReviewCountNumber(fallbackInput.reviewCount);
+    const rank = computeMapsSearchRank(fallbackInput.mapsSearchRank);
+    const hasExplicitMapsOrAuditSignal =
+      Boolean(fallbackInput.siteAudit) ||
+      (rating >= 4.5 && reviews >= 40) ||
+      (rank !== undefined && rank > 10 && rating >= 4.5);
+    if (hasExplicitMapsOrAuditSignal) {
+      const computed = computeMapsDiscrepancy(fallbackInput);
+      if (computed.hookText) return computed.hookText;
+    }
+  }
+  return "";
+}
+
 /**
  * Executa o pipeline completo de auditoria do site, descoberta de CNPJ/sócio e
  * resolução de WhatsApp (usando apenas APIs públicas gratuitas + Evolution local).
@@ -3189,6 +3732,37 @@ export async function enrichCapturedLead(input: EnrichLeadInput): Promise<Enrich
         : undefined;
 
   const qualificationObjective: QualificationObjective = input.options.qualificationObjective || "site_sales";
+  const mapsSearchRank = computeMapsSearchRank(input.mapsSearchRank);
+  const mapsDiscrepancy = computeMapsDiscrepancy({
+    averageRating: input.averageRating,
+    reviewCount: input.reviewCount,
+    mapsSearchRank,
+    siteAudit,
+    website: input.website,
+    companyName: input.name,
+    category: input.categories,
+  });
+  const paymentCapacityTier = inferPaymentCapacityTier({
+    categories: input.categories,
+    reviewCount: input.reviewCount,
+    averageRating: input.averageRating,
+    priceRange: input.priceRange,
+    fullAddress: input.fullAddress,
+    bairro: input.bairro,
+    cidade: input.cidade,
+    uf: input.uf,
+    hasPaidTrafficTag: siteAudit.hasPaidTrafficTag,
+    managementTools: siteAudit.managementTools,
+    website: input.website,
+    hasOwnSite:
+      siteAudit.status === "active_site" ||
+      siteAudit.status === "weak_site" ||
+      siteAudit.status === "broken_site",
+    claimed: input.claimed,
+    totalPhotoCount: input.totalPhotoCount,
+    capitalSocial: cnpjResult?.capitalSocial,
+    isMei: cnpjResult?.isMei,
+  });
   const { score, reasons } = computeLeadQualificationScore({
     siteAudit,
     cnpjResult,
@@ -3290,6 +3864,10 @@ export async function enrichCapturedLead(input: EnrichLeadInput): Promise<Enrich
     ...(recommendedApproach ? { recommendedApproach } : {}),
     qualificationScore: score,
     qualificationReasons: reasons,
+    ...(mapsSearchRank !== undefined ? { mapsSearchRank } : {}),
+    mapsDiscrepancy,
+    paymentCapacityTier,
+    ...(mapsDiscrepancy.hookText ? { outreachHook: mapsDiscrepancy.hookText } : {}),
     enrichedAt: new Date().toISOString(),
   };
 

@@ -54,6 +54,66 @@ const CALENDAR_OPTION_KEYS = [
 
 const CALENDAR_KEY_PATTERN = /^(?:calendar|google_calendar|google_oauth|google_tokens|google_credentials|scheduler|booking|appointment)/i;
 const CALENDAR_TOOL_PATTERN = /(?:calendar|agenda|schedule|agend|appointment|meeting|reuniao)/i;
+const RESTRICTED_CLONE_OPTION_KEYS = [
+  "sdr_enrichment_dossier_enabled",
+  "sdr_enrichment_dossier_mode",
+  "web_search_enabled",
+  "custom_tools",
+  "fallback_model",
+  "reasoning_mode",
+  "thinking_budget",
+  "custom_goal_eval_model",
+  "closer_partner_objection_ptt_enabled",
+  "closer_allow_direct_contract_in_chat",
+] as const;
+
+function sanitizeClonedOptionsForNonAdmin(rawOpts: Record<string, unknown>): void {
+  for (const key of Object.keys(rawOpts)) {
+    if (/^site_preview_/i.test(key) || /^sarah_sites_/i.test(key)) {
+      delete rawOpts[key];
+    }
+  }
+  for (const key of RESTRICTED_CLONE_OPTION_KEYS) {
+    delete rawOpts[key];
+  }
+  if (rawOpts.autonomous_closer_mode === "sites_method") {
+    rawOpts.autonomous_closer_mode = "off";
+  }
+  if (
+    rawOpts.followup_strategy &&
+    typeof rawOpts.followup_strategy === "object" &&
+    !Array.isArray(rawOpts.followup_strategy)
+  ) {
+    const strategy = { ...(rawOpts.followup_strategy as Record<string, unknown>) };
+    if (strategy.preset === "sites_closer_aula" || strategy.preset === "felipe_consultive") {
+      strategy.preset = "generic_neutral";
+    }
+    delete strategy.niche_saturday_rules;
+    delete strategy.allow_after_human_handoff_post_preview;
+    delete strategy.ai_model;
+    for (const k of Object.keys(strategy)) {
+      if (/^post_preview_/i.test(k)) delete strategy[k];
+    }
+    if (strategy.templates && typeof strategy.templates === "object" && !Array.isArray(strategy.templates)) {
+      const tpls = { ...(strategy.templates as Record<string, unknown>) };
+      delete tpls.post_preview_not_opened;
+      delete tpls.post_preview_opened;
+      strategy.templates = tpls;
+    }
+    rawOpts.followup_strategy = strategy;
+  }
+  if (
+    rawOpts.follow_up &&
+    typeof rawOpts.follow_up === "object" &&
+    !Array.isArray(rawOpts.follow_up)
+  ) {
+    const fu = { ...(rawOpts.follow_up as Record<string, unknown>) };
+    delete fu.is_post_preview_schedule;
+    delete fu.post_preview_delays_days;
+    delete fu.contextual_ai_model;
+    rawOpts.follow_up = fu;
+  }
+}
 
 /**
  * Clona qualquer agente do tenant (Sarah ou agente customizado), replicando
@@ -159,6 +219,9 @@ export async function cloneAgentForClient(params: CloneAgentParams): Promise<Clo
     if ("is_scheduler" in clonedPayload) clonedPayload.is_scheduler = false;
     if ("scheduler_config" in clonedPayload) clonedPayload.scheduler_config = null;
     if ("google_calendar_id" in clonedPayload) clonedPayload.google_calendar_id = null;
+  }
+  if (!isAdmin) {
+    sanitizeClonedOptionsForNonAdmin(rawOpts);
   }
   clonedPayload.options = rawOpts;
 

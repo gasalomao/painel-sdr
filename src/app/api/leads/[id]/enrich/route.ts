@@ -53,7 +53,7 @@ export async function POST(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
-    const denied = requireFeatureAccess(auth, ["leads", "chat"]);
+    const denied = requireFeatureAccess(auth, ["prospeccao_sites", "b2b_enrichment"]);
     if (denied) return denied;
 
     const { id } = await context.params;

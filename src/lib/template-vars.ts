@@ -1087,3 +1087,42 @@ export const TEMPLATE_VARIABLES = [
   { key: "meet_link", label: "Link Meet", hint: "URL do Google Meet quando o agendamento tiver" },
   { key: "local", label: "Local", hint: "Endereço do agendamento (location do Google)" },
 ] as const;
+
+const SITE_AND_B2B_VARIABLE_KEYS = new Set<string>([
+  "primeiro_nome_socio",
+  "nome_socio",
+  "diagnostico_site",
+  "canal_whatsapp",
+  "telefone_recepcao",
+  "telefone_alternativo",
+  "sinal_anuncios",
+  "sistemas_atuais",
+  "abertura_inteligente",
+  "cnpj",
+  "porte_receita",
+  "capital_social",
+  "anos_empresa",
+  "tempo_mercado",
+  "cnae_principal",
+  "site_real",
+  "link_previa",
+]);
+
+export interface TemplateVariableFilterOptions {
+  includeSiteVars?: boolean;
+  isAdmin?: boolean;
+}
+
+/** Retorna chips de prompt filtrados conforme acesso a B2B/sites (retrocompatível). */
+export function getPromptVariables(opts?: TemplateVariableFilterOptions) {
+  const allowSiteB2b = Boolean(opts?.includeSiteVars || opts?.isAdmin);
+  if (allowSiteB2b) return PROMPT_VARIABLES;
+  return PROMPT_VARIABLES.filter((v) => !SITE_AND_B2B_VARIABLE_KEYS.has(v.key));
+}
+
+/** Retorna chips de template filtrados conforme acesso a B2B/sites (retrocompatível). */
+export function getTemplateVariables(opts?: TemplateVariableFilterOptions) {
+  const allowSiteB2b = Boolean(opts?.includeSiteVars || opts?.isAdmin);
+  if (allowSiteB2b) return TEMPLATE_VARIABLES;
+  return TEMPLATE_VARIABLES.filter((v) => !SITE_AND_B2B_VARIABLE_KEYS.has(v.key));
+}

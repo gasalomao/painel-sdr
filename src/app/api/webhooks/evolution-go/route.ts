@@ -58,6 +58,7 @@ import {
 } from "@/lib/warmup/warmup-engine";
 import { maskJid } from "@/lib/pii";
 import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -835,6 +836,17 @@ export async function POST(req: NextRequest) {
           .then((m) => m.scheduleRealtimeLeadEvaluation(clientId, remoteJid))
           .catch(() => {});
       }
+    }
+
+    if (!fromMe && msgType !== "reaction" && remoteJid) {
+      await cancelPendingFollowupsOnInbound(supabase, clientId, remoteJid, {
+        alternateJid: altWhatsappJid,
+        targetStatus: optedOutInTurn ? "skipped" : "responded",
+        includeFailedTargets: optedOutInTurn,
+        reason: optedOutInTurn
+          ? "Lead solicitou opt-out ou recusa."
+          : "Lead respondeu no WhatsApp (Evolution GO).",
+      });
     }
 
     // ===== Disparar agente IA (mensagens do cliente com texto/mídia; reações ou opt-out NÃO disparam IA) =====

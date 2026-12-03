@@ -1,54 +1,116 @@
 "use client";
 
 /**
- * Modal pra conectar Google Calendar de um agente diretamente da página
- * /calendario (sem precisar ir até /agente/[id]).
- *
- * Fluxo:
- *   1. Carrega agentes do tenant
- *   2. Usuário escolhe agente + cola JSON do OAuth Web Client
- *   3. POST /api/calendario/connect-google salva e retorna next_url
- *   4. Frontend abre next_url em nova aba — usuário autoriza no Google →
- *      callback grava tokens → agente conectado
+ * Modal de conexão Google Calendar em 1 clique no /calendario.
+ * Conecta no Google, ativa MCP + sincronização + scheduler automaticamente
+ * e permite aplicar em todos os agentes da conta ou reaproveitar conta já logada.
  */
 
 import { useEffect, useState } from "react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { Loader2, ExternalLink, CheckCircle2, Bot } from "lucide-react";
+import {
+  Bot,
+  CalendarDays,
+  Check,
+  CheckCircle2,
+  Copy,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
+import { openGoogleCalendarOAuth } from "@/lib/google-oauth-popup";
 
-type Agent = { id: number; name: string; google_connected?: boolean; google_email?: string | null };
+type Agent = {
+  id: number;
+  name: string;
+  google_connected?: boolean;
+  google_email?: string | null;
+};
+
+type OAuthAdminStatus = {
+  configured: boolean;
+  source: "env" | "app_settings" | "none";
+  client_id_preview: string | null;
+  redirect_uri: string;
+};
 
 export function ConnectGoogleDialog({
   open,
   onOpenChange,
   agents,
+  isAdmin = false,
+  platformConfigured,
   onConnected,
+  onDisconnected,
+  onAccountSynced,
+  onPlatformConfigured,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   agents: Agent[];
-  onConnected?: (agentId: number) => void;
+  isAdmin?: boolean;
+  platformConfigured?: boolean;
+  onConnected?: (agentId: number, mode?: "popup" | "redirect") => void;
+  onDisconnected?: () => void;
+  onAccountSynced?: (email: string | null) => void;
+  onPlatformConfigured?: () => void;
 }) {
   const [agentId, setAgentId] = useState<string>("");
+  const [applyAllAgents, setApplyAllAgents] = useState<boolean>(true);
   const [json, setJson] = useState("");
   const [saving, setSaving] = useState(false);
+  const [syncingAccount, setSyncingAccount] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [step, setStep] = useState<"input" | "redirecting">("input");
+  const [step, setStep] = useState<"input" | "authorizing">("input");
+
+  // Estado opcional de setup centralizado (exclusivo para Admin)
+  const [adminStatus, setAdminStatus] = useState<OAuthAdminStatus | null>(null);
+  const [adminClientId, setAdminClientId] = useState("");
+  const [adminClientSecret, setAdminClientSecret] = useState("");
+  const [savingAdminOAuth, setSavingAdminOAuth] = useState(false);
+  const [copiedUri, setCopiedUri] = useState(false);
+
+  const anyConnectedAgent = agents.find((a) => a.google_connected) || null;
+  const selectedAgent = agents.find((a) => String(a.id) === agentId) || null;
+  const hasPlatformCreds = adminStatus ? adminStatus.configured : platformConfigured !== false;
 
   useEffect(() => {
-    if (open) {
-      setAgentId(agents[0]?.id ? String(agents[0].id) : "");
-      setJson("");
-      setError(null);
-      setStep("input");
-    }
+    if (!open) return;
+    const defaultAgent = agents.find((a) => !a.google_connected) || agents[0];
+    setAgentId(defaultAgent?.id ? String(defaultAgent.id) : "");
+    setApplyAllAgents(agents.length <= 1 || !agents.some((a) => a.google_connected));
+    setJson("");
+    setError(null);
+    setStep("input");
+    setAdminClientId("");
+    setAdminClientSecret("");
   }, [open, agents]);
 
-  const selectedAgent = agents.find((a) => String(a.id) === agentId);
+  useEffect(() => {
+    if (!open || !isAdmin) return;
+    let cancelled = false;
+    fetch("/api/config/google-oauth", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled && d?.ok) {
+          setAdminStatus({
+            configured: Boolean(d.configured),
+            source: d.source || "none",
+            client_id_preview: d.client_id_preview || null,
+            redirect_uri: d.redirect_uri || "",
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isAdmin]);
 
   async function disconnect() {
     if (!agentId) return;
@@ -64,93 +126,168 @@ export function ConnectGoogleDialog({
         }),
       });
       const d = await r.json();
-      if (!d.ok) throw new Error(d.error || "Erro ao desconectar");
+      if (!r.ok || !d.ok) throw new Error(d.error || "Erro ao desconectar");
+      onDisconnected?.();
       onConnected?.(Number(agentId));
       onOpenChange(false);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Erro ao desconectar");
     } finally {
       setDisconnecting(false);
     }
   }
 
-  async function connect() {
+  async function syncFromConnectedAgent() {
+    if (!anyConnectedAgent || !agentId) return;
     setError(null);
-    if (!agentId) {
-      setError("Selecione um agente");
-      return;
-    }
-    setSaving(true);
+    setSyncingAccount(true);
     try {
       const r = await fetch("/api/calendario/connect-google", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          action: "sync_account",
           agent_id: Number(agentId),
-          google_credentials_json: json.trim() ? json.trim() : undefined,
+          source_agent_id: anyConnectedAgent.id,
+          apply_all_agents: agents.length > 1 ? applyAllAgents : false,
         }),
       });
       const d = await r.json();
-      if (!r.ok || !d.ok) {
-        setError(d.error || "Erro ao iniciar conexão com o Google");
-        return;
-      }
-      // Step 2: pega a URL OAuth e abre em nova aba
-      setStep("redirecting");
-      const urlRes = await fetch(d.next_url);
-      const urlData = await urlRes.json();
-      if (urlData?.url) {
-        window.open(urlData.url, "_blank", "noopener,noreferrer");
-        onConnected?.(Number(agentId));
-      } else {
-        setError(urlData?.error || "Não consegui gerar URL OAuth");
-        setStep("input");
-      }
-    } catch (e: any) {
-      setError(e.message);
-      setStep("input");
+      if (!r.ok || !d.ok) throw new Error(d.error || "Erro ao reaproveitar conta conectada");
+      onAccountSynced?.(d.email || anyConnectedAgent.google_email || null);
+      onOpenChange(false);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Erro ao aplicar conta Google");
     } finally {
-      setSaving(false);
+      setSyncingAccount(false);
     }
+  }
+
+  async function connect() {
+    setError(null);
+    setSaving(true);
+    const out = await openGoogleCalendarOAuth({
+      agentId: agentId ? Number(agentId) : null,
+      autoCreateAgent: agents.length === 0,
+      applyAllAgents: agents.length > 1 ? applyAllAgents : true,
+      returnTo: "/calendario",
+      googleCredentialsJson: json.trim() ? json.trim() : undefined,
+    });
+    setSaving(false);
+
+    if (!out.ok) {
+      setError(out.error || "Não foi possível iniciar a conexão com o Google");
+      setStep("input");
+      return;
+    }
+
+    if (out.mode === "popup") {
+      setStep("authorizing");
+    }
+    if (out.agentId) {
+      onConnected?.(out.agentId, out.mode);
+    }
+  }
+
+  async function savePlatformCredentials() {
+    if (!adminClientId.trim() || !adminClientSecret.trim()) {
+      setError("Preencha o Client ID e o Client Secret do Google Cloud.");
+      return;
+    }
+    setError(null);
+    setSavingAdminOAuth(true);
+    try {
+      const r = await fetch("/api/config/google-oauth", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_id: adminClientId.trim(),
+          client_secret: adminClientSecret.trim(),
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || "Falha ao salvar credenciais");
+      setAdminStatus({
+        configured: Boolean(d.configured),
+        source: d.source || "app_settings",
+        client_id_preview: d.client_id_preview || null,
+        redirect_uri: d.redirect_uri || "",
+      });
+      setAdminClientId("");
+      setAdminClientSecret("");
+      onPlatformConfigured?.();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Erro ao salvar credenciais");
+    } finally {
+      setSavingAdminOAuth(false);
+    }
+  }
+
+  function copyRedirectUri() {
+    const uri =
+      adminStatus?.redirect_uri ||
+      (typeof window !== "undefined" ? `${window.location.origin}/api/auth/callback/google` : "");
+    if (!uri) return;
+    navigator.clipboard?.writeText(uri).catch(() => {});
+    setCopiedUri(true);
+    setTimeout(() => setCopiedUri(false), 1800);
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      {/* max-h-[90vh] + flex column impede o modal de "explodir" pra fora da
-          viewport quando o JSON colado é grande. Os botões ficam fixos no
-          rodapé via flex-shrink-0 e a área do meio scrolla. */}
-      <DialogContent className="max-w-lg max-h-[90vh] flex flex-col p-0 gap-0">
-        <DialogTitle className="flex items-center gap-2 px-6 pt-6 pb-3 shrink-0 border-b border-white/5">
-          <span className="text-base">🗓️</span> Conectar Google Calendar
+      <DialogContent className="max-w-lg max-h-[90vh] flex flex-col p-0 gap-0 bg-[#181d19] border-[#303a32] text-[#edf2ee]">
+        <DialogTitle className="flex items-center gap-2.5 px-6 pt-5 pb-4 shrink-0 border-b border-[#303a32] text-base font-semibold text-[#edf2ee]">
+          <span className="w-8 h-8 rounded-lg bg-[#222a24] border border-[#3b483e] flex items-center justify-center shrink-0">
+            <CalendarDays className="w-4 h-4 text-[#6ee7b7]" />
+          </span>
+          Conectar Google Calendar
         </DialogTitle>
 
-        {step === "redirecting" ? (
-          <div className="space-y-3 p-6">
-            <div className="flex items-center gap-2 p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-              <div className="text-sm">
-                <p className="font-bold text-emerald-300">Credenciais salvas!</p>
-                <p className="text-xs text-muted-foreground mt-1">
-                  Uma nova aba foi aberta com a tela de autorização do Google. Aprove o acesso e o agente estará conectado.
+        {step === "authorizing" ? (
+          <div className="space-y-4 p-6">
+            <div className="flex items-start gap-3 p-4 bg-[#222a24] border border-[#3b483e] rounded-xl">
+              <Loader2 className="w-5 h-5 text-[#6ee7b7] animate-spin shrink-0 mt-0.5" />
+              <div className="text-sm leading-relaxed">
+                <p className="font-semibold text-[#edf2ee]">Aguardando autorização no Google</p>
+                <p className="text-xs text-[#a5b1a8] mt-1">
+                  Conclua a aprovação na janela aberta do Google. Assim que confirmar, o sistema
+                  ativa o agendamento pela IA (MCP) e sincroniza sua agenda automaticamente.
                 </p>
               </div>
             </div>
-            <Button onClick={() => onOpenChange(false)} className="w-full">Fechar</Button>
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setStep("input")}
+                className="border-[#3b483e] bg-[#1d251f] text-[#edf2ee] hover:bg-[#2b3930]"
+              >
+                Voltar
+              </Button>
+              <Button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="bg-[#6ee7b7] text-[#10251b] font-semibold hover:bg-[#91efcb]"
+              >
+                Fechar
+              </Button>
+            </div>
           </div>
         ) : (
           <>
-            {/* Área scrollável quando o JSON é grande */}
-            <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3 min-h-0">
-              <div>
-                <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">
-                  Escolha o agente
-                </label>
-                {agents.length === 0 ? (
-                  <div className="text-xs text-orange-300 bg-orange-500/10 border border-orange-500/30 rounded px-2 py-1.5 mt-1">
-                    Nenhum agente nessa conta. Crie um agente em <strong>/agente</strong> antes.
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mt-1">
+            <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4 min-h-0">
+              {agents.length === 0 ? (
+                <div className="p-3.5 rounded-xl bg-[#222a24] border border-[#3b483e] text-xs text-[#d5dfd8] leading-relaxed">
+                  Você ainda não criou um agente nesta conta. Ao clicar em{" "}
+                  <strong className="text-[#edf2ee]">Criar agente e conectar</strong>, criamos o{" "}
+                  <strong className="text-[#edf2ee]">Agente Principal</strong> e conectamos sua agenda em 1 clique.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <label className="text-xs font-medium text-[#c5d2c8] block">
+                    Selecione o agente
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {agents.map((a) => {
                       const selected = agentId === String(a.id);
                       return (
@@ -159,27 +296,30 @@ export function ConnectGoogleDialog({
                           type="button"
                           onClick={() => setAgentId(String(a.id))}
                           className={cn(
-                            "flex items-center gap-2 px-2.5 py-2 rounded-lg border text-left transition",
+                            "flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-left transition-colors min-h-[52px]",
                             selected
-                              ? "bg-primary/15 border-primary/50 text-foreground"
-                              : "bg-white/[0.03] border-white/10 text-muted-foreground hover:bg-white/5 hover:border-white/20"
+                              ? "bg-[#223228] border-[#6ee7b7] text-[#edf2ee]"
+                              : "bg-[#1d251f] border-[#303a32] text-[#a5b1a8] hover:border-[#425447] hover:text-[#edf2ee]",
                           )}
                         >
-                          <div className={cn(
-                            "w-7 h-7 rounded-md flex items-center justify-center shrink-0",
-                            selected ? "bg-primary/20" : "bg-white/5"
-                          )}>
-                            <Bot className={cn("w-3.5 h-3.5", selected ? "text-primary" : "text-muted-foreground")} />
+                          <div
+                            className={cn(
+                              "w-8 h-8 rounded-md flex items-center justify-center shrink-0",
+                              selected ? "bg-[#6ee7b7]/15 text-[#6ee7b7]" : "bg-[#262e28] text-[#a5b1a8]",
+                            )}
+                          >
+                            <Bot className="w-4 h-4" />
                           </div>
                           <div className="min-w-0 flex-1">
-                            <div className="text-xs font-bold truncate">{a.name}</div>
-                            <div className="text-[10px] flex items-center gap-1">
+                            <div className="text-xs font-semibold truncate text-[#edf2ee]">{a.name}</div>
+                            <div className="text-[11px] flex items-center gap-1 mt-0.5">
                               {a.google_connected ? (
-                                <span className="text-emerald-400 flex items-center gap-0.5">
-                                  <CheckCircle2 className="w-2.5 h-2.5" /> Google conectado
+                                <span className="text-[#6ee7b7] flex items-center gap-1 truncate">
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                  <span className="truncate">{a.google_email || "Conectado"}</span>
                                 </span>
                               ) : (
-                                <span className="text-muted-foreground/70">não conectado</span>
+                                <span className="text-[#a5b1a8]">Não conectado</span>
                               )}
                             </div>
                           </div>
@@ -187,20 +327,63 @@ export function ConnectGoogleDialog({
                       );
                     })}
                   </div>
-                )}
-                <p className="text-[10px] text-muted-foreground mt-1.5">
-                  Quem está ✓ pode reconectar ou desconectar.
-                </p>
-              </div>
+                </div>
+              )}
+
+              {agents.length > 1 && (
+                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#1d251f] border border-[#303a32] cursor-pointer text-xs text-[#d5dfd8]">
+                  <input
+                    type="checkbox"
+                    checked={applyAllAgents}
+                    onChange={(e) => setApplyAllAgents(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#6ee7b7]"
+                  />
+                  <span>
+                    <strong className="block text-[#edf2ee]">
+                      Aplicar esta agenda em todos os {agents.length} agentes da conta
+                    </strong>
+                    <span className="text-[11px] text-[#a5b1a8]">
+                      Ativa automaticamente agendamentos por IA (MCP) e sincronização em toda a conta.
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              {selectedAgent && !selectedAgent.google_connected && anyConnectedAgent && (
+                <div className="p-3 bg-[#1d251f] border border-[#3b483e] rounded-lg flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[#edf2ee]">
+                      Conta já conectada em {anyConnectedAgent.name}
+                    </p>
+                    <p className="text-[11px] text-[#a5b1a8] truncate">
+                      {anyConnectedAgent.google_email || "Aplique com 1 clique sem abrir o Google novamente."}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={syncFromConnectedAgent}
+                    disabled={syncingAccount || saving}
+                    className="bg-[#2b3930] border border-[#3b483e] text-[#6ee7b7] hover:bg-[#35483c] shrink-0"
+                  >
+                    {syncingAccount ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5 mr-1" />
+                    )}
+                    Usar mesma conta
+                  </Button>
+                </div>
+              )}
 
               {selectedAgent?.google_connected && (
-                <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-lg flex items-center justify-between gap-2">
+                <div className="p-3 bg-[#1d2b23] border border-[#355442] rounded-lg flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Google conectado
+                    <p className="text-xs font-semibold text-[#6ee7b7] flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Google conectado e MCP ativo
                     </p>
-                    <p className="text-[11px] text-muted-foreground truncate">
-                      {selectedAgent.google_email ? `Conta: ${selectedAgent.google_email}` : "Pronto para agendamento"}
+                    <p className="text-[11px] text-[#c5d2c8] truncate mt-0.5">
+                      {selectedAgent.google_email ? `Conta: ${selectedAgent.google_email}` : "Pronto para agendamento automático"}
                     </p>
                   </div>
                   <Button
@@ -209,47 +392,135 @@ export function ConnectGoogleDialog({
                     size="sm"
                     onClick={disconnect}
                     disabled={disconnecting}
-                    className="text-xs text-rose-300 hover:text-rose-200 hover:bg-rose-500/20 h-7 px-2.5 shrink-0"
+                    className="text-xs text-[#edb0b9] hover:text-[#ffd2d7] hover:bg-[#3a2024] min-h-[34px] px-2.5 shrink-0"
                   >
-                    {disconnecting ? <Loader2 className="w-3 h-3 animate-spin" /> : "Desconectar"}
+                    {disconnecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Desconectar"}
                   </Button>
                 </div>
               )}
 
-              {/* Configuração avançada com JSON */}
-              <details className="pt-1 border-t border-white/5 text-[11px]">
-                <summary className="text-[10px] text-muted-foreground hover:text-foreground cursor-pointer select-none py-1 transition-colors">
+              {!hasPlatformCreds && !isAdmin && (
+                <div className="p-3 rounded-lg bg-[#2a1b1d] border border-[#7f3f47] text-xs text-[#f0b7be] leading-relaxed">
+                  A integração global com o Google ainda não foi ativada pelo administrador. Solicite a liberação ou informe suas credenciais em Configuração avançada abaixo.
+                </div>
+              )}
+
+              {isAdmin && (
+                <details
+                  open={adminStatus !== null && !adminStatus.configured}
+                  className="pt-2 border-t border-[#303a32] text-xs"
+                >
+                  <summary className="text-xs text-[#a5b1a8] hover:text-[#edf2ee] cursor-pointer select-none py-1 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-[#6ee7b7]" />
+                    Credenciais OAuth da plataforma (Admin)
+                    {adminStatus?.configured && (
+                      <span className="ml-auto text-[11px] text-[#6ee7b7]">
+                        Ativo ({adminStatus.source === "env" ? "env" : "banco"})
+                      </span>
+                    )}
+                  </summary>
+                  <div className="mt-2.5 space-y-2.5 p-3 rounded-lg bg-[#141916] border border-[#303a32]">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#a5b1a8]">
+                      <span className="truncate">
+                        URI de redirecionamento:{" "}
+                        <code className="text-[#d5dfd8] font-mono">
+                          {adminStatus?.redirect_uri || "/api/auth/callback/google"}
+                        </code>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={copyRedirectUri}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#3b483e] bg-[#1d251f] text-[#edf2ee] hover:bg-[#2b3930] shrink-0"
+                      >
+                        {copiedUri ? <Check className="w-3 h-3 text-[#6ee7b7]" /> : <Copy className="w-3 h-3" />}
+                        {copiedUri ? "Copiado" : "Copiar URI"}
+                      </button>
+                    </div>
+                    {adminStatus?.client_id_preview && (
+                      <p className="text-[11px] text-[#a5b1a8]">
+                        Client ID atual: <code className="text-[#d5dfd8] font-mono">{adminStatus.client_id_preview}</code>
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 gap-2">
+                      <Input
+                        value={adminClientId}
+                        onChange={(e) => setAdminClientId(e.target.value)}
+                        placeholder="Google OAuth Client ID (xxx.apps.googleusercontent.com)"
+                        className="h-9 text-xs bg-[#101411] border-[#3b483e] text-[#edf2ee]"
+                      />
+                      <Input
+                        type="password"
+                        value={adminClientSecret}
+                        onChange={(e) => setAdminClientSecret(e.target.value)}
+                        placeholder="Google OAuth Client Secret"
+                        className="h-9 text-xs bg-[#101411] border-[#3b483e] text-[#edf2ee]"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={savePlatformCredentials}
+                      disabled={savingAdminOAuth}
+                      className="w-full bg-[#2b3930] border border-[#3b483e] text-[#edf2ee] hover:bg-[#35483c]"
+                    >
+                      {savingAdminOAuth && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                      Salvar credenciais globais (libera 1-clique para todos clientes)
+                    </Button>
+                  </div>
+                </details>
+              )}
+
+              <details className="pt-2 border-t border-[#303a32] text-xs">
+                <summary className="text-[11px] text-[#a5b1a8] hover:text-[#edf2ee] cursor-pointer select-none py-1 transition-colors">
                   Configuração avançada (usar JSON próprio do Google Cloud)
                 </summary>
                 <div className="mt-2 space-y-1.5">
-                  <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <label className="text-[11px] font-medium text-[#c5d2c8] block">
                     OAuth Web Client JSON
                   </label>
                   <Textarea
                     value={json}
                     onChange={(e) => setJson(e.target.value)}
                     placeholder='{"web": {"client_id": "...", "client_secret": "...", "redirect_uris": ["..."]}}'
-                    className="h-20 font-mono text-xs resize-none bg-black/40 border-white/10"
+                    className="h-20 font-mono text-xs resize-none bg-[#101411] border-[#3b483e] text-[#edf2ee]"
                   />
-                  <p className="text-[10px] text-muted-foreground leading-relaxed">
-                    Deixe em branco para conectar com 1 clique usando as credenciais centrais da plataforma.
+                  <p className="text-[11px] text-[#a5b1a8] leading-relaxed">
+                    Opcional: deixe em branco para conectar em 1 clique usando a conta da plataforma.
                   </p>
                 </div>
               </details>
 
               {error && (
-                <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2 py-1.5">
+                <div className="text-xs text-[#ffd2d7] bg-[#2a1b1d] border border-[#7f3f47] rounded-lg px-3 py-2">
                   {error}
                 </div>
               )}
             </div>
 
-            {/* Rodapé fixo — botões sempre visíveis */}
-            <div className="flex justify-end gap-2 px-6 py-3 border-t border-white/5 shrink-0 bg-background/95 backdrop-blur">
-              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving || disconnecting}>Cancelar</Button>
-              <Button onClick={connect} disabled={saving || disconnecting || agents.length === 0}>
-                {saving && <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />}
-                {json.trim() ? "Salvar e conectar" : (selectedAgent?.google_connected ? "Reconectar conta Google" : "Conectar com Google")}
+            <div className="flex justify-end gap-2 px-6 py-3.5 border-t border-[#303a32] shrink-0 bg-[#181d19]">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={saving || disconnecting || syncingAccount}
+                className="border-[#3b483e] bg-[#1d251f] text-[#edf2ee] hover:bg-[#2b3930] min-h-[38px]"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="button"
+                onClick={connect}
+                disabled={saving || disconnecting || syncingAccount}
+                className="bg-[#6ee7b7] text-[#10251b] font-semibold hover:bg-[#91efcb] min-h-[38px]"
+              >
+                {saving && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+                {agents.length === 0
+                  ? "Criar agente e conectar"
+                  : json.trim()
+                    ? "Salvar JSON e conectar"
+                    : selectedAgent?.google_connected
+                      ? "Reconectar conta Google"
+                      : "Conectar com Google"}
               </Button>
             </div>
           </>

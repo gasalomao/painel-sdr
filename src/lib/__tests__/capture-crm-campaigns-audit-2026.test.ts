@@ -26,6 +26,7 @@ const state = vi.hoisted(() => {
       followup: true,
       disparo: true,
       leads: true,
+      proposals: true,
     } as Record<string, boolean>,
   };
   const calls: Array<{ table: string; op: string; args?: unknown[] }> = [];
@@ -265,6 +266,7 @@ describe("Capture, CRM & Campaigns Security/Scalability Regressions (2026)", () 
       followup: true,
       disparo: true,
       leads: true,
+      proposals: true,
     };
     state.setAiQuotaAllowed(true);
     process.env.EVOLUTION_API_URL = "http://evo.local:8080";

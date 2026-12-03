@@ -7,6 +7,17 @@ import { isSitePreviewAllowedForLead } from "@/lib/sites/preview-policy";
 
 export const dynamic = "force-dynamic";
 
+interface PreviaRequestBody {
+  leadId?: unknown;
+  action?: unknown;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 /**
  * POST /api/prospeccao-sites/previa
  * Body: { leadId: number, action?: "solicitar" | "executar_agora" }
@@ -23,9 +34,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
   }
 
-  let body: any = {};
+  let body: PreviaRequestBody = {};
   try {
-    body = await req.json();
+    const parsed: unknown = await req.json();
+    body = asRecord(parsed) as PreviaRequestBody;
   } catch {
     return NextResponse.json({ ok: false, error: "JSON inválido" }, { status: 400 });
   }
@@ -47,10 +59,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "Lead não encontrado" }, { status: 404 });
   }
 
+  const leadRecord = asRecord(lead);
+
   // Leads de fluxos "somente disparo" (Prospecção de Sites) não geram prévia.
   const previewAllowed = await isSitePreviewAllowedForLead(
     ctx.clientId,
-    String((lead as any).remoteJid || ""),
+    String(leadRecord.remoteJid || ""),
   ).catch(() => true);
   if (!previewAllowed) {
     return NextResponse.json(
@@ -63,7 +77,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const action = body.action || "solicitar";
+  const action = typeof body.action === "string" && body.action.trim() ? body.action.trim() : "solicitar";
 
   if (action === "solicitar") {
     const { error: updErr } = await supabaseAdmin
@@ -96,9 +110,48 @@ export async function POST(req: NextRequest) {
         { status: 403 },
       );
     }
-    // Execução síncrona / imediata
+
+    // Quando o worker autônomo roda em container dedicado, nunca executa OpenCode/Chromium
+    // de forma síncrona dentro do processo web (evita OOM). Enfileira com prioridade imediata.
+    if (process.env.AUTONOMOUS_SITE_WORKER_EXTERNAL === "true") {
+      const nowIso = new Date().toISOString();
+      const prevDetails = asRecord(leadRecord.business_details);
+      const prevJob = asRecord(prevDetails.preview_job);
+
+      const { error: queueErr } = await supabaseAdmin
+        .from("leads_extraidos")
+        .update({
+          previa_status: "PREVIA_SOLICITADA",
+          status: "PREVIA_SOLICITADA",
+          previa_solicitada_em: nowIso,
+          previa_error: null,
+          business_details: {
+            ...prevDetails,
+            preview_job: {
+              ...prevJob,
+              priority: "immediate",
+              requested_at: nowIso,
+            },
+          },
+        })
+        .eq("id", leadId)
+        .eq("client_id", ctx.clientId);
+
+      if (queueErr) {
+        return NextResponse.json({ ok: false, error: queueErr.message }, { status: 500 });
+      }
+
+      return NextResponse.json({
+        ok: true,
+        queuedForExternalWorker: true,
+        leadId,
+        status: "PREVIA_SOLICITADA",
+      });
+    }
+
+    // Execução síncrona / imediata (apenas quando AUTONOMOUS_SITE_WORKER_EXTERNAL !== "true")
     try {
-      const success = await processSingleLeadPreview(lead);
+      const success = await processSingleLeadPreview(leadRecord);
       const { data: updated } = await supabaseAdmin
         .from("leads_extraidos")
         .select("previa_status, link_previa, previa_qa_score, previa_error")
@@ -110,8 +163,11 @@ export async function POST(req: NextRequest) {
         leadId,
         lead: updated,
       });
-    } catch (e: any) {
-      return NextResponse.json({ ok: false, error: e?.message }, { status: 500 });
+    } catch (err: unknown) {
+      return NextResponse.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        { status: 500 },
+      );
     }
   }
 

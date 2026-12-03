@@ -24,7 +24,7 @@ import {
   UserPlus, CheckCircle2, AlertCircle, Sparkles, Eye, Search, X,
   MessageSquare, FileText, Pencil, ChevronRight, BarChart3, Workflow,
 } from "lucide-react";
-import { TEMPLATE_VARIABLES, renderTemplate } from "@/lib/template-vars";
+import { getTemplateVariables, renderTemplate } from "@/lib/template-vars";
 import {
   AUTO_POOL_INSTANCE,
   formatInstanceLabel,
@@ -91,7 +91,17 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 export default function FollowUpPage(): ReactElement {
-  const { clientId } = useClientSession();
+  const { session, clientId } = useClientSession();
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
+  const canUseSites =
+    isRealAdmin ||
+    (!session?.impersonating &&
+      (session?.features?.prospeccao_sites === true ||
+        session?.features?.sarah_sites_closer === true));
+  const availableTemplateVars = getTemplateVariables({
+    isAdmin: isRealAdmin,
+    includeSiteVars: canUseSites,
+  });
   const [campaigns, setCampaigns] = useState<FollowupCampaign[]>([]);
   const gwAccounts = useGatewayAccounts();
   const [loading, setLoading] = useState(true);
@@ -1238,7 +1248,7 @@ export default function FollowUpPage(): ReactElement {
                     <SelectValue placeholder="Escolher coluna do Kanban">{kanbanCols.find(c => c.status_key === sourceStatus)?.label || sourceStatus}</SelectValue>
                   </SelectTrigger>
                   <SelectContent className={cn(styles.selectPopup, "max-h-72")}>
-                    {!kanbanCols.some((c) => c.status_key === "previa_enviada") && (
+                    {canUseSites && !kanbanCols.some((c) => c.status_key === "previa_enviada") && (
                       <SelectItem value="previa_enviada">
                         <span className="flex items-center gap-2">
                           <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "#06b6d4" } as any} />
@@ -1329,19 +1339,21 @@ export default function FollowUpPage(): ReactElement {
             <div className={styles.sectionHeading}>
               <div><h2 id="sequence-heading" className={styles.sectionTitle}>Sequência de mensagens</h2><p className={styles.helper}>Defina os dias de espera e a mensagem de cada etapa.</p></div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    if (!name.trim()) setName(POST_PREVIEW_FOLLOWUP_PRESET.name);
-                    setSourceStatus(POST_PREVIEW_FOLLOWUP_PRESET.source_status);
-                    setWeekendGuard(POST_PREVIEW_FOLLOWUP_PRESET.weekend_guard);
-                    setSteps(POST_PREVIEW_FOLLOWUP_PRESET.steps.map((s) => ({ ...s })));
-                  }}
-                  className={styles.secondaryAction}
-                >
-                  <Sparkles className="w-3.5 h-3.5" aria-hidden="true" /> Cadência Pós-Prévia (Método Vídeo)
-                </Button>
+                {canUseSites && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (!name.trim()) setName(POST_PREVIEW_FOLLOWUP_PRESET.name);
+                      setSourceStatus(POST_PREVIEW_FOLLOWUP_PRESET.source_status);
+                      setWeekendGuard(POST_PREVIEW_FOLLOWUP_PRESET.weekend_guard);
+                      setSteps(POST_PREVIEW_FOLLOWUP_PRESET.steps.map((s) => ({ ...s })));
+                    }}
+                    className={styles.secondaryAction}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" /> Cadência Pós-Prévia (Método Vídeo)
+                  </Button>
+                )}
                 <Button size="sm" variant="outline" onClick={addStep} className={styles.secondaryAction}><Plus className="w-4 h-4" aria-hidden="true" /> Adicionar etapa</Button>
               </div>
             </div>
@@ -1381,7 +1393,7 @@ export default function FollowUpPage(): ReactElement {
                 </SelectContent>
               </Select>
               <details className={styles.variableGuide}><summary>Consultar variáveis disponíveis</summary><div className={styles.variableGrid}>
-                {TEMPLATE_VARIABLES.map((v) => (
+                {availableTemplateVars.map((v) => (
                   <div
                     key={v.key}
                     className="p-1.5 rounded bg-black/30 border border-white/5"
@@ -1423,7 +1435,7 @@ export default function FollowUpPage(): ReactElement {
                       placeholder="{{saudacao}} {{nome_empresa}}, ainda faz sentido a gente conversar?"
                     />
                     <div className={styles.variables}>
-                      {TEMPLATE_VARIABLES.map((v) => (
+                      {availableTemplateVars.map((v) => (
                         <button
                           key={v.key}
                           type="button"

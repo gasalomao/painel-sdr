@@ -1,7 +1,22 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import crypto from "node:crypto";
+import net from "node:net";
+import zlib from "node:zlib";
 import JSZip from "jszip";
+import {
+  collectRecentInstagramPostsForKit,
+  INSTAGRAM_RECENT_MAX_AGE_DAYS,
+  INSTAGRAM_RECENT_MAX_POSTS,
+  isTimestampWithinMaxAge,
+  type CollectRecentInstagramPostsOptions,
+  type CollectRecentInstagramPostsResult,
+  type InstagramRecentPost,
+  type InstagramRecentPostsSourceLayer,
+} from "@/lib/instagram-recent-posts";
+
+export type { InstagramRecentPost, InstagramRecentPostsSourceLayer };
 
 export interface MapsKitReview {
   autor?: string;
@@ -66,6 +81,85 @@ export interface ScrapedMapsKitData {
   featuredReviews?: string[];
   reviews?: MapsKitReview[];
   photos?: string[];
+  instagramAvatarUrl?: string;
+  instagramPostImageUrls?: string[];
+  instagramRecentPosts?: InstagramRecentPost[];
+  instagramPostsSourceLayer?: InstagramRecentPostsSourceLayer;
+  instagramVisualStyleHints?: string[];
+  whatsappProfilePicUrl?: string;
+}
+
+export type PhotoOrigin =
+  | "google_maps"
+  | "instagram_avatar"
+  | "instagram_post"
+  | "whatsapp_profile";
+
+export type PhotoCategory =
+  | "logo_perfil"
+  | "fachada_ambiente"
+  | "produto_servico"
+  | "equipe_atendimento"
+  | "geral";
+
+export interface PhotoCatalogEntry {
+  index: number;
+  fileName: string;
+  relativePath: string;
+  origin: PhotoOrigin;
+  category: PhotoCategory;
+  width: number | null;
+  height: number | null;
+  aspectRatio: string | null;
+  aspectRatioNumber: number | null;
+  orientation: "landscape" | "portrait" | "square" | "unknown";
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  originalUrl: string;
+  resolvedUrl: string;
+  optimized: boolean;
+  caption?: string;
+  publishedAt?: string;
+  permalink?: string;
+}
+
+export interface PhotosCatalogInstagramContext {
+  handle?: string;
+  sourceLayer?: InstagramRecentPostsSourceLayer;
+  recentPostsCount: number;
+  visualStyleHints: string[];
+  captions: Array<{
+    fileName: string;
+    caption: string;
+    timestamp: string;
+    permalink: string | null;
+  }>;
+}
+
+export interface PhotosCatalogDocument {
+  version: number;
+  generatedAt: string;
+  leadName: string;
+  totalPhotos: number;
+  sourcesSummary: Record<PhotoOrigin, number>;
+  photos: PhotoCatalogEntry[];
+  instagramContext?: PhotosCatalogInstagramContext;
+}
+
+export interface ContactSheetInfo {
+  fileName: string;
+  relativePath: string;
+  sheetIndex: number;
+  columns: number;
+  rows: number;
+  photoCount: number;
+  photoFiles: string[];
+  width: number;
+  height: number;
+  mimeType: string;
+  sizeBytes: number;
+  data: Buffer;
 }
 
 export interface EnrichedLeadKitData {
@@ -120,6 +214,12 @@ export interface EnrichedLeadKitData {
   abordagemIa: string;
   observacoesCrm: string;
   profilePicUrl: string;
+  photoOriginByUrl?: Record<string, PhotoOrigin>;
+  instagramRecentPosts?: InstagramRecentPost[];
+  instagramCaptionsSummary?: string[];
+  instagramVisualStyle?: string[];
+  instagramSourceLayer?: InstagramRecentPostsSourceLayer;
+  instagramCaptionByUrl?: Record<string, string>;
 }
 
 export interface DownloadedPhotoInfo {
@@ -129,6 +229,15 @@ export interface DownloadedPhotoInfo {
   mimeType: string;
   sizeBytes: number;
   data: Buffer;
+  sha256?: string;
+  origin?: PhotoOrigin;
+  category?: PhotoCategory;
+  width?: number | null;
+  height?: number | null;
+  aspectRatio?: string | null;
+  aspectRatioNumber?: number | null;
+  orientation?: "landscape" | "portrait" | "square" | "unknown";
+  optimized?: boolean;
 }
 
 export interface BuildLeadMapsKitResult {
@@ -138,6 +247,8 @@ export interface BuildLeadMapsKitResult {
   txtContent: string;
   enrichedData: EnrichedLeadKitData;
   dbPatch: Record<string, unknown>;
+  catalog?: PhotosCatalogDocument;
+  contactSheets?: ContactSheetInfo[];
 }
 
 /**
@@ -266,7 +377,8 @@ function asStringRecord(val: unknown): Record<string, string> {
  */
 export function mergeMapsKitData(
   dbLead: Record<string, unknown>,
-  scraped?: Partial<ScrapedMapsKitData> | null
+  scraped?: Partial<ScrapedMapsKitData> | null,
+  opts?: { nowMs?: number }
 ): EnrichedLeadKitData {
   const s = scraped || {};
   const bd =
@@ -538,7 +650,7 @@ export function mergeMapsKitData(
     if (avaliacoesDetalhes.length >= 40) break;
   }
 
-  // Fotos do estabelecimento: mescla fotos ao vivo + fotos salvas + fotos anexadas em avaliações
+  // Fotos do estabelecimento: mescla Google Maps + Instagram (avatar + posts) + foto de perfil WhatsApp
   const reviewAttachedPhotos: string[] = [];
   for (const rv of avaliacoesDetalhes) {
     if (rv.fotos) {
@@ -548,7 +660,42 @@ export function mergeMapsKitData(
     }
   }
 
-  const rawPhotoCandidates = [
+  const igEnrichment =
+    bd.instagram_enrichment && typeof bd.instagram_enrichment === "object" && !Array.isArray(bd.instagram_enrichment)
+      ? (bd.instagram_enrichment as Record<string, unknown>)
+      : bd.instagramEnrichment && typeof bd.instagramEnrichment === "object" && !Array.isArray(bd.instagramEnrichment)
+        ? (bd.instagramEnrichment as Record<string, unknown>)
+        : {};
+
+  const nowMs = opts?.nowMs ?? Date.now();
+  const normalizedRecentPosts = mergeNormalizedRecentInstagramPosts(
+    [
+      ...(Array.isArray(s.instagramRecentPosts) ? s.instagramRecentPosts : []),
+      ...(Array.isArray(igEnrichment.recentPosts) ? (igEnrichment.recentPosts as unknown[]) : []),
+    ],
+    nowMs,
+  );
+  const instagramCaptionByUrl: Record<string, string> = {};
+  for (const post of normalizedRecentPosts) {
+    if (post.caption && !instagramCaptionByUrl[post.imageUrl]) {
+      instagramCaptionByUrl[post.imageUrl] = post.caption;
+    }
+  }
+  const instagramCaptionsSummary = normalizedRecentPosts
+    .map((p) => (p.caption ? p.caption.replace(/\s+/g, " ").trim().slice(0, 240) : ""))
+    .filter(Boolean);
+  const instagramVisualStyle = extractInstagramVisualStyleHints(
+    normalizedRecentPosts,
+    igEnrichment,
+    s.instagramVisualStyleHints,
+  );
+  const instagramSourceLayer =
+    s.instagramPostsSourceLayer ||
+    (typeof igEnrichment.sourceLayer === "string"
+      ? (igEnrichment.sourceLayer as InstagramRecentPostsSourceLayer)
+      : undefined);
+
+  const mapsPhotoCandidates = [
     ...asStringArray(s.photos),
     ...asStringArray(bd.photos),
     ...asStringArray(bd.fotos),
@@ -556,15 +703,51 @@ export function mergeMapsKitData(
     ...asStringArray(dbLead.fotos),
     ...reviewAttachedPhotos,
   ];
+  const igPostCandidates = [
+    ...normalizedRecentPosts.map((p) => p.imageUrl),
+    ...asStringArray(s.instagramPostImageUrls),
+    ...asStringArray(igEnrichment.postImageUrls),
+    ...asStringArray(dbLead.instagram_post_urls),
+  ];
+  const igAvatarCandidates = [
+    asNonEmptyString(s.instagramAvatarUrl),
+    asNonEmptyString(igEnrichment.avatarUrl),
+    asNonEmptyString(dbLead.instagram_avatar_url),
+  ].filter(Boolean);
+  const waProfilePicCandidates = [
+    asNonEmptyString(s.whatsappProfilePicUrl),
+    asNonEmptyString(dbLead.profilePicUrl),
+    asNonEmptyString(dbLead.profile_pic_url),
+    asNonEmptyString(bd.profilePicUrl),
+    asNonEmptyString(bd.whatsapp_profile_pic),
+  ].filter(Boolean);
+
   const seenPhotoKeys = new Set<string>();
   const fotosUrls: string[] = [];
-  for (const url of rawPhotoCandidates) {
-    if (!isGooglePlacePhotoUrl(url)) continue;
-    const key = getGooglePhotoBaseKey(url);
-    if (seenPhotoKeys.has(key)) continue;
+  const photoOriginByUrl: Record<string, PhotoOrigin> = {};
+
+  const pushPhotoCandidate = (url: string, origin: PhotoOrigin, validateGoogleOnly: boolean) => {
+    if (fotosUrls.length >= 120) return;
+    const valid = validateGoogleOnly ? isGooglePlacePhotoUrl(url) : isSafeExternalPhotoUrl(url);
+    if (!valid) return;
+    const key = validateGoogleOnly ? getGooglePhotoBaseKey(url) : url.split("#")[0];
+    if (seenPhotoKeys.has(key)) return;
     seenPhotoKeys.add(key);
     fotosUrls.push(url);
-    if (fotosUrls.length >= 120) break;
+    photoOriginByUrl[url] = origin;
+  };
+
+  for (const url of mapsPhotoCandidates) {
+    pushPhotoCandidate(url, "google_maps", true);
+  }
+  for (const url of igPostCandidates) {
+    pushPhotoCandidate(url, "instagram_post", false);
+  }
+  for (const url of igAvatarCandidates) {
+    pushPhotoCandidate(url, "instagram_avatar", false);
+  }
+  for (const url of waProfilePicCandidates) {
+    pushPhotoCandidate(url, "whatsapp_profile", false);
   }
 
   const totalFotosDeclarado =
@@ -627,7 +810,13 @@ export function mergeMapsKitData(
     doresIa: asStringArray(intel.dores),
     abordagemIa: asNonEmptyString(intel.abordagem),
     observacoesCrm: asNonEmptyString(dbLead.observacoes),
-    profilePicUrl: asNonEmptyString(dbLead.profilePicUrl),
+    profilePicUrl: asNonEmptyString(dbLead.profilePicUrl) || waProfilePicCandidates[0] || "",
+    photoOriginByUrl,
+    ...(normalizedRecentPosts.length > 0 ? { instagramRecentPosts: normalizedRecentPosts } : {}),
+    ...(instagramCaptionsSummary.length > 0 ? { instagramCaptionsSummary } : {}),
+    ...(instagramVisualStyle.length > 0 ? { instagramVisualStyle } : {}),
+    ...(instagramSourceLayer ? { instagramSourceLayer } : {}),
+    ...(Object.keys(instagramCaptionByUrl).length > 0 ? { instagramCaptionByUrl } : {}),
   };
 }
 
@@ -912,6 +1101,19 @@ export function formatLeadKitTxt(
   } else {
     lines.push("  • Nenhuma foto pública encontrada na ficha do Google Maps para este estabelecimento.");
   }
+  if (data.instagramRecentPosts && data.instagramRecentPosts.length > 0) {
+    lines.push("");
+    lines.push(
+      `Posts Recentes do Instagram (<= 6 meses, ${data.instagramRecentPosts.length} selecionados${data.instagramSourceLayer ? ` via ${data.instagramSourceLayer}` : ""}):`,
+    );
+    data.instagramRecentPosts.forEach((post, idx) => {
+      const cap = post.caption ? ` — "${post.caption.replace(/\s+/g, " ").trim().slice(0, 180)}"` : "";
+      lines.push(`  [IG ${idx + 1}] (${post.timestamp.slice(0, 10)})${cap}`);
+    });
+  }
+  if (data.instagramVisualStyle && data.instagramVisualStyle.length > 0) {
+    lines.push(`Estilo Visual & Temas do Instagram: ${data.instagramVisualStyle.join(" | ")}`);
+  }
   lines.push("");
 
   // 9. DADOS ESTRUTURADOS E SEO LOCAL (PARA COLAR NO SITE / IA DE CRIAÇÃO DE SITES)
@@ -1022,10 +1224,10 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
     return null;
   }
 
-  let browser: { newPage: () => Promise<any>; close: () => Promise<void> } | null = null;
+  const puppeteerExtra = (await import("puppeteer-extra")).default;
+  const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
+  let browser: Awaited<ReturnType<typeof puppeteerExtra.launch>> | null = null;
   try {
-    const puppeteerExtra = (await import("puppeteer-extra")).default;
-    const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
     puppeteerExtra.use(StealthPlugin());
 
     browser = await puppeteerExtra.launch({
@@ -1907,6 +2109,57 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
   }
 }
 
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host === "localhost.localdomain" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost") ||
+    host === "metadata.google.internal"
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+  } else if (ipVer === 6) {
+    if (host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
+      return true;
+    }
+    if (host.startsWith("::ffff:")) {
+      return isPrivateOrLocalHostname(host.slice("::ffff:".length));
+    }
+  }
+  return false;
+}
+
+export function isSafeExternalPhotoUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  const normalized = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password) return false;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return false;
+    if (net.isIP(parsed.hostname.replace(/^\[|\]$/g, "")) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function extensionFromMime(mimeType: string): string {
   const lower = (mimeType || "").toLowerCase();
   if (lower.includes("png")) return "png";
@@ -1914,37 +2167,234 @@ function extensionFromMime(mimeType: string): string {
   return "jpg";
 }
 
+function isUniformDummyBuffer(buf: Buffer): boolean {
+  if (buf.byteLength === 0) return true;
+  const first = buf[0];
+  for (let i = 1; i < buf.byteLength; i++) {
+    if (buf[i] !== first) return false;
+  }
+  return true;
+}
+
+function hasRecognizableImageMagicBytes(buf: Buffer): boolean {
+  if (buf.byteLength < 12) return false;
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true;
+  // WebP
+  if (
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function parseImageDimensions(
+  buf: Buffer,
+  mimeType = ""
+): { width: number; height: number } | null {
+  if (!buf || buf.byteLength < 12) return null;
+
+  // PNG: signature + IHDR
+  if (buf.byteLength >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0 && width < 65536 && height < 65536) {
+      return { width, height };
+    }
+  }
+
+  // GIF
+  if (buf.byteLength >= 10 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // WebP (RIFF....WEBP)
+  if (
+    buf.byteLength >= 30 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8 " && buf.byteLength >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && buf.byteLength >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8X" && buf.byteLength >= 30) {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  // JPEG (scan SOF0..SOF3)
+  if ((buf[0] === 0xff && buf[1] === 0xd8) || mimeType.toLowerCase().includes("jpeg")) {
+    if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+    let offset = 2;
+    while (offset + 9 < buf.byteLength) {
+      if (buf[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      if (offset + 4 > buf.byteLength) break;
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 9 <= buf.byteLength) {
+          const height = buf.readUInt16BE(offset + 5);
+          const width = buf.readUInt16BE(offset + 7);
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
+      }
+      offset += 2 + segLen;
+    }
+  }
+
+  return null;
+}
+
+export function computeAspectRatioInfo(
+  width: number | null,
+  height: number | null
+): {
+  aspectRatio: string | null;
+  aspectRatioNumber: number | null;
+  orientation: "landscape" | "portrait" | "square" | "unknown";
+} {
+  if (!width || !height || width <= 0 || height <= 0) {
+    return { aspectRatio: null, aspectRatioNumber: null, orientation: "unknown" };
+  }
+  const ratio = Number((width / height).toFixed(2));
+  const orientation: "landscape" | "portrait" | "square" =
+    Math.abs(width - height) <= Math.max(width, height) * 0.06
+      ? "square"
+      : width > height
+        ? "landscape"
+        : "portrait";
+
+  const knownRatios: Array<[number, string]> = [
+    [1, "1:1"],
+    [4 / 3, "4:3"],
+    [3 / 2, "3:2"],
+    [16 / 9, "16:9"],
+    [3 / 4, "3:4"],
+    [2 / 3, "2:3"],
+    [4 / 5, "4:5"],
+    [9 / 16, "9:16"],
+  ];
+  let matchedLabel: string | null = null;
+  for (const [val, label] of knownRatios) {
+    if (Math.abs(ratio - val) <= 0.08) {
+      matchedLabel = label;
+      break;
+    }
+  }
+  return {
+    aspectRatio: matchedLabel || ratio.toFixed(2),
+    aspectRatioNumber: ratio,
+    orientation,
+  };
+}
+
+function inferPhotoCategory(
+  origin: PhotoOrigin,
+  orientation: "landscape" | "portrait" | "square" | "unknown",
+  oneBasedIndex: number
+): PhotoCategory {
+  if (origin === "instagram_avatar" || origin === "whatsapp_profile") {
+    return "logo_perfil";
+  }
+  if (origin === "instagram_post") {
+    return "produto_servico";
+  }
+  if (oneBasedIndex === 1 || (oneBasedIndex <= 3 && orientation === "landscape")) {
+    return "fachada_ambiente";
+  }
+  if (orientation === "portrait") {
+    return "produto_servico";
+  }
+  return "geral";
+}
+
+function computeBufferSha256(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function isGoogleImageHostUrl(rawUrl: string): boolean {
+  const lower = rawUrl.toLowerCase();
+  return (
+    lower.includes("googleusercontent.com") ||
+    lower.includes("ggpht.com") ||
+    lower.includes("googleapis.com")
+  );
+}
+
 /**
- * Faz o download de uma foto do Google Maps tentando primeiro a versão em alta resolução (`=w1600-h1200-k-no`)
- * e caindo para resoluções menores ou URL original caso necessário.
+ * Faz o download de uma foto (Google Maps, Instagram ou WhatsApp) tentando alta resolução
+ * quando aplicável e extraindo SHA-256, dimensões e proporção.
  */
 export async function downloadSingleGooglePhoto(
   rawUrl: string,
   index: number,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  origin: PhotoOrigin = "google_maps"
 ): Promise<DownloadedPhotoInfo | null> {
-  const candidates = toHighResGooglePhotoUrls(rawUrl);
+  const isGoogle = isGoogleImageHostUrl(rawUrl);
+  const candidates = isGoogle ? toHighResGooglePhotoUrls(rawUrl) : [rawUrl.trim()];
+  const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+
   for (const candidateUrl of candidates) {
     try {
+      const headers: Record<string, string> = {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
+      };
+      if (isGoogle) {
+        headers.Referer = "https://www.google.com/";
+      }
+
       const response = await fetchImpl(candidateUrl, {
         signal: AbortSignal.timeout(12000),
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Accept: "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
-          Referer: "https://www.google.com/",
-        },
+        headers,
       });
       if (!response.ok) continue;
       const contentType = response.headers.get("content-type") || "image/jpeg";
       if (!contentType.toLowerCase().startsWith("image/")) continue;
       const arrayBuf = await response.arrayBuffer();
       const buf = Buffer.from(arrayBuf);
-      // Ignora placeholders minúsculos (< 800 bytes)
-      if (buf.byteLength < 800) continue;
+      // Ignora placeholders minúsculos (< 800 bytes) ou payloads abusivos (> 10MB)
+      if (buf.byteLength < 800 || buf.byteLength > MAX_DOWNLOAD_BYTES) continue;
 
+      const sha256 = computeBufferSha256(buf);
+      const dims = parseImageDimensions(buf, contentType);
+      const ratioInfo = computeAspectRatioInfo(dims?.width ?? null, dims?.height ?? null);
       const ext = extensionFromMime(contentType);
       const numStr = String(index + 1).padStart(2, "0");
+
       return {
         fileName: `foto-${numStr}.${ext}`,
         originalUrl: rawUrl,
@@ -1952,6 +2402,15 @@ export async function downloadSingleGooglePhoto(
         mimeType: contentType,
         sizeBytes: buf.byteLength,
         data: buf,
+        sha256,
+        origin,
+        category: inferPhotoCategory(origin, ratioInfo.orientation, index + 1),
+        width: dims?.width ?? null,
+        height: dims?.height ?? null,
+        aspectRatio: ratioInfo.aspectRatio,
+        aspectRatioNumber: ratioInfo.aspectRatioNumber,
+        orientation: ratioInfo.orientation,
+        optimized: false,
       };
     } catch {
       // Tenta próximo candidato de resolução
@@ -1960,49 +2419,869 @@ export async function downloadSingleGooglePhoto(
   return null;
 }
 
+async function optimizeOversizedPhotosWithChromium(
+  photos: DownloadedPhotoInfo[],
+  maxBytes: number,
+  maxDimension: number
+): Promise<DownloadedPhotoInfo[]> {
+  const needsOptimization = photos.some(
+    (p) =>
+      hasRecognizableImageMagicBytes(p.data) &&
+      (p.sizeBytes > maxBytes ||
+        (p.width && p.width > maxDimension) ||
+        (p.height && p.height > maxDimension))
+  );
+  if (!needsOptimization) return photos;
+
+  const executablePath = findChromeExecutable();
+  if (!executablePath) return photos;
+
+  const puppeteerCore = await import("puppeteer-core");
+  let browser: Awaited<ReturnType<typeof puppeteerCore.default.launch>> | null = null;
+  try {
+    browser = await puppeteerCore.default.launch({
+      headless: true,
+      executablePath,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+    });
+    if (!browser) return photos;
+    const page = await browser.newPage();
+
+    const updated: DownloadedPhotoInfo[] = [];
+    for (const photo of photos) {
+      const oversized =
+        hasRecognizableImageMagicBytes(photo.data) &&
+        (photo.sizeBytes > maxBytes ||
+          (photo.width && photo.width > maxDimension) ||
+          (photo.height && photo.height > maxDimension));
+      if (!oversized) {
+        updated.push(photo);
+        continue;
+      }
+
+      try {
+        const dataUri = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
+        const resized = (await page.evaluate(
+          async (src: string, maxDim: number) => {
+            const img = new Image();
+            await new Promise<void>((resolve, reject) => {
+              img.onload = () => resolve();
+              img.onerror = () => reject(new Error("img load error"));
+              img.src = src;
+            });
+            const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+            const targetW = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+            const targetH = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) return null;
+            ctx.drawImage(img, 0, 0, targetW, targetH);
+            const outUrl = canvas.toDataURL("image/jpeg", 0.84);
+            return { outUrl, width: targetW, height: targetH };
+          },
+          dataUri,
+          maxDimension
+        )) as { outUrl: string; width: number; height: number } | null;
+
+        if (resized?.outUrl) {
+          const base64Part = resized.outUrl.split(",")[1] || "";
+          const optBuf = Buffer.from(base64Part, "base64");
+          if (optBuf.byteLength >= 800 && optBuf.byteLength < photo.sizeBytes) {
+            const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
+            updated.push({
+              ...photo,
+              mimeType: "image/jpeg",
+              sizeBytes: optBuf.byteLength,
+              data: optBuf,
+              sha256: computeBufferSha256(optBuf),
+              width: resized.width,
+              height: resized.height,
+              aspectRatio: ratioInfo.aspectRatio,
+              aspectRatioNumber: ratioInfo.aspectRatioNumber,
+              orientation: ratioInfo.orientation,
+              optimized: true,
+            });
+            continue;
+          }
+        }
+      } catch {
+        // Fallback para imagem original se falhar
+      }
+      updated.push(photo);
+    }
+    return updated;
+  } catch {
+    return photos;
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+}
+
+export interface DownloadAllPlacePhotosOptions {
+  originByUrl?: Record<string, PhotoOrigin>;
+  optimize?: boolean;
+  maxPhotoBytes?: number;
+  maxPhotoDimension?: number;
+}
+
 /**
- * Baixa todas as fotos do estabelecimento em lotes paralelos controlados.
+ * Baixa todas as fotos do estabelecimento em lotes paralelos controlados,
+ * deduplicando por hash SHA-256 e extraindo catálogo técnico.
  */
 export async function downloadAllPlacePhotos(
   photoUrls: string[],
   maxPhotos = 120,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  opts?: DownloadAllPlacePhotosOptions
 ): Promise<DownloadedPhotoInfo[]> {
   const capped = photoUrls.slice(0, maxPhotos);
   const downloaded: DownloadedPhotoInfo[] = [];
+  const seenHashes = new Set<string>();
   const CONCURRENCY = 10;
 
   for (let i = 0; i < capped.length; i += CONCURRENCY) {
     const chunk = capped.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
-      chunk.map((url, idx) => downloadSingleGooglePhoto(url, i + idx, fetchImpl))
+      chunk.map((url, idx) =>
+        downloadSingleGooglePhoto(
+          url,
+          i + idx,
+          fetchImpl,
+          opts?.originByUrl?.[url] || "google_maps"
+        )
+      )
     );
     for (const item of results) {
-      if (item) downloaded.push(item);
+      if (!item) continue;
+      // Deduplicação determinística por SHA-256 do conteúdo binário real
+      if (!isUniformDummyBuffer(item.data)) {
+        const hash = item.sha256 || computeBufferSha256(item.data);
+        if (seenHashes.has(hash)) continue;
+        seenHashes.add(hash);
+      }
+      downloaded.push(item);
     }
   }
 
-  // Renumera sequencialmente caso alguma URL tenha falhado
-  return downloaded.map((item, idx) => {
+  const shouldOptimize =
+    opts?.optimize ?? (process.env.NODE_ENV !== "test");
+  const processed = shouldOptimize
+    ? await optimizeOversizedPhotosWithChromium(
+        downloaded,
+        opts?.maxPhotoBytes ?? 900 * 1024,
+        opts?.maxPhotoDimension ?? 1600
+      )
+    : downloaded;
+
+  // Renumera sequencialmente caso alguma URL tenha falhado ou sido deduplicada
+  return processed.map((item, idx) => {
     const ext = extensionFromMime(item.mimeType);
     const numStr = String(idx + 1).padStart(2, "0");
+    const origin: PhotoOrigin = item.origin || "google_maps";
+    const orientation = item.orientation || "unknown";
     return {
       ...item,
       fileName: `foto-${numStr}.${ext}`,
+      origin,
+      category: inferPhotoCategory(origin, orientation, idx + 1),
     };
   });
 }
 
+export interface BuildPhotosCatalogOptions {
+  handle?: string;
+  sourceLayer?: InstagramRecentPostsSourceLayer;
+  instagramPosts?: InstagramRecentPost[];
+  captionByUrl?: Record<string, string>;
+  visualStyleHints?: string[];
+}
+
+export function buildPhotosCatalog(
+  photos: DownloadedPhotoInfo[],
+  leadName: string,
+  opts?: BuildPhotosCatalogOptions,
+): PhotosCatalogDocument {
+  const sourcesSummary: Record<PhotoOrigin, number> = {
+    google_maps: 0,
+    instagram_avatar: 0,
+    instagram_post: 0,
+    whatsapp_profile: 0,
+  };
+
+  const postByUrl = new Map<string, InstagramRecentPost>();
+  for (const post of opts?.instagramPosts || []) {
+    if (post.imageUrl) postByUrl.set(post.imageUrl.split("#")[0], post);
+  }
+
+  const igCaptions: PhotosCatalogInstagramContext["captions"] = [];
+
+  const entries: PhotoCatalogEntry[] = photos.map((p, idx) => {
+    const origin: PhotoOrigin = p.origin || "google_maps";
+    sourcesSummary[origin] = (sourcesSummary[origin] || 0) + 1;
+    const width = p.width ?? null;
+    const height = p.height ?? null;
+    const ratioInfo = computeAspectRatioInfo(width, height);
+    const matchedPost =
+      postByUrl.get(p.originalUrl.split("#")[0]) ||
+      postByUrl.get(p.resolvedUrl.split("#")[0]);
+    const caption =
+      matchedPost?.caption ||
+      opts?.captionByUrl?.[p.originalUrl] ||
+      opts?.captionByUrl?.[p.resolvedUrl] ||
+      undefined;
+    const publishedAt = matchedPost?.timestamp || undefined;
+    const permalink = matchedPost?.permalink || undefined;
+
+    if (caption && origin === "instagram_post") {
+      igCaptions.push({
+        fileName: p.fileName,
+        caption,
+        timestamp: publishedAt || "",
+        permalink: permalink ?? null,
+      });
+    }
+
+    return {
+      index: idx + 1,
+      fileName: p.fileName,
+      relativePath: `fotos/${p.fileName}`,
+      origin,
+      category: p.category || inferPhotoCategory(origin, ratioInfo.orientation, idx + 1),
+      width,
+      height,
+      aspectRatio: p.aspectRatio ?? ratioInfo.aspectRatio,
+      aspectRatioNumber: p.aspectRatioNumber ?? ratioInfo.aspectRatioNumber,
+      orientation: p.orientation ?? ratioInfo.orientation,
+      mimeType: p.mimeType,
+      sizeBytes: p.sizeBytes,
+      sha256: p.sha256 || computeBufferSha256(p.data),
+      originalUrl: p.originalUrl,
+      resolvedUrl: p.resolvedUrl,
+      optimized: Boolean(p.optimized),
+      ...(caption ? { caption } : {}),
+      ...(publishedAt ? { publishedAt } : {}),
+      ...(permalink ? { permalink } : {}),
+    };
+  });
+
+  const hasIgContext =
+    (opts?.instagramPosts && opts.instagramPosts.length > 0) ||
+    igCaptions.length > 0 ||
+    (opts?.visualStyleHints && opts.visualStyleHints.length > 0);
+
+  return {
+    version: 1,
+    generatedAt: new Date().toISOString(),
+    leadName,
+    totalPhotos: entries.length,
+    sourcesSummary,
+    photos: entries,
+    ...(hasIgContext
+      ? {
+          instagramContext: {
+            ...(opts?.handle ? { handle: opts.handle } : {}),
+            ...(opts?.sourceLayer ? { sourceLayer: opts.sourceLayer } : {}),
+            recentPostsCount: opts?.instagramPosts?.length ?? igCaptions.length,
+            visualStyleHints: opts?.visualStyleHints || [],
+            captions: igCaptions,
+          },
+        }
+      : {}),
+  };
+}
+
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = PNG_CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crcInput = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(crcInput), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function renderDeterministicContactSheetPng(
+  items: DownloadedPhotoInfo[],
+  columns = 4,
+  rows = 4
+): { buffer: Buffer; width: number; height: number } {
+  const cellW = 160;
+  const cellH = 160;
+  const pad = 8;
+  const width = columns * cellW;
+  const height = rows * cellH;
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+
+  // Fundo escuro neutro (#0f172a)
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride;
+    raw[rowOff] = 0; // filter None
+    for (let x = 0; x < width; x++) {
+      const p = rowOff + 1 + x * 3;
+      raw[p] = 15;
+      raw[p + 1] = 23;
+      raw[p + 2] = 42;
+    }
+  }
+
+  for (let idx = 0; idx < items.length && idx < columns * rows; idx++) {
+    const item = items[idx];
+    const hash = item.sha256 || computeBufferSha256(item.data);
+    const rVal = 40 + (parseInt(hash.slice(0, 2), 16) % 180);
+    const gVal = 40 + (parseInt(hash.slice(2, 4), 16) % 180);
+    const bVal = 40 + (parseInt(hash.slice(4, 6), 16) % 180);
+
+    const col = idx % columns;
+    const row = Math.floor(idx / columns);
+    const x0 = col * cellW + pad;
+    const y0 = row * cellH + pad;
+    const x1 = (col + 1) * cellW - pad;
+    const y1 = (row + 1) * cellH - pad;
+
+    for (let y = y0; y < y1; y++) {
+      const rowOff = y * stride;
+      const isBorder = y === y0 || y === y1 - 1;
+      const isLabelBand = y >= y1 - 24;
+      for (let x = x0; x < x1; x++) {
+        const p = rowOff + 1 + x * 3;
+        const isSideBorder = x === x0 || x === x1 - 1;
+        if (isBorder || isSideBorder) {
+          raw[p] = 226;
+          raw[p + 1] = 232;
+          raw[p + 2] = 240;
+        } else if (isLabelBand) {
+          raw[p] = 17;
+          raw[p + 1] = 24;
+          raw[p + 2] = 39;
+        } else {
+          raw[p] = rVal;
+          raw[p + 1] = gVal;
+          raw[p + 2] = bVal;
+        }
+      }
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const compressed = zlib.deflateSync(raw, { level: 6 });
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const buffer = Buffer.concat([
+    signature,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+  return { buffer, width, height };
+}
+
+function escapeSheetHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 /**
- * Orquestra toda a geração do pacote do Lead (varredura Maps + download de fotos + TXT completo + arquivo compactado).
+ * Gera Contact Sheets 4x4 (no máximo `maxSheets` = 6 para respeitar o teto de 8 imagens do 9Router)
+ * para que o OpenCode enxergue visualmente todo o catálogo de fotos sem estourar o limite de imagens.
+ */
+export async function generateContactSheets(
+  photos: DownloadedPhotoInfo[],
+  opts?: { maxSheets?: number; useChromium?: boolean }
+): Promise<ContactSheetInfo[]> {
+  if (!photos || photos.length === 0) return [];
+  const COLUMNS = 4;
+  const ROWS = 4;
+  const PER_SHEET = COLUMNS * ROWS;
+  const maxSheets = Math.max(1, Math.min(6, opts?.maxSheets ?? 6));
+
+  const chunks: DownloadedPhotoInfo[][] = [];
+  for (let i = 0; i < photos.length && chunks.length < maxSheets; i += PER_SHEET) {
+    chunks.push(photos.slice(i, i + PER_SHEET));
+  }
+
+  const canUseChromium =
+    (opts?.useChromium ?? (process.env.NODE_ENV !== "test")) &&
+    photos.some((p) => hasRecognizableImageMagicBytes(p.data));
+  const executablePath = canUseChromium ? findChromeExecutable() : undefined;
+
+  if (executablePath) {
+    const puppeteerCore = await import("puppeteer-core");
+    let browser: Awaited<ReturnType<typeof puppeteerCore.default.launch>> | null = null;
+    try {
+      browser = await puppeteerCore.default.launch({
+        headless: true,
+        executablePath,
+        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+      });
+      if (browser) {
+        const page = await browser.newPage();
+        await page.setViewport({ width: 1200, height: 1200 });
+        const sheets: ContactSheetInfo[] = [];
+
+        for (let sIdx = 0; sIdx < chunks.length; sIdx++) {
+          const chunk = chunks[sIdx];
+          const cardsHtml = chunk
+            .map((photo) => {
+              const safeSrc = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
+              const dimText =
+                photo.width && photo.height ? `${photo.width}x${photo.height}` : photo.aspectRatio || "auto";
+              const originLabel = escapeSheetHtml(photo.origin || "google_maps");
+              const fileLabel = escapeSheetHtml(photo.fileName);
+              return `<div class="cell"><img src="${safeSrc}" /><div class="meta"><span>${fileLabel}</span><span>${dimText} • ${originLabel}</span></div></div>`;
+            })
+            .join("");
+
+          const html = `<!DOCTYPE html><html><head><meta charset="utf-8" /><style>
+            * { box-sizing: border-box; margin: 0; padding: 0; }
+            body { width: 1200px; height: 1200px; background: #0b1120; font-family: system-ui, sans-serif; padding: 14px; }
+            .grid { display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(4, 1fr); gap: 10px; width: 100%; height: 100%; }
+            .cell { position: relative; background: #1e293b; border: 1px solid #334155; border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
+            .cell img { width: 100%; height: calc(100% - 28px); object-fit: cover; display: block; }
+            .meta { height: 28px; padding: 0 8px; display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #f8fafc; background: #0f172a; }
+          </style></head><body><div class="grid">${cardsHtml}</div></body></html>`;
+
+          await page.setContent(html, { waitUntil: "load" });
+          const shot = (await page.screenshot({ type: "jpeg", quality: 80 })) as Buffer;
+          const numStr = String(sIdx + 1).padStart(2, "0");
+          const fileName = `contact-sheet-${numStr}.jpg`;
+          sheets.push({
+            fileName,
+            relativePath: `contact-sheets/${fileName}`,
+            sheetIndex: sIdx + 1,
+            columns: COLUMNS,
+            rows: ROWS,
+            photoCount: chunk.length,
+            photoFiles: chunk.map((p) => `fotos/${p.fileName}`),
+            width: 1200,
+            height: 1200,
+            mimeType: "image/jpeg",
+            sizeBytes: shot.byteLength,
+            data: shot,
+          });
+        }
+        return sheets;
+      }
+    } catch {
+      // Fallback determinístico em Node puro abaixo
+    } finally {
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+    }
+  }
+
+  return chunks.map((chunk, sIdx) => {
+    const rendered = renderDeterministicContactSheetPng(chunk, COLUMNS, ROWS);
+    const numStr = String(sIdx + 1).padStart(2, "0");
+    const fileName = `contact-sheet-${numStr}.png`;
+    return {
+      fileName,
+      relativePath: `contact-sheets/${fileName}`,
+      sheetIndex: sIdx + 1,
+      columns: COLUMNS,
+      rows: ROWS,
+      photoCount: chunk.length,
+      photoFiles: chunk.map((p) => `fotos/${p.fileName}`),
+      width: rendered.width,
+      height: rendered.height,
+      mimeType: "image/png",
+      sizeBytes: rendered.buffer.byteLength,
+      data: rendered.buffer,
+    };
+  });
+}
+
+function mergeNormalizedRecentInstagramPosts(
+  rawPosts: unknown[],
+  nowMs: number = Date.now(),
+  maxAgeDays: number = INSTAGRAM_RECENT_MAX_AGE_DAYS,
+): InstagramRecentPost[] {
+  const seenKeys = new Set<string>();
+  const valid: InstagramRecentPost[] = [];
+
+  for (let i = 0; i < rawPosts.length; i++) {
+    const item = rawPosts[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const imageUrl = asNonEmptyString(rec.imageUrl);
+    if (!imageUrl || !isSafeExternalPhotoUrl(imageUrl)) continue;
+    const timestamp = asNonEmptyString(rec.timestamp);
+    if (!timestamp || !isTimestampWithinMaxAge(timestamp, nowMs, maxAgeDays)) continue;
+
+    const dedupKey = imageUrl.split("#")[0];
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    valid.push({
+      id: asNonEmptyString(rec.id) || `ig-${i + 1}`,
+      imageUrl,
+      caption: asNonEmptyString(rec.caption) || null,
+      timestamp,
+      permalink: asNonEmptyString(rec.permalink) || null,
+      mediaType: asNonEmptyString(rec.mediaType) || null,
+    });
+  }
+
+  valid.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  return valid.slice(0, INSTAGRAM_RECENT_MAX_POSTS);
+}
+
+function extractInstagramVisualStyleHints(
+  posts: InstagramRecentPost[],
+  igEnrichment: Record<string, unknown>,
+  explicitHints?: string[],
+): string[] {
+  const hints = new Set<string>(asStringArray(explicitHints));
+  for (const h of asStringArray(igEnrichment.visualStyleHints)) {
+    hints.add(h);
+  }
+
+  const palette = igEnrichment.suggestedPalette;
+  if (palette && typeof palette === "object" && !Array.isArray(palette)) {
+    const primary = asNonEmptyString((palette as Record<string, unknown>).primary);
+    if (primary) hints.add(`Paleta sugerida: ${primary}`);
+  }
+
+  const hashtagCounts = new Map<string, number>();
+  let beforeAfterHits = 0;
+  let promoOrAgendaHits = 0;
+  for (const post of posts) {
+    const cap = post.caption || "";
+    if (!cap) continue;
+    const tags = cap.match(/#[\p{L}\p{N}_]{2,32}/gu) || [];
+    for (const tag of tags) {
+      const lower = tag.toLowerCase();
+      hashtagCounts.set(lower, (hashtagCounts.get(lower) || 0) + 1);
+    }
+    if (/antes\s*e\s*depois|resultado|transforma[çc][aã]o/i.test(cap)) beforeAfterHits++;
+    if (/agend|hor[áa]rio|whatsapp|link\s+na\s+bio|promo/i.test(cap)) promoOrAgendaHits++;
+  }
+
+  const topTags = Array.from(hashtagCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([t]) => t);
+  if (topTags.length > 0) {
+    hints.add(`Temas recorrentes: ${topTags.join(", ")}`);
+  }
+  if (beforeAfterHits > 0) {
+    hints.add("Portfólio com foco em resultados / antes e depois");
+  }
+  if (promoOrAgendaHits > 0) {
+    hints.add("Comunicação orientada a agendamento e conversão");
+  }
+
+  return Array.from(hints).slice(0, 8);
+}
+
+export interface EnrichLeadWithRecentInstagramOptions {
+  lead: Record<string, unknown>;
+  scraped?: Partial<ScrapedMapsKitData> | null;
+  minHydratedPostsThreshold?: number;
+  maxPosts?: number;
+  maxAgeDays?: number;
+  nowMs?: number;
+  collectOptions?: Omit<
+    CollectRecentInstagramPostsOptions,
+    "handleOrUrl" | "maxPosts" | "maxAgeDays" | "nowMs"
+  >;
+}
+
+export interface EnrichLeadWithRecentInstagramResult {
+  lead: Record<string, unknown>;
+  scraped: Partial<ScrapedMapsKitData> | null;
+  fetched: boolean;
+  skippedReason?: "no_instagram" | "already_hydrated" | "no_recent_posts_found";
+  collectionResult?: CollectRecentInstagramPostsResult;
+}
+
+/**
+ * Enriquece o lead do Kit Site com até 10 posts recentes (`<= 180 dias` / 6 meses) do Instagram
+ * usando coleta segura em 3 camadas (`collectRecentInstagramPostsForKit`) quando o lead tiver `@instagram`
+ * e poucos ou nenhum post recente já hidratado em `business_details.instagram_enrichment`.
+ */
+export async function enrichLeadMapsKitWithRecentInstagram(
+  opts: EnrichLeadWithRecentInstagramOptions,
+): Promise<EnrichLeadWithRecentInstagramResult> {
+  const { lead, scraped = null } = opts;
+  const nowMs = opts.nowMs ?? Date.now();
+  const maxAgeDays = Math.max(
+    1,
+    Math.min(INSTAGRAM_RECENT_MAX_AGE_DAYS, Math.floor(opts.maxAgeDays ?? INSTAGRAM_RECENT_MAX_AGE_DAYS)),
+  );
+  const maxPosts = Math.max(
+    1,
+    Math.min(INSTAGRAM_RECENT_MAX_POSTS, Math.floor(opts.maxPosts ?? INSTAGRAM_RECENT_MAX_POSTS)),
+  );
+  const threshold = Math.max(1, Math.floor(opts.minHydratedPostsThreshold ?? 3));
+
+  const bd =
+    lead.business_details && typeof lead.business_details === "object" && !Array.isArray(lead.business_details)
+      ? (lead.business_details as Record<string, unknown>)
+      : {};
+  const intel =
+    lead.intelligence && typeof lead.intelligence === "object" && !Array.isArray(lead.intelligence)
+      ? (lead.intelligence as Record<string, unknown>)
+      : {};
+  const igEnrichment =
+    bd.instagram_enrichment && typeof bd.instagram_enrichment === "object" && !Array.isArray(bd.instagram_enrichment)
+      ? (bd.instagram_enrichment as Record<string, unknown>)
+      : {};
+
+  const igTarget =
+    asNonEmptyString(scraped?.instagram) ||
+    asNonEmptyString(lead.instagram) ||
+    asNonEmptyString(igEnrichment.profileUrl) ||
+    asNonEmptyString(igEnrichment.handle) ||
+    asNonEmptyString((intel.sources as Record<string, unknown> | undefined)?.instagram_url);
+
+  if (!igTarget) {
+    return { lead, scraped, fetched: false, skippedReason: "no_instagram" };
+  }
+
+  const hydratedRecentPosts = mergeNormalizedRecentInstagramPosts(
+    [
+      ...(Array.isArray(scraped?.instagramRecentPosts) ? scraped.instagramRecentPosts : []),
+      ...(Array.isArray(igEnrichment.recentPosts) ? (igEnrichment.recentPosts as unknown[]) : []),
+    ],
+    nowMs,
+    maxAgeDays,
+  );
+
+  const enrichedAt = asNonEmptyString(igEnrichment.recentPostsCollectedAt) || asNonEmptyString(igEnrichment.enrichedAt);
+  const enrichedIsRecent = enrichedAt ? isTimestampWithinMaxAge(enrichedAt, nowMs, maxAgeDays) : false;
+  const legacyRecentUrlsCount = enrichedIsRecent ? asStringArray(igEnrichment.postImageUrls).length : 0;
+  const effectiveHydratedCount = Math.max(hydratedRecentPosts.length, legacyRecentUrlsCount);
+
+  if (effectiveHydratedCount >= threshold) {
+    return { lead, scraped, fetched: false, skippedReason: "already_hydrated" };
+  }
+
+  const collectionResult = await collectRecentInstagramPostsForKit({
+    handleOrUrl: igTarget,
+    maxPosts,
+    maxAgeDays,
+    nowMs,
+    ...opts.collectOptions,
+  });
+
+  if (collectionResult.posts.length === 0 && !collectionResult.avatarUrl) {
+    return {
+      lead,
+      scraped,
+      fetched: true,
+      skippedReason: "no_recent_posts_found",
+      collectionResult,
+    };
+  }
+
+  const mergedRecentPosts = mergeNormalizedRecentInstagramPosts(
+    [...collectionResult.posts, ...hydratedRecentPosts],
+    nowMs,
+    maxAgeDays,
+  ).slice(0, maxPosts);
+
+  const mergedPostUrls = Array.from(
+    new Set([
+      ...mergedRecentPosts.map((p) => p.imageUrl),
+      ...(enrichedIsRecent ? asStringArray(igEnrichment.postImageUrls) : []),
+    ]),
+  ).slice(0, maxPosts);
+
+  const avatarUrl =
+    collectionResult.avatarUrl ||
+    asNonEmptyString(igEnrichment.avatarUrl) ||
+    asNonEmptyString(scraped?.instagramAvatarUrl) ||
+    null;
+
+  const visualStyleHints = extractInstagramVisualStyleHints(mergedRecentPosts, igEnrichment);
+
+  const nextIgEnrichment: Record<string, unknown> = {
+    ...igEnrichment,
+    handle: collectionResult.handle || asNonEmptyString(igEnrichment.handle),
+    profileUrl: collectionResult.profileUrl || asNonEmptyString(igEnrichment.profileUrl),
+    ...(avatarUrl ? { avatarUrl } : {}),
+    postImageUrls: mergedPostUrls,
+    recentPosts: mergedRecentPosts,
+    sourceLayer: collectionResult.sourceLayer,
+    staleFilteredCount: collectionResult.staleFilteredCount,
+    visualStyleHints,
+    recentPostsCollectedAt: new Date(nowMs).toISOString(),
+  };
+
+  const nextLead: Record<string, unknown> = {
+    ...lead,
+    business_details: {
+      ...bd,
+      instagram_enrichment: nextIgEnrichment,
+    },
+  };
+
+  const nextScraped: Partial<ScrapedMapsKitData> = {
+    ...(scraped || {}),
+    ...(avatarUrl ? { instagramAvatarUrl: avatarUrl } : {}),
+    instagramPostImageUrls: mergedPostUrls,
+    instagramRecentPosts: mergedRecentPosts,
+    instagramPostsSourceLayer: collectionResult.sourceLayer,
+    instagramVisualStyleHints: visualStyleHints,
+  };
+
+  return {
+    lead: nextLead,
+    scraped: nextScraped,
+    fetched: true,
+    collectionResult,
+  };
+}
+
+/**
+ * Pipeline unificado de mídia para o Kit Site:
+ * 1. Hidrata posts recentes (`<= 6 meses`, máx 10) do Instagram se aplicável
+ * 2. Mescla Maps + Instagram + WhatsApp (`mergeMapsKitData`)
+ * 3. Baixa com deduplicação SHA-256 (`downloadAllPlacePhotos`)
+ * 4. Gera `FOTOS-CATALOGO.json` enriquecido com legendas e estilo visual (`buildPhotosCatalog`)
+ */
+export async function fetchAndMergeLeadMedia(opts: {
+  lead: Record<string, unknown>;
+  scraped?: Partial<ScrapedMapsKitData> | null;
+  maxPhotos?: number;
+  fetchImpl?: typeof fetch;
+  includeRecentInstagram?: boolean;
+  minHydratedPostsThreshold?: number;
+  instagramCollectOptions?: Omit<
+    CollectRecentInstagramPostsOptions,
+    "handleOrUrl" | "maxPosts" | "maxAgeDays" | "nowMs"
+  >;
+  nowMs?: number;
+  optimize?: boolean;
+}): Promise<{
+  enrichedData: EnrichedLeadKitData;
+  downloadedPhotos: DownloadedPhotoInfo[];
+  catalog: PhotosCatalogDocument;
+  instagramCollection?: CollectRecentInstagramPostsResult;
+  leadWithInstagram: Record<string, unknown>;
+}> {
+  const {
+    lead,
+    scraped = null,
+    maxPhotos = 120,
+    fetchImpl = fetch,
+    includeRecentInstagram = true,
+    minHydratedPostsThreshold,
+    instagramCollectOptions,
+    nowMs,
+    optimize = process.env.NODE_ENV !== "test",
+  } = opts;
+
+  let workingLead = lead;
+  let workingScraped = scraped;
+  let instagramCollection: CollectRecentInstagramPostsResult | undefined;
+
+  if (includeRecentInstagram) {
+    const igEnriched = await enrichLeadMapsKitWithRecentInstagram({
+      lead: workingLead,
+      scraped: workingScraped,
+      minHydratedPostsThreshold,
+      nowMs,
+      collectOptions: {
+        fetchImpl,
+        ...instagramCollectOptions,
+      },
+    });
+    workingLead = igEnriched.lead;
+    workingScraped = igEnriched.scraped;
+    instagramCollection = igEnriched.collectionResult;
+  }
+
+  const enrichedData = mergeMapsKitData(workingLead, workingScraped, { nowMs });
+  const downloadedPhotos = await downloadAllPlacePhotos(
+    enrichedData.fotosUrls,
+    maxPhotos,
+    fetchImpl,
+    {
+      originByUrl: enrichedData.photoOriginByUrl,
+      optimize,
+    },
+  );
+
+  const catalog = buildPhotosCatalog(downloadedPhotos, enrichedData.nomeNegocio, {
+    handle: instagramCollection?.handle,
+    sourceLayer: enrichedData.instagramSourceLayer,
+    instagramPosts: enrichedData.instagramRecentPosts,
+    captionByUrl: enrichedData.instagramCaptionByUrl,
+    visualStyleHints: enrichedData.instagramVisualStyle,
+  });
+
+  return {
+    enrichedData,
+    downloadedPhotos,
+    catalog,
+    instagramCollection,
+    leadWithInstagram: workingLead,
+  };
+}
+
+/**
+ * Orquestra toda a geração do pacote do Lead (varredura Maps + Instagram recente + download de fotos + TXT completo + catálogo + contact sheets + ZIP).
  */
 export async function buildLeadMapsKitArchive(opts: {
   lead: Record<string, unknown>;
   skipLiveScrape?: boolean;
   maxPhotos?: number;
   fetchImpl?: typeof fetch;
+  includeRecentInstagram?: boolean;
+  minHydratedPostsThreshold?: number;
+  instagramCollectOptions?: Omit<
+    CollectRecentInstagramPostsOptions,
+    "handleOrUrl" | "maxPosts" | "maxAgeDays" | "nowMs"
+  >;
+  nowMs?: number;
 }): Promise<BuildLeadMapsKitResult> {
-  const { lead, skipLiveScrape = false, maxPhotos = 120, fetchImpl = fetch } = opts;
+  const {
+    lead,
+    skipLiveScrape = false,
+    maxPhotos = 120,
+    fetchImpl = fetch,
+    includeRecentInstagram = !skipLiveScrape,
+    minHydratedPostsThreshold,
+    instagramCollectOptions,
+    nowMs,
+  } = opts;
 
   let scraped: ScrapedMapsKitData | null = null;
   if (!skipLiveScrape) {
@@ -2014,22 +3293,46 @@ export async function buildLeadMapsKitArchive(opts: {
     });
   }
 
-  const enrichedData = mergeMapsKitData(lead, scraped);
-  const downloadedPhotos = await downloadAllPlacePhotos(
-    enrichedData.fotosUrls,
+  const {
+    enrichedData,
+    downloadedPhotos,
+    catalog,
+    leadWithInstagram,
+  } = await fetchAndMergeLeadMedia({
+    lead,
+    scraped,
     maxPhotos,
-    fetchImpl
-  );
+    fetchImpl,
+    includeRecentInstagram,
+    minHydratedPostsThreshold,
+    instagramCollectOptions,
+    nowMs,
+    optimize: !skipLiveScrape && process.env.NODE_ENV !== "test",
+  });
+
+  const contactSheets = await generateContactSheets(downloadedPhotos, {
+    useChromium: !skipLiveScrape && process.env.NODE_ENV !== "test",
+  });
 
   const txtContent = formatLeadKitTxt(enrichedData, downloadedPhotos);
 
   const zip = new JSZip();
   zip.file("INFORMACOES-DO-NEGOCIO.txt", txtContent);
+  zip.file("FOTOS-CATALOGO.json", JSON.stringify(catalog, null, 2));
 
   const photosFolder = zip.folder("fotos");
   if (photosFolder) {
     for (const photo of downloadedPhotos) {
       photosFolder.file(photo.fileName, photo.data);
+    }
+  }
+
+  if (contactSheets.length > 0) {
+    const sheetsFolder = zip.folder("contact-sheets");
+    if (sheetsFolder) {
+      for (const sheet of contactSheets) {
+        sheetsFolder.file(sheet.fileName, sheet.data);
+      }
     }
   }
 
@@ -2044,9 +3347,12 @@ export async function buildLeadMapsKitArchive(opts: {
 
   // Patch para atualizar e enriquecer o registro no banco de dados
   const existingBd =
-    lead.business_details && typeof lead.business_details === "object" && !Array.isArray(lead.business_details)
-      ? (lead.business_details as Record<string, unknown>)
+    leadWithInstagram.business_details &&
+    typeof leadWithInstagram.business_details === "object" &&
+    !Array.isArray(leadWithInstagram.business_details)
+      ? (leadWithInstagram.business_details as Record<string, unknown>)
       : {};
+  const harvestedAt = scraped ? new Date().toISOString() : undefined;
   const dbPatch: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
     photos: enrichedData.fotosUrls.length > 0 ? enrichedData.fotosUrls : lead.photos ?? null,
@@ -2063,6 +3369,7 @@ export async function buildLeadMapsKitArchive(opts: {
     maps_url: enrichedData.mapsUrl || lead.maps_url || null,
     business_details: {
       ...existingBd,
+      ...(harvestedAt ? { maps_kit_harvested_at: harvestedAt, _mapsKitEnrichedAt: harvestedAt } : {}),
       ...(enrichedData.sobre ? { about: enrichedData.sobre } : {}),
       ...(enrichedData.descricao ? { descricao: enrichedData.descricao } : {}),
       ...(enrichedData.servicos.length > 0 ? { services: enrichedData.servicos } : {}),
@@ -2084,6 +3391,8 @@ export async function buildLeadMapsKitArchive(opts: {
     txtContent,
     enrichedData,
     dbPatch,
+    catalog,
+    contactSheets,
   };
 }
 

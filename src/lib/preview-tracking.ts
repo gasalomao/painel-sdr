@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
+import { getVerifiedPreviewDomainOriginForClient } from "@/lib/preview-domains";
 
 export const PREVIEW_TRACK_PREFIX = "preview_track:";
 export const PREVIEW_KIT_CONFIG_PREFIX = "preview_kit_config:";
@@ -322,8 +323,13 @@ export async function createTrackedPreviewUrl(
     return { trackedUrl: targetUrl, token: null, tracked: false };
   }
 
-  const storedKit = await getStoredPreviewKitConfig(params.clientId);
-  const baseUrl = resolvePreviewTrackingBaseUrl(params.baseUrl || storedKit?.customBaseUrl || null);
+  const [storedKit, verifiedDomainOrigin] = await Promise.all([
+    getStoredPreviewKitConfig(params.clientId),
+    getVerifiedPreviewDomainOriginForClient(params.clientId),
+  ]);
+  const baseUrl = resolvePreviewTrackingBaseUrl(
+    params.baseUrl || verifiedDomainOrigin || storedKit?.customBaseUrl || null
+  );
   if (!baseUrl) {
     return { trackedUrl: targetUrl, token: null, tracked: false };
   }

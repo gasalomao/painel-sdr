@@ -294,13 +294,13 @@ describe("Proposal Generator, Gov.br Contract & CRM Upsell 2026", () => {
     const unauthRes = await getTemplateRoute(new NextRequest("http://localhost/api/proposals/template"));
     expect(unauthRes.status).toBe(401);
 
-    // 2. Tenant A saves custom template in app_settings under proposal_template:tenant-a
+    // 2. Tenant A (com feature proposals habilitada) saves custom template in app_settings under proposal_template:tenant-a
     mockRequireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-a",
       isAdmin: false,
       impersonating: false,
-      claims: {},
+      claims: { features: { proposals: true, prospeccao_sites: true } },
     });
 
     const putRes = await putTemplateRoute(
@@ -348,13 +348,13 @@ describe("Proposal Generator, Gov.br Contract & CRM Upsell 2026", () => {
     expect(created.proposal.pricing.oneTimeTotal).toBe(1800);
     expect(created.publicUrl).toBe(`/proposta/${created.proposal.token}`);
 
-    // 4. Tenant B cannot read or patch Tenant A's proposal
+    // 4. Tenant B (com feature proposals) cannot read or patch Tenant A's proposal
     mockRequireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-b",
       isAdmin: false,
       impersonating: false,
-      claims: {},
+      claims: { features: { proposals: true, prospeccao_sites: true } },
     });
 
     const crossGet = await getProposalsRoute(

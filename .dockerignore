@@ -26,7 +26,15 @@ build
 .env.*
 
 # Agent / Workspace / Legacy artifacts
-.opencode/
+.opencode/*
+!.opencode/opencode.json
+!.opencode/skills
+.opencode/skills/*
+!.opencode/skills/impeccable
+!.opencode/skills/impeccable/**
+.opencode/node_modules/
+.opencode/skills/impeccable/scripts/bin/windows-x64/
+.opencode/skills/impeccable/scripts/bin/darwin-*/
 .autopilot/
 .whisper/
 .deepseek-chat/

@@ -12,9 +12,12 @@ import {
 import {
   CalendarDays, Plus, Trash2, CheckCircle2, AlertCircle, X, Clock,
   Loader2, ChevronLeft, ChevronRight, RefreshCw, Bot, Send, Link2,
-  ExternalLink,
+  ExternalLink, Video, MessageSquare, ShieldCheck, Globe, Sparkles,
 } from "lucide-react";
+import { Input } from "@/components/ui/input";
+import type { MeetingBriefing } from "@/lib/agent/calendar-tools";
 import { cn } from "@/lib/utils";
+import { openGoogleCalendarOAuth } from "@/lib/google-oauth-popup";
 import { ConnectGoogleDialog } from "@/components/connect-google-dialog";
 import { CalendarStatusBar } from "@/components/calendar-status-bar";
 import { SendFollowupDialog } from "@/components/send-followup-dialog";
@@ -67,6 +70,30 @@ function fmtDateLong(d: Date) {
   return d.toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "long", year: "numeric" });
 }
 
+function readMeetingBriefing(metadata: Appointment["metadata"]): MeetingBriefing | null {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const raw = metadata.meeting_briefing;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<MeetingBriefing>;
+  if (!candidate.lead || !candidate.quickAccess) return null;
+  return candidate as MeetingBriefing;
+}
+
+function resolveMeetLinkForAppt(appt: Appointment, briefing: MeetingBriefing | null): string | null {
+  if (briefing?.quickAccess?.meetLink) return briefing.quickAccess.meetLink;
+  const metaLink = appt.metadata && typeof appt.metadata.meet_link === "string" ? appt.metadata.meet_link : null;
+  if (metaLink) return metaLink;
+  return (
+    appt.conference_data?.hangoutLink ||
+    appt.conference_data?.entryPoints?.find((e) => e.entryPointType === "video")?.uri ||
+    null
+  );
+}
+
+function getErrMessage(err: unknown): string {
+  return err instanceof Error ? err.message : "Erro inesperado";
+}
+
 export default function CalendarioPage() {
   // Default = "month" (mais útil pra ter visão geral do que vem).
   // Antes era "day" → usuário tinha que navegar dia a dia pra ver o mês.
@@ -89,8 +116,13 @@ export default function CalendarioPage() {
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string; link?: string | null } | null>(null);
   // Conectar Google + Enviar follow-up
   const [connectGoogleOpen, setConnectGoogleOpen] = useState(false);
+  const [agentsLoaded, setAgentsLoaded] = useState(false);
+  const [platformGoogleConfigured, setPlatformGoogleConfigured] = useState(true);
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
   const [sendFollowupAppt, setSendFollowupAppt] = useState<Appointment | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [postCallBusyKey, setPostCallBusyKey] = useState<string | null>(null);
+  const [postCallDocByAppt, setPostCallDocByAppt] = useState<Record<string, string>>({});
 
   const { from, to } = useMemo(() => {
     if (view === "day") return { from: startOfDay(anchor), to: endOfDay(anchor) };
@@ -107,10 +139,17 @@ export default function CalendarioPage() {
     try {
       const r = await fetch("/api/agents", { cache: "no-store" });
       const d = await r.json();
-      if (d.ok) setAgents(d.agents || []);
+      if (d.ok) {
+        setAgents(d.agents || []);
+        if (typeof d.platform_google_configured === "boolean") {
+          setPlatformGoogleConfigured(d.platform_google_configured);
+        }
+      }
     } catch {
       // Fallback silencioso — UI lida bem com agents=[]
       setAgents([]);
+    } finally {
+      setAgentsLoaded(true);
     }
   }, []);
 
@@ -136,8 +175,8 @@ export default function CalendarioPage() {
         if (filterStatus === "active") list = list.filter(a => a.status !== "cancelled");
         setAppointments(list);
       }
-    } catch (e: any) {
-      if (!silent) setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      if (!silent) setToast({ kind: "err", text: getErrMessage(e) });
     } finally {
       if (!silent) setLoading(false);
     }
@@ -169,14 +208,85 @@ export default function CalendarioPage() {
         // atualiza os dados. Assim o polling de 60s não pisca o calendário.
         await loadAppointments(true);
       }
-    } catch (e: any) {
-      if (!silent) setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      if (!silent) setToast({ kind: "err", text: getErrMessage(e) });
     } finally {
       setSyncing(false);
     }
   }, [from, to, filterAgent, loadAppointments]);
 
+  const handleQuickConnectGoogle = useCallback(async () => {
+    const anyConnected = agents.some((a) => a.google_connected);
+    if (anyConnected || !platformGoogleConfigured) {
+      setConnectGoogleOpen(true);
+      return;
+    }
+
+    setConnectingGoogle(true);
+    const out = await openGoogleCalendarOAuth({
+      agentId: agents[0]?.id ?? null,
+      autoCreateAgent: agents.length === 0,
+      applyAllAgents: true,
+      returnTo: "/calendario",
+    });
+    setConnectingGoogle(false);
+
+    if (!out.ok) {
+      if (out.needsPlatformSetup) {
+        setConnectGoogleOpen(true);
+      } else {
+        setToast({ kind: "err", text: out.error || "Não foi possível iniciar a conexão com o Google." });
+      }
+      return;
+    }
+
+    if (out.mode === "popup") {
+      setToast({ kind: "ok", text: "Conclua a autorização na janela do Google para ativar a agenda e o MCP." });
+    }
+  }, [agents, platformGoogleConfigured]);
+
   useEffect(() => { loadAgents(); }, [loadAgents]);
+
+  // Recebe confirmação em tempo real do popup OAuth e ativa sync imediato
+  useEffect(() => {
+    function onMsg(ev: MessageEvent) {
+      if (ev.origin !== window.location.origin) return;
+      if (ev?.data?.type !== "google-calendar") return;
+      if (ev.data.ok) {
+        setConnectGoogleOpen(false);
+        const emailLabel = typeof ev.data.email === "string" && ev.data.email ? ` (${ev.data.email})` : "";
+        setToast({ kind: "ok", text: `Google Calendar conectado${emailLabel} — agenda e MCP ativos!` });
+        void loadAgents();
+        void syncGoogle(false);
+      } else {
+        setToast({ kind: "err", text: "A conexão com o Google não foi concluída. Tente novamente." });
+      }
+    }
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [loadAgents, syncGoogle]);
+
+  // Tratamento quando o fluxo retorna na mesma aba (mobile / popup bloqueado)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const connected = sp.get("google_connected") === "1";
+    const err = sp.get("google_error") === "1";
+    if (!connected && !err) return;
+
+    if (connected) {
+      setToast({ kind: "ok", text: "Google Calendar conectado — agenda e MCP ativos!" });
+      void loadAgents();
+      void syncGoogle(false);
+    } else if (err) {
+      setToast({ kind: "err", text: "A conexão com o Google não foi concluída. Tente novamente." });
+    }
+    sp.delete("google_connected");
+    sp.delete("google_error");
+    const nextSearch = sp.toString();
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanUrl);
+  }, [loadAgents, syncGoogle]);
 
   // Detecta se o usuário é admin (não-impersonando) — controla visibilidade
   // do seletor de modelo IA no modal de follow-up.
@@ -217,7 +327,7 @@ export default function CalendarioPage() {
     }
   }
 
-  const patchAppointment = useCallback(async (id: string, patch: Record<string, any>) => {
+  const patchAppointment = useCallback(async (id: string, patch: Record<string, unknown>) => {
     try {
       const r = await fetch(`/api/appointments/${id}`, {
         method: "PATCH",
@@ -231,10 +341,42 @@ export default function CalendarioPage() {
       }
       setToast({ kind: "ok", text: "Atualizado" });
       loadAppointments();
-    } catch (e: any) {
-      setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      setToast({ kind: "err", text: getErrMessage(e) });
     }
   }, [loadAppointments]);
+
+  const handlePostCallAction = useCallback(
+    async (appt: Appointment, action: "close_won" | "reschedule" | "lost_takedown") => {
+      const key = `${appt.id}:${action}`;
+      setPostCallBusyKey(key);
+      try {
+        const docValue = (postCallDocByAppt[appt.id] || "").trim();
+        const r = await fetch(`/api/appointments/${appt.id}/post-call`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            ...(action === "close_won" && docValue ? { document: docValue } : {}),
+            promoteToProduction: action === "close_won",
+            sendGovBr: action === "close_won",
+          }),
+        });
+        const d = (await r.json().catch(() => ({}))) as { ok?: boolean; error?: string; message?: string };
+        if (!r.ok || !d.ok) {
+          setToast({ kind: "err", text: d.error || "Não foi possível executar ação pós-reunião." });
+          return;
+        }
+        setToast({ kind: "ok", text: d.message || "Ação pós-reunião registrada com sucesso!" });
+        await loadAppointments(true);
+      } catch (e: unknown) {
+        setToast({ kind: "err", text: getErrMessage(e) });
+      } finally {
+        setPostCallBusyKey(null);
+      }
+    },
+    [loadAppointments, postCallDocByAppt],
+  );
 
   // Cancela um appointment ativo. Soft delete: vira status=cancelled, evento
   // no Google é removido. Mantém row pra histórico.
@@ -254,8 +396,8 @@ export default function CalendarioPage() {
           : "Cancelado ✓ (sincronizado com Google)",
       });
       loadAppointments();
-    } catch (e: any) {
-      setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      setToast({ kind: "err", text: getErrMessage(e) });
     }
   }
 
@@ -276,8 +418,8 @@ export default function CalendarioPage() {
           : "Agendamento excluído ✓ (removido do Google Calendar)",
       });
       loadAppointments();
-    } catch (e: any) {
-      setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      setToast({ kind: "err", text: getErrMessage(e) });
     }
   }
 
@@ -294,8 +436,8 @@ export default function CalendarioPage() {
       }
       setToast({ kind: "ok", text: "Apagado permanentemente ✓" });
       loadAppointments();
-    } catch (e: any) {
-      setToast({ kind: "err", text: e.message });
+    } catch (e: unknown) {
+      setToast({ kind: "err", text: getErrMessage(e) });
     }
   }
 
@@ -316,8 +458,17 @@ export default function CalendarioPage() {
 
   // Mover/redimensionar: update otimista + PATCH (que sincroniza no Google e
   // recarrega). Em falha, o reload do patchAppointment reverte pro estado real.
-  const onEventDropOrResize = useCallback(async ({ event, start, end }: any) => {
-    const a = event.resource as Appointment;
+  const briefingAppointments = useMemo(
+    () =>
+      appointments.filter((appt) => {
+        if (appt.status === "cancelled") return false;
+        return Boolean(readMeetingBriefing(appt.metadata));
+      }),
+    [appointments],
+  );
+
+  const onEventDropOrResize = useCallback(async ({ event, start, end }: { event: { resource: Appointment }; start: Date | string; end: Date | string }) => {
+    const a = event.resource;
     if (a.status === "cancelled") return;
     const start_at = new Date(start).toISOString();
     const end_at = new Date(end).toISOString();
@@ -325,14 +476,14 @@ export default function CalendarioPage() {
     await patchAppointment(a.id, { start_at, end_at });
   }, [patchAppointment]);
 
-  const onSelectSlot = useCallback((slot: any) => {
+  const onSelectSlot = useCallback((slot: { start: Date | string }) => {
     setEditing(null);
     setInitialStart(new Date(slot.start));
     setCreateOpen(true);
   }, []);
 
-  const onSelectEvent = useCallback((event: any) => {
-    setEditing(event.resource as Appointment);
+  const onSelectEvent = useCallback((event: { resource: Appointment }) => {
+    setEditing(event.resource);
     setInitialStart(null);
     setCreateOpen(true);
   }, []);
@@ -343,6 +494,45 @@ export default function CalendarioPage() {
 
       <div className={cn(styles.content, "flex-1 overflow-auto min-h-0")}>
         <CalendarStatusBar agents={agents} isAdmin={isAdmin} />
+
+        {agentsLoaded && agents.every((a) => !a.google_connected) && (
+          <section className={styles.googleConnectBanner} aria-label="Conexão rápida do Google Calendar">
+            <div className={styles.googleConnectBannerBody}>
+              <div className={styles.googleConnectBannerIcon} aria-hidden="true">
+                <CalendarDays className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className={styles.googleConnectBannerTitle}>Conecte seu Google Calendar em 1 clique</h2>
+                <p className={styles.googleConnectBannerDesc}>
+                  Sincroniza seus horários em tempo real e ativa o agendamento automático pela IA (MCP) na conta.
+                </p>
+              </div>
+            </div>
+            <div className={styles.googleConnectBannerActions}>
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleQuickConnectGoogle}
+                disabled={connectingGoogle}
+                className={styles.createButton}
+              >
+                {connectingGoogle ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                <span>{connectingGoogle ? "Conectando…" : "Conectar com Google"}</span>
+              </Button>
+              {agents.length > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setConnectGoogleOpen(true)}
+                  className={styles.secondaryButton}
+                >
+                  Escolher agente
+                </Button>
+              )}
+            </div>
+          </section>
+        )}
 
         <section className={styles.workspace} aria-label="Agenda de agendamentos">
         <div className={styles.periodRow}>
@@ -449,9 +639,21 @@ export default function CalendarioPage() {
               {syncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               <span>Sincronizar</span>
             </Button>
-            <Button onClick={() => setConnectGoogleOpen(true)} size="sm" variant="outline" className={styles.secondaryButton} title="Conectar Google Calendar de um agente" aria-label="Conectar Google Calendar">
-              <Link2 className="w-3.5 h-3.5" />
-              <span>Conectar</span>
+            <Button
+              onClick={handleQuickConnectGoogle}
+              size="sm"
+              variant="outline"
+              disabled={connectingGoogle}
+              className={styles.secondaryButton}
+              title={
+                agents.some((a) => a.google_connected)
+                  ? "Gerenciar conexão com o Google Calendar"
+                  : "Conectar Google Calendar em 1 clique"
+              }
+              aria-label="Conectar Google Calendar"
+            >
+              {connectingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+              <span>{agents.some((a) => a.google_connected) ? "Google" : "Conectar"}</span>
             </Button>
           </div>
         </div>
@@ -537,6 +739,123 @@ export default function CalendarioPage() {
                               {a.service_name && <span>• {a.service_name}</span>}
                             </div>
                             {a.description && <p className="text-xs text-muted-foreground mt-1 line-clamp-2">{a.description}</p>}
+                            {isAdmin && (() => {
+                              const briefing = readMeetingBriefing(a.metadata);
+                              const meetUrl = resolveMeetLinkForAppt(a, briefing);
+                              if (!briefing) return null;
+                              return (
+                                <div className="mt-2 rounded-lg border border-emerald-500/25 bg-emerald-950/15 p-2.5 space-y-2 text-xs">
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="font-semibold text-emerald-300 inline-flex items-center gap-1">
+                                      <Sparkles className="w-3.5 h-3.5" /> Briefing da Reunião (15 min)
+                                    </span>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      {meetUrl && (
+                                        <a
+                                          href={meetUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 hover:opacity-80"
+                                        >
+                                          <Video className="w-3 h-3" /> Google Meet
+                                        </a>
+                                      )}
+                                      {briefing.quickAccess.chatDeepLink && (
+                                        <a
+                                          href={briefing.quickAccess.chatDeepLink}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:opacity-80"
+                                        >
+                                          <MessageSquare className="w-3 h-3" /> Abrir Chat
+                                        </a>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted-foreground">
+                                    <div>
+                                      <span className="text-foreground font-medium">Lead &amp; Decisor:</span>{" "}
+                                      {[briefing.lead.empresa, briefing.lead.nome, briefing.lead.ramo, briefing.lead.cidade, briefing.lead.telefoneMascarado].filter(Boolean).join(" · ")}
+                                    </div>
+                                    <div>
+                                      <span className="text-foreground font-medium">Prévia:</span>{" "}
+                                      {briefing.previewEngagement.previa_status || "—"} · {briefing.previewEngagement.openCount} abertura(s) · {briefing.previewEngagement.totalDwellSeconds}s
+                                    </div>
+                                    {briefing.painDiagnosis.dorVerbalizada && (
+                                      <div className="sm:col-span-2">
+                                        <span className="text-foreground font-medium">Dor &amp; Diagnóstico:</span>{" "}
+                                        {briefing.painDiagnosis.dorVerbalizada}
+                                        {briefing.painDiagnosis.siteHealth ? ` (${briefing.painDiagnosis.siteHealth})` : ""}
+                                      </div>
+                                    )}
+                                    {(briefing.objections.items.length > 0 || briefing.objections.partnerPttSent) && (
+                                      <div>
+                                        <span className="text-foreground font-medium">Objeções:</span>{" "}
+                                        {briefing.objections.items.join(", ") || "Nenhuma"}
+                                        {briefing.objections.partnerPttSent ? " · PTT sócio enviado" : ""}
+                                      </div>
+                                    )}
+                                    {(briefing.commercialInterest.recommendedTier || briefing.commercialInterest.estimatedValueBrl !== null) && (
+                                      <div>
+                                        <span className="text-foreground font-medium">Interesse:</span>{" "}
+                                        {[
+                                          briefing.commercialInterest.recommendedTier,
+                                          briefing.commercialInterest.estimatedValueBrl !== null
+                                            ? briefing.commercialInterest.estimatedValueBrl.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+                                            : null,
+                                          briefing.commercialInterest.indicacao ? `Indicado por ${briefing.commercialInterest.indicacao}` : null,
+                                        ].filter(Boolean).join(" · ")}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {a.status === "confirmed" && (
+                                    <div className="pt-1.5 border-t border-emerald-500/20 flex flex-wrap items-center gap-1.5">
+                                      <Input
+                                        type="text"
+                                        placeholder="CPF ou CNPJ (opcional)"
+                                        value={postCallDocByAppt[a.id] || ""}
+                                        onChange={(e) =>
+                                          setPostCallDocByAppt((prev) => ({ ...prev, [a.id]: e.target.value }))
+                                        }
+                                        className="h-7 w-44 text-[11px]"
+                                      />
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        disabled={postCallBusyKey !== null}
+                                        onClick={() => void handlePostCallAction(a, "close_won")}
+                                        className="h-7 px-2 text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white"
+                                      >
+                                        {postCallBusyKey === `${a.id}:close_won` ? (
+                                          <Loader2 className="w-3 h-3 animate-spin mr-1" />
+                                        ) : (
+                                          <ShieldCheck className="w-3 h-3 mr-1" />
+                                        )}
+                                        Fechou! Enviar Contrato Gov.br + Promover Produção
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={postCallBusyKey !== null}
+                                        onClick={() => void handlePostCallAction(a, "reschedule")}
+                                        className="h-7 px-2 text-[11px]"
+                                      >
+                                        Não compareceu / Reagendar
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={postCallBusyKey !== null}
+                                        onClick={() => void handlePostCallAction(a, "lost_takedown")}
+                                        className="h-7 px-2 text-[11px] text-red-400 border-red-500/30 hover:bg-red-500/10"
+                                      >
+                                        Perdido / Encerrar Prévia
+                                      </Button>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </div>
                           <div className={styles.agendaActions}>
                             {a.status === "confirmed" && (
@@ -597,6 +916,108 @@ export default function CalendarioPage() {
             onEventDropOrResize={onEventDropOrResize}
           />
         )}
+        {isAdmin && view !== "agenda" && briefingAppointments.length > 0 && (
+          <section className="mt-4 space-y-2" aria-label="Briefings das reuniões de 15 minutos">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" /> Briefings &amp; Ações 1-Clique Pós-Reunião ({briefingAppointments.length})
+            </h3>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {briefingAppointments.map((appt) => {
+                const briefing = readMeetingBriefing(appt.metadata);
+                if (!briefing) return null;
+                const meetUrl = resolveMeetLinkForAppt(appt, briefing);
+                return (
+                  <Card key={`briefing-${appt.id}`} className="border-emerald-500/25 bg-card/80">
+                    <CardContent className="p-3.5 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <p className="text-sm font-semibold">{briefing.lead.empresa || appt.title}</p>
+                          <p className="text-[11px] text-muted-foreground">
+                            {briefing.quickAccess.confirmedDateTime || fmtDateLong(new Date(appt.start_at))} · {briefing.quickAccess.durationMinutes} min
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {meetUrl && (
+                            <a
+                              href={meetUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 hover:opacity-80"
+                            >
+                              <Video className="w-3 h-3" /> Meet
+                            </a>
+                          )}
+                          {briefing.quickAccess.chatDeepLink && (
+                            <a
+                              href={briefing.quickAccess.chatDeepLink}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:opacity-80"
+                            >
+                              <MessageSquare className="w-3 h-3" /> Chat
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-muted-foreground">
+                        <div><strong className="text-foreground">Decisor:</strong> {briefing.lead.nome || "—"} ({briefing.lead.canal} · {briefing.lead.telefoneMascarado})</div>
+                        <div><strong className="text-foreground">Prévia:</strong> {briefing.previewEngagement.previa_status || "—"} ({briefing.previewEngagement.openCount}x · {briefing.previewEngagement.totalDwellSeconds}s)</div>
+                        <div className="sm:col-span-2"><strong className="text-foreground">Dor &amp; Diagnóstico:</strong> {briefing.painDiagnosis.dorVerbalizada || "—"} {briefing.painDiagnosis.siteHealth ? `· ${briefing.painDiagnosis.siteHealth}` : ""}</div>
+                        <div><strong className="text-foreground">Objeções:</strong> {briefing.objections.items.join(", ") || "Nenhuma"}{briefing.objections.partnerPttSent ? " (PTT sócio enviado)" : ""}</div>
+                        <div><strong className="text-foreground">Comercial:</strong> {briefing.commercialInterest.recommendedTier || "—"}{briefing.commercialInterest.estimatedValueBrl !== null ? ` · ${briefing.commercialInterest.estimatedValueBrl.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}` : ""}</div>
+                      </div>
+                      {appt.status === "confirmed" && (
+                        <div className="pt-2 border-t border-border/60 flex flex-wrap items-center gap-1.5">
+                          <Input
+                            type="text"
+                            placeholder="CPF ou CNPJ (opcional)"
+                            value={postCallDocByAppt[appt.id] || ""}
+                            onChange={(e) =>
+                              setPostCallDocByAppt((prev) => ({ ...prev, [appt.id]: e.target.value }))
+                            }
+                            className="h-7 w-44 text-[11px]"
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={postCallBusyKey !== null}
+                            onClick={() => void handlePostCallAction(appt, "close_won")}
+                            className="h-7 px-2.5 text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white"
+                          >
+                            {postCallBusyKey === `${appt.id}:close_won` ? (
+                              <Loader2 className="w-3 h-3 animate-spin mr-1" />
+                            ) : (
+                              <ShieldCheck className="w-3 h-3 mr-1" />
+                            )}
+                            Fechou! Enviar Contrato Gov.br + Promover Produção
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={postCallBusyKey !== null}
+                            onClick={() => void handlePostCallAction(appt, "reschedule")}
+                            className="h-7 px-2 text-[11px]"
+                          >
+                            Não compareceu / Reagendar
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={postCallBusyKey !== null}
+                            onClick={() => void handlePostCallAction(appt, "lost_takedown")}
+                            className="h-7 px-2 text-[11px] text-red-400 border-red-500/30 hover:bg-red-500/10"
+                          >
+                            <Globe className="w-3 h-3 mr-1" /> Perdido / Encerrar Prévia
+                          </Button>
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })}
+            </div>
+          </section>
+        )}
         </div>
         </section>
       </div>
@@ -615,8 +1036,29 @@ export default function CalendarioPage() {
       <ConnectGoogleDialog
         open={connectGoogleOpen}
         onOpenChange={setConnectGoogleOpen}
-        agents={agents.map(a => ({ id: a.id, name: a.name, google_connected: a.google_connected }))}
-        onConnected={() => { setToast({ kind: "ok", text: "Aprove no Google e o agente fica conectado" }); loadAgents(); }}
+        agents={agents.map(a => ({ id: a.id, name: a.name, google_connected: a.google_connected, google_email: a.google_email }))}
+        isAdmin={isAdmin}
+        platformConfigured={platformGoogleConfigured}
+        onConnected={(_agentId, mode) => {
+          if (mode === "popup") {
+            setToast({ kind: "ok", text: "Aprove no Google para ativar a agenda e as ferramentas MCP." });
+          }
+          void loadAgents();
+        }}
+        onDisconnected={() => {
+          setToast({ kind: "ok", text: "Conta Google desconectada deste agente." });
+          void loadAgents();
+        }}
+        onAccountSynced={(email) => {
+          setToast({ kind: "ok", text: `Agenda Google${email ? ` (${email})` : ""} aplicada com 1 clique!` });
+          void loadAgents();
+          void syncGoogle(false);
+        }}
+        onPlatformConfigured={() => {
+          setPlatformGoogleConfigured(true);
+          setToast({ kind: "ok", text: "Credenciais globais do Google salvas! Conexão 1-clique liberada." });
+          void loadAgents();
+        }}
       />
 
       <SendFollowupDialog

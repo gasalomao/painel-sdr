@@ -23,6 +23,7 @@ import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 
 export const dynamic = "force-dynamic";
 
@@ -766,6 +767,15 @@ export async function POST(req: NextRequest) {
         import("@/lib/campaign-worker")
           .then((mod) => mod.clearZeroReplyBrakeForInstance?.(instanceName))
           .catch(() => {});
+      }
+
+      if (!fromMe && m.type !== "reaction") {
+        await cancelPendingFollowupsOnInbound(supabase, clientId, effectiveJid, {
+          alternateJid: effectiveJid !== m.remoteJid ? m.remoteJid : null,
+          targetStatus: optedOutInTurn ? "skipped" : "responded",
+          includeFailedTargets: optedOutInTurn,
+          reason: optedOutInTurn ? "Lead solicitou opt-out ou recusa." : "Lead respondeu no WhatsApp Cloud.",
+        });
       }
 
       if (optedOutInTurn) {

@@ -1,14 +1,40 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { logTokenUsage } from "@/lib/token-usage";
 import { provisionLeadWorkspace } from "./workspace-provisioner";
-import { generateSiteWithAutoCorrection } from "./site-generation-loop";
-import { deployToVercel } from "./vercel-deployer";
-import { inspectAutonomousSitePreview } from "./qa-inspector";
+import { correctSiteQuality, generateSiteWithAutoCorrection } from "./site-generation-loop";
+import { deleteVercelDeploymentAndProject, deployToVercel, type VercelBuildStage } from "./vercel-deployer";
+import { inspectAutonomousSitePreview, type TripleQAReport } from "./qa-inspector";
 import { renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
 import { isSitePreviewAllowedForLead, resolveSitePreviewPolicyForLeads } from "./preview-policy";
+import { isInstagramJid } from "@/lib/jid-utils";
+import { isInstagramProvider } from "@/lib/providers/types";
+import { checkTenantAiQuota, isClientAdminCached } from "@/lib/saas-limits";
+import { registerAiSend, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
+import {
+  createTrackedPreviewUrl,
+  PREVIEW_TRACK_PREFIX,
+  type PreviewTrackRecord,
+} from "@/lib/preview-tracking";
+import {
+  buildDefaultPreviewDeliveryMessage,
+  calculatePreviewDeliverySchedule,
+  enqueueScheduledPreviewDelivery,
+  type PreviewDeliveryMode,
+  type PreviewDeliveryTiming,
+} from "@/lib/preview-delivery-queue";
+import * as mentorHandoff from "@/lib/mentor-handoff";
+import {
+  canDispatchOnInstance,
+  recordMessageAck,
+  reserveOutboundSlot,
+  type GovernorDispatchKind,
+  type ReserveSlotResult,
+} from "@/lib/warmup/chip-reputation-governor";
+import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
 
 export interface AutonomousWorkerOptions {
   pollIntervalMs?: number;
@@ -16,8 +42,176 @@ export interface AutonomousWorkerOptions {
   signal?: AbortSignal;
 }
 
+function isInstagramJidSafe(jid: string | null | undefined): boolean {
+  if (!jid) return false;
+  if (typeof isInstagramJid === "function") return isInstagramJid(jid);
+  return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err ?? "");
+}
+
+function isMissingColumnError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = String(e.code || "");
+  const msg = String(e.message || "").toLowerCase();
+  return code === "42703" || code === "PGRST204" || msg.includes("does not exist") || msg.includes("schema cache");
+}
+
+function resolveLeadRemoteJid(lead: Record<string, unknown>): string | null {
+  const rawRemoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid.trim() : "";
+  const rawIgScoped = typeof lead.ig_scoped_id === "string" ? lead.ig_scoped_id.trim() : "";
+
+  if (rawRemoteJid) {
+    if (/^ig-pending:/i.test(rawRemoteJid) && rawIgScoped) {
+      return `ig:${rawIgScoped.replace(/^ig:/i, "")}`;
+    }
+    if (rawRemoteJid.includes("@") || isInstagramJidSafe(rawRemoteJid)) {
+      return rawRemoteJid;
+    }
+  }
+
+  if (rawIgScoped) {
+    return `ig:${rawIgScoped.replace(/^ig:/i, "")}`;
+  }
+
+  if (typeof lead.telefone === "string") {
+    const digits = lead.telefone.replace(/\D/g, "");
+    if (digits.length >= 10) {
+      return `${digits}@s.whatsapp.net`;
+    }
+  }
+
+  return null;
+}
+
+async function isWorkerInstanceGovernedByMeta(
+  clientId: string,
+  instanceName: string,
+  supabase = supabaseAdmin,
+): Promise<boolean> {
+  if (!clientId || !instanceName) return false;
+  try {
+    const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
+    if (metaMap && metaMap[instanceName]) return true;
+  } catch {
+    // fallback para tabela
+  }
+  if (!supabase) return false;
+  try {
+    const { data } = await supabase
+      .from("whatsapp_warmup_configs")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName)
+      .maybeSingle();
+    const row = Array.isArray(data) ? data[0] : data;
+    return Boolean((row as { instance_name?: string | null } | null)?.instance_name);
+  } catch {
+    return false;
+  }
+}
+
+async function insertWorkerChatDashboardSafe(
+  supabase: NonNullable<typeof supabaseAdmin>,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  const { error } = await supabase.from("chats_dashboard").insert(payload);
+  if (error && isMissingColumnError(error)) {
+    const fallback = { ...payload };
+    delete fallback.is_from_me;
+    delete fallback.channel;
+    await supabase.from("chats_dashboard").insert(fallback);
+  }
+}
+
+async function dispatchWorkerActiveMessage(params: {
+  supabase: NonNullable<typeof supabaseAdmin>;
+  clientId: string;
+  remoteJid: string;
+  instanceName: string;
+  text: string;
+  kind: GovernorDispatchKind;
+  fallbackMsgPrefix: string;
+  skipSend?: boolean;
+}): Promise<{ msgId: string; isInstagramSend: boolean }> {
+  const { supabase, clientId, remoteJid, instanceName, text, kind, fallbackMsgPrefix, skipSend } = params;
+  const isInstagramSend = isInstagramJidSafe(remoteJid);
+  const fallbackMsgId = `${fallbackMsgPrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  if (skipSend) {
+    return { msgId: fallbackMsgId, isInstagramSend };
+  }
+
+  let outboundSlot: ReserveSlotResult | null = null;
+  const governedByMeta = !isInstagramSend
+    ? await isWorkerInstanceGovernedByMeta(clientId, instanceName, supabase)
+    : false;
+
+  try {
+    if (governedByMeta) {
+      const govDecision = await canDispatchOnInstance({
+        clientId,
+        instanceName,
+        kind,
+      });
+      if (!govDecision.allowed) {
+        throw new Error(govDecision.reason || `Chip bloqueado pelo governador (${govDecision.fsmState})`);
+      }
+      outboundSlot = await reserveOutboundSlot({
+        clientId,
+        instanceName,
+        kind,
+        remoteJid,
+      });
+      if (!outboundSlot.granted) {
+        throw new Error(outboundSlot.reason || `Slot de envio indisponível em ${instanceName}`);
+      }
+    }
+
+    try {
+      registerPendingAutomatedSend(instanceName, remoteJid, text);
+    } catch {
+      // registro best-effort
+    }
+
+    const { sendMessage } = await import("@/lib/channel");
+    const sendRes = await sendMessage(remoteJid, text, instanceName);
+    if (sendRes && sendRes.ok === false) {
+      throw new Error(sendRes.error || "Falha no envio de mensagem ativa pelo worker.");
+    }
+
+    const providerMsgId =
+      typeof sendRes?.messageId === "string" && sendRes.messageId.trim()
+        ? sendRes.messageId.trim()
+        : fallbackMsgId;
+
+    try {
+      registerAiSend(providerMsgId);
+    } catch {
+      // registro best-effort
+    }
+
+    if (governedByMeta) {
+      await recordMessageAck({
+        clientId,
+        instanceName,
+        messageId: providerMsgId,
+        remoteJid,
+        ackLevel: "sent",
+      }).catch(() => null);
+    }
+
+    return { msgId: providerMsgId, isInstagramSend };
+  } finally {
+    outboundSlot?.release();
+  }
+}
+
 /**
- * Resolve a melhor instância de WhatsApp conectada para comunicar com o lead.
+ * Resolve a melhor instância conectada (WhatsApp ou Instagram) para comunicar com o lead.
  */
 export async function resolveInstanceForLead(
   remoteJid?: string | null,
@@ -25,6 +219,7 @@ export async function resolveInstanceForLead(
   supabase = supabaseAdmin
 ): Promise<string | null> {
   if (!supabase || !clientId) return null;
+  const wantsInstagram = isInstagramJidSafe(remoteJid);
 
   // 1. Tenta a instância do histórico recente desta conversa no mesmo tenant
   if (remoteJid) {
@@ -38,19 +233,45 @@ export async function resolveInstanceForLead(
       .limit(1)
       .maybeSingle();
 
-    if (lastChat?.instance_name) return lastChat.instance_name;
+    if (lastChat?.instance_name) {
+      const { data: chatConn } = await supabase
+        .from("channel_connections")
+        .select("instance_name, provider")
+        .eq("client_id", clientId)
+        .eq("instance_name", lastChat.instance_name)
+        .maybeSingle();
+      if (!chatConn || isInstagramProvider(chatConn.provider) === wantsInstagram) {
+        return lastChat.instance_name;
+      }
+    }
   }
 
-  // 2. Tenta a instância conectada vinculada ao tenant em channel_connections
-  const { data: conn } = await supabase
+  // 2. Tenta a instância conectada compatível com o canal vinculada ao tenant em channel_connections
+  const { data: conns } = await supabase
     .from("channel_connections")
-    .select("instance_name")
+    .select("instance_name, status, provider")
     .eq("client_id", clientId)
     .order("status", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(20);
 
-  return conn?.instance_name || null;
+  if (Array.isArray(conns) && conns.length > 0) {
+    type ConnCandidate = { instance_name?: string | null; status?: string | null; provider?: string | null };
+    const familyMatches = (conns as ConnCandidate[]).filter((c) => {
+      if (!c?.instance_name) return false;
+      if (wantsInstagram) {
+        return c.provider === "instagram_official";
+      }
+      return !isInstagramProvider(c.provider);
+    });
+    const openMatch = familyMatches.find((c) => {
+      const st = String(c.status || "").toLowerCase();
+      return st === "open" || st === "connected" || st === "online" || st === "active";
+    });
+    if (openMatch?.instance_name) return openMatch.instance_name;
+    if (familyMatches[0]?.instance_name) return familyMatches[0].instance_name;
+  }
+
+  return null;
 }
 
 /**
@@ -60,7 +281,7 @@ export async function logAutonomousSiteEvent(
   lead: Record<string, unknown>,
   message: string,
   level: "info" | "success" | "warning" | "error" = "info",
-  extraMeta?: Record<string, any>,
+  extraMeta?: Record<string, unknown>,
   supabase = supabaseAdmin
 ): Promise<void> {
   if (!supabase) return;
@@ -77,7 +298,11 @@ export async function logAutonomousSiteEvent(
     let autoId: string | null = null;
 
     // 1. Tenta extrair a automação vinculada diretamente ao lead (escopada por client_id)
-    const directAutoId = (lead.business_details as any)?._automationCapture?.automationId || (lead as any).automation_id;
+    const bd =
+      lead.business_details && typeof lead.business_details === "object"
+        ? (lead.business_details as { _automationCapture?: { automationId?: unknown } })
+        : null;
+    const directAutoId = bd?._automationCapture?.automationId || lead.automation_id;
     if (typeof directAutoId === "string" && directAutoId.length > 10) {
       const { data: check } = await supabase
         .from("automations")
@@ -113,11 +338,7 @@ export async function logAutonomousSiteEvent(
       kind: "previa",
       level,
       message: String(message).slice(0, 1000),
-      remote_jid: typeof lead.remoteJid === "string" && lead.remoteJid.includes("@")
-        ? lead.remoteJid
-        : typeof lead.telefone === "string" && lead.telefone.replace(/\D/g, "").length >= 10
-        ? `${lead.telefone.replace(/\D/g, "")}@s.whatsapp.net`
-        : null,
+      remote_jid: resolveLeadRemoteJid(lead),
       metadata: {
         lead_id: leadId,
         nome_negocio: lead.nome_negocio,
@@ -126,25 +347,20 @@ export async function logAutonomousSiteEvent(
       },
     });
     if (insErr) console.warn("[autonomous-worker] Erro ao gravar automation_logs:", insErr.message);
-  } catch (err: any) {
-    console.warn("[autonomous-worker] Falha ao registrar log em automation_logs:", err?.message);
+  } catch (err: unknown) {
+    console.warn("[autonomous-worker] Falha ao registrar log em automation_logs:", getErrorMessage(err));
   }
 }
 
 /**
- * Envia ativamente a mensagem de "Ping de Atenção" no WhatsApp do lead após o site ficar pronto.
+ * Envia ativamente a mensagem de "Ping de Atenção" no WhatsApp ou Instagram do lead após o site ficar pronto.
  */
 export async function sendPingActiveMessage(
   lead: Record<string, unknown>,
   supabase = supabaseAdmin,
   opts?: { skipWhatsApp?: boolean }
 ): Promise<boolean> {
-  const remoteJid =
-    typeof lead.remoteJid === "string" && lead.remoteJid.includes("@")
-      ? lead.remoteJid
-      : typeof lead.telefone === "string" && lead.telefone.replace(/\D/g, "").length >= 10
-      ? `${lead.telefone.replace(/\D/g, "")}@s.whatsapp.net`
-      : null;
+  const remoteJid = resolveLeadRemoteJid(lead);
   const clientId = typeof lead.client_id === "string" && lead.client_id.trim() ? lead.client_id.trim() : null;
   const leadId = lead.id;
 
@@ -152,7 +368,7 @@ export async function sendPingActiveMessage(
 
   const instanceName = await resolveInstanceForLead(remoteJid, clientId, supabase);
   if (!instanceName) {
-    console.warn(`[autonomous-worker] Nenhuma instância de WhatsApp encontrada para enviar Ping ao lead #${leadId}`);
+    console.warn(`[autonomous-worker] Nenhuma instância compatível encontrada para enviar Ping ao lead #${leadId}`);
     return false;
   }
 
@@ -189,8 +405,8 @@ export async function sendPingActiveMessage(
         }
       }
     }
-  } catch (optErr: any) {
-    console.warn(`[autonomous-worker] Aviso ao buscar config do agente para envio de prévia #${leadId}:`, optErr?.message);
+  } catch (optErr: unknown) {
+    console.warn(`[autonomous-worker] Aviso ao buscar config do agente para envio de prévia #${leadId}:`, getErrorMessage(optErr));
   }
 
   const link = String(lead.link_previa || "").trim();
@@ -200,7 +416,7 @@ export async function sendPingActiveMessage(
 
   const skipSend = opts?.skipWhatsApp || process.env.SKIP_PREVIEW_PING === "true";
 
-  // Claim atômico de idempotência antes de disparar o WhatsApp
+  // Claim atômico de idempotência antes de disparar
   const claimIso = new Date().toISOString();
   const { data: claimed, error: claimErr } = await supabase
     .from("leads_extraidos")
@@ -216,20 +432,28 @@ export async function sendPingActiveMessage(
   }
 
   try {
-    if (!skipSend) {
-      const { sendMessage } = await import("@/lib/channel");
-      await sendMessage(remoteJid, pingText, instanceName);
-    } else {
-      console.log(`[autonomous-worker] [TEST MODE] WhatsApp real pulado para ${remoteJid}`);
+    if (skipSend) {
+      console.log(`[autonomous-worker] [TEST MODE] Envio real pulado para ${remoteJid}`);
     }
 
-    const nowIso = new Date().toISOString();
-    const msgId = `ping-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const { msgId, isInstagramSend } = await dispatchWorkerActiveMessage({
+      supabase,
+      clientId,
+      remoteJid,
+      instanceName,
+      text: pingText,
+      kind: "preview",
+      fallbackMsgPrefix: "ping",
+      skipSend,
+    });
 
-    await supabase.from("chats_dashboard").insert({
+    const nowIso = new Date().toISOString();
+    await insertWorkerChatDashboardSafe(supabase, {
       message_id: msgId,
       remote_jid: remoteJid,
-      sender_type: "assistant",
+      sender_type: "ai",
+      is_from_me: true,
+      ...(isInstagramSend ? { channel: "instagram" } : {}),
       content: pingText,
       status_envio: "sent",
       instance_name: instanceName,
@@ -254,22 +478,24 @@ export async function sendPingActiveMessage(
       supabase
     );
     return true;
-  } catch (err: any) {
+  } catch (err: unknown) {
     await supabase
       .from("leads_extraidos")
       .update({ previa_ping_enviado_em: null })
       .eq("id", leadId)
       .eq("client_id", clientId)
       .eq("previa_ping_enviado_em", claimIso);
-    console.error(`[autonomous-worker] Erro ao enviar Ping de atenção para lead #${leadId}:`, err?.message);
+    console.error(`[autonomous-worker] Erro ao enviar Ping de atenção para lead #${leadId}:`, getErrorMessage(err));
     return false;
   }
 }
 
 /**
- * Verifica a cadência anti-vácuo de 3 horas e 24 horas após o envio do link.
+ * Verifica a cadência anti-vácuo legada de 3 horas e 24 horas após o envio do link.
+ * Desativada por padrão; só executa quando `AUTONOMOUS_LEGACY_3H_24H_FOLLOWUP_ENABLED === "true"`.
  */
 export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin): Promise<void> {
+  if (process.env.AUTONOMOUS_LEGACY_3H_24H_FOLLOWUP_ENABLED !== "true") return;
   if (!supabase) return;
 
   const now = Date.now();
@@ -288,7 +514,7 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
 
   for (const lead of leads) {
     const linkSentAt = lead.previa_link_enviado_em ? new Date(lead.previa_link_enviado_em).getTime() : 0;
-    if (!linkSentAt || isNaN(linkSentAt)) continue;
+    if (!linkSentAt || isNaN(linkSentAt) || !lead.remoteJid || !lead.client_id) continue;
 
     const elapsed = now - linkSentAt;
 
@@ -310,10 +536,8 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
     const instanceName = await resolveInstanceForLead(lead.remoteJid, lead.client_id, supabase);
     if (!instanceName) continue;
 
-    const { sendMessage } = await import("@/lib/channel");
-
     // Follow-up de 24h
-    if (elapsed >= TWENTY_FOUR_HOURS_MS && !lead.previa_fup_24h_enviado_em && lead.client_id) {
+    if (elapsed >= TWENTY_FOUR_HOURS_MS && !lead.previa_fup_24h_enviado_em) {
       const fup24hText = "Oi! Passando só pra saber se você conseguiu abrir o modelo do site no celular. Preciso saber se curtiu a ideia pra decidir se mantenho esse link de teste ativo aqui pra vocês!";
       const claimIso = new Date().toISOString();
       const { data: claimed24 } = await supabase
@@ -327,14 +551,23 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
       if (!claimed24) continue;
 
       try {
-        await sendMessage(lead.remoteJid, fup24hText, instanceName);
+        const { msgId, isInstagramSend } = await dispatchWorkerActiveMessage({
+          supabase,
+          clientId: lead.client_id,
+          remoteJid: lead.remoteJid,
+          instanceName,
+          text: fup24hText,
+          kind: "followup",
+          fallbackMsgPrefix: "fup24h",
+        });
         const nowIso = new Date().toISOString();
-        const msgId = `fup24h-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-        await supabase.from("chats_dashboard").insert({
+        await insertWorkerChatDashboardSafe(supabase, {
           message_id: msgId,
           remote_jid: lead.remoteJid,
-          sender_type: "assistant",
+          sender_type: "ai",
+          is_from_me: true,
+          ...(isInstagramSend ? { channel: "instagram" } : {}),
           content: fup24hText,
           status_envio: "sent",
           instance_name: instanceName,
@@ -345,23 +578,23 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
         console.log(`[autonomous-worker] ⏰ #${lead.id} Follow-up 24h enviado via "${instanceName}" para ${lead.remoteJid}`);
         await logAutonomousSiteEvent(
           lead,
-          `[Site IA] ⏰ Follow-up 24h enviado no WhatsApp via "${instanceName}": "Passando só pra saber se você conseguiu abrir o modelo..."`,
+          `[Site IA] ⏰ Follow-up 24h enviado via "${instanceName}": "Passando só pra saber se você conseguiu abrir o modelo..."`,
           "warning",
           { fup24hText, instanceName },
           supabase
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         await supabase
           .from("leads_extraidos")
           .update({ previa_fup_24h_enviado_em: null })
           .eq("id", lead.id)
           .eq("client_id", lead.client_id)
           .eq("previa_fup_24h_enviado_em", claimIso);
-        console.warn(`[autonomous-worker] Falha ao enviar follow-up 24h para #${lead.id}:`, err?.message);
+        console.warn(`[autonomous-worker] Falha ao enviar follow-up 24h para #${lead.id}:`, getErrorMessage(err));
       }
     }
     // Follow-up de 3h
-    else if (elapsed >= THREE_HOURS_MS && !lead.previa_fup_3h_enviado_em && lead.client_id) {
+    else if (elapsed >= THREE_HOURS_MS && !lead.previa_fup_3h_enviado_em) {
       const fup3hText = "E aí, conseguiu abrir o link aí no celular ou a correria hoje tá grande?";
       const claimIso = new Date().toISOString();
       const { data: claimed3 } = await supabase
@@ -375,14 +608,23 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
       if (!claimed3) continue;
 
       try {
-        await sendMessage(lead.remoteJid, fup3hText, instanceName);
+        const { msgId, isInstagramSend } = await dispatchWorkerActiveMessage({
+          supabase,
+          clientId: lead.client_id,
+          remoteJid: lead.remoteJid,
+          instanceName,
+          text: fup3hText,
+          kind: "followup",
+          fallbackMsgPrefix: "fup3h",
+        });
         const nowIso = new Date().toISOString();
-        const msgId = `fup3h-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-        await supabase.from("chats_dashboard").insert({
+        await insertWorkerChatDashboardSafe(supabase, {
           message_id: msgId,
           remote_jid: lead.remoteJid,
-          sender_type: "assistant",
+          sender_type: "ai",
+          is_from_me: true,
+          ...(isInstagramSend ? { channel: "instagram" } : {}),
           content: fup3hText,
           status_envio: "sent",
           instance_name: instanceName,
@@ -393,61 +635,510 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
         console.log(`[autonomous-worker] ⏰ #${lead.id} Follow-up 3h enviado via "${instanceName}" para ${lead.remoteJid}`);
         await logAutonomousSiteEvent(
           lead,
-          `[Site IA] ⏰ Follow-up 3h enviado no WhatsApp via "${instanceName}": "E aí, conseguiu abrir o link aí no celular..."`,
+          `[Site IA] ⏰ Follow-up 3h enviado via "${instanceName}": "E aí, conseguiu abrir o link aí no celular..."`,
           "info",
           { fup3hText, instanceName },
           supabase
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         await supabase
           .from("leads_extraidos")
           .update({ previa_fup_3h_enviado_em: null })
           .eq("id", lead.id)
           .eq("client_id", lead.client_id)
           .eq("previa_fup_3h_enviado_em", claimIso);
-        console.warn(`[autonomous-worker] Falha ao enviar follow-up 3h para #${lead.id}:`, err?.message);
+        console.warn(`[autonomous-worker] Falha ao enviar follow-up 3h para #${lead.id}:`, getErrorMessage(err));
       }
     }
   }
 }
 
+export interface PreviewDeploymentMetadata {
+  provider: "vercel";
+  deploymentId: string | null;
+  projectName: string | null;
+  targetUrl: string;
+  buildStage: VercelBuildStage;
+  token?: string | null;
+  trackedUrl?: string;
+  createdAt: string;
+  expiresAt: string | null;
+  takedownAt?: string | null;
+}
+
+export interface ProcessSingleLeadPreviewOptions {
+  supabase?: typeof supabaseAdmin;
+  nowMs?: number;
+}
+
+export interface TakedownTickResult {
+  checked: number;
+  takenDown: number;
+  skippedProtected: number;
+}
+
+export interface StorageGcResult {
+  removedTmpDirs: number;
+  removedStorageDirs: number;
+}
+
+const DEFAULT_PREVIEW_TTL_MS = 72 * 60 * 60 * 1000;
+const PREVIEW_JOB_LEASE_MS = 25 * 60 * 1000;
+const TMP_WORKSPACE_GC_TTL_MS = 6 * 60 * 60 * 1000;
+const STORAGE_PREVIEW_GC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 /**
- * Processa um único lead com status PREVIA_SOLICITADA.
+ * Calcula o backoff de retry (tentativa 1 -> 5m, tentativa 2 -> 15m).
  */
-export async function processSingleLeadPreview(lead: Record<string, unknown>): Promise<boolean> {
+export function computePreviewRetryBackoffMs(attempt: number): number {
+  return attempt <= 1 ? 5 * 60 * 1000 : 15 * 60 * 1000;
+}
+
+function asBusinessDetails(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+}
+
+function normalizeOwnerWhatsappJid(raw?: string | null): string | null {
+  const digits = String(raw || "").replace(/@.*$/, "").replace(/\D/g, "");
+  if (digits.length < 10) return null;
+  const full = digits.startsWith("55") || digits.length > 11 ? digits : `55${digits}`;
+  return `${full}@s.whatsapp.net`;
+}
+
+type ResolveOwnerTargetFn = (
+  clientId: string,
+  preferredInstance: string,
+  explicitOwnerPhone?: string | null,
+  sourceRemoteJid?: string | null
+) => Promise<{ ownerJid: string | null; viaInstance: string }>;
+
+async function resolveAdmWhatsAppTarget(
+  supabase: NonNullable<typeof supabaseAdmin>,
+  clientId: string,
+  preferredInstance: string,
+  sourceRemoteJid?: string | null
+): Promise<{ ownerJid: string | null; viaInstance: string }> {
+  const exportedResolver =
+    "resolveOwnerNotificationTarget" in mentorHandoff &&
+    typeof (mentorHandoff as { resolveOwnerNotificationTarget?: unknown }).resolveOwnerNotificationTarget === "function"
+      ? ((mentorHandoff as { resolveOwnerNotificationTarget: ResolveOwnerTargetFn }).resolveOwnerNotificationTarget)
+      : null;
+
+  if (exportedResolver) {
+    return exportedResolver(clientId, preferredInstance, null, sourceRemoteJid);
+  }
+
+  let ownerRaw: string | null = null;
+  const sourceIsInstagram = isInstagramJidSafe(sourceRemoteJid);
+
+  try {
+    const { data: cfgRow } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", `mentor_handoff_config_${clientId}`)
+      .maybeSingle();
+    if (cfgRow?.value) {
+      const parsed = JSON.parse(String(cfgRow.value)) as { owner_phone?: string; enabled?: boolean };
+      if (parsed.enabled === false) return { ownerJid: null, viaInstance: preferredInstance };
+      if (parsed.owner_phone) ownerRaw = parsed.owner_phone;
+    }
+  } catch {
+    // non-fatal
+  }
+
+  let viaInstance = sourceIsInstagram ? "" : preferredInstance;
+  let preferredIsInstagram = sourceIsInstagram;
+
+  try {
+    const { data: conns } = await supabase
+      .from("channel_connections")
+      .select("instance_name, status, provider, provider_config")
+      .eq("client_id", clientId);
+
+    if (Array.isArray(conns)) {
+      type ConnRow = {
+        instance_name?: string;
+        status?: string;
+        provider?: string | null;
+        provider_config?: Record<string, unknown> | null;
+      };
+      const typedConns = conns as ConnRow[];
+      const preferredRow = preferredInstance
+        ? typedConns.find((c) => c.instance_name === preferredInstance)
+        : undefined;
+      if (preferredRow && isInstagramProvider(preferredRow.provider)) {
+        preferredIsInstagram = true;
+        viaInstance = "";
+      }
+
+      const whatsappConnected = typedConns.filter((c) => {
+        if (isInstagramProvider(c.provider)) return false;
+        const st = String(c.status || "").toLowerCase();
+        return st === "open" || st === "connected" || st === "online" || st === "active";
+      });
+
+      if (!ownerRaw) {
+        for (const c of typedConns) {
+          const pCfg = c.provider_config;
+          const p = pCfg?.owner_alert_phone || pCfg?.alert_phone;
+          if (p) {
+            ownerRaw = String(p);
+            break;
+          }
+        }
+      }
+
+      if ((!viaInstance || preferredIsInstagram) && whatsappConnected[0]?.instance_name) {
+        viaInstance = String(whatsappConnected[0].instance_name);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return {
+    ownerJid: normalizeOwnerWhatsappJid(ownerRaw),
+    viaInstance: preferredIsInstagram ? viaInstance : viaInstance || preferredInstance,
+  };
+}
+
+async function notifyAdminPreviewPermanentFailure(params: {
+  supabase: NonNullable<typeof supabaseAdmin>;
+  lead: Record<string, unknown>;
+  clientId: string;
+  leadId: string | number;
+  errorMessage: string;
+  qaScore?: number | null;
+}): Promise<boolean> {
+  const { supabase, lead, clientId, leadId, errorMessage, qaScore } = params;
+  const sourceRemoteJid = resolveLeadRemoteJid(lead);
+  const preferredInstance = (await resolveInstanceForLead(sourceRemoteJid, clientId, supabase)) || "";
+
+  const target = await resolveAdmWhatsAppTarget(supabase, clientId, preferredInstance, sourceRemoteJid);
+  if (!target.ownerJid || !target.viaInstance) {
+    return false;
+  }
+
+  const companyName =
+    typeof lead.nome_negocio === "string" && lead.nome_negocio.trim()
+      ? lead.nome_negocio.trim()
+      : `Lead #${leadId}`;
+  const appBase = String(process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  const shortcut = appBase
+    ? `${appBase}/prospeccao-sites?leadId=${encodeURIComponent(String(leadId))}`
+    : `/prospeccao-sites?leadId=${encodeURIComponent(String(leadId))}`;
+
+  const lines = [
+    `🚨 *FALHA DEFINITIVA NA PRÉVIA (3/3)*`,
+    `🏢 Lead: *${companyName}* (#${leadId})`,
+    typeof qaScore === "number" ? `📊 Score QA: *${qaScore}/100*` : "",
+    `❌ Erro: ${errorMessage.slice(0, 240)}`,
+    `👉 Ação rápida: revise/reprocesse no painel: ${shortcut}`,
+  ].filter(Boolean);
+
+  const text = lines.join("\n");
+  try {
+    registerPendingAutomatedSend(target.viaInstance, target.ownerJid, text);
+    const { sendMessage } = await import("@/lib/channel");
+    const res = await sendMessage(target.ownerJid, text, target.viaInstance);
+    return res?.ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+interface ResolvedPreviewAgentOptions {
+  deliveryTiming: PreviewDeliveryTiming;
+  deliveryMode: PreviewDeliveryMode;
+  closerMode: "off" | "proposal_generic" | "sites_method";
+  pingMessageTemplate: string | null;
+  preferredSlots?: string[];
+}
+
+async function resolvePreviewAgentOptions(
+  supabase: NonNullable<typeof supabaseAdmin>,
+  clientId: string,
+  instanceName: string | null
+): Promise<ResolvedPreviewAgentOptions> {
+  let options: Record<string, unknown> = {};
+
+  try {
+    let agentId: unknown = null;
+    if (instanceName) {
+      const { data: conn } = await supabase
+        .from("channel_connections")
+        .select("agent_id")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      agentId = conn?.agent_id ?? null;
+    }
+
+    if (agentId) {
+      const { data: ag } = await supabase
+        .from("agent_settings")
+        .select("options")
+        .eq("id", agentId)
+        .eq("client_id", clientId)
+        .maybeSingle();
+      if (ag?.options && typeof ag.options === "object" && !Array.isArray(ag.options)) {
+        options = ag.options as Record<string, unknown>;
+      }
+    } else {
+      const { data: agFallback } = await supabase
+        .from("agent_settings")
+        .select("options")
+        .eq("client_id", clientId)
+        .limit(1)
+        .maybeSingle();
+      if (agFallback?.options && typeof agFallback.options === "object" && !Array.isArray(agFallback.options)) {
+        options = agFallback.options as Record<string, unknown>;
+      }
+    }
+  } catch {
+    // defaults seguros
+  }
+
+  const rawTiming = options.site_preview_delivery_timing;
+  const deliveryTiming: PreviewDeliveryTiming =
+    rawTiming === "immediate" ||
+    rawTiming === "same_day_afternoon" ||
+    rawTiming === "next_day" ||
+    rawTiming === "d_plus_2"
+      ? rawTiming
+      : "same_day_afternoon";
+
+  const rawMode = options.site_preview_delivery_mode;
+  const deliveryMode: PreviewDeliveryMode =
+    rawMode === "direct_link"
+      ? "direct_link"
+      : rawMode === "ping_confirm"
+        ? "ping_confirm"
+        : options.site_preview_confirm_before_link === false
+          ? "direct_link"
+          : "ping_confirm";
+
+  const rawCloser = options.autonomous_closer_mode;
+  const closerMode: "off" | "proposal_generic" | "sites_method" =
+    rawCloser === "sites_method" || rawCloser === "proposal_generic" || rawCloser === "off"
+      ? rawCloser
+      : "off";
+
+  const pingMessageTemplate =
+    typeof options.site_preview_ping_message === "string" && options.site_preview_ping_message.trim()
+      ? options.site_preview_ping_message.trim()
+      : null;
+
+  const preferredSlots = Array.isArray(options.site_preview_preferred_slots)
+    ? options.site_preview_preferred_slots.filter((s): s is string => typeof s === "string")
+    : undefined;
+
+  return {
+    deliveryTiming,
+    deliveryMode,
+    closerMode,
+    pingMessageTemplate,
+    preferredSlots,
+  };
+}
+
+async function resolveTrackedPreviewLinkForLead(params: {
+  supabase: NonNullable<typeof supabaseAdmin>;
+  clientId: string;
+  targetUrl: string;
+  remoteJid: string | null;
+  leadId: string | number;
+  instanceName: string | null;
+  leadName: string;
+}): Promise<{ finalUrl: string; token: string | null; expiresAt: string | null }> {
+  let tenantHostname: string | null = null;
+  try {
+    const { data: domainRow } = await params.supabase
+      .from("tenant_preview_domains")
+      .select("hostname")
+      .eq("client_id", params.clientId)
+      .eq("status", "verified")
+      .order("verified_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const rawHost = (domainRow as { hostname?: unknown } | null)?.hostname;
+    if (typeof rawHost === "string" && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(rawHost.trim())) {
+      tenantHostname = `https://${rawHost.trim().toLowerCase()}`;
+    }
+  } catch {
+    // tabela pode não existir antes da migration 040
+  }
+
+  try {
+    const tracked = await createTrackedPreviewUrl({
+      clientId: params.clientId,
+      targetUrl: params.targetUrl,
+      remoteJid: params.remoteJid || String(params.leadId),
+      leadId: params.leadId,
+      instanceName: params.instanceName,
+      leadName: params.leadName,
+      baseUrl: tenantHostname,
+    });
+    if (tracked.tracked && tracked.trackedUrl) {
+      return {
+        finalUrl: tracked.trackedUrl,
+        token: tracked.token,
+        expiresAt: tracked.record?.expiresAt ?? null,
+      };
+    }
+  } catch {
+    // fallback para targetUrl direto
+  }
+
+  return {
+    finalUrl: params.targetUrl,
+    token: null,
+    expiresAt: null,
+  };
+}
+
+function buildQaIssuesSummary(qaReport: TripleQAReport): string {
+  return [
+    !qaReport.http.ok ? "HTTP não retornou 200" : null,
+    !qaReport.css.valid ? `CSS inválido (${qaReport.css.errors.join("; ")})` : null,
+    qaReport.dom.brokenImages.length > 0 ? `${qaReport.dom.brokenImages.length} imagens quebradas` : null,
+    qaReport.dom.hasHorizontalOverflow ? "Overflow horizontal no mobile" : null,
+    qaReport.geometry.desktop.violations.length > 0
+      ? `Desktop: ${qaReport.geometry.desktop.violations.map((v) => v.code).join(", ")}`
+      : null,
+    qaReport.geometry.mobile.violations.length > 0
+      ? `Mobile: ${qaReport.geometry.mobile.violations.map((v) => v.code).join(", ")}`
+      : null,
+    qaReport.score < 75 ? `Score de qualidade insuficiente (${qaReport.score}/100)` : null,
+    ...(qaReport.critique.weaknesses || []).slice(0, 3),
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+/**
+ * Processa um único lead com status PREVIA_SOLICITADA ou PREVIA_RETRY_PENDENTE.
+ */
+export async function processSingleLeadPreview(
+  lead: Record<string, unknown>,
+  opts?: ProcessSingleLeadPreviewOptions
+): Promise<boolean> {
+  const db = opts?.supabase || supabaseAdmin;
+  const nowMs = opts?.nowMs ?? Date.now();
   const leadId = lead.id;
   const policyClientId = typeof lead.client_id === "string" ? lead.client_id.trim() : "";
-  if (!leadId || !policyClientId || !supabaseAdmin) return false;
+  if (!leadId || !policyClientId || !db) return false;
 
-  // Política: leads de fluxos somente disparo (Prospecção de Sites) não geram
-  // prévia, mesmo se estiverem marcados como PREVIA_SOLICITADA (fila antiga).
-  const policyRemoteJid = String((lead as any).remoteJid || "");
+  // Política: leads de fluxos somente disparo (Prospecção de Sites) não geram prévia
+  const policyRemoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid : "";
   if (policyRemoteJid) {
     const allowed = await isSitePreviewAllowedForLead(policyClientId, policyRemoteJid).catch(() => false);
     if (!allowed) {
       console.log(
         `[autonomous-worker] Lead #${leadId} ignorado: geração de prévia desativada (fluxo somente disparo).`,
       );
-      await supabaseAdmin
+      await db
         .from("leads_extraidos")
         .update({ previa_status: null })
         .eq("id", leadId)
         .eq("client_id", policyClientId)
-        .eq("previa_status", "PREVIA_SOLICITADA");
+        .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"]);
       return false;
     }
   }
 
-  // Claim atômico do lead na fila antes de iniciar geração
-  const { data: claimedLead } = await supabaseAdmin
+  // P0 #2: Verifica cota mensal de IA do tenant antes de gerar site no OpenCode
+  const isAdminTenant = await isClientAdminCached(policyClientId).catch(() => false);
+  const quota = await checkTenantAiQuota(policyClientId, isAdminTenant).catch(() => ({
+    allowed: true,
+    reason: undefined,
+  }));
+  if (!quota.allowed) {
+    const quotaReason = quota.reason || "Limite mensal de IA do plano atingido.";
+    console.warn(`[autonomous-worker] Lead #${leadId} bloqueado por cota mensal de IA (${policyClientId}): ${quotaReason}`);
+    await logAutonomousSiteEvent(
+      lead,
+      `[Site IA] ⛔ Geração bloqueada por cota mensal de IA: ${quotaReason}`,
+      "warning",
+      undefined,
+      db
+    );
+    await db
+      .from("leads_extraidos")
+      .update({
+        previa_status: "PREVIA_FALHOU",
+        previa_error: `Cota mensal de IA atingida: ${quotaReason}`,
+      })
+      .eq("id", leadId)
+      .eq("client_id", policyClientId)
+      .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"]);
+    return false;
+  }
+
+  const prevBusinessDetails = asBusinessDetails(lead.business_details);
+  const prevPreviewJob = asBusinessDetails(prevBusinessDetails.preview_job);
+
+  // Respeita backoff de retry quando em PREVIA_RETRY_PENDENTE
+  if (lead.previa_status === "PREVIA_RETRY_PENDENTE") {
+    const retryAfterRaw = prevBusinessDetails.preview_retry_after;
+    if (typeof retryAfterRaw === "string" && retryAfterRaw.trim()) {
+      const retryAfterMs = Date.parse(retryAfterRaw);
+      if (Number.isFinite(retryAfterMs) && retryAfterMs > nowMs) {
+        return false;
+      }
+    }
+  }
+
+  const currentAttempts = Number(lead.previa_tentativas || 0);
+  if (currentAttempts >= 3) {
+    const maxErr = "Limite máximo de 3 tentativas atingido.";
+    await db
+      .from("leads_extraidos")
+      .update({
+        previa_status: "PREVIA_FALHA_DEFINITIVA",
+        previa_error: maxErr,
+      })
+      .eq("id", leadId)
+      .eq("client_id", policyClientId);
+    await notifyAdminPreviewPermanentFailure({
+      supabase: db,
+      lead,
+      clientId: policyClientId,
+      leadId: leadId as string | number,
+      errorMessage: maxErr,
+      qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
+    });
+    return false;
+  }
+
+  // Claim atômico do lead na fila antes de iniciar geração + lease_until / heartbeat_at
+  const attemptNumber = currentAttempts + 1;
+  const claimNowIso = new Date(nowMs).toISOString();
+  const leaseUntilIso = new Date(nowMs + PREVIEW_JOB_LEASE_MS).toISOString();
+  const claimedPreviewJob: Record<string, unknown> = {
+    ...prevPreviewJob,
+    attempt: attemptNumber,
+    heartbeat_at: claimNowIso,
+    lease_until: leaseUntilIso,
+  };
+  const claimedBusinessDetails: Record<string, unknown> = {
+    ...prevBusinessDetails,
+    preview_job: claimedPreviewJob,
+  };
+
+  const { data: claimedLead } = await db
     .from("leads_extraidos")
     .update({
       previa_status: "GERANDO_WORKSPACE",
-      previa_tentativas: Number(lead.previa_tentativas || 0) + 1,
+      previa_tentativas: attemptNumber,
+      business_details: claimedBusinessDetails,
     })
     .eq("id", leadId)
     .eq("client_id", policyClientId)
-    .eq("previa_status", "PREVIA_SOLICITADA")
+    .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"])
+    .lt("previa_tentativas", 3)
     .select("id")
     .maybeSingle();
 
@@ -456,125 +1147,192 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
   }
 
   const nome = typeof lead.nome_negocio === "string" ? lead.nome_negocio : "Empresa";
-  console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}")`);
-  await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}")`, "info");
+  const niche = typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : "Serviços Locais";
+  console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3)`);
+  await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`, "info", undefined, db);
 
   let workspaceDir: string | null = null;
+  let lastQaReport: TripleQAReport | null = null;
+  let hasRecoverableHtml = false;
+  const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
-    await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info");
+    await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
-    // 2. Monta Workspace (download de fotos Maps + extração WhatsApp + TXT do briefing)
-    const workspace = await provisionLeadWorkspace({ lead });
+    // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + WhatsApp + TXT)
+    const workspace = await provisionLeadWorkspace({ lead, supabaseClient: db });
     workspaceDir = workspace.workspaceDir;
     console.log(`[autonomous-worker] #${leadId} Workspace montado: ${workspace.photosCount} fotos em ${workspace.workspaceDir}`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) baixadas + contexto do WhatsApp estruturado`, "info");
+    await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) baixadas + contexto do WhatsApp estruturado`, "info", undefined, db);
 
-    // 3. Executa OpenCode CLI headless com a Skill Impeccable
-    await supabaseAdmin
+    // 3. Executa OpenCode CLI headless com a Skill Impeccable (reaproveitando HTML em retry quando existir)
+    const execHeartbeat = new Date().toISOString();
+    await db
       .from("leads_extraidos")
-      .update({ previa_status: "EXECUTANDO_OPENCODE" })
+      .update({
+        previa_status: "EXECUTANDO_OPENCODE",
+        business_details: {
+          ...claimedBusinessDetails,
+          preview_job: {
+            ...claimedPreviewJob,
+            heartbeat_at: execHeartbeat,
+            lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
+          },
+        },
+      })
       .eq("id", leadId)
       .eq("client_id", policyClientId);
 
-    console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + gate de layout (Desktop 1440x900 / Mobile 375x812)...`, "info");
-    const generation = await generateSiteWithAutoCorrection({
-      workspaceDir: workspace.workspaceDir,
-      leadName: nome,
-      niche: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : "Serviços Locais",
-      timeoutMs: 1_500_000,
-      onLog: (line) => {
-        const trimmed = line.trim();
-        if (
-          trimmed.startsWith("[OpenCode]") ||
-          trimmed.startsWith("[Impeccable Detector]") ||
-          trimmed.startsWith("[CSS Validator]") ||
-          trimmed.startsWith("[Quality Gate]") ||
-          trimmed.includes("anti-pattern") ||
-          trimmed.includes("clean") ||
-          trimmed.includes("error") ||
-          trimmed.includes("Error") ||
-          trimmed.includes("done") ||
-          trimmed.includes("create") ||
-          trimmed.includes("write")
-        ) {
-          console.log(`[opencode-log] #${leadId}:`, trimmed.slice(0, 200));
+    let reusedHtmlPassed = false;
+    if (attemptNumber > 1 && prevPreviewJob.has_recoverable_html === true) {
+      const backupIndex = path.join(backupDir, "index.html");
+      const hasBackup = await fs.stat(backupIndex).then((s) => s.isFile()).catch(() => false);
+      if (hasBackup) {
+        try {
+          await fs.cp(backupDir, workspace.workspaceDir, { recursive: true });
+          const repairAttempt = await correctSiteQuality({
+            workspaceDir: workspace.workspaceDir,
+            leadName: nome,
+            niche,
+            maxLoops: 2,
+          });
+          if (repairAttempt.success) {
+            reusedHtmlPassed = true;
+            hasRecoverableHtml = true;
+          }
+        } catch {
+          // fallback para geração completa abaixo
         }
-      },
-    });
-    const runResult = generation.run;
-
-    if (generation.usage && generation.usage.totalTokens > 0) {
-      await logTokenUsage({
-        source: "other",
-        sourceId: String(leadId),
-        sourceLabel: "Autonomous Site Worker",
-        clientId: policyClientId,
-        model: generation.usage.model || process.env.OPENCODE_MODEL || "9router/combo-principal",
-        provider: "9Router",
-        promptTokens: generation.usage.promptTokens,
-        completionTokens: generation.usage.completionTokens,
-        totalTokens: generation.usage.totalTokens,
-        cachedTokens: generation.usage.cachedTokens,
-        costUsd: generation.usage.costUsd,
-        metadata: {
-          feature: "autonomous-site-worker",
-          stage: "opencode-generation",
-          lead_id: leadId,
-          attempts: generation.attempts,
-        },
-      });
-    }
-
-    if (!runResult.success) {
-      throw new Error(`OpenCode falhou: ${runResult.error || "index.html não gerado"}`);
-    }
-
-    console.log(`[autonomous-worker] #${leadId} OpenCode concluiu (${generation.attempts} execução(ões), ${runResult.generatedFiles.join(", ")}) em ${Math.round(runResult.durationMs / 1000)}s`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🎨 Código gerado em ${generation.attempts} execução(ões) (${runResult.generatedFiles.join(", ") || "index.html"})`, "success");
-
-    if (!generation.success) {
-      const summary = generation.violations.slice(0, 8).map((v) => `[${v.code}] ${v.message}`).join(" | ");
-      console.warn(`[autonomous-worker] #${leadId} ❌ Gate de qualidade reprovou o site (deploy bloqueado): ${summary}`);
-      await logAutonomousSiteEvent(lead, `[Site IA] ❌ Gate de CSS/layout reprovou após ${generation.attempts} tentativa(s). Deploy bloqueado: ${summary}`, "error");
-      throw new Error(`Gate de qualidade reprovou o site: ${generation.violations.map((v) => v.code).join(", ")}`);
-    }
-
-    console.log(`[autonomous-worker] #${leadId} ✅ Gate pré-deploy aprovado: CSS válido + geometria Desktop/Mobile + movimento`);
-    await logAutonomousSiteEvent(lead, `[Site IA] ✅ Gate pré-deploy aprovado (CSS válido, geometria Desktop/Mobile e animações presentes)`, "success");
-
-    if (generation.detector) {
-      if (generation.detector.clean) {
-        console.log(`[autonomous-worker] #${leadId} 🛡️ Impeccable Detector: 100% LIMPO (Zero anti-patterns detectados)`);
-        await logAutonomousSiteEvent(lead, `[Site IA] 🛡️ Detector Oficial Impeccable: 100% LIMPO (Zero anti-patterns detectados)`, "success");
-      } else {
-        console.log(`[autonomous-worker] #${leadId} ⚠️ Impeccable Detector: ${generation.detector.issuesCount} anti-patterns (${generation.detector.issues.join(", ")})`);
-        await logAutonomousSiteEvent(lead, `[Site IA] ⚠️ Detector Oficial Impeccable: ${generation.detector.issuesCount} anti-patterns (${generation.detector.issues.join(", ")})`, "warning");
       }
     }
 
-    // Preserva cópia local dos artefatos gerados para auditoria
+    if (!reusedHtmlPassed) {
+      console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
+      await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + gate de layout (Desktop 1440x900 / Mobile 375x812)...`, "info", undefined, db);
+      const generation = await generateSiteWithAutoCorrection({
+        workspaceDir: workspace.workspaceDir,
+        leadName: nome,
+        niche,
+        timeoutMs: 1_500_000,
+        onLog: (line) => {
+          const trimmed = line.trim();
+          if (
+            trimmed.startsWith("[OpenCode]") ||
+            trimmed.startsWith("[Impeccable Detector]") ||
+            trimmed.startsWith("[CSS Validator]") ||
+            trimmed.startsWith("[Quality Gate]") ||
+            trimmed.includes("anti-pattern") ||
+            trimmed.includes("clean") ||
+            trimmed.includes("error") ||
+            trimmed.includes("Error") ||
+            trimmed.includes("done") ||
+            trimmed.includes("create") ||
+            trimmed.includes("write")
+          ) {
+            console.log(`[opencode-log] #${leadId}:`, trimmed.slice(0, 200));
+          }
+        },
+      });
+      const runResult = generation.run;
+
+      if (generation.usage && generation.usage.totalTokens > 0) {
+        await logTokenUsage({
+          source: "other",
+          sourceId: String(leadId),
+          sourceLabel: "Autonomous Site Worker",
+          clientId: policyClientId,
+          model: generation.usage.model || process.env.OPENCODE_MODEL || "9router/combo-principal",
+          provider: "9Router",
+          promptTokens: generation.usage.promptTokens,
+          completionTokens: generation.usage.completionTokens,
+          totalTokens: generation.usage.totalTokens,
+          cachedTokens: generation.usage.cachedTokens,
+          costUsd: generation.usage.costUsd,
+          metadata: {
+            feature: "autonomous-site-worker",
+            stage: "opencode-generation",
+            lead_id: leadId,
+            attempts: generation.attempts,
+          },
+        });
+      }
+
+      if (!runResult.success) {
+        throw new Error(`OpenCode falhou: ${runResult.error || "index.html não gerado"}`);
+      }
+
+      // Se gerou HTML mas reprovou no gate local, preserva HTML e tenta correção antes de abortar
+      const generatedHtmlExists = await fs
+        .stat(path.join(workspace.workspaceDir, "index.html"))
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (generatedHtmlExists) {
+        hasRecoverableHtml = true;
+      }
+
+      console.log(`[autonomous-worker] #${leadId} OpenCode concluiu (${generation.attempts} execução(ões), ${runResult.generatedFiles.join(", ")}) em ${Math.round(runResult.durationMs / 1000)}s`);
+      await logAutonomousSiteEvent(lead, `[Site IA] 🎨 Código gerado em ${generation.attempts} execução(ões) (${runResult.generatedFiles.join(", ") || "index.html"})`, "success", undefined, db);
+
+      if (!generation.success) {
+        if (generatedHtmlExists) {
+          await fs.mkdir(backupDir, { recursive: true }).catch(() => {});
+          await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => {});
+        }
+        const summary = generation.violations.slice(0, 8).map((v) => `[${v.code}] ${v.message}`).join(" | ");
+        console.warn(`[autonomous-worker] #${leadId} ❌ Gate de qualidade reprovou o site (deploy bloqueado): ${summary}`);
+        await logAutonomousSiteEvent(lead, `[Site IA] ❌ Gate de CSS/layout reprovou após ${generation.attempts} tentativa(s). Deploy bloqueado: ${summary}`, "error", undefined, db);
+        throw new Error(`Gate de qualidade reprovou o site: ${generation.violations.map((v) => v.code).join(", ")}`);
+      }
+
+      console.log(`[autonomous-worker] #${leadId} ✅ Gate pré-deploy aprovado: CSS válido + geometria Desktop/Mobile + movimento`);
+      await logAutonomousSiteEvent(lead, `[Site IA] ✅ Gate pré-deploy aprovado (CSS válido, geometria Desktop/Mobile e animações presentes)`, "success", undefined, db);
+
+      if (generation.detector) {
+        const detector = await Promise.resolve(generation.detector);
+        if (detector.clean) {
+          console.log(`[autonomous-worker] #${leadId} 🛡️ Impeccable Detector: 100% LIMPO (Zero anti-patterns detectados)`);
+          await logAutonomousSiteEvent(lead, `[Site IA] 🛡️ Detector Oficial Impeccable: 100% LIMPO (Zero anti-patterns detectados)`, "success", undefined, db);
+        } else {
+          console.log(`[autonomous-worker] #${leadId} ⚠️ Impeccable Detector: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`);
+          await logAutonomousSiteEvent(lead, `[Site IA] ⚠️ Detector Oficial Impeccable: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`, "warning", undefined, db);
+        }
+      }
+    }
+
+    // Preserva cópia local dos artefatos gerados para auditoria / recuperação em retry
+    hasRecoverableHtml = true;
     try {
-      const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
       await fs.mkdir(backupDir, { recursive: true });
       await fs.cp(workspace.workspaceDir, backupDir, { recursive: true });
-    } catch {}
+    } catch {
+      // non-fatal
+    }
 
-    // 4. Deploy na Vercel API
-    await supabaseAdmin
+    // 4. Deploy na Vercel API (fluxo 2 passos SHA-1 + noindex em preview)
+    await db
       .from("leads_extraidos")
-      .update({ previa_status: "FAZENDO_DEPLOY" })
+      .update({
+        previa_status: "FAZENDO_DEPLOY",
+        business_details: {
+          ...claimedBusinessDetails,
+          preview_job: {
+            ...claimedPreviewJob,
+            heartbeat_at: new Date().toISOString(),
+            lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
+          },
+        },
+      })
       .eq("id", leadId)
       .eq("client_id", policyClientId);
 
     console.log(`[autonomous-worker] #${leadId} Realizando deploy na Vercel...`);
-    await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info");
-    const deployResult = await deployToVercel({
+    await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info", undefined, db);
+    let deployResult = await deployToVercel({
       workspaceDir: workspace.workspaceDir,
       projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
       clientId: policyClientId,
       leadId: String(leadId),
+      buildStage: "preview",
     });
 
     if (!deployResult.success || !deployResult.url) {
@@ -582,132 +1340,348 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
     }
 
     console.log(`[autonomous-worker] #${leadId} Publicado com sucesso na Vercel: ${deployResult.url}`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🌐 Site no ar na Vercel: ${deployResult.url}`, "success", { url: deployResult.url });
+    await logAutonomousSiteEvent(lead, `[Site IA] 🌐 Site no ar na Vercel: ${deployResult.url}`, "success", { url: deployResult.url }, db);
 
-    // 5. Auditoria Tripla de Qualidade pós-deploy
-    await supabaseAdmin
+    // 5. Auditoria Tripla de Qualidade pós-deploy (P0 #3: NUNCA gravar link_previa antes de passar no QA)
+    const stagingBusinessDetails: Record<string, unknown> = {
+      ...claimedBusinessDetails,
+      preview_job: {
+        ...claimedPreviewJob,
+        staging_url: deployResult.url,
+        deployed_at: new Date().toISOString(),
+        heartbeat_at: new Date().toISOString(),
+      },
+    };
+
+    await db
       .from("leads_extraidos")
       .update({
         previa_status: "INSPECIONANDO_QA",
-        link_previa: deployResult.url,
+        business_details: stagingBusinessDetails,
       })
       .eq("id", leadId)
       .eq("client_id", policyClientId);
 
     console.log(`[autonomous-worker] #${leadId} Executando Auditoria Tripla de Qualidade (HTTP + Puppeteer + Vision)...`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🔍 Auditoria Tripla de Qualidade (HTTP + DOM + Puppeteer)...`, "info");
-    const qaReport = await inspectAutonomousSitePreview({
+    await logAutonomousSiteEvent(lead, `[Site IA] 🔍 Auditoria Tripla de Qualidade (HTTP + DOM + Puppeteer)...`, "info", undefined, db);
+    let qaReport = await inspectAutonomousSitePreview({
       url: deployResult.url,
       leadName: nome,
-      niche: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : "Serviços Locais",
+      niche,
     });
+    lastQaReport = qaReport;
 
-    if (qaReport.critique.usage && qaReport.critique.usage.totalTokens > 0) {
-      await logTokenUsage({
-        source: "other",
-        sourceId: String(leadId),
-        sourceLabel: "Autonomous Site Worker (QA Vision)",
-        clientId: policyClientId,
-        model: qaReport.critique.usage.model,
-        provider: qaReport.critique.usage.provider,
-        promptTokens: qaReport.critique.usage.promptTokens,
-        completionTokens: qaReport.critique.usage.completionTokens,
-        totalTokens: qaReport.critique.usage.totalTokens,
-        metadata: {
-          feature: "autonomous-site-worker",
-          stage: "qa-vision",
-          lead_id: leadId,
-        },
-      });
+    const recordQaVisionUsage = async (report: TripleQAReport) => {
+      if (report.critique.usage && report.critique.usage.totalTokens > 0) {
+        await logTokenUsage({
+          source: "other",
+          sourceId: String(leadId),
+          sourceLabel: "Autonomous Site Worker (QA Vision)",
+          clientId: policyClientId,
+          model: report.critique.usage.model,
+          provider: report.critique.usage.provider,
+          promptTokens: report.critique.usage.promptTokens,
+          completionTokens: report.critique.usage.completionTokens,
+          totalTokens: report.critique.usage.totalTokens,
+          metadata: {
+            feature: "autonomous-site-worker",
+            stage: "qa-vision",
+            lead_id: leadId,
+          },
+        });
+      }
+    };
+
+    await recordQaVisionUsage(qaReport);
+
+    // Se falhou no QA/Vision após gerar HTML, tenta reaproveitar HTML via correctSiteQuality antes de descartar
+    if (!qaReport.passed) {
+      const qaIssues = buildQaIssuesSummary(qaReport);
+      await fs
+        .writeFile(
+          path.join(workspace.workspaceDir, "QA-CORRECAO.txt"),
+          `DEFEITOS DETECTADOS NO QA/VISION:\n${qaIssues}\nScore: ${qaReport.score}/100`,
+          "utf-8"
+        )
+        .catch(() => {});
+
+      const repaired = await correctSiteQuality({
+        workspaceDir: workspace.workspaceDir,
+        leadName: nome,
+        niche,
+        maxLoops: 1,
+      }).catch(() => ({ success: false, attempts: 0, violations: [] }));
+
+      if (repaired.success) {
+        await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => {});
+        const redeploy = await deployToVercel({
+          workspaceDir: workspace.workspaceDir,
+          projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
+          clientId: policyClientId,
+          leadId: String(leadId),
+          buildStage: "preview",
+        });
+        if (redeploy.success && redeploy.url) {
+          const redeployUrl = redeploy.url;
+          deployResult = { ...redeploy, url: redeployUrl };
+          qaReport = await inspectAutonomousSitePreview({
+            url: redeployUrl,
+            leadName: nome,
+            niche,
+          });
+          lastQaReport = qaReport;
+          await recordQaVisionUsage(qaReport);
+        }
+      }
     }
 
     console.log(`[autonomous-worker] #${leadId} QA Concluído. Score: ${qaReport.score}/100 | Passou: ${qaReport.passed} | Imagens quebradas: ${qaReport.dom.brokenImages.length}`);
 
     // 6. Conclusão do Pipeline
     if (qaReport.passed) {
-      await supabaseAdmin
+      const readyNow = new Date(opts?.nowMs ?? Date.now());
+      const readyAtIso = readyNow.toISOString();
+      const targetRemoteJid = resolveLeadRemoteJid(lead);
+      const instanceName = await resolveInstanceForLead(targetRemoteJid, policyClientId, db);
+      const agentOptions = await resolvePreviewAgentOptions(db, policyClientId, instanceName);
+      const resolvedTargetUrl = deployResult.targetUrl || deployResult.url || "";
+
+      const trackedLink = await resolveTrackedPreviewLinkForLead({
+        supabase: db,
+        clientId: policyClientId,
+        targetUrl: resolvedTargetUrl,
+        remoteJid: targetRemoteJid,
+        leadId: leadId as string | number,
+        instanceName,
+        leadName: nome,
+      });
+
+      const finalPreviewLink = trackedLink.finalUrl;
+      const expiresAtIso =
+        trackedLink.expiresAt ||
+        new Date(readyNow.getTime() + DEFAULT_PREVIEW_TTL_MS).toISOString();
+
+      const previewDeployment: PreviewDeploymentMetadata = {
+        provider: "vercel",
+        deploymentId: deployResult.deploymentId || null,
+        projectName: deployResult.projectName || null,
+        targetUrl: resolvedTargetUrl,
+        buildStage: deployResult.buildStage || "preview",
+        token: trackedLink.token,
+        trackedUrl: finalPreviewLink,
+        createdAt: readyAtIso,
+        expiresAt: expiresAtIso,
+      };
+
+      const schedule = calculatePreviewDeliverySchedule(
+        agentOptions.deliveryTiming,
+        readyNow,
+        agentOptions.preferredSlots
+      );
+
+      const shouldDeliverImmediately =
+        agentOptions.deliveryTiming === "immediate" &&
+        (schedule.deliverySlot === "now" || !targetRemoteJid || !instanceName);
+
+      const finalBusinessDetails: Record<string, unknown> = {
+        ...stagingBusinessDetails,
+        preview_retry_after: null,
+        preview_deployment: previewDeployment,
+        preview_delivery: {
+          timing: agentOptions.deliveryTiming,
+          mode: agentOptions.deliveryMode,
+          scheduledFor: schedule.scheduledForIso,
+          deliverySlot: schedule.deliverySlot,
+          keepAiActive: agentOptions.closerMode === "sites_method",
+        },
+        preview_job: {
+          ...(stagingBusinessDetails.preview_job as Record<string, unknown>),
+          completed_at: readyAtIso,
+          heartbeat_at: readyAtIso,
+        },
+      };
+
+      if (!shouldDeliverImmediately && targetRemoteJid && instanceName) {
+        const scheduledMessageText =
+          agentOptions.deliveryMode === "ping_confirm"
+            ? renderTemplate(
+                agentOptions.pingMessageTemplate || DEFAULT_SITE_PREVIEW_PING_MESSAGE,
+                { nome_negocio: nome }
+              )
+            : buildDefaultPreviewDeliveryMessage(nome, finalPreviewLink);
+
+        await enqueueScheduledPreviewDelivery({
+          clientId: policyClientId,
+          remoteJid: targetRemoteJid,
+          instanceName,
+          companyName: nome,
+          previewUrl: finalPreviewLink,
+          messageText: scheduledMessageText,
+          deliverySlot: schedule.deliverySlot,
+          deliveryTiming: agentOptions.deliveryTiming,
+          deliveryMode: agentOptions.deliveryMode,
+          keepAiActive: agentOptions.closerMode === "sites_method",
+          scheduledFor: schedule.scheduledForIso,
+          createdBy: "autonomous-site-worker",
+          now: readyNow,
+        });
+
+        await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_AGUARDANDO_ENTREGA",
+            link_previa: finalPreviewLink,
+            previa_pronta_em: readyAtIso,
+            previa_qa_score: qaReport.score,
+            previa_qa_report: qaReport,
+            previa_error: null,
+            business_details: finalBusinessDetails,
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId);
+
+        console.log(`[autonomous-worker] 🕒 #${leadId} Prévia APROVADA e agendada (${agentOptions.deliveryTiming} -> ${schedule.scheduledForIso}). Link: ${finalPreviewLink}`);
+        await logAutonomousSiteEvent(
+          { ...lead, link_previa: finalPreviewLink, previa_status: "PREVIA_AGUARDANDO_ENTREGA" },
+          `[Site IA] ✅ Prévia APROVADA no QA (Score: ${qaReport.score}/100) e agendada para ${schedule.scheduledForIso} (${agentOptions.deliveryTiming})`,
+          "success",
+          { score: qaReport.score, url: finalPreviewLink, scheduledFor: schedule.scheduledForIso },
+          db
+        );
+        return true;
+      }
+
+      await db
         .from("leads_extraidos")
         .update({
           previa_status: "PREVIA_PRONTA",
-          link_previa: deployResult.url,
-          previa_pronta_em: new Date().toISOString(),
+          link_previa: finalPreviewLink,
+          previa_pronta_em: readyAtIso,
           previa_qa_score: qaReport.score,
           previa_qa_report: qaReport,
           previa_error: null,
+          business_details: finalBusinessDetails,
         })
         .eq("id", leadId)
         .eq("client_id", policyClientId);
 
-      if (lead.client_id && lead.remoteJid) {
+      // P0 #4: passa o lead atualizado (com link_previa e previa_status novos) para sendPingActiveMessage
+      const updatedLead: Record<string, unknown> = {
+        ...lead,
+        previa_status: "PREVIA_PRONTA",
+        link_previa: finalPreviewLink,
+        previa_pronta_em: readyAtIso,
+        previa_qa_score: qaReport.score,
+        previa_qa_report: qaReport,
+        previa_error: null,
+        business_details: finalBusinessDetails,
+      };
+
+      if (policyClientId && targetRemoteJid) {
         try {
           const { promoteLeadBySystemSignal } = await import("@/lib/organizer-realtime");
           await promoteLeadBySystemSignal({
-            clientId: String(lead.client_id),
-            remoteJid: String(lead.remoteJid),
+            clientId: policyClientId,
+            remoteJid: targetRemoteJid,
             signal: "site_preview_sent",
-            reason: `Prévia do site aprovada no QA (${qaReport.score}/100) e publicada: ${deployResult.url}`,
-            summary: `Prévia publicada no ar (${deployResult.url}) e ping de atenção disparado no WhatsApp.`,
+            reason: `Prévia do site aprovada no QA (${qaReport.score}/100) e publicada: ${finalPreviewLink}`,
+            summary: `Prévia publicada no ar (${finalPreviewLink}) e ping de atenção disparado no canal do lead.`,
           });
-        } catch {}
+        } catch {
+          // non-fatal
+        }
       }
 
-      console.log(`[autonomous-worker] 🎉 #${leadId} Prévia APROVADA e pronta para o Sarah Closer! Link: ${deployResult.url}`);
+      console.log(`[autonomous-worker] 🎉 #${leadId} Prévia APROVADA e pronta para o Sarah Closer! Link: ${finalPreviewLink}`);
       await logAutonomousSiteEvent(
-        lead,
-        `[Site IA] ✅ Prévia APROVADA no QA (Score: ${qaReport.score}/100)! Link no ar: ${deployResult.url}`,
+        updatedLead,
+        `[Site IA] ✅ Prévia APROVADA no QA (Score: ${qaReport.score}/100)! Link no ar: ${finalPreviewLink}`,
         "success",
-        { score: qaReport.score, url: deployResult.url }
+        { score: qaReport.score, url: finalPreviewLink },
+        db
       );
 
-      // Disparo ativo do Ping de Atenção no WhatsApp
-      await sendPingActiveMessage(lead, supabaseAdmin);
+      // Disparo ativo do Ping de Atenção (WhatsApp ou Instagram) com o lead atualizado
+      await sendPingActiveMessage(updatedLead, db);
 
       return true;
     } else {
-      const issues = [
-        !qaReport.http.ok ? "HTTP não retornou 200" : null,
-        !qaReport.css.valid ? `CSS inválido (${qaReport.css.errors.join("; ")})` : null,
-        qaReport.dom.brokenImages.length > 0 ? `${qaReport.dom.brokenImages.length} imagens quebradas` : null,
-        qaReport.dom.hasHorizontalOverflow ? "Overflow horizontal no mobile" : null,
-        qaReport.geometry.desktop.violations.length > 0
-          ? `Desktop: ${qaReport.geometry.desktop.violations.map((v) => v.code).join(", ")}`
-          : null,
-        qaReport.geometry.mobile.violations.length > 0
-          ? `Mobile: ${qaReport.geometry.mobile.violations.map((v) => v.code).join(", ")}`
-          : null,
-        qaReport.score < 75 ? `Score de qualidade insuficiente (${qaReport.score}/100)` : null,
-      ].filter(Boolean).join("; ");
-
-      await supabaseAdmin
-        .from("leads_extraidos")
-        .update({
-          previa_status: "PREVIA_FALHOU",
-          previa_qa_score: qaReport.score,
-          previa_qa_report: qaReport,
-          previa_error: `Reprovado no QA: ${issues}`,
-        })
-        .eq("id", leadId)
-        .eq("client_id", policyClientId);
-
-      console.warn(`[autonomous-worker] ❌ #${leadId} Prévia reprovada no QA: ${issues}`);
-      await logAutonomousSiteEvent(lead, `[Site IA] ❌ Prévia reprovada no QA: ${issues}`, "error", { score: qaReport.score });
-      return false;
+      const issues = buildQaIssuesSummary(qaReport);
+      throw new Error(`Reprovado no QA: ${issues}`);
     }
-  } catch (err: any) {
-    console.error(`[autonomous-worker] Erro no processamento do lead #${leadId}:`, err?.message);
-    await logAutonomousSiteEvent(lead, `[Site IA] ❌ Erro: ${err?.message || "Erro desconhecido"}`, "error");
-    try {
-      await supabaseAdmin
-        .from("leads_extraidos")
-        .update({
-          previa_status: "PREVIA_FALHOU",
-          previa_error: err?.message || "Erro desconhecido",
-        })
-        .eq("id", leadId)
-        .eq("client_id", policyClientId);
-    } catch {
-      // ignora
+  } catch (err: unknown) {
+    const errMessage = getErrorMessage(err) || "Erro desconhecido";
+    console.error(`[autonomous-worker] Erro no processamento do lead #${leadId} (tentativa ${attemptNumber}/3):`, errMessage);
+    await logAutonomousSiteEvent(lead, `[Site IA] ❌ Erro (tentativa ${attemptNumber}/3): ${errMessage}`, "error", undefined, db);
+
+    const isRetryableAttempt = attemptNumber < 3;
+    const failureNowMs = opts?.nowMs ?? Date.now();
+    const nowFailureIso = new Date(failureNowMs).toISOString();
+
+    if (isRetryableAttempt) {
+      const backoffMs = computePreviewRetryBackoffMs(attemptNumber);
+      const retryAfterIso = new Date(failureNowMs + backoffMs).toISOString();
+      try {
+        await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_RETRY_PENDENTE",
+            ...(lastQaReport ? { previa_qa_score: lastQaReport.score, previa_qa_report: lastQaReport } : {}),
+            previa_error: errMessage,
+            business_details: {
+              ...claimedBusinessDetails,
+              preview_retry_after: retryAfterIso,
+              preview_job: {
+                ...claimedPreviewJob,
+                attempt: attemptNumber,
+                heartbeat_at: nowFailureIso,
+                last_error: errMessage,
+                has_recoverable_html: hasRecoverableHtml,
+              },
+            },
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId);
+      } catch {
+        // non-fatal
+      }
+    } else {
+      try {
+        await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_FALHA_DEFINITIVA",
+            ...(lastQaReport ? { previa_qa_score: lastQaReport.score, previa_qa_report: lastQaReport } : {}),
+            previa_error: errMessage,
+            business_details: {
+              ...claimedBusinessDetails,
+              preview_retry_after: null,
+              preview_job: {
+                ...claimedPreviewJob,
+                attempt: attemptNumber,
+                heartbeat_at: nowFailureIso,
+                failed_at: nowFailureIso,
+                last_error: errMessage,
+                has_recoverable_html: hasRecoverableHtml,
+              },
+            },
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId);
+      } catch {
+        // non-fatal
+      }
+
+      await notifyAdminPreviewPermanentFailure({
+        supabase: db,
+        lead,
+        clientId: policyClientId,
+        leadId: leadId as string | number,
+        errorMessage: errMessage,
+        qaScore: lastQaReport?.score ?? null,
+      });
     }
+
     return false;
   } finally {
     // Limpeza de disco do workspace temporário
@@ -715,15 +1689,214 @@ export async function processSingleLeadPreview(lead: Record<string, unknown>): P
       try {
         await fs.rm(workspaceDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
         console.log(`[autonomous-worker] 🧹 #${leadId} Limpeza de disco concluída: ${workspaceDir}`);
-      } catch (cleanErr: any) {
-        console.warn(`[autonomous-worker] Aviso ao limpar workspace #${leadId}:`, cleanErr?.message);
+      } catch (cleanErr: unknown) {
+        console.warn(`[autonomous-worker] Aviso ao limpar workspace #${leadId}:`, getErrorMessage(cleanErr));
       }
     }
   }
 }
 
 /**
- * Loop contínuo do worker consumindo a fila de prévias solicitadas e follow-ups.
+ * Remove da Vercel prévias expiradas, invalida `preview_track:${token}` (HTTP 410)
+ * e limpa diretórios em `storage/previews/${leadId}`.
+ * Protege estritamente leads fechados (`status IN ('fechado','cliente')`) ou com reunião agendada.
+ */
+export async function tickExpiredPreviewTakedown(
+  supabase = supabaseAdmin,
+  nowMs = Date.now()
+): Promise<TakedownTickResult> {
+  const result: TakedownTickResult = { checked: 0, takenDown: 0, skippedProtected: 0 };
+  if (!supabase) return result;
+
+  const { data: leads, error } = await supabase
+    .from("leads_extraidos")
+    .select("id, client_id, remoteJid, nome_negocio, status, previa_status, link_previa, reuniao_agendada_em, business_details")
+    .not("link_previa", "is", null)
+    .is("reuniao_agendada_em", null)
+    .limit(100);
+
+  if (error || !Array.isArray(leads) || leads.length === 0) {
+    return result;
+  }
+
+  for (const rawLead of leads) {
+    const lead = rawLead as Record<string, unknown>;
+    result.checked++;
+
+    const statusLower = String(lead.status || "").trim().toLowerCase();
+    const previaStatusLower = String(lead.previa_status || "").trim().toLowerCase();
+    if (
+      statusLower === "fechado" ||
+      statusLower === "cliente" ||
+      previaStatusLower === "fechado" ||
+      previaStatusLower === "reuniao_agendada" ||
+      lead.reuniao_agendada_em != null
+    ) {
+      result.skippedProtected++;
+      continue;
+    }
+
+    if (previaStatusLower === "previa_expirada") {
+      continue;
+    }
+
+    const bd = asBusinessDetails(lead.business_details);
+    const deployment = asBusinessDetails(bd.preview_deployment);
+    if (deployment.takedownAt) {
+      continue;
+    }
+
+    const expiresAtRaw = typeof deployment.expiresAt === "string" ? deployment.expiresAt : "";
+    const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs > nowMs) {
+      continue;
+    }
+
+    const deploymentId = typeof deployment.deploymentId === "string" ? deployment.deploymentId : null;
+    const projectName = typeof deployment.projectName === "string" ? deployment.projectName : null;
+
+    if (deploymentId || projectName) {
+      await deleteVercelDeploymentAndProject(deploymentId, projectName).catch(() => null);
+    }
+
+    const linkStr = typeof lead.link_previa === "string" ? lead.link_previa : "";
+    const tokenFromDeployment = typeof deployment.token === "string" ? deployment.token : null;
+    const tokenFromLink = linkStr.match(/\/p\/([A-Za-z0-9_-]+)/)?.[1] ?? null;
+    const token = tokenFromDeployment || tokenFromLink;
+
+    const nowIso = new Date(nowMs).toISOString();
+    const expiredIso = new Date(nowMs - 1000).toISOString();
+
+    if (token) {
+      try {
+        const trackKey = `${PREVIEW_TRACK_PREFIX}${token}`;
+        const { data: trackRow } = await supabase
+          .from("app_settings")
+          .select("value")
+          .eq("key", trackKey)
+          .maybeSingle();
+        if (trackRow?.value) {
+          const parsed = JSON.parse(String(trackRow.value)) as PreviewTrackRecord;
+          const invalidated: PreviewTrackRecord = {
+            ...parsed,
+            expiresAt: expiredIso,
+          };
+          await supabase
+            .from("app_settings")
+            .upsert(
+              {
+                key: trackKey,
+                value: JSON.stringify(invalidated),
+                updated_at: nowIso,
+              },
+              { onConflict: "key" }
+            );
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const leadId = lead.id;
+    const clientId = typeof lead.client_id === "string" ? lead.client_id : "";
+    if (leadId != null) {
+      const storageDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
+      await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+
+      if (clientId) {
+        await supabase
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_EXPIRADA",
+            business_details: {
+              ...bd,
+              preview_deployment: {
+                ...deployment,
+                takedownAt: nowIso,
+              },
+            },
+          })
+          .eq("id", leadId)
+          .eq("client_id", clientId);
+      }
+    }
+
+    await logAutonomousSiteEvent(
+      lead,
+      `[Site IA] 🗑️ Prévia expirada removida da Vercel e storage local limpo.`,
+      "info",
+      { deploymentId, projectName, token },
+      supabase
+    );
+    result.takenDown++;
+  }
+
+  return result;
+}
+
+/**
+ * Limpa diretórios órfãos em /tmp (workspace-*) e diretórios antigos em storage/previews
+ * para preservar espaço em disco na VPS.
+ */
+export async function runPreviewStorageGc(opts?: {
+  nowMs?: number;
+  tmpMaxAgeMs?: number;
+  storageMaxAgeMs?: number;
+  tmpDir?: string;
+  storageDir?: string;
+}): Promise<StorageGcResult> {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const tmpMaxAgeMs = opts?.tmpMaxAgeMs ?? TMP_WORKSPACE_GC_TTL_MS;
+  const storageMaxAgeMs = opts?.storageMaxAgeMs ?? STORAGE_PREVIEW_GC_TTL_MS;
+  const tmpDir = opts?.tmpDir ?? os.tmpdir();
+  const storageDir = opts?.storageDir ?? path.resolve(process.cwd(), "storage", "previews");
+
+  let removedTmpDirs = 0;
+  let removedStorageDirs = 0;
+
+  try {
+    const tmpEntries = await fs.readdir(tmpDir, { withFileTypes: true });
+    for (const entry of tmpEntries) {
+      if (!entry.isDirectory() || !entry.name.startsWith("workspace-")) continue;
+      const fullPath = path.join(tmpDir, entry.name);
+      try {
+        const stat = await fs.stat(fullPath);
+        if (nowMs - stat.mtimeMs >= tmpMaxAgeMs) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+          removedTmpDirs++;
+        }
+      } catch {
+        // ignora diretório já removido
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    const storageEntries = await fs.readdir(storageDir, { withFileTypes: true });
+    for (const entry of storageEntries) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.join(storageDir, entry.name);
+      try {
+        const stat = await fs.stat(fullPath);
+        if (nowMs - stat.mtimeMs >= storageMaxAgeMs) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+          removedStorageDirs++;
+        }
+      } catch {
+        // ignora
+      }
+    }
+  } catch {
+    // storageDir pode não existir ainda
+  }
+
+  return { removedTmpDirs, removedStorageDirs };
+}
+
+/**
+ * Loop contínuo do worker consumindo a fila de prévias solicitadas/retry, takedown e GC.
  */
 export async function startAutonomousSiteWorker(signal?: AbortSignal, pollIntervalMs = 5000): Promise<void> {
   if (process.env.AUTONOMOUS_SITE_WORKER_ENABLED !== "true") {
@@ -735,14 +1908,16 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
   console.log("[autonomous-worker] Worker autônomo iniciado na VPS.");
 
   let lastFollowupCheck = 0;
+  let lastTakedownCheck = 0;
+  let lastGcCheck = 0;
 
   while (!signal?.aborted) {
     try {
-      // 1. Processa fila de geração de novas prévias
+      // 1. Processa fila de geração de novas prévias + retries elegíveis
       const { data: leads, error } = await supabaseAdmin
         .from("leads_extraidos")
         .select("*")
-        .eq("previa_status", "PREVIA_SOLICITADA")
+        .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"])
         .lt("previa_tentativas", 3)
         .order("previa_solicitada_em", { ascending: true })
         .limit(20);
@@ -750,22 +1925,29 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
       if (error) {
         console.warn("[autonomous-worker] Erro ao consultar fila:", error.message);
       } else if (leads && leads.length > 0) {
-        // A fila pode conter leads de fluxos "somente disparo" (Prospecção de
-        // Sites). Eles saem da fila sem gerar site e não podem travar o worker:
-        // resolvemos a política em lote e escolhemos o primeiro lead liberado.
+        const nowMs = Date.now();
+        const eligibleLeads = leads.filter((lead) => {
+          if (lead.previa_status !== "PREVIA_RETRY_PENDENTE") return true;
+          const bd = asBusinessDetails(lead.business_details);
+          const retryAfterRaw = bd.preview_retry_after;
+          if (typeof retryAfterRaw !== "string" || !retryAfterRaw.trim()) return true;
+          const retryMs = Date.parse(retryAfterRaw);
+          return !Number.isFinite(retryMs) || retryMs <= nowMs;
+        });
+
         const policyByClient = new Map<string, Map<string, boolean>>();
         let chosen: (typeof leads)[number] | null = null;
         const blockedByClient = new Map<string, number[]>();
 
-        for (const lead of leads) {
-          const cid = String((lead as any).client_id || "");
-          const jid = String((lead as any).remoteJid || "");
+        for (const lead of eligibleLeads) {
+          const cid = String(lead.client_id || "");
+          const jid = String(lead.remoteJid || "");
           if (!cid) continue;
           let policy = policyByClient.get(cid);
           if (!policy) {
-            const jidsForClient = leads
-              .filter((l: any) => String(l?.client_id || "") === cid)
-              .map((l: any) => String(l?.remoteJid || ""));
+            const jidsForClient = eligibleLeads
+              .filter((l) => String(l?.client_id || "") === cid)
+              .map((l) => String(l?.remoteJid || ""));
             policy = await resolveSitePreviewPolicyForLeads(cid, jidsForClient).catch(
               () => new Map<string, boolean>(),
             );
@@ -773,9 +1955,9 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
           }
           const allowed = jid ? policy.get(jid) === true : true;
           if (!allowed) {
-            if ((lead as any).id) {
+            if (lead.id) {
               const list = blockedByClient.get(cid) || [];
-              list.push(Number((lead as any).id));
+              list.push(Number(lead.id));
               blockedByClient.set(cid, list);
             }
             continue;
@@ -790,7 +1972,7 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
             .update({ previa_status: null })
             .in("id", ids)
             .eq("client_id", cid)
-            .eq("previa_status", "PREVIA_SOLICITADA");
+            .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"]);
         }
 
         if (chosen) {
@@ -804,8 +1986,20 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
         lastFollowupCheck = now;
         await checkAndSendAutonomousFollowups(supabaseAdmin);
       }
-    } catch (loopErr: any) {
-      console.warn("[autonomous-worker] Exceção no ciclo do worker:", loopErr?.message);
+
+      // 3. Takedown automático de prévias expiradas na Vercel + storage (a cada 5 min)
+      if (now - lastTakedownCheck >= 300_000) {
+        lastTakedownCheck = now;
+        await tickExpiredPreviewTakedown(supabaseAdmin, now);
+      }
+
+      // 4. Garbage collection de diretórios temporários em /tmp e storage/previews (a cada 30 min)
+      if (now - lastGcCheck >= 1_800_000) {
+        lastGcCheck = now;
+        await runPreviewStorageGc({ nowMs: now });
+      }
+    } catch (loopErr: unknown) {
+      console.warn("[autonomous-worker] Exceção no ciclo do worker:", getErrorMessage(loopErr));
     }
 
     // Espera antes do próximo poll

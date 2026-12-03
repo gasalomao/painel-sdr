@@ -181,7 +181,7 @@ describe("CRM Enriched Profile, Segurança Anti-Contador/Injection, Rotas e UI D
     ).toBe("off");
     expect(buildSdrLeadDossierBlock(sampleLead, "off")).toBe("");
 
-    // Lead com override "full" liga personalização completa mesmo se o agente estiver desligado
+    // Lead com override "full" NÃO pode escalar privilégio quando sdr_enrichment_dossier_enabled está desligado no agente
     const fullLead = {
       ...sampleLead,
       business_details: {
@@ -191,6 +191,9 @@ describe("CRM Enriched Profile, Segurança Anti-Contador/Injection, Rotas e UI D
     };
     expect(
       resolveEffectiveAiDossierMode(fullLead, { sdr_enrichment_dossier_enabled: false }),
+    ).toBe("off");
+    expect(
+      resolveEffectiveAiDossierMode(fullLead, { sdr_enrichment_dossier_enabled: true }),
     ).toBe("full");
     const fullBlock = buildSdrLeadDossierBlock(fullLead, "full");
     expect(fullBlock).toContain("Clínica odontológica especializada");
@@ -287,6 +290,13 @@ describe("CRM Enriched Profile, Segurança Anti-Contador/Injection, Rotas e UI D
   });
 
   it("PATCH /api/leads/[id]/crm salva crm_profile preservando enrichment e lembrete existentes", async () => {
+    routeMocks.requireClientId.mockResolvedValueOnce({
+      ok: true,
+      clientId: "tenant-alpha",
+      isAdmin: false,
+      impersonating: false,
+      claims: { features: { b2b_enrichment: true } },
+    });
     let savedPatch: Record<string, unknown> | null = null;
     routeMocks.from.mockReturnValue({
       select: () => ({

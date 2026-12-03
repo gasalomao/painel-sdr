@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import {
+  assertNoStartingFromInTemplateInput,
+  buildSignedProposalMenuImageUrl,
   getProposalTemplateForClient,
   saveProposalTemplateForClient,
 } from "@/lib/proposals";
@@ -11,9 +14,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "proposals");
+    if (denied) return denied;
 
     const template = await getProposalTemplateForClient(auth.clientId, {
-      isGenericTenant: !auth.isAdmin,
+      isGenericTenant: !auth.isAdmin || Boolean(auth.impersonating),
     });
     return NextResponse.json({ ok: true, template });
   } catch (err: unknown) {
@@ -24,10 +29,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   }
 }
 
-export async function PUT(req: NextRequest): Promise<NextResponse> {
+async function handleSaveTemplate(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "proposals");
+    if (denied) return denied;
 
     const body: unknown = await req.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -37,12 +44,35 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
     const input = body as Record<string, unknown>;
     const rawTemplate =
       input.template && typeof input.template === "object" && !Array.isArray(input.template)
-        ? input.template
+        ? (input.template as Record<string, unknown>)
         : input;
 
-    const saved = await saveProposalTemplateForClient(auth.clientId, rawTemplate, {
-      isGenericTenant: !auth.isAdmin,
-    });
+    try {
+      assertNoStartingFromInTemplateInput(rawTemplate);
+    } catch (validationErr: unknown) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            validationErr instanceof Error
+              ? validationErr.message
+              : "Valores comerciais inválidos.",
+        },
+        { status: 400 },
+      );
+    }
+
+    const visualMenuImageUrl = buildSignedProposalMenuImageUrl(auth.clientId);
+    const saved = await saveProposalTemplateForClient(
+      auth.clientId,
+      {
+        ...rawTemplate,
+        visualMenuImageUrl,
+      },
+      {
+        isGenericTenant: !auth.isAdmin || Boolean(auth.impersonating),
+      },
+    );
     return NextResponse.json({ ok: true, template: saved });
   } catch (err: unknown) {
     return NextResponse.json(
@@ -50,4 +80,12 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
       { status: 500 },
     );
   }
+}
+
+export async function PUT(req: NextRequest): Promise<NextResponse> {
+  return handleSaveTemplate(req);
+}
+
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  return handleSaveTemplate(req);
 }

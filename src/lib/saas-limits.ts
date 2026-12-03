@@ -215,6 +215,75 @@ export function requireFeatureAccess(
 }
 
 /**
+ * Valida acesso a TODAS as features informadas (semântica AND).
+ * Retorna NextResponse 403 se qualquer uma for negada, ou null se todas estiverem liberadas.
+ */
+export function requireAllFeatureAccess(
+  ctx: {
+    isAdmin?: boolean;
+    impersonating?: boolean;
+    claims?: { features?: Record<string, boolean> | null } | null;
+  },
+  features: string | string[],
+): NextResponse | null {
+  const required = Array.isArray(features) ? features : [features];
+  if (required.length === 0) return null;
+  const session = {
+    isAdmin: ctx.isAdmin,
+    impersonating: ctx.impersonating,
+    features: ctx.claims?.features ?? {},
+  };
+  const allowed = required.every((f) => isFeatureEnabledForSession(f, session));
+  if (allowed) return null;
+
+  return NextResponse.json(
+    {
+      ok: false,
+      success: false,
+      error: "Módulo não liberado no seu plano atual. Fale com o administrador.",
+    },
+    { status: 403 },
+  );
+}
+
+/**
+ * Determina se o tenant/agente atual está autorizado a operar no modo vendedor de sites.
+ * Exige sessão admin real ou feature admin-only de sites, além de modo compatível em `options`.
+ */
+export function isSiteSellerTenant(
+  auth:
+    | {
+        isAdmin?: boolean;
+        impersonating?: boolean;
+        features?: Record<string, boolean> | null;
+        claims?: { features?: Record<string, boolean> | null } | null;
+      }
+    | null
+    | undefined,
+  options?: Record<string, unknown> | null,
+): boolean {
+  if (!auth) return false;
+  const session = {
+    isAdmin: auth.isAdmin,
+    impersonating: auth.impersonating,
+    features: auth.claims?.features ?? auth.features ?? {},
+  };
+  const tenantAuthorized =
+    isFeatureEnabledForSession("sarah_sites_closer", session) ||
+    isFeatureEnabledForSession("prospeccao_sites", session) ||
+    isFeatureEnabledForSession("sites", session);
+  if (!tenantAuthorized) return false;
+
+  if (options && typeof options === "object" && !Array.isArray(options)) {
+    const mode = options.autonomous_closer_mode;
+    if (mode === "off" || mode === "proposal_generic") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifica se o tenant é admin no banco (usado por webhooks/workers sem cookie de sessão).
  */
 export async function isClientAdminCached(clientId: string): Promise<boolean> {

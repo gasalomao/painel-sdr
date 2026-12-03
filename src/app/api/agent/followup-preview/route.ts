@@ -8,12 +8,14 @@ import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import {
   checkTenantAiQuota,
   checkTenantRateLimit,
+  isSiteSellerTenant,
   requireFeatureAccess,
 } from "@/lib/saas-limits";
 import {
   buildLegacyFollowUpConfigFromStrategy,
   evaluateIntelligentFollowupFull,
   FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY,
+  GENERIC_NEUTRAL_FOLLOWUP_STRATEGY,
   loadScheduledCallbackForLead,
   normalizeIntelligentFollowupStrategy,
   readIntelligentFollowupDailyCounters,
@@ -169,16 +171,24 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ? (agent.options as Record<string, unknown>)
       : {});
 
+    const isSiteSeller = isSiteSellerTenant(auth, agentOpts);
+    const defaultStrategy = isSiteSeller
+      ? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY
+      : GENERIC_NEUTRAL_FOLLOWUP_STRATEGY;
+
     const rawStrategyBase =
       body.strategy_override && typeof body.strategy_override === "object"
         ? (body.strategy_override as Record<string, unknown>)
         : ((agentOpts.followup_strategy as Record<string, unknown> | undefined) ??
-            (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>));
+            (defaultStrategy as unknown as Record<string, unknown>));
 
-    const strategy = normalizeIntelligentFollowupStrategy({
-      ...normalizeFollowupStepPayload(rawStrategyBase, body),
-      ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
-    });
+    const strategy = normalizeIntelligentFollowupStrategy(
+      {
+        ...normalizeFollowupStepPayload(rawStrategyBase, body),
+        ...(body.run_ai === false ? { ai_contextual_enabled: false } : {}),
+      },
+      { isGenericTenant: !isSiteSeller },
+    );
     const normalizedPostModel = normalizeFollowupModelRef(strategy.ai_model);
     if (normalizedPostModel) strategy.ai_model = normalizedPostModel;
     else delete strategy.ai_model;
@@ -482,14 +492,36 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
       body.post_preview_delays_days !== undefined ||
       body.steps !== undefined
     ) {
-      const baseStrategy =
+      const isSiteSeller = isSiteSellerTenant(auth, existingOpts);
+      const defaultStrategy = isSiteSeller
+        ? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY
+        : GENERIC_NEUTRAL_FOLLOWUP_STRATEGY;
+      const rawBaseStrategy =
         body.followup_strategy && typeof body.followup_strategy === "object"
-          ? (body.followup_strategy as Record<string, unknown>)
+          ? { ...(body.followup_strategy as Record<string, unknown>) }
           : existingOpts.followup_strategy && typeof existingOpts.followup_strategy === "object"
-            ? (existingOpts.followup_strategy as Record<string, unknown>)
-            : (FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY as unknown as Record<string, unknown>);
-      const mergedStrategy = normalizeFollowupStepPayload(baseStrategy, body);
-      const normalized = normalizeIntelligentFollowupStrategy(mergedStrategy);
+            ? { ...(existingOpts.followup_strategy as Record<string, unknown>) }
+            : ({ ...defaultStrategy } as unknown as Record<string, unknown>);
+      if (!isSiteSeller) {
+        if (
+          rawBaseStrategy.preset === "sites_closer_aula" ||
+          rawBaseStrategy.preset === "felipe_consultive"
+        ) {
+          rawBaseStrategy.preset = "generic_neutral";
+        }
+        delete rawBaseStrategy.niche_saturday_rules;
+        delete rawBaseStrategy.allow_after_human_handoff_post_preview;
+        for (const k of Object.keys(rawBaseStrategy)) {
+          if (/^post_preview_/i.test(k)) delete rawBaseStrategy[k];
+        }
+      }
+      const mergedStrategy = normalizeFollowupStepPayload(rawBaseStrategy, body);
+      if (!isSiteSeller) {
+        delete mergedStrategy.post_preview_delays_days;
+      }
+      const normalized = normalizeIntelligentFollowupStrategy(mergedStrategy, {
+        isGenericTenant: !isSiteSeller,
+      });
       if (canConfigureModels) {
         const cleanModel = normalizeFollowupModelRef(normalized.ai_model);
         if (cleanModel) {

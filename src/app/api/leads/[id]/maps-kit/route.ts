@@ -16,7 +16,7 @@ export async function GET(
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
-    const denied = requireFeatureAccess(auth, ["leads", "prospeccao_sites"]);
+    const denied = requireFeatureAccess(auth, "prospeccao_sites");
     if (denied) return denied;
 
     const { id } = await context.params;

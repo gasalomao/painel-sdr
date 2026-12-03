@@ -32,6 +32,9 @@ import {
 } from "@/components/instagram/types";
 
 export type WeekendGuardSetting = "sunday_only" | "sat_sun" | "none";
+export type AutonomousCloserMode = "off" | "proposal_generic" | "sites_method";
+export type SitePreviewDeliveryTiming = "immediate" | "same_day_afternoon" | "next_day" | "d_plus_2";
+export type SitePreviewDeliveryMode = "ping_confirm" | "direct_link";
 
 export interface IntelligentFollowupStrategyConfig {
   enabled: boolean;
@@ -62,6 +65,53 @@ export interface IntelligentFollowupStrategyConfig {
     scheduled_callback: string;
   };
 }
+
+export const GENERIC_NEUTRAL_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  enabled: false,
+  preset: "custom",
+  cold_delays_days: [3, 6, 9],
+  post_preview_delays_days: [1, 3, 6],
+  max_attempts: 3,
+  min_interval_hours: 24,
+  business_hours: {
+    start: "08:30",
+    end: "19:30",
+    timezone: "America/Sao_Paulo",
+  },
+  weekend_guard: "sunday_only",
+  daily_cap_per_instance: 25,
+  daily_cap_per_tenant: 80,
+  allow_after_human_handoff_post_preview: false,
+  human_handoff_cooldown_hours: 24,
+  breakup_on_last_step: true,
+  ai_contextual_enabled: true,
+  tone_instructions:
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo e respeitoso sem parecer vendedor insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
+  templates: {
+    cold: [
+      "{{saudacao}}! Passando rapidinho só pra confirmar se você chegou a ver minha última mensagem. Faz sentido conversarmos por aqui?",
+      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda faz sentido seguirmos com o seu atendimento?",
+      "{{saudacao}}! Prometo não insistir mais por aqui. Se em algum momento quiser retomar nossa conversa, é só me dar um toque. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Só confirmando se você conseguiu ver o material que enviamos por aqui.",
+      "{{saudacao}}! Queria saber se ficou alguma dúvida sobre o material compartilhado.",
+      "{{saudacao}}! Caso queira retomar quando estiver com mais tempo, sigo à disposição por aqui.",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você conferiu o material que enviamos. Ficou alguma dúvida?",
+      "{{saudacao}}! Se quiser alinhar os próximos passos ou tirar dúvidas, me avisa por aqui.",
+      "{{saudacao}}! Vou deixar o convite aberto caso faça sentido avançarmos em outro momento. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada na nossa proposta? Se tiver qualquer dúvida sobre prazo ou condições, me chama aqui.",
+      "{{saudacao}}! Passando só pra saber se a proposta fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta, continuo à disposição.",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos nossa conversa. Tudo certo por aí?",
+  },
+};
 
 export const CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
   enabled: true,
@@ -110,9 +160,13 @@ export const CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyCon
   },
 };
 
-export function normalizeClientFollowupStrategy(raw: unknown): IntelligentFollowupStrategyConfig {
+export function normalizeClientFollowupStrategy(
+  raw: unknown,
+  allowSitePreset = false,
+): IntelligentFollowupStrategyConfig {
   const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const base = CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY;
+  const useSiteBase = allowSitePreset && src.preset === "felipe_consultive";
+  const base = useSiteBase ? CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY : GENERIC_NEUTRAL_FOLLOWUP_STRATEGY;
   const bh = src.business_hours && typeof src.business_hours === "object"
     ? (src.business_hours as Record<string, unknown>)
     : {};
@@ -133,7 +187,7 @@ export function normalizeClientFollowupStrategy(raw: unknown): IntelligentFollow
 
   return {
     enabled: Boolean(src.enabled),
-    preset: src.preset === "felipe_consultive" ? "felipe_consultive" : "custom",
+    preset: useSiteBase ? "felipe_consultive" : "custom",
     cold_delays_days: toDays(src.cold_delays_days, base.cold_delays_days),
     post_preview_delays_days: toDays(src.post_preview_delays_days, base.post_preview_delays_days),
     max_attempts: Math.max(1, Math.min(6, Math.round(Number(src.max_attempts) || base.max_attempts))),
@@ -449,6 +503,17 @@ export function AjustesTab({
   setMirrorAudioPtt,
   followupStrategy,
   setFollowupStrategy,
+  isAdmin = false,
+  canUseSitesCloser = false,
+  canUseProposals = false,
+  autonomousCloserMode = "off",
+  setAutonomousCloserMode,
+  sitePreviewDeliveryTiming = "same_day_afternoon",
+  setSitePreviewDeliveryTiming,
+  sitePreviewDeliveryMode = "ping_confirm",
+  setSitePreviewDeliveryMode,
+  closerPartnerObjectionPttEnabled = false,
+  setCloserPartnerObjectionPttEnabled,
   channelSettings: sharedChannelSettings,
   onUpdateChannelSettings,
   agentId,
@@ -469,6 +534,17 @@ export function AjustesTab({
   setMirrorAudioPtt?: (v: boolean) => void;
   followupStrategy?: IntelligentFollowupStrategyConfig;
   setFollowupStrategy?: (v: IntelligentFollowupStrategyConfig) => void;
+  isAdmin?: boolean;
+  canUseSitesCloser?: boolean;
+  canUseProposals?: boolean;
+  autonomousCloserMode?: AutonomousCloserMode;
+  setAutonomousCloserMode?: (v: AutonomousCloserMode) => void;
+  sitePreviewDeliveryTiming?: SitePreviewDeliveryTiming;
+  setSitePreviewDeliveryTiming?: (v: SitePreviewDeliveryTiming) => void;
+  sitePreviewDeliveryMode?: SitePreviewDeliveryMode;
+  setSitePreviewDeliveryMode?: (v: SitePreviewDeliveryMode) => void;
+  closerPartnerObjectionPttEnabled?: boolean;
+  setCloserPartnerObjectionPttEnabled?: (v: boolean) => void;
   channelSettings?: AgentChannelSettings;
   onUpdateChannelSettings?: (next: AgentChannelSettings) => Promise<boolean>;
   /** Agente ativo — o seletor de modelos salva a ordem por agente. */
@@ -476,8 +552,12 @@ export function AjustesTab({
   onSave: () => void;
   saving: boolean;
 }) {
-  const strategy: IntelligentFollowupStrategyConfig =
-    followupStrategy ?? { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: false };
+  const showCloserSection = Boolean(isAdmin || canUseSitesCloser || canUseProposals);
+  const showSitesControls = Boolean(isAdmin || canUseSitesCloser);
+  const strategyFallback = showSitesControls
+    ? { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: false }
+    : { ...GENERIC_NEUTRAL_FOLLOWUP_STRATEGY, enabled: false };
+  const strategy: IntelligentFollowupStrategyConfig = followupStrategy ?? strategyFallback;
   const [coldDaysDraft, setColdDaysDraft] = useState(strategy.cold_delays_days.join(", "));
   const [postPreviewDaysDraft, setPostPreviewDaysDraft] = useState(
     strategy.post_preview_delays_days.join(", "),
@@ -733,10 +813,9 @@ export function AjustesTab({
   };
 
   const applyConsultivePreset = () => {
-    const preset: IntelligentFollowupStrategyConfig = {
-      ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY,
-      enabled: true,
-    };
+    const preset: IntelligentFollowupStrategyConfig = showSitesControls
+      ? { ...CLIENT_CONSULTIVE_FOLLOWUP_STRATEGY, enabled: true }
+      : { ...GENERIC_NEUTRAL_FOLLOWUP_STRATEGY, enabled: true };
     setFollowupStrategy?.(preset);
     setColdDaysDraft(preset.cold_delays_days.join(", "));
     setPostPreviewDaysDraft(preset.post_preview_delays_days.join(", "));
@@ -1047,7 +1126,9 @@ export function AjustesTab({
               className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 shrink-0"
             >
               <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-              Aplicar Estratégia Consultiva (3 toques + Pós-Prévia)
+              {showSitesControls
+                ? "Aplicar Estratégia Consultiva (3 toques + Pós-Prévia)"
+                : "Aplicar Estratégia Consultiva (3 toques)"}
             </button>
           </header>
 
@@ -1056,7 +1137,9 @@ export function AjustesTab({
               <p className="text-sm font-medium text-foreground">Ativar Follow-up Inteligente neste agente</p>
               <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
                 {strategy.enabled
-                  ? "Ativo: avalia as 12 travas determinísticas (stop-on-reply, opt-out, bots bancários, espera nossa de prévia e veto IA) antes de enviar."
+                  ? showSitesControls
+                    ? "Ativo: avalia as 12 travas determinísticas (stop-on-reply, opt-out, bots bancários, espera nossa de prévia e veto IA) antes de enviar."
+                    : "Ativo: avalia as travas determinísticas (stop-on-reply, opt-out, bots automáticos e veto contextual da IA) antes de enviar."
                   : "Desativado: este agente não dispara follow-ups automáticos pelo motor inteligente."}
               </p>
             </div>
@@ -1093,27 +1176,29 @@ export function AjustesTab({
                   <p className="text-xs text-muted-foreground">Até 6 etapas em dias (ex.: 3, 6, 9).</p>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="fup-preview-days" className="text-xs font-medium text-foreground">
-                    Cadência pós-prévia (dias)
-                  </label>
-                  <Input
-                    id="fup-preview-days"
-                    value={postPreviewDaysDraft}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setPostPreviewDaysDraft(val);
-                      const parsed = parseDaysCsv(val, strategy.post_preview_delays_days);
-                      patchStrategy({
-                        preset: "custom",
-                        post_preview_delays_days: parsed,
-                      });
-                    }}
-                    placeholder="1, 3, 6"
-                    className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
-                  />
-                  <p className="text-xs text-muted-foreground">Até 6 etapas após prévia (ex.: 1, 3, 6).</p>
-                </div>
+                {showSitesControls && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="fup-preview-days" className="text-xs font-medium text-foreground">
+                      Cadência pós-prévia (dias)
+                    </label>
+                    <Input
+                      id="fup-preview-days"
+                      value={postPreviewDaysDraft}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPostPreviewDaysDraft(val);
+                        const parsed = parseDaysCsv(val, strategy.post_preview_delays_days);
+                        patchStrategy({
+                          preset: "custom",
+                          post_preview_delays_days: parsed,
+                        });
+                      }}
+                      placeholder="1, 3, 6"
+                      className="bg-white/[0.02] border-white/[0.08] h-10 text-sm tabular-nums rounded-lg"
+                    />
+                    <p className="text-xs text-muted-foreground">Até 6 etapas após prévia (ex.: 1, 3, 6).</p>
+                  </div>
+                )}
 
                 <div className="space-y-1.5">
                   <label htmlFor="fup-max-attempts" className="text-xs font-medium text-foreground">
@@ -1267,21 +1352,23 @@ export function AjustesTab({
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-foreground">Pós-prévia após handoff</p>
-                    <p className="text-[11px] text-muted-foreground mt-0.5">
-                      Permite retomar após pausa manual na prévia.
-                    </p>
+                {showSitesControls && (
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3.5">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-foreground">Pós-prévia após handoff</p>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        Permite retomar após pausa manual na prévia.
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={strategy.allow_after_human_handoff_post_preview}
+                      onCheckedChange={(v) => patchStrategy({ allow_after_human_handoff_post_preview: v })}
+                      color="green"
+                      size="sm"
+                      aria-label="Permitir pós-prévia após handoff humano"
+                    />
                   </div>
-                  <Toggle
-                    checked={strategy.allow_after_human_handoff_post_preview}
-                    onCheckedChange={(v) => patchStrategy({ allow_after_human_handoff_post_preview: v })}
-                    color="green"
-                    size="sm"
-                    aria-label="Permitir pós-prévia após handoff humano"
-                  />
-                </div>
+                )}
               </div>
 
               {channelSettings.instagram_enabled && (
@@ -1647,7 +1734,7 @@ export function AjustesTab({
                   const isBusy = controlBusyKey === `sess:${sess.id}`;
                   const statusLabel =
                     sess.bot_status === "paused_manual"
-                      ? "Handoff Humano / X1"
+                      ? (showSitesControls ? "Handoff Humano / X1" : "Atendimento humano")
                       : sess.bot_status === "human_takeover"
                         ? "Pausa temporária"
                         : "Pausa manual";
@@ -1691,6 +1778,103 @@ export function AjustesTab({
           </div>
         </div>
       </div>
+
+      {/* ============= CLOSER AUTÔNOMO & TIMING DE PRÉVIA (somente autorizados) ============= */}
+      {showCloserSection && setAutonomousCloserMode && (
+        <div className="border border-white/[0.08] bg-card/80 rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 shrink-0">
+              <Sparkles className="w-5 h-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h4 className="text-base font-semibold text-foreground">Closer Autônomo &amp; Entrega</h4>
+              <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                Defina o nível de autonomia comercial deste agente e, quando aplicável, o momento e formato de entrega da prévia.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <label htmlFor="autonomous-closer-mode" className="text-xs font-medium text-foreground">
+              Modo Closer Autônomo
+            </label>
+            <select
+              id="autonomous-closer-mode"
+              value={autonomousCloserMode}
+              onChange={(e) => setAutonomousCloserMode(e.target.value as AutonomousCloserMode)}
+              className="w-full h-10 rounded-lg border border-white/[0.08] bg-neutral-900 px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+            >
+              <option value="off">Desativado (atendimento consultivo padrão)</option>
+              {(isAdmin || canUseProposals) && (
+                <option value="proposal_generic">Closer de Propostas (envio automático de proposta comercial)</option>
+              )}
+              {showSitesControls && (
+                <option value="sites_method">Sarah Closer Autônoma (Sites IA — prévia, cardápio e reunião)</option>
+              )}
+            </select>
+          </div>
+
+          {showSitesControls && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+              {setSitePreviewDeliveryTiming && (
+                <div className="space-y-1.5">
+                  <label htmlFor="site-preview-delivery-timing" className="text-xs font-medium text-foreground">
+                    Quando entregar a prévia gerada
+                  </label>
+                  <select
+                    id="site-preview-delivery-timing"
+                    value={sitePreviewDeliveryTiming}
+                    onChange={(e) => setSitePreviewDeliveryTiming(e.target.value as SitePreviewDeliveryTiming)}
+                    className="w-full h-10 rounded-lg border border-white/[0.08] bg-neutral-900 px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <option value="immediate">Imediato em horário comercial</option>
+                    <option value="same_day_afternoon">Mesmo dia à tarde (Recomendado)</option>
+                    <option value="next_day">Dia seguinte em horário nobre</option>
+                    <option value="d_plus_2">Em 2 dias (D+2)</option>
+                  </select>
+                </div>
+              )}
+
+              {setSitePreviewDeliveryMode && (
+                <div className="space-y-1.5">
+                  <label htmlFor="site-preview-delivery-mode" className="text-xs font-medium text-foreground">
+                    Modo de entrega da prévia
+                  </label>
+                  <select
+                    id="site-preview-delivery-mode"
+                    value={sitePreviewDeliveryMode}
+                    onChange={(e) => setSitePreviewDeliveryMode(e.target.value as SitePreviewDeliveryMode)}
+                    className="w-full h-10 rounded-lg border border-white/[0.08] bg-neutral-900 px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <option value="ping_confirm">Ping confirmando antes</option>
+                    <option value="direct_link">Link direto</option>
+                  </select>
+                </div>
+              )}
+
+              {setCloserPartnerObjectionPttEnabled && (
+                <div className="sm:col-span-2 flex items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      Áudio automático único para objeção de sócio/cônjuge no WhatsApp
+                    </p>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Envia um único áudio PTT explicativo quando o decisor mencionar que precisa alinhar com sócio ou cônjuge.
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={closerPartnerObjectionPttEnabled}
+                    onCheckedChange={setCloserPartnerObjectionPttEnabled}
+                    color="green"
+                    size="sm"
+                    aria-label="Áudio automático único para objeção de sócio/cônjuge no WhatsApp"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <SaveButton label="Salvar Configurações" onSave={onSave} disabled={saving} />
     </section>

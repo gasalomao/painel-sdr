@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { requireFeatureAccess } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
 import {
@@ -98,6 +99,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "proposals");
+    if (denied) return denied;
 
     const { searchParams } = new URL(req.url);
     const token = (searchParams.get("token") || "").trim();
@@ -159,6 +162,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "proposals");
+    if (denied) return denied;
+    const isGenericTenant = !auth.isAdmin || Boolean(auth.impersonating);
 
     const body: unknown = await req.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -167,10 +173,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const input = body as Record<string, unknown>;
 
     const baseTemplate = await getProposalTemplateForClient(auth.clientId, {
-      isGenericTenant: !auth.isAdmin,
+      isGenericTenant,
     });
     const template = input.template
-      ? normalizeProposalTemplate(input.template, { isGenericTenant: !auth.isAdmin })
+      ? normalizeProposalTemplate(input.template, { isGenericTenant })
       : baseTemplate;
     const clientInfo = normalizeProposalClientInfo(input.clientInfo);
 
@@ -207,12 +213,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       customWhatsappCopy:
         typeof input.customWhatsappCopy === "string" ? input.customWhatsappCopy : null,
       proposalUrl: fullProposalUrl,
+      isGenericTenant,
     });
 
     await saveProposalDocument(doc);
 
     if (input.saveAsDefaultTemplate === true) {
-      await saveProposalTemplateForClient(auth.clientId, template);
+      await saveProposalTemplateForClient(auth.clientId, template, { isGenericTenant });
     }
 
     if (input.syncLeadProposalValue !== false && doc.leadId) {
@@ -237,6 +244,9 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
   try {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
+    const denied = requireFeatureAccess(auth, "proposals");
+    if (denied) return denied;
+    const isGenericTenant = !auth.isAdmin || Boolean(auth.impersonating);
 
     const body: unknown = await req.json().catch(() => null);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -258,8 +268,8 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     const fullProposalUrl = `${origin}/proposta/${existing.token}`;
 
     const nextTemplate = input.template
-      ? normalizeProposalTemplate(input.template)
-      : existing.template;
+      ? normalizeProposalTemplate(input.template, { isGenericTenant })
+      : normalizeProposalTemplate(existing.template, { isGenericTenant });
     const nextClientInfo = input.clientInfo
       ? normalizeProposalClientInfo({ ...existing.clientInfo, ...(input.clientInfo as Record<string, unknown>) })
       : existing.clientInfo;
@@ -309,12 +319,13 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         typeof input.customWhatsappCopy === "string" ? input.customWhatsappCopy : null,
       proposalUrl: fullProposalUrl,
       createdAt: existing.createdAt,
+      isGenericTenant,
     });
 
     await saveProposalDocument(updated);
 
     if (input.saveAsDefaultTemplate === true) {
-      await saveProposalTemplateForClient(auth.clientId, nextTemplate);
+      await saveProposalTemplateForClient(auth.clientId, nextTemplate, { isGenericTenant });
     }
 
     if (input.syncLeadProposalValue !== false && updated.leadId) {

@@ -46,6 +46,7 @@ import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import * as webhookSecurity from "@/lib/webhook-security";
 import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import { maskJid } from "@/lib/pii";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 import { encodeTranscriptionMime } from "@/lib/transcription-label";
 import {
   describeImage,
@@ -1007,7 +1008,7 @@ async function handleIncomingDmEvent(
     })
     .catch(() => {});
 
-  // 8. Opt-out universal
+  // 8. Opt-out universal + cancelamento imediato de follow-ups pendentes no inbound
   let optedOut = false;
   try {
     const { handleIncomingOptOutIfDetected } = await import("@/lib/opt-out");
@@ -1020,6 +1021,12 @@ async function handleIncomingDmEvent(
   } catch {
     // não-fatal
   }
+
+  await cancelPendingFollowupsOnInbound(supabase, clientId, msg.remoteJid, {
+    targetStatus: optedOut ? "skipped" : "responded",
+    includeFailedTargets: optedOut,
+    reason: optedOut ? "Lead solicitou opt-out ou recusa." : "Lead respondeu no Instagram.",
+  });
 
   if (optedOut) {
     await logWebhookEvent({

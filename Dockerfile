@@ -41,12 +41,9 @@ ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
 RUN npm run build && rm -rf .next/cache
 RUN npm prune --omit=dev
 
-# ===== STAGE 3: Runner ===================================================
-FROM node:22-bookworm-slim AS runner
+# ===== STAGE 3: Runtime Base (Chromium + deps compartilhados) ==============
+FROM node:22-bookworm-slim AS runtime-base
 WORKDIR /app
-
-ARG WHISPER_MODEL=ggml-small.bin
-ARG INSTALL_OPENCODE=false
 
 # Instala Chromium + dependências de fonte/render + ffmpeg + curl + tar + PostgreSQL 17 client (PGDG)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -81,6 +78,156 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     && rm -rf /var/lib/apt/lists/*
 
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+
+# ===== STAGE 4: Autonomous Site Worker (UID 1002, OpenCode + Impeccable) =
+FROM runtime-base AS autonomous-site-worker
+WORKDIR /app
+
+ARG INSTALL_OPENCODE=true
+ARG OPENCODE_VERSION=2.4.1
+ARG OPENCODE_TARBALL_SHA512=
+ARG OPENCODE_STRICT_CHECKSUM=false
+
+RUN groupadd --system --gid 1002 worker && useradd --system --uid 1002 -g worker --create-home worker \
+    && mkdir -p /home/worker/.config/chromium /home/worker/.config/opencode/skills /app/.opencode/skills /app/storage/previews \
+    && chown -R worker:worker /home/worker /app/.opencode /app/storage
+
+COPY --from=builder --chown=worker:worker /app/package.json ./package.json
+COPY --from=builder --chown=worker:worker /app/package-lock.json ./package-lock.json
+COPY --from=builder --chown=worker:worker /app/tsconfig.json ./tsconfig.json
+COPY --from=builder --chown=worker:worker /app/node_modules ./node_modules
+COPY --from=deps --chown=worker:worker /app/node_modules/tsx ./node_modules/tsx
+COPY --from=deps --chown=worker:worker /app/node_modules/esbuild ./node_modules/esbuild
+COPY --from=deps --chown=worker:worker /app/node_modules/@esbuild ./node_modules/@esbuild
+COPY --from=builder --chown=worker:worker /app/src ./src
+COPY --from=builder --chown=worker:worker /app/scripts ./scripts
+
+RUN mkdir -p /app/node_modules/.bin \
+    && ln -sf ../tsx/dist/cli.mjs /app/node_modules/.bin/tsx \
+    && chmod +x /app/node_modules/.bin/tsx \
+    && /app/node_modules/.bin/tsx --version
+
+# Copia SOMENTE a skill impeccable (nunca as outras ~440 skills) e template opencode.json
+COPY --chown=worker:worker .opencode/skills/impeccable /app/.opencode/skills/impeccable
+COPY --chown=worker:worker .opencode/opencode.json /app/.opencode/opencode.json
+
+# Template seguro do opencode.json com {env:ROUTER_BASE_URL} e schema singular permission bloqueando fotos/*
+RUN node -e '\
+const fs = require("node:fs"); \
+const cfgPath = "/app/.opencode/opencode.json"; \
+const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); \
+cfg.$schema = cfg.$schema || "https://opencode.ai/config.json"; \
+delete cfg.permissions; \
+cfg.permission = cfg.permission && typeof cfg.permission === "object" && !Array.isArray(cfg.permission) ? cfg.permission : {}; \
+cfg.permission.read = { \
+  ...(typeof cfg.permission.read === "object" && cfg.permission.read ? cfg.permission.read : {}), \
+  "fotos/*": "deny", \
+  "fotos/**": "deny", \
+  "*.jpg": "deny", \
+  "*.jpeg": "deny", \
+  "*.png": "deny", \
+  "*.webp": "deny", \
+  ".env": "deny", \
+  ".env.*": "deny" \
+}; \
+cfg.provider = cfg.provider || {}; \
+cfg.provider["9router"] = cfg.provider["9router"] || { npm: "@ai-sdk/openai-compatible", name: "9Router Gateway" }; \
+cfg.provider["9router"].options = { \
+  ...(cfg.provider["9router"].options || {}), \
+  baseURL: "{env:ROUTER_BASE_URL}", \
+  apiKey: "{env:ROUTER_API_KEY}" \
+}; \
+if (cfg.mcp && cfg.mcp.servers) { delete cfg.mcp.servers.vercel; } \
+fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8"); \
+fs.copyFileSync(cfgPath, "/home/worker/.config/opencode/opencode.json"); \
+' \
+    && ln -sfn /app/.opencode/skills/impeccable /home/worker/.config/opencode/skills/impeccable
+
+# Verificação de integridade da engine Impeccable via sha256sum -c (engine-checksums.txt)
+RUN set -eu; \
+    SCRIPTS_DIR="/app/.opencode/skills/impeccable/scripts"; \
+    VERSION_FILE="$SCRIPTS_DIR/VERSION"; \
+    CHECKSUMS_FILE="$SCRIPTS_DIR/engine-checksums.txt"; \
+    test -f "$VERSION_FILE"; \
+    test -f "$CHECKSUMS_FILE"; \
+    IMP_VER="$(tr -d '[:space:]' < "$VERSION_FILE")"; \
+    IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE")"; \
+    test -n "$IMP_SHA256"; \
+    IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
+    mkdir -p "$(dirname "$IMP_BIN")"; \
+    if [ ! -f "$IMP_BIN" ]; then \
+      curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
+    fi; \
+    printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -; \
+    chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"; \
+    rm -rf "$SCRIPTS_DIR/bin/windows-x64" "$SCRIPTS_DIR/bin/darwin-arm64" "$SCRIPTS_DIR/bin/darwin-x64"; \
+    IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe
+
+# Instalação opcional/validada do OpenCode CLI com verificação SRI/SHA-512
+RUN set -eu; \
+    if [ "$INSTALL_OPENCODE" = "true" ]; then \
+      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$OPENCODE_TARBALL_SHA512" ]; then \
+        echo "ERRO: OPENCODE_TARBALL_SHA512 é obrigatório quando OPENCODE_STRICT_CHECKSUM=true." >&2; \
+        exit 1; \
+      fi; \
+      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
+      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
+      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      if [ -n "$OPENCODE_TARBALL_SHA512" ]; then \
+        node -e '\
+const fs = require("node:fs"); \
+const crypto = require("node:crypto"); \
+const expected = process.argv[1].trim(); \
+const buf = fs.readFileSync(process.argv[2]); \
+const digest = crypto.createHash("sha512").update(buf); \
+const sri = "sha512-" + digest.copy().digest("base64"); \
+const hex = digest.digest("hex"); \
+if (expected !== sri && expected !== hex) { \
+  console.error("ERRO: SHA-512 inválido para @opencode/cli-linux-x64! Esperado:", expected, "Obtido SRI:", sri); \
+  process.exit(1); \
+} \
+console.log("SRI/SHA-512 validado:", sri); \
+' "$OPENCODE_TARBALL_SHA512" "$TARBALL"; \
+      fi; \
+      tar -xzf "$TARBALL" -C /tmp/oc; \
+      install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
+      if ! /usr/local/bin/opencode --version; then \
+        if [ -n "$OPENCODE_TARBALL_SHA512" ] || [ "$OPENCODE_STRICT_CHECKSUM" = "true" ]; then \
+          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict/checksum." >&2; \
+          exit 1; \
+        fi; \
+        rm -rf /tmp/oc/*; \
+        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz" \
+          | tar -xz -C /tmp/oc; \
+        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
+        /usr/local/bin/opencode --version; \
+      fi; \
+      rm -rf /tmp/oc; \
+    fi \
+    && chown -R worker:worker /home/worker /app/.opencode /app/storage
+
+ENV NODE_ENV=production \
+    HOME=/home/worker \
+    OPENCODE_CONFIG=/app/.opencode/opencode.json \
+    ROUTER_BASE_URL=http://9router:20128/v1 \
+    OPENCODE_MAX_CONCURRENCY=1 \
+    BROWSER_MAX_CONCURRENCY=1 \
+    AUTONOMOUS_SITE_WORKER_ENABLED=true \
+    AUTONOMOUS_SITE_WORKER_EXTERNAL=true
+
+USER 1002
+
+CMD ["npm", "run", "sites:autonomous-worker"]
+
+# ===== STAGE 5: Runner (Web App — target padrão para CI/EasyPanel) ========
+FROM runtime-base AS runner
+WORKDIR /app
+
+ARG WHISPER_MODEL=ggml-small.bin
+ARG INSTALL_OPENCODE=false
+
 RUN groupadd --system --gid 1001 nodejs && useradd --system --uid 1001 -g nodejs --create-home nextjs \
     && mkdir -p /home/nextjs/.config/chromium && chown -R nextjs:nodejs /home/nextjs
 
@@ -88,8 +235,6 @@ ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
-    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     ROUTER_BASE_URL=http://9router:20128/v1 \
     WHISPER_MODEL=${WHISPER_MODEL}
 

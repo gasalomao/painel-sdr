@@ -80,6 +80,7 @@ export async function GET(
     if (!auth.ok) return auth.response;
     const denied = requireFeatureAccess(auth, ["leads", "chat", "dashboard"]);
     if (denied) return denied;
+    const canUseB2bDossier = requireFeatureAccess(auth, ["prospeccao_sites", "b2b_enrichment"]) === null;
 
     const { id } = await context.params;
     if (!id) {
@@ -119,6 +120,13 @@ export async function GET(
         : null;
     const servicosInteresse = normalizeServiceInterestTags(leadBd?.servicos_interesse);
     const indicacao = normalizeLeadReferral(leadBd?.indicacao ?? leadBd?.indicado_por);
+    const isRealAdmin = Boolean(auth.isAdmin) && !auth.impersonating;
+    const capabilities = {
+      isAdmin: isRealAdmin,
+      canUseSites: requireFeatureAccess(auth, "prospeccao_sites") === null,
+      canUseB2bEnrichment: requireFeatureAccess(auth, ["prospeccao_sites", "b2b_enrichment"]) === null,
+      canUseProposals: requireFeatureAccess(auth, "proposals") === null,
+    };
 
     return NextResponse.json({
       lead: {
@@ -136,6 +144,7 @@ export async function GET(
       indicacao,
       crm_summary,
       crm_dossier,
+      capabilities,
     });
   } catch (err: unknown) {
     return NextResponse.json(
@@ -158,6 +167,7 @@ export async function PATCH(
     if (!auth.ok) return auth.response;
     const denied = requireFeatureAccess(auth, ["leads", "chat", "dashboard"]);
     if (denied) return denied;
+    const canUseB2bDossier = requireFeatureAccess(auth, ["prospeccao_sites", "b2b_enrichment"]) === null;
 
     const { id } = await context.params;
     if (!id) {
@@ -233,6 +243,15 @@ export async function PATCH(
       validatedProfile = validateAndNormalizeCrmProfilePatch(input.crm_profile);
       if (!validatedProfile.ok) {
         return NextResponse.json({ error: validatedProfile.error }, { status: 400 });
+      }
+      if (!canUseB2bDossier) {
+        const requestedMode = validatedProfile.overridesPatch.aiDossierMode;
+        if (requestedMode === "strategic" || requestedMode === "full") {
+          return NextResponse.json(
+            { error: "Modo de dossiê estratégico/completo não liberado para este plano." },
+            { status: 403 },
+          );
+        }
       }
     }
 
@@ -335,13 +354,26 @@ export async function PATCH(
           currentBd.crm_overrides &&
           typeof currentBd.crm_overrides === "object" &&
           !Array.isArray(currentBd.crm_overrides)
-            ? (currentBd.crm_overrides as Record<string, unknown>)
+            ? { ...(currentBd.crm_overrides as Record<string, unknown>) }
             : {};
+        const overridesPatch = { ...validatedProfile.overridesPatch };
+        if (!canUseB2bDossier) {
+          if (overridesPatch.aiDossierMode === "strategic" || overridesPatch.aiDossierMode === "full") {
+            delete overridesPatch.aiDossierMode;
+          }
+          if (existingOverrides.aiDossierMode === "strategic" || existingOverrides.aiDossierMode === "full") {
+            delete existingOverrides.aiDossierMode;
+          }
+          delete overridesPatch.servicoPrincipal;
+          delete existingOverrides.servicoPrincipal;
+          delete overridesPatch.canalWhatsapp;
+          delete existingOverrides.canalWhatsapp;
+        }
         nextBd = {
           ...(nextBd ?? currentBd),
           crm_overrides: {
             ...existingOverrides,
-            ...validatedProfile.overridesPatch,
+            ...overridesPatch,
           },
         };
       }

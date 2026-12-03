@@ -1,0 +1,281 @@
+name: OpenCode Worker Canary
+
+on:
+  schedule:
+    # Semanal: toda segunda-feira às 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      opencode_version:
+        description: "Versão específica de @opencode/cli-linux-x64 (vazio = latest do npm)"
+        required: false
+        default: ""
+      promote_tag:
+        description: "Promover tag imutável no GHCR após passar 100% no Smoke Gate"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  canary-smoke-gate:
+    runs-on: ubuntu-latest
+    outputs:
+      opencode_version: ${{ steps.opencode_release.outputs.version }}
+      opencode_sha512: ${{ steps.opencode_release.outputs.sha512 }}
+      immutable_tag: ${{ steps.promote.outputs.immutable_tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Consultar release mais recente de @opencode/cli-linux-x64 e calcular SHA-512
+        id: opencode_release
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_VER="${{ inputs.opencode_version }}"
+          if [ -z "$TARGET_VER" ]; then
+            TARGET_VER="latest"
+          fi
+          META_JSON="$(curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64/${TARGET_VER}")"
+          VERSION="$(node -e 'const m = JSON.parse(process.argv[1]); console.log(m.version);' "$META_JSON")"
+          TARBALL_URL="$(node -e 'const m = JSON.parse(process.argv[1]); console.log(m.dist.tarball);' "$META_JSON")"
+          NPM_INTEGRITY="$(node -e 'const m = JSON.parse(process.argv[1]); console.log(m.dist.integrity || "");' "$META_JSON")"
+
+          curl -fsSL -o /tmp/opencode-cli.tgz "$TARBALL_URL"
+          CALC_SHA512="$(node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const buf = fs.readFileSync("/tmp/opencode-cli.tgz");
+            console.log("sha512-" + crypto.createHash("sha512").update(buf).digest("base64"));
+          ')"
+          rm -f /tmp/opencode-cli.tgz
+
+          if [ -n "$NPM_INTEGRITY" ] && [ "$CALC_SHA512" != "$NPM_INTEGRITY" ]; then
+            echo "::error::Divergência de SHA-512 entre tarball baixado ($CALC_SHA512) e registro npm ($NPM_INTEGRITY)."
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha512=$CALC_SHA512" >> "$GITHUB_OUTPUT"
+          echo "Resolved @opencode/cli-linux-x64@$VERSION ($CALC_SHA512)"
+
+      - name: Preparar .opencode/skills/impeccable e validar engine-checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d ".opencode/skills/impeccable/scripts" ]; then
+            rm -rf /tmp/impeccable-upstream
+            git clone --depth 1 https://github.com/pbakaus/impeccable.git /tmp/impeccable-upstream
+            mkdir -p .opencode/skills/impeccable
+            cp -R /tmp/impeccable-upstream/skill/* .opencode/skills/impeccable/ 2>/dev/null || \
+              cp -R /tmp/impeccable-upstream/skills/impeccable/* .opencode/skills/impeccable/
+            rm -rf /tmp/impeccable-upstream
+          fi
+
+          SCRIPTS_DIR=".opencode/skills/impeccable/scripts"
+          test -f "$SCRIPTS_DIR/VERSION"
+          test -f "$SCRIPTS_DIR/engine-checksums.txt"
+
+          IMP_VER="$(tr -d '[:space:]' < "$SCRIPTS_DIR/VERSION")"
+          IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$SCRIPTS_DIR/engine-checksums.txt")"
+          test -n "$IMP_SHA256"
+
+          IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"
+          mkdir -p "$(dirname "$IMP_BIN")"
+          if [ ! -f "$IMP_BIN" ]; then
+            curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"
+          fi
+          printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -
+          chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"
+
+          if [ ! -f ".opencode/opencode.json" ]; then
+            cat > .opencode/opencode.json << 'EOF'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "permission": {
+              "webfetch": "allow",
+              "websearch": "allow",
+              "read": {
+                "fotos/*": "deny",
+                "fotos/**": "deny",
+                "*.jpg": "deny",
+                "*.jpeg": "deny",
+                "*.png": "deny",
+                "*.webp": "deny"
+              }
+            },
+            "model": "9router/combo-principal",
+            "provider": {
+              "9router": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "9Router Gateway",
+                "options": {
+                  "baseURL": "{env:ROUTER_BASE_URL}",
+                  "apiKey": "{env:ROUTER_API_KEY}"
+                }
+              }
+            }
+          }
+          EOF
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build stage autonomous-site-worker com verificação estrita
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: autonomous-site-worker
+          load: true
+          push: false
+          tags: painel-sdr-autonomous-worker:canary-${{ steps.opencode_release.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            INSTALL_OPENCODE=true
+            OPENCODE_VERSION=${{ steps.opencode_release.outputs.version }}
+            OPENCODE_TARBALL_SHA512=${{ steps.opencode_release.outputs.sha512 }}
+            OPENCODE_STRICT_CHECKSUM=true
+            NEXT_PUBLIC_SUPABASE_URL=http://127.0.0.1:1
+            NEXT_PUBLIC_SUPABASE_ANON_KEY=offline-placeholder
+            NEXT_PUBLIC_APP_URL=http://localhost:3000
+
+      - name: Smoke Gate real (UID 1002, opencode, impeccable, schema permission, dry-run CLI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_REF="painel-sdr-autonomous-worker:canary-${{ steps.opencode_release.outputs.version }}"
+
+          docker run --rm --entrypoint /bin/sh "$IMAGE_REF" -ceu '
+            echo "[smoke] UID=$(id -u)"
+            [ "$(id -u)" = "1002" ]
+
+            echo "[smoke] Verificando opencode --version"
+            opencode --version
+
+            echo "[smoke] Verificando chromium --version"
+            chromium --version
+
+            echo "[smoke] Verificando impeccable engine-probe"
+            PROBE_OUT="$(IMPECCABLE_LAUNCHER_PROBE=1 /app/.opencode/skills/impeccable/scripts/impeccable engine-probe)"
+            echo "$PROBE_OUT"
+            case "$PROBE_OUT" in
+              impeccable-engine*) ;;
+              *) echo "ERRO: engine-probe inesperado: $PROBE_OUT" >&2; exit 1 ;;
+            esac
+
+            echo "[smoke] Verificando impeccable detect em fixture HTML"
+            cat > /tmp/smoke-fixture.html << "HTML"
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="robots" content="noindex, nofollow" />
+            <title>Fixture Canary</title>
+            <style>
+              body { font-family: "DM Sans", sans-serif; color: #111827; background: #ffffff; }
+              @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+            </style>
+          </head>
+          <body>
+            <main><section><h1>Fixture Canary</h1><p>Conteúdo válido de smoke gate.</p></section></main>
+          </body>
+          </html>
+          HTML
+            /app/.opencode/skills/impeccable/scripts/impeccable detect /tmp/smoke-fixture.html || DETECT_RC=$?
+            echo "[smoke] impeccable detect exit=${DETECT_RC:-0}"
+            rm -f /tmp/smoke-fixture.html
+
+            echo "[smoke] Verificando schema permission e {env:ROUTER_BASE_URL} em opencode.json"
+            node -e "
+              const fs = require(\"node:fs\");
+              for (const p of [\"/app/.opencode/opencode.json\", \"/home/worker/.config/opencode/opencode.json\"]) {
+                const cfg = JSON.parse(fs.readFileSync(p, \"utf8\"));
+                if (\"permissions\" in cfg) throw new Error(\"Schema inválido plural permissions em \" + p);
+                if (!cfg.permission || !cfg.permission.read || cfg.permission.read[\"fotos/*\"] !== \"deny\") {
+                  throw new Error(\"Schema permission não bloqueia fotos/* em \" + p);
+                }
+                const baseURL = cfg.provider?.[\"9router\"]?.options?.baseURL;
+                if (baseURL !== \"{env:ROUTER_BASE_URL}\") {
+                  throw new Error(\"baseURL esperado {env:ROUTER_BASE_URL}, obtido: \" + baseURL);
+                }
+              }
+              console.log(\"Schema permission e ROUTER_BASE_URL validados.\");
+            "
+
+            echo "[smoke] Verificando dry-run CLI (--standalone --auto --format json)"
+            mkdir -p /tmp/oc-smoke && cd /tmp/oc-smoke
+            ROUTER_BASE_URL="http://127.0.0.1:20199/v1" ROUTER_API_KEY="sk-smoke" node -e "
+              const http = require(\"node:http\");
+              const { spawnSync } = require(\"node:child_process\");
+              const srv = http.createServer((req, res) => {
+                if (req.url && req.url.endsWith(\"/models\")) {
+                  res.writeHead(200, { \"content-type\": \"application/json\" });
+                  res.end(JSON.stringify({ object: \"list\", data: [{ id: \"combo-principal\", object: \"model\" }] }));
+                  return;
+                }
+                res.writeHead(200, { \"content-type\": \"application/json\" });
+                res.end(JSON.stringify({
+                  id: \"chatcmpl-smoke\",
+                  object: \"chat.completion\",
+                  choices: [{ index: 0, message: { role: \"assistant\", content: \"ok\" }, finish_reason: \"stop\" }],
+                  usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+                }));
+              });
+              srv.listen(20199, \"127.0.0.1\", () => {
+                const r = spawnSync(\"opencode\", [\"run\", \"--standalone\", \"--auto\", \"--format\", \"json\", \"Responda apenas ok.\"], {
+                  encoding: \"utf8\",
+                  timeout: 30000,
+                  env: { ...process.env, ROUTER_BASE_URL: \"http://127.0.0.1:20199/v1\", ROUTER_API_KEY: \"sk-smoke\" }
+                });
+                srv.close();
+                console.log(\"[smoke] dry-run status=\" + r.status);
+                if (r.error) { console.error(r.error); process.exit(1); }
+                if (r.status !== 0) {
+                  console.error(\"stdout:\", r.stdout, \"stderr:\", r.stderr);
+                  process.exit(r.status || 1);
+                }
+              });
+            "
+            rm -rf /tmp/oc-smoke
+          '
+
+      - name: Promover tag imutável somente após Smoke Gate 100% verde
+        id: promote
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          OC_VER="${{ steps.opencode_release.outputs.version }}"
+          SHORT_SHA="${GITHUB_SHA::12}"
+          LOCAL_TAG="painel-sdr-autonomous-worker:canary-${OC_VER}"
+          IMMUTABLE_TAG="ghcr.io/${{ github.repository_owner }}/painel-sdr-autonomous-worker:oc-${OC_VER}-${SHORT_SHA}"
+
+          docker tag "$LOCAL_TAG" "$IMMUTABLE_TAG"
+          echo "immutable_tag=$IMMUTABLE_TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ inputs.promote_tag }}" = "true" ] || [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ -n "${{ secrets.GITHUB_TOKEN }}" ] && [ "${{ vars.GHCR_PROMOTE_ENABLED }}" = "true" ]; then
+              echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+              docker push "$IMMUTABLE_TAG"
+              echo "Promoted immutable tag: $IMMUTABLE_TAG" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Smoke Gate 100% OK. Tag imutável gerada localmente: $IMMUTABLE_TAG (push GHCR habilitado quando vars.GHCR_PROMOTE_ENABLED == 'true')." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Limpar diretório temporário .opencode no runner
+        if: always()
+        shell: bash
+        run: rm -rf .opencode

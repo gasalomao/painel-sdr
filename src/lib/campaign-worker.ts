@@ -50,7 +50,10 @@ import {
   generateSarahInstagramInviteCopy,
   validateInstagramInviteCopy,
   type EnqueueInstagramDmLeadInput,
+  type InstagramCopyArchetype,
 } from "@/lib/instagram-outreach";
+import { cleanShortCompanyName } from "@/lib/lead-name-hygiene";
+import { extractOutreachHookFromBusinessDetails } from "@/lib/scraper-lead-enrichment";
 import { isChatRowInbound } from "@/lib/chat-direction";
 import { calculateChunkTypingMs, calculateTypingDelayMs, DEFAULT_TYPING_DELAY_CONFIG } from "@/lib/agent-delay";
 import {
@@ -3156,8 +3159,8 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
     /* fail-open: mantém template padrão */
   }
 
-  // Renderiza msg base substituindo variáveis ({{saudacao}}, {{nome_empresa}}, etc) e Spintax
-  let text = renderTemplate(effectiveTemplate, renderCtx, { spintax: true });
+  // Renderiza msg base substituindo variáveis ({{saudacao}}, {{nome_empresa}}, {{gancho_inicial}}, etc) e Spintax
+  let text = renderTemplateWithInitialHook(effectiveTemplate, leadFull, renderCtx, { spintax: true });
 
   // Se o Misturador Anti-Ban estiver ativo (variação semântica de abordagem),
   // aplica a mistura sobre a mensagem base antes da IA ou do envio direto.
@@ -3234,7 +3237,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
 
   // REDE DE SEGURANÇA — render final. Se a IA deixou/reintroduziu qualquer
   // {{variavel}} ou {variavel}, resolve agora. O cliente NUNCA pode receber chaves cruas.
-  text = renderTemplate(text, renderCtx, { spintax: true });
+  text = renderTemplateWithInitialHook(text, leadFull, renderCtx, { spintax: true });
   // BLINDAGEM FINAL — a IA, ao reescrever, às vezes "generaliza" o texto e
   // RE-INTRODUZ {{saudacao}}/{{nome_empresa}} como se montasse um template.
   // Aqui, qualquer {{...}} ou {...} que ainda reste (variável inventada ou desconhecida)
@@ -4026,6 +4029,280 @@ export async function preValidateCampaignNumbers(
   return { checked, skippedInvalid, instanceUsed: checkInstance };
 }
 
+export const FELIPE_IG_PERMISSION_STYLE = "felipe_ig_permission" as const;
+export type InstagramOutreachCopyStyle = "sarah_v3" | typeof FELIPE_IG_PERMISSION_STYLE;
+
+const FELIPE_IG_URL_RE =
+  /(?:https?:\/\/|www\.|wa\.me\/|ig\.me\/|bit\.ly\/|linktr\.ee\/|\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com\.br|com|net|org|gov\.br|edu\.br|br|io|app|site|me|co|dev|online|store|shop|ai)\b)/i;
+const FELIPE_IG_PRICE_RE =
+  /(?:r\$\s*\d|\b\d+(?:[.,]\d+)?\s*(?:reais|real|mil)\b|\b(?:pre[çc]o|precos|valor|valores|or[çc]amento|desconto|mensalidade|parcela|parcelamento|investimento|pacote|plano\s+(?:mensal|anual|b[aá]sico|pro)|custa|custo|tabela\s+de\s+pre[çc]os|promo[çc][aã]o)\b)/i;
+const FELIPE_IG_AI_RE =
+  /\b(?:intelig[êe]ncia\s+artificial|rob[ôo]|chatbot|bot\s+autom[áa]tico|sou\s+(?:uma?|o)\s+(?:ia|ai|bot)|\bai\b)\b/i;
+const FELIPE_IG_PERMISSION_ASK_RE =
+  /(?:\b(?:posso|tudo\s+bem\s+se|me\s+permite|aceita|quer\s+que\s+eu|faz\s+sentido|te\s+incomoda\s+se)\b|\?)/i;
+
+/**
+ * Extrai o gancho inicial (`{{gancho_inicial}}`) de `leads_extraidos.business_details`
+ * (ou calcula fallback determinístico de discrepância Maps/auditoria, retornando `""` quando ausente).
+ */
+export function extractLeadInitialHook(lead: Record<string, unknown> | null | undefined): string {
+  if (!lead || typeof lead !== "object") return "";
+  return extractOutreachHookFromBusinessDetails(lead.business_details, {
+    averageRating:
+      typeof lead.avaliacao === "number" || typeof lead.avaliacao === "string"
+        ? lead.avaliacao
+        : typeof lead.averageRating === "number" || typeof lead.averageRating === "string"
+          ? lead.averageRating
+          : null,
+    reviewCount:
+      typeof lead.reviews === "number" || typeof lead.reviews === "string"
+        ? lead.reviews
+        : typeof lead.reviewCount === "number" || typeof lead.reviewCount === "string"
+          ? lead.reviewCount
+          : null,
+    website: typeof lead.website === "string" ? lead.website : null,
+    companyName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : null,
+    category: typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : null,
+  });
+}
+
+function cleanEmptyInitialHookArtifacts(text: string): string {
+  return String(text || "")
+    .replace(/\{\{\s*gancho_inicial\s*\}\}/gi, "")
+    .replace(/\{\s*gancho_inicial\s*\}/gi, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\s+([.,!?])/g, "$1")
+    .replace(/([.!?])\s*\n\s*\n+/g, "$1\n")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line, idx, arr) => line.length > 0 || (idx > 0 && idx < arr.length - 1))
+    .join("\n")
+    .trim();
+}
+
+/**
+ * Renderiza template injetando `{{gancho_inicial}}` extraído do lead (com fallback limpo quando ausente).
+ */
+export function renderTemplateWithInitialHook(
+  template: string,
+  lead: Record<string, unknown> | null | undefined,
+  renderCtx: Parameters<typeof renderTemplate>[1],
+  opts?: { spintax?: boolean },
+): string {
+  const hook = extractLeadInitialHook(lead);
+  const baseCtx = renderCtx ?? {};
+  const existingVars =
+    baseCtx.variables && typeof baseCtx.variables === "object" ? baseCtx.variables : {};
+  const mergedCtx: Parameters<typeof renderTemplate>[1] = {
+    ...baseCtx,
+    variables: {
+      ...existingVars,
+      ...(hook ? { gancho_inicial: hook } : {}),
+    },
+  };
+  const rendered = renderTemplate(template, mergedCtx, opts);
+  if (hook) {
+    return rendered
+      .replace(/\{\{\s*gancho_inicial\s*\}\}/gi, hook)
+      .replace(/\{\s*gancho_inicial\s*\}/gi, hook);
+  }
+  return cleanEmptyInitialHookArtifacts(rendered);
+}
+
+/**
+ * Valida copy no estilo `felipe_ig_permission`:
+ * - 1 a 2 linhas curtas (<= 220 chars total, <= 140 chars por linha)
+ * - ZERO links/domínios
+ * - ZERO preços/valores/ofertas comerciais
+ * - Pedido puro de permissão
+ */
+export function validateFelipeIgPermissionCopy(text: string): {
+  ok: boolean;
+  blockingErrors: string[];
+  lineCount: number;
+  charCount: number;
+} {
+  const trimmed = String(text || "").trim();
+  const lines = trimmed
+    ? trimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+    : [];
+  const lineCount = lines.length;
+  const charCount = trimmed.length;
+  const blockingErrors: string[] = [];
+
+  if (charCount === 0) {
+    blockingErrors.push("A mensagem não pode estar vazia.");
+  }
+  if (lineCount > 2) {
+    blockingErrors.push("Estilo felipe_ig_permission exige no máximo 2 linhas curtas.");
+  }
+  if (charCount > 220 || lines.some((l) => l.length > 140)) {
+    blockingErrors.push("Estilo felipe_ig_permission exige frases curtas (máx. 220 caracteres).");
+  }
+  if (FELIPE_IG_URL_RE.test(trimmed)) {
+    blockingErrors.push("Remova links ou domínios — felipe_ig_permission não permite URLs.");
+  }
+  if (FELIPE_IG_PRICE_RE.test(trimmed)) {
+    blockingErrors.push("Remova preços ou termos de orçamento — felipe_ig_permission é pedido puro de permissão.");
+  }
+  if (FELIPE_IG_AI_RE.test(trimmed)) {
+    blockingErrors.push('Remova menções a "IA", "AI" ou "robô".');
+  }
+  if (charCount > 0 && !FELIPE_IG_PERMISSION_ASK_RE.test(trimmed)) {
+    blockingErrors.push("Inclua um pedido direto de permissão (ex: 'Posso te enviar...?' ou pergunta curta).");
+  }
+
+  return {
+    ok: blockingErrors.length === 0,
+    blockingErrors,
+    lineCount,
+    charCount,
+  };
+}
+
+/**
+ * Gera abertura Instagram no estilo `felipe_ig_permission` (vendedores de site):
+ * <= 2 linhas curtas, ZERO links, ZERO preços — pedido puro de permissão.
+ */
+export function generateFelipeIgPermissionCopy(params: {
+  companyName: string;
+  category?: string | null;
+  city?: string | null;
+  hookText?: string | null;
+  variantSeed?: number;
+}): string {
+  const shortName =
+    cleanShortCompanyName(params.companyName, params.city) ||
+    String(params.companyName || "").trim() ||
+    "vocês";
+  const seed = Math.abs(Math.floor(params.variantSeed ?? 0));
+
+  const rawHook = String(params.hookText || "").trim().replace(/[.!?]+$/, "");
+  const hookSafe =
+    rawHook &&
+    rawHook.length <= 92 &&
+    !FELIPE_IG_URL_RE.test(rawHook) &&
+    !FELIPE_IG_PRICE_RE.test(rawHook) &&
+    !FELIPE_IG_AI_RE.test(rawHook)
+      ? rawHook
+      : "";
+
+  const line1Options = hookSafe
+    ? [
+        `Oi, pessoal da ${shortName}! ${hookSafe}.`,
+        `Olá! Vi a ${shortName} aqui e no Google — ${hookSafe.charAt(0).toLowerCase()}${hookSafe.slice(1)}.`,
+      ]
+    : [
+        `Oi, pessoal da ${shortName}! Vi o trabalho de vocês no Google e aqui no Insta.`,
+        `Olá! Encontrei a ${shortName} no Google Maps e vim conhecer o perfil.`,
+        `Oi! Dei uma olhada na presença da ${shortName} no Google hoje.`,
+      ];
+
+  const line2Options = [
+    "Posso te enviar uma ideia rápida sobre o site de vocês?",
+    "Posso te mandar uma sugestão curta pra captar mais clientes pelo Google?",
+    "Tudo bem se eu te mostrar rapidamente o que notei na busca de vocês?",
+  ];
+
+  const line1 = line1Options[seed % line1Options.length];
+  const line2 = line2Options[seed % line2Options.length];
+  return `${line1}\n${line2}`;
+}
+
+function normalizeInstagramCopyStyle(raw: unknown): InstagramOutreachCopyStyle {
+  const norm = String(raw || "").trim().toLowerCase();
+  if (norm === FELIPE_IG_PERMISSION_STYLE) return FELIPE_IG_PERMISSION_STYLE;
+  return "sarah_v3";
+}
+
+export function resolveInstagramOutreachCopyForLead(params: {
+  style: InstagramOutreachCopyStyle;
+  templateRaw: string;
+  lead: Record<string, unknown> | null | undefined;
+  companyName: string;
+  category?: string | null;
+  city?: string | null;
+  rating?: number | null;
+  reviewsCount?: number | null;
+  variantSeed?: number;
+}): {
+  text: string;
+  archetype: InstagramCopyArchetype;
+  style: InstagramOutreachCopyStyle;
+  hookUsed: string;
+} {
+  const hookUsed = extractLeadInitialHook(params.lead);
+  const renderCtx = {
+    nome_negocio: params.companyName,
+    ramo_negocio: params.category || undefined,
+    categoria: params.category || undefined,
+    cidade: params.city || undefined,
+    avaliacao: params.rating ?? undefined,
+    reviews: params.reviewsCount ?? undefined,
+    business_details:
+      params.lead?.business_details && typeof params.lead.business_details === "object"
+        ? (params.lead.business_details as Record<string, unknown>)
+        : null,
+  };
+
+  if (params.style === FELIPE_IG_PERMISSION_STYLE) {
+    const cleanedTemplate = String(params.templateRaw || "")
+      .replace(/\[felipe_ig_permission\]|\{\{\s*felipe_ig_permission\s*\}\}|\bfelipe_ig_permission\b/gi, "")
+      .trim();
+    if (cleanedTemplate) {
+      const rendered = renderTemplateWithInitialHook(cleanedTemplate, params.lead, renderCtx, {
+        spintax: true,
+      });
+      const felipeCheck = validateFelipeIgPermissionCopy(rendered);
+      const igCheck = validateInstagramInviteCopy(rendered);
+      if (felipeCheck.ok && igCheck.ok) {
+        return {
+          text: rendered,
+          archetype: "google_praise",
+          style: FELIPE_IG_PERMISSION_STYLE,
+          hookUsed,
+        };
+      }
+    }
+
+    const generatedFelipe = generateFelipeIgPermissionCopy({
+      companyName: params.companyName,
+      category: params.category,
+      city: params.city,
+      hookText: hookUsed || null,
+      variantSeed: params.variantSeed,
+    });
+    return {
+      text: generatedFelipe,
+      archetype: "google_praise",
+      style: FELIPE_IG_PERMISSION_STYLE,
+      hookUsed,
+    };
+  }
+
+  const generated = generateSarahInstagramInviteCopy({
+    companyName: params.companyName,
+    rating: params.rating ?? null,
+    reviewsCount: params.reviewsCount ?? null,
+    category: params.category ?? null,
+    city: params.city ?? null,
+    variantSeed: params.variantSeed,
+  });
+  const renderedTemplate = params.templateRaw
+    ? renderTemplateWithInitialHook(params.templateRaw, params.lead, renderCtx, { spintax: true })
+    : "";
+  const customCheck = renderedTemplate ? validateInstagramInviteCopy(renderedTemplate) : { ok: false };
+  return {
+    text: customCheck.ok ? renderedTemplate : generated.text,
+    archetype: generated.archetype,
+    style: "sarah_v3",
+    hookUsed,
+  };
+}
+
 /**
  * Processa a perna Instagram de uma campanha (`channel = "instagram"` ou `"cascade"`):
  * - Fase 1 (padrão `assisted_1click`): enfileira leads elegíveis com `@instagram` na Fila DM 1-Clique
@@ -4034,7 +4311,7 @@ export async function preValidateCampaignNumbers(
  *   para `IG_BROWSER_WORKER_URL` (com proxy residencial/4G obrigatório + circuit breaker).
  * - REGRA INVIOLÁVEL: JAMAIS chama `instagram_official` para 1ª DM fria!
  */
-async function processInstagramOutreachForCampaign(
+export async function processInstagramOutreachForCampaign(
   campaignId: string,
   camp: Record<string, unknown>,
   mode: "instagram" | "cascade",
@@ -4062,23 +4339,32 @@ async function processInstagramOutreachForCampaign(
     return { queuedCount: 0, browserSentCount: 0, skippedNoIg: 0 };
   }
 
-  // Busca leads do tenant para obter @instagram, nota e avaliações
+  // Busca leads do tenant para obter @instagram, nota, avaliações e business_details ({{gancho_inicial}})
   const targetJids = Array.from(new Set(targets.map((t) => t.remote_jid).filter(Boolean)));
   const leadByJid = new Map<string, Record<string, unknown>>();
   if (targetJids.length > 0) {
     try {
-      const { data: leadRows } = await supabase
+      const leadRes = await supabase
         .from("leads_extraidos")
-        .select("id, remoteJid, nome_negocio, ramo_negocio, instagram, avaliacao, reviews, endereco")
+        .select("id, remoteJid, nome_negocio, ramo_negocio, instagram, avaliacao, reviews, endereco, business_details")
         .eq("client_id", clientId)
         .in("remoteJid", targetJids);
-      for (const lr of (leadRows || []) as Array<Record<string, unknown>>) {
+      let resolvedLeadRows = leadRes.data as Array<Record<string, unknown>> | null;
+      if (leadRes.error && leadRes.error.code === "PGRST204") {
+        const retryRes = await supabase
+          .from("leads_extraidos")
+          .select("id, remoteJid, nome_negocio, ramo_negocio, instagram, avaliacao, reviews, endereco")
+          .eq("client_id", clientId)
+          .in("remoteJid", targetJids);
+        resolvedLeadRows = retryRes.data as Array<Record<string, unknown>> | null;
+      }
+      for (const lr of resolvedLeadRows || []) {
         if (lr.remoteJid) leadByJid.set(String(lr.remoteJid), lr);
       }
     } catch { /* fallback só com dados do target */ }
   }
 
-  // Verifica se a conexão IG está em modo Fase 3 (`browser_worker`) + config de governança
+  // Verifica se a conexão IG está em modo Fase 3 (`browser_worker`) + config de governança + estilo opt-in
   let outreachMode: "assisted_1click" | "browser_worker" = "assisted_1click";
   let igConnConfig: Record<string, unknown> = {};
   if (instanceName && !isAutoPoolInstance(instanceName)) {
@@ -4098,6 +4384,32 @@ async function processInstagramOutreachForCampaign(
         outreachMode = "browser_worker";
       }
     } catch { /* default assisted_1click */ }
+  }
+
+  let igCopyStyle: InstagramOutreachCopyStyle = normalizeInstagramCopyStyle(
+    camp.copy_style ??
+      camp.ig_copy_style ??
+      camp.style ??
+      igConnConfig.copy_style ??
+      igConnConfig.ig_copy_style,
+  );
+  if (
+    igCopyStyle !== FELIPE_IG_PERMISSION_STYLE &&
+    /(?:\[felipe_ig_permission\]|\{\{\s*felipe_ig_permission\s*\}\}|\bfelipe_ig_permission\b)/i.test(templateRaw)
+  ) {
+    igCopyStyle = FELIPE_IG_PERMISSION_STYLE;
+  }
+  if (igCopyStyle !== FELIPE_IG_PERMISSION_STYLE) {
+    try {
+      const { data: styleRow } = await supabase
+        .from("app_settings")
+        .select("value")
+        .eq("key", `campaign_ig_style:${campaignId}`)
+        .maybeSingle();
+      if (styleRow?.value) {
+        igCopyStyle = normalizeInstagramCopyStyle(styleRow.value);
+      }
+    } catch { /* mantém estilo atual */ }
   }
 
   const eligible: Array<{
@@ -4121,15 +4433,16 @@ async function processInstagramOutreachForCampaign(
     const category = String(t.ramo_negocio || lead?.ramo_negocio || "").trim() || null;
     const ratingVal = lead?.avaliacao != null ? Number(lead.avaliacao) : null;
     const reviewsVal = lead?.reviews != null ? Number(lead.reviews) : null;
-    const generated = generateSarahInstagramInviteCopy({
+    const resolvedCopy = resolveInstagramOutreachCopyForLead({
+      style: igCopyStyle,
+      templateRaw,
+      lead,
       companyName,
+      category,
       rating: Number.isFinite(ratingVal) ? ratingVal : null,
       reviewsCount: Number.isFinite(reviewsVal) ? reviewsVal : null,
-      category,
       variantSeed: i,
     });
-    const customCheck = templateRaw ? validateInstagramInviteCopy(templateRaw) : { ok: false };
-    const finalCopy = customCheck.ok ? templateRaw : generated.text;
 
     eligible.push({
       target: t,
@@ -4142,8 +4455,8 @@ async function processInstagramOutreachForCampaign(
         category,
         rating: Number.isFinite(ratingVal) ? ratingVal : null,
         reviewsCount: Number.isFinite(reviewsVal) ? reviewsVal : null,
-        copyText: finalCopy,
-        archetype: generated.archetype,
+        copyText: resolvedCopy.text,
+        archetype: resolvedCopy.archetype,
       },
     });
   }
@@ -4618,7 +4931,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
       now: windowRefDate,
     };
 
-    let baseText = renderTemplate(c.message_template, renderCtx, { spintax: true });
+    let baseText = renderTemplateWithInitialHook(c.message_template, leadFull, renderCtx, { spintax: true });
     if (antibanMixerEnabled) {
       baseText = applyAntiBanMixer({
         template: c.message_template,
@@ -4654,7 +4967,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
 
     // Rede de segurança — mesma blindagem do caminho de envio: nenhuma
     // {{variavel}} pode sobreviver à IA.
-    text = renderTemplate(text, renderCtx, { spintax: true });
+    text = renderTemplateWithInitialHook(text, leadFull, renderCtx, { spintax: true });
     if (/\{\{.*?\}\}|\{.*?\}/.test(text)) {
       text = text
         .replace(/\{\{\s*[\w-]+\s*\}\}/g, "")
@@ -4940,7 +5253,7 @@ export async function previewCampaignMessageGeneration(opts: {
     now,
   });
 
-  const renderedTemplate = renderTemplate(opts.messageTemplate, renderCtx, { spintax: true });
+  const renderedTemplate = renderTemplateWithInitialHook(opts.messageTemplate, lead, renderCtx, { spintax: true });
   let text = renderedTemplate;
 
   if (opts.antibanMixer) {
@@ -4977,7 +5290,7 @@ export async function previewCampaignMessageGeneration(opts: {
     }
   }
 
-  text = renderTemplate(text, renderCtx, { spintax: true });
+  text = renderTemplateWithInitialHook(text, lead, renderCtx, { spintax: true });
   if (/\{\{.*?\}\}|\{.*?\}/.test(text)) {
     text = text
       .replace(/\{\{\s*[\w-]+\s*\}\}/g, "")

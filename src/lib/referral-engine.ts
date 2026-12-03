@@ -18,12 +18,12 @@ export interface ReferralConfig {
 }
 
 export const DEFAULT_REFERRAL_CONFIG: ReferralConfig = {
-  enabled: true,
+  enabled: false,
   delayDays: 7,
   referrerCreditPct: 20,
   referredDiscountPct: 10,
   messageTemplate:
-    "Olá, {{nome_empresa}}! Agora que o site novo está rodando há uma semana, queria te apresentar nosso programa de indicação: para cada empresa parceira que você indicar e fechar o site, você ganha {{credito_pct}}% de crédito e o indicado ainda recebe {{desconto_pct}}% de desconto. Se lembrar de algum colega ou clínica, é só me passar o contato por aqui!",
+    "Olá, {{nome_empresa}}! Passando para apresentar nosso programa de indicação: para cada parceiro que você indicar e fechar conosco, você ganha {{credito_pct}}% de crédito e o indicado recebe {{desconto_pct}}% de desconto. Se lembrar de alguém que possa se interessar, é só me passar o contato por aqui!",
   allowedStartHour: 9,
   allowedEndHour: 19,
   weekendGuard: "sunday_only",

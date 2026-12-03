@@ -38,15 +38,42 @@ import {
 } from "@/lib/scraper-lead-filters";
 import {
   auditLeadWebsite,
+  buildTenantNichePlaybookEntry,
   cleanGoogleServicesList,
+  computeMapsDiscrepancy,
+  computeMapsSearchRank,
+  computeSerpSaturationScore,
   detectFranchiseOrChain,
   enrichCapturedLead,
   extractWhatsAppPhonesFromHtml,
+  inferPaymentCapacityTier,
+  mergeTenantNichePlaybook,
   seedTenantPhoneCnpjRoots,
   type LeadEnrichmentData,
+  type MapsDiscrepancyResult,
+  type PaymentCapacityTier,
+  type SerpSaturationLeadSignal,
+  type SerpSaturationSummary,
   type SiteAuditResult,
   type SiteFilterMode,
+  type TenantNichePlaybookEntry,
+  type TenantNichePlaybookMap,
 } from "@/lib/scraper-lead-enrichment";
+
+export {
+  buildTenantNichePlaybookEntry,
+  computeMapsDiscrepancy,
+  computeMapsSearchRank,
+  computeSerpSaturationScore,
+  inferPaymentCapacityTier,
+  mergeTenantNichePlaybook,
+  type MapsDiscrepancyResult,
+  type PaymentCapacityTier,
+  type SerpSaturationLeadSignal,
+  type SerpSaturationSummary,
+  type TenantNichePlaybookEntry,
+  type TenantNichePlaybookMap,
+};
 import { normalizeInstagramProfile } from "@/lib/scraper-instagram";
 import { makeSearchKey, loadExhaustedSearches, markSearchExhausted } from "@/lib/scraper-search-memory";
 import os from "os";
@@ -144,6 +171,8 @@ export interface Lead {
   } | null;
   /** Auditoria de saúde do site, CNPJ, sócio decisor e WhatsApp validado (custo zero). */
   enrichment?: LeadEnrichmentData;
+  /** Posição ordinal (1-indexed) capturada na listagem do Google Maps. */
+  mapsSearchRank?: number;
   instagramConfidence?: number;
   instagramSource?: string;
 }
@@ -409,6 +438,52 @@ function formatJid(phone: string): string {
     clean = "55" + clean;
   }
   return `${clean}@s.whatsapp.net`;
+}
+
+export function buildTenantNichePlaybookAppSettingsKey(clientId: string): string {
+  const normalized = normalizeClientId(clientId);
+  if (!normalized) throw new Error("client_id obrigatório para tenant_niche_playbook");
+  return `tenant_niche_playbook:${normalized}`;
+}
+
+/**
+ * Persiste resumo SERP / playbook por nicho e cidade em `app_settings` escopado por `client_id` (best-effort).
+ */
+export async function saveTenantNichePlaybook(params: {
+  clientId: string;
+  summary: SerpSaturationSummary;
+}): Promise<TenantNichePlaybookMap | null> {
+  const normalized = normalizeClientId(params.clientId);
+  const client = supabaseAdmin;
+  if (!normalized || !client) return null;
+  const key = buildTenantNichePlaybookAppSettingsKey(normalized);
+  try {
+    const { data } = await client
+      .from("app_settings")
+      .select("value")
+      .eq("key", key)
+      .maybeSingle();
+    let existing: TenantNichePlaybookMap = {};
+    if (typeof data?.value === "string" && data.value.trim()) {
+      const parsed: unknown = JSON.parse(data.value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as TenantNichePlaybookMap;
+      }
+    }
+    const entry = buildTenantNichePlaybookEntry(params.summary);
+    const merged = mergeTenantNichePlaybook(existing, entry);
+    await client.from("app_settings").upsert(
+      {
+        key,
+        value: JSON.stringify(merged),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "key" },
+    );
+    return merged;
+  } catch {
+    return null;
+  }
 }
 
 export function resolveEffectiveSiteMode(settings: ScraperSettings): SiteFilterMode {
@@ -715,6 +790,10 @@ export function formatLeadForN8n(lead: Lead, search?: { niche: string; region: s
     score_qualificacao: lead.enrichment?.qualificationScore ?? null,
     saude_site: lead.enrichment?.siteHealth || "",
     diagnostico_site: lead.enrichment?.siteDiagnostico || "",
+    maps_search_rank: lead.mapsSearchRank ?? lead.enrichment?.mapsSearchRank ?? null,
+    maps_discrepancy: lead.enrichment?.mapsDiscrepancy || null,
+    payment_capacity_tier: lead.enrichment?.paymentCapacityTier || null,
+    outreach_hook: lead.enrichment?.outreachHook || "",
     cnpj: lead.enrichment?.cnpj || "",
     nome_socio: lead.enrichment?.socioDecisor || lead.ownerName || "",
     telefone_socio: lead.enrichment?.telefoneSocio || "",
@@ -1334,9 +1413,20 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       }
       // ------------------------------------------------
 
+      interface MapsCardDataSnapshot {
+        name: string;
+        fullAddress: string;
+        categories: string | string[];
+        phone?: string;
+        website: string;
+        averageRating: string;
+        reviewCount: string;
+        reviewCountSources: string[];
+      }
       let hasFeed = true;
       let explicitlyExhausted = false;
-      let singlePlaceLead: { name: string; url: string; cardData: any } | null = null;
+      let singlePlaceLead: { name: string; url: string; rank?: number; cardData?: MapsCardDataSnapshot } | null = null;
+      const searchSerpSignals: SerpSaturationLeadSignal[] = [];
       try {
         await page.waitForSelector('[role="feed"]', { timeout: 15000 });
       } catch (error) {
@@ -1375,6 +1465,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
           return {
             name,
             url: window.location.href,
+            rank: 1,
             cardData: {
               name,
               fullAddress: address,
@@ -1382,7 +1473,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
               phone,
               website,
               averageRating: rating,
-              reviewCount,
+              reviewCount: reviewCount !== undefined ? String(reviewCount) : "",
               reviewCountSources: [reviewText],
             },
           };
@@ -1424,7 +1515,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
         if (Date.now() >= attemptDeadline) throw new Error("Tempo máximo desta tentativa atingido; progresso preservado para retomar.");
         const previousExtractedSize = extractedPlaces.size;
 
-        let newLeads: { name: string; url: string; cardData?: any }[] = [];
+        let newLeads: { name: string; url: string; rank?: number; cardData?: MapsCardDataSnapshot }[] = [];
         if (hasFeed) {
           await page.evaluate(() => {
             const feed = document.querySelector('[role="feed"]');
@@ -1434,12 +1525,13 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
 
           newLeads = await page.evaluate(() => {
             const items = Array.from(document.querySelectorAll(".Nv2PK"));
-            return items.map((item) => {
+            return items.map((item, idx) => {
               const nameEl = item.querySelector(".qBF1Pd");
               const urlEl = item.querySelector("a");
               return {
                 name: nameEl ? nameEl.textContent?.trim() || "" : "",
                 url: urlEl ? urlEl.getAttribute("href") || "" : "",
+                rank: idx + 1,
               };
             }).filter((l) => l.name && l.url);
           });
@@ -2588,6 +2680,10 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   uf: ufForCnpj,
                   averageRating: cardData.averageRating,
                   reviewCount: cardData.reviewCount,
+                  mapsSearchRank: computeMapsSearchRank(lead.rank),
+                  priceRange: priceRange || undefined,
+                  bairro: addressComponents?.bairro || undefined,
+                  totalPhotoCount: totalPhotoCount ?? undefined,
                   claimed,
                   ownerName,
                   services: Array.isArray(businessDetails?.services) ? businessDetails.services : undefined,
@@ -2674,7 +2770,14 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   if (enr.enrichment.socioDecisor && !ownerName) {
                     ownerName = enr.enrichment.socioDecisor;
                   }
-                  businessDetails = { ...(businessDetails || {}), enrichment: enr.enrichment };
+                  businessDetails = {
+                    ...(businessDetails || {}),
+                    enrichment: enr.enrichment,
+                    ...(enr.enrichment.mapsSearchRank !== undefined ? { maps_search_rank: enr.enrichment.mapsSearchRank } : {}),
+                    ...(enr.enrichment.mapsDiscrepancy ? { maps_discrepancy: enr.enrichment.mapsDiscrepancy } : {}),
+                    ...(enr.enrichment.paymentCapacityTier ? { payment_capacity_tier: enr.enrichment.paymentCapacityTier } : {}),
+                    ...(enr.enrichment.outreachHook ? { outreach_hook: enr.enrichment.outreachHook } : {}),
+                  };
                   const extraTags = [
                     enr.enrichment.siteHealth === "broken_site"
                       ? `🔴 ${enr.enrichment.siteStatusLabel}`
@@ -3024,6 +3127,56 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   if (rates.length > 0) cardData.averageRating = (rates.reduce((a: number, b: number) => a + b, 0) / rates.length).toFixed(1);
                 }
               }
+              const resolvedMapsRank = computeMapsSearchRank(lead.rank) ?? leadEnrichment?.mapsSearchRank;
+              const resolvedDiscrepancy =
+                leadEnrichment?.mapsDiscrepancy ||
+                computeMapsDiscrepancy({
+                  averageRating: cardData.averageRating,
+                  reviewCount: cardData.reviewCount,
+                  mapsSearchRank: resolvedMapsRank,
+                  website: websiteStr,
+                  companyName: cardData.name,
+                  category: Array.isArray(cardData.categories) ? cardData.categories.join(", ") : cardData.categories,
+                });
+              const resolvedCapacityTier =
+                leadEnrichment?.paymentCapacityTier ||
+                inferPaymentCapacityTier({
+                  categories: Array.isArray(cardData.categories) ? cardData.categories.join(", ") : cardData.categories,
+                  reviewCount: cardData.reviewCount,
+                  averageRating: cardData.averageRating,
+                  priceRange: priceRange || undefined,
+                  fullAddress: cardData.fullAddress,
+                  bairro: addressComponents?.bairro || undefined,
+                  cidade: addressComponents?.cidade || loc.cidade || undefined,
+                  uf: addressComponents?.estado || loc.estado || undefined,
+                  website: websiteStr,
+                  claimed,
+                  totalPhotoCount: totalPhotoCount ?? undefined,
+                });
+              searchSerpSignals.push({
+                website: websiteStr,
+                siteHealth: leadEnrichment?.siteHealth || null,
+                siteQualityScore: leadEnrichment?.siteQualityScore ?? null,
+                hasPaidTrafficTag: leadEnrichment?.hasPaidTrafficTag ?? false,
+                reviewCount: cardData.reviewCount,
+                averageRating: cardData.averageRating,
+                claimed,
+                paymentCapacityTier: resolvedCapacityTier,
+              });
+              const serpSnapshot = computeSerpSaturationScore({
+                niche: search.niche,
+                city: addressComponents?.cidade || loc.cidade || search.region,
+                leads: searchSerpSignals,
+              });
+              const playbookEntry = buildTenantNichePlaybookEntry(serpSnapshot);
+              businessDetails = {
+                ...(businessDetails || {}),
+                ...(resolvedMapsRank !== undefined ? { maps_search_rank: resolvedMapsRank } : {}),
+                maps_discrepancy: resolvedDiscrepancy,
+                payment_capacity_tier: resolvedCapacityTier,
+                ...(resolvedDiscrepancy.hookText ? { outreach_hook: resolvedDiscrepancy.hookText } : {}),
+                tenant_niche_playbook: playbookEntry,
+              };
               const finalLead: Lead = {
                 name: cardData.name,
                 fullAddress: cardData.fullAddress,
@@ -3065,6 +3218,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                 additionalCategories,
                 addressComponents,
                 enrichment: leadEnrichment,
+                mapsSearchRank: resolvedMapsRank,
               };
               if (!isCurrentRun() || !run.keepRunning) break;
               const savedLeadId = await saveLeadAndSync(finalLead, settings, run);
@@ -3138,6 +3292,15 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
             }
           }
         }
+      }
+
+      if (searchSerpSignals.length > 0 && run.clientId) {
+        const finalSummary = computeSerpSaturationScore({
+          niche: search.niche,
+          city: search.region,
+          leads: searchSerpSignals,
+        });
+        await saveTenantNichePlaybook({ clientId: run.clientId, summary: finalSummary });
       }
 
       if (explicitlyExhausted && run.keepRunning && isCurrentRun() && !transientDetailError && !run.checkpointFailed) {

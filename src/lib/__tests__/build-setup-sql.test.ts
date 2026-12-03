@@ -29,6 +29,7 @@ const mmzapGovernorSql = readSql("migrations/032_mmzap_browser_governor.sql");
 const instagramChannelSql = readSql("migrations/037_instagram_channel.sql");
 const enterpriseHardeningScaleSql = readSql("migrations/038_agent_enterprise_hardening_scale.sql");
 const saasSecurityAndBugfixesSql = readSql("migrations/039_saas_security_and_bugfixes.sql");
+const autonomousCloserAndFollowupSql = readSql("migrations/040_autonomous_closer_and_followup_hardening.sql");
 const tempDirs: string[] = [];
 
 function writeAllAppendedMigrations(cwd: string): void {
@@ -54,6 +55,11 @@ function writeAllAppendedMigrations(cwd: string): void {
   writeFileSync(join(cwd, "migrations", "037_instagram_channel.sql"), instagramChannelSql, "utf8");
   writeFileSync(join(cwd, "migrations", "038_agent_enterprise_hardening_scale.sql"), enterpriseHardeningScaleSql, "utf8");
   writeFileSync(join(cwd, "migrations", "039_saas_security_and_bugfixes.sql"), saasSecurityAndBugfixesSql, "utf8");
+  writeFileSync(
+    join(cwd, "migrations", "040_autonomous_closer_and_followup_hardening.sql"),
+    autonomousCloserAndFollowupSql,
+    "utf8",
+  );
 }
 
 function makeTempProject(): string {
@@ -83,7 +89,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(generated).toContain("migrations/SETUP_COMPLETO.sql");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `SELECT 'CANONICA';\n\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n`,
+      `SELECT 'CANONICA';\n\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n\n\n${autonomousCloserAndFollowupSql.trim()}\n`,
     );
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.website_complete_run");
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.reschedule_agent_followup");
@@ -107,7 +113,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     const generated = readFileSync(output, "utf8");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `${canonical}\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n`,
+      `${canonical}\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n\n\n${autonomousCloserAndFollowupSql.trim()}\n`,
     );
     expect(spawnSync(process.execPath, [scriptPath], { cwd, encoding: "utf8" }).status).toBe(0);
     expect(readFileSync(output, "utf8")).toBe(generated);

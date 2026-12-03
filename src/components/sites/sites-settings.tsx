@@ -10,7 +10,7 @@ import { formatRelative } from "@/lib/sites/ui-helpers";
 import { siteDraftScope, useDraftUnloadWarning, useSiteDraft, useSiteIdentity } from "@/lib/sites/ui";
 import type { WebsiteModel, WebsiteSettings } from "@/lib/sites/types";
 import type { WebsitePromptVersion } from "@/lib/sites/prompts";
-import { apiJson, errorMessage, jsonBody, selectClass } from "./api";
+import { ApiError, apiJson, errorMessage, jsonBody, selectClass } from "./api";
 
 type SettingsResponse = {
   settings: WebsiteSettings; isAdmin: boolean; promptVersions: WebsitePromptVersion[];
@@ -23,6 +23,289 @@ const LIMITS = [
   ["max_tokens_per_month", "Tokens por mês", 100000000],
 ] as const;
 const INTEGRATION_LABELS = { openrouter: "OpenRouter", worker: "Worker", e2b: "Sandbox E2B", cloudflare: "Cloudflare" } as Record<string, string>;
+
+type PreviewDomainStatus = "pending" | "verified" | "failed" | "disabled";
+type PreviewDomainItem = {
+  id: string;
+  hostname: string;
+  verification_token: string;
+  status: PreviewDomainStatus;
+  verified_at: string | null;
+  dnsInstructions: {
+    txtHost: string;
+    altTxtHost: string;
+    txtValue: string;
+    cnameHost: string;
+    cnameTarget: string | null;
+  };
+};
+
+const PREVIEW_DOMAIN_STATUS_LABEL: Record<PreviewDomainStatus, string> = {
+  pending: "Aguardando verificação",
+  verified: "Verificado e ativo",
+  failed: "Falha na verificação DNS",
+  disabled: "Desativado",
+};
+
+const PREVIEW_DOMAIN_STATUS_CLASS: Record<PreviewDomainStatus, string> = {
+  pending: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  verified: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  failed: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+  disabled: "border-slate-500/30 bg-slate-500/10 text-slate-300",
+};
+
+async function previewDomainsRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", ...init });
+  const payload = (await response.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!response.ok || !payload || typeof payload !== "object") {
+    const serverMessage = payload && typeof payload.error === "string" ? payload.error : "";
+    throw new ApiError(serverMessage || "Não foi possível processar a solicitação de domínio.", response.status);
+  }
+  return payload;
+}
+
+function PreviewDomainsSection(): React.JSX.Element {
+  const [domains, setDomains] = useState<PreviewDomainItem[]>([]);
+  const [hostnameInput, setHostnameInput] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const fetchDomains = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    setLoading(true);
+    try {
+      const res = await previewDomainsRequest<{ ok: boolean; domains: PreviewDomainItem[] }>(
+        "/api/sites/preview-domains",
+        { signal },
+      );
+      if (!signal?.aborted) {
+        setDomains(Array.isArray(res.domains) ? res.domains : []);
+        setLoadError("");
+      }
+    } catch (err) {
+      if (!signal?.aborted) {
+        setLoadError(errorMessage(err));
+      }
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchDomains(controller.signal);
+    return () => controller.abort();
+  }, [fetchDomains]);
+
+  async function handleCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    const clean = hostnameInput.trim().toLowerCase();
+    if (!clean || submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await previewDomainsRequest<{ ok: boolean; domain: PreviewDomainItem }>(
+        "/api/sites/preview-domains",
+        jsonBody({ hostname: clean }, "POST"),
+      );
+      setDomains((prev) => [res.domain, ...prev]);
+      setHostnameInput("");
+      toast.success("Domínio cadastrado. Publique o registro TXT e clique em Verificar DNS.");
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleVerify(domain: PreviewDomainItem): Promise<void> {
+    if (busyId) return;
+    setBusyId(domain.id);
+    try {
+      const res = await previewDomainsRequest<{
+        ok: boolean;
+        verified?: boolean;
+        domain: PreviewDomainItem;
+        error?: string;
+      }>("/api/sites/preview-domains", jsonBody({ id: domain.id, action: "verify" }, "PATCH"));
+      setDomains((prev) => prev.map((item) => (item.id === domain.id ? res.domain : item)));
+      if (res.verified) {
+        toast.success(`Domínio ${domain.hostname} verificado e ativo para prévias isoladas.`);
+      } else {
+        toast.error(res.error || "Registro TXT ainda não propagado. Tente novamente em instantes.");
+      }
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleToggleDisable(domain: PreviewDomainItem): Promise<void> {
+    if (busyId) return;
+    const action = domain.status === "disabled" ? "enable" : "disable";
+    setBusyId(domain.id);
+    try {
+      const res = await previewDomainsRequest<{ ok: boolean; domain: PreviewDomainItem }>(
+        "/api/sites/preview-domains",
+        jsonBody({ id: domain.id, action }, "PATCH"),
+      );
+      setDomains((prev) => prev.map((item) => (item.id === domain.id ? res.domain : item)));
+      toast.success(action === "disable" ? "Domínio desativado." : "Domínio reabilitado (verifique o DNS novamente).");
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDelete(domain: PreviewDomainItem): Promise<void> {
+    if (busyId) return;
+    if (!window.confirm(`Remover o domínio isolado ${domain.hostname}? Prévias passarão a usar o domínio fallback.`)) {
+      return;
+    }
+    setBusyId(domain.id);
+    try {
+      await previewDomainsRequest<{ ok: boolean }>(
+        `/api/sites/preview-domains?id=${encodeURIComponent(domain.id)}`,
+        { method: "DELETE" },
+      );
+      setDomains((prev) => prev.filter((item) => item.id !== domain.id));
+      toast.success("Domínio removido.");
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function copyText(value: string, label: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success(`${label} copiado.`);
+    } catch {
+      toast.error("Não foi possível copiar automaticamente.");
+    }
+  }
+
+  return (
+    <section className="space-y-4 rounded-xl border border-border p-4 sm:p-6">
+      <div className="space-y-1">
+        <h2 className="text-lg font-semibold">Domínios próprios de prévia (isolamento Same-Origin)</h2>
+        <p className="text-sm text-muted-foreground">
+          Cadastre um subdomínio dedicado (ex.: <code>previas.suaagencia.com.br</code>) para entregar links <code>/p/token</code> sem expor <code>*.vercel.app</code> nem a origem administrativa do painel.
+        </p>
+      </div>
+
+      <form onSubmit={(event) => void handleCreate(event)} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <label className="block flex-1 space-y-1 text-sm">
+          <span>Hostname do domínio isolado</span>
+          <Input
+            maxLength={253}
+            value={hostnameInput}
+            onChange={(event) => setHostnameInput(event.target.value)}
+            placeholder="previas.suaagencia.com.br"
+            disabled={submitting}
+          />
+        </label>
+        <Button type="submit" disabled={submitting || !hostnameInput.trim()}>
+          {submitting ? "Cadastrando..." : "Cadastrar domínio"}
+        </Button>
+      </form>
+
+      {loading ? (
+        <p role="status" className="text-sm text-muted-foreground">Carregando domínios próprios...</p>
+      ) : loadError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-rose-300">
+          <span>{loadError}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => void fetchDomains()}>
+            Tentar novamente
+          </Button>
+        </div>
+      ) : domains.length === 0 ? (
+        <p className="text-sm text-muted-foreground">Nenhum domínio próprio isolado cadastrado ainda.</p>
+      ) : (
+        <ul className="space-y-3">
+          {domains.map((domain) => {
+            const isBusy = busyId === domain.id;
+            return (
+              <li key={domain.id} className="space-y-3 rounded-lg border border-border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-sm font-semibold">{domain.hostname}</span>
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium ${PREVIEW_DOMAIN_STATUS_CLASS[domain.status]}`}
+                    >
+                      {PREVIEW_DOMAIN_STATUS_LABEL[domain.status]}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isBusy}
+                      onClick={() => void handleVerify(domain)}
+                    >
+                      {isBusy ? "Verificando..." : "Verificar DNS"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isBusy}
+                      onClick={() => void handleToggleDisable(domain)}
+                    >
+                      {domain.status === "disabled" ? "Reativar" : "Desativar"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isBusy}
+                      onClick={() => void handleDelete(domain)}
+                    >
+                      Remover
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 rounded-md bg-muted/40 p-3 text-xs">
+                  <p className="font-medium text-foreground">Configuração DNS obrigatória (anti-sequestro de subdomínio):</p>
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    <div>
+                      <span className="text-muted-foreground">Registro TXT (Host): </span>
+                      <code className="break-all font-mono">{domain.dnsInstructions.txtHost}</code>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-muted-foreground">Valor TXT esperado: </span>
+                      <code className="break-all font-mono">{domain.verification_token}</code>
+                      <button
+                        type="button"
+                        className="text-primary underline"
+                        onClick={() => void copyText(domain.verification_token, "Token TXT")}
+                      >
+                        Copiar TXT
+                      </button>
+                    </div>
+                  </div>
+                  {domain.dnsInstructions.cnameTarget && (
+                    <div>
+                      <span className="text-muted-foreground">CNAME recomendado: </span>
+                      <code className="font-mono">{domain.dnsInstructions.cnameHost}</code>
+                      <span className="text-muted-foreground"> → </span>
+                      <code className="font-mono">{domain.dnsInstructions.cnameTarget}</code>
+                    </div>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function Integrations({ integrations }: { integrations: Record<string, { configured: boolean; settingsUrl: string }> }): React.JSX.Element {
   return <section className="space-y-3"><h2 className="text-lg font-semibold">Integrações</h2><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{Object.entries(integrations).map(([name, integration]) => <div key={name} className="rounded-lg border border-border p-4"><h3 className="font-medium">{INTEGRATION_LABELS[name] ?? name}</h3><p className="my-2 text-sm text-muted-foreground">{integration.configured ? "Configuração detectada" : "Configuração pendente"}</p><Link href={integration.settingsUrl} className="text-sm text-primary underline">Configurar integração</Link></div>)}</div><p className="text-xs text-muted-foreground">Presença de configuração não garante conectividade. Credenciais permanecem no servidor e não são exibidas aqui.</p></section>;
@@ -108,6 +391,7 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
   if (!data.isAdmin) return <div className="space-y-8">
     <section className="space-y-3 rounded-xl border border-border p-6"><h2 className="font-semibold">Configurações globais são exclusivas do administrador</h2><p className="text-sm text-muted-foreground">Limites globais, prompt criativo e integrações são administrados pelo administrador da plataforma. As configurações de cada site (contexto, modelo, CTA e skills) ficam no painel do projeto, disponíveis para você.</p><Link href="/sites" className="text-primary underline">Ir para Meus Sites e abrir os ajustes de um projeto</Link></section>
     <Integrations integrations={data.integrations} />
+    <PreviewDomainsSection />
   </div>;
   const values = draft ?? data.settings;
   const promptValue = prompt ?? data.settings.creative_prompt;
@@ -116,6 +400,7 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
   return <div className="space-y-8">
     {error && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm"><p>{error}</p><Button variant="outline" disabled={busy} onClick={() => void load()}>Atualizar integrações e modelos</Button></div>}
     <Integrations integrations={data.integrations} />
+    <PreviewDomainsSection />
     <form onSubmit={(event) => void save(event)} className="space-y-5 rounded-xl border border-border p-4 sm:p-6">
       <h2 className="text-lg font-semibold">Limites e modelos globais</h2>
       <fieldset disabled={busy} className="space-y-5">

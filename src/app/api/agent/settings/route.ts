@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
 import { isRealAdminActor } from "@/lib/admin-actor";
-import { assertTenantCanCreateAgent, assertTenantCanCreateInstance, getTenantSaasLimits } from "@/lib/saas-limits";
+import {
+  assertTenantCanCreateAgent,
+  assertTenantCanCreateInstance,
+  getTenantSaasLimits,
+} from "@/lib/saas-limits";
+import { isFeatureEnabledForSession } from "@/lib/saas-policy";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { cloneAgentForClient } from "@/lib/agent-clone";
 import { getChannelFamily, isInstagramProvider } from "@/lib/providers/types";
@@ -85,6 +90,84 @@ export const SECRET_OPTION_KEYS = [
 ] as const;
 
 type JsonObject = Record<string, unknown>;
+
+const AUTONOMOUS_CLOSER_MODES = ["off", "proposal_generic", "sites_method"] as const;
+const SITE_PREVIEW_DELIVERY_TIMINGS = [
+  "immediate",
+  "same_day_afternoon",
+  "next_day",
+  "d_plus_2",
+] as const;
+const SITE_PREVIEW_DELIVERY_MODES = ["ping_confirm", "direct_link"] as const;
+
+function sanitizeNonAdminFollowupStrategy(
+  rawStrategy: JsonObject,
+  allowProposals: boolean,
+): JsonObject {
+  const clean: JsonObject = { ...rawStrategy };
+  if (clean.preset === "sites_closer_aula" || clean.preset === "felipe_consultive") {
+    clean.preset = "generic_neutral";
+  }
+  delete clean.niche_saturday_rules;
+  delete clean.allow_after_human_handoff_post_preview;
+  for (const key of Object.keys(clean)) {
+    if (/^post_preview_/i.test(key)) {
+      delete clean[key];
+    }
+  }
+  if (clean.templates && typeof clean.templates === "object" && !Array.isArray(clean.templates)) {
+    const tpls = { ...(clean.templates as JsonObject) };
+    delete tpls.post_preview_not_opened;
+    delete tpls.post_preview_opened;
+    if (!allowProposals) {
+      delete tpls.proposal_sent;
+    }
+    clean.templates = tpls;
+  }
+  return clean;
+}
+
+function sanitizeNonAdminSiteOptions(opts: JsonObject, allowProposals: boolean): JsonObject {
+  const clean: JsonObject = { ...opts };
+  for (const key of Object.keys(clean)) {
+    if (key === "site_preview_auto_detect" || key === "site_preview_eval_model") {
+      continue;
+    }
+    if (/^site_preview_/i.test(key)) {
+      delete clean[key];
+    }
+  }
+  clean.site_preview_auto_detect = false;
+  clean.sdr_enrichment_dossier_enabled = false;
+  delete clean.sdr_enrichment_dossier_mode;
+  if (clean.autonomous_closer_mode === "sites_method") {
+    clean.autonomous_closer_mode = "off";
+  }
+  if (!allowProposals) {
+    if (clean.autonomous_closer_mode !== undefined) {
+      clean.autonomous_closer_mode = "off";
+    }
+    delete clean.closer_partner_objection_ptt_enabled;
+    delete clean.closer_allow_direct_contract_in_chat;
+  }
+  if (
+    clean.followup_strategy &&
+    typeof clean.followup_strategy === "object" &&
+    !Array.isArray(clean.followup_strategy)
+  ) {
+    clean.followup_strategy = sanitizeNonAdminFollowupStrategy(
+      clean.followup_strategy as JsonObject,
+      allowProposals,
+    );
+  }
+  if (clean.follow_up && typeof clean.follow_up === "object" && !Array.isArray(clean.follow_up)) {
+    const fu = { ...(clean.follow_up as JsonObject) };
+    delete fu.is_post_preview_schedule;
+    delete fu.post_preview_delays_days;
+    clean.follow_up = fu;
+  }
+  return clean;
+}
 
 export function sanitizeAgentOptions(
   rawOpts: JsonObject | null | undefined,
@@ -530,12 +613,65 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     const existingOpts = ((existing.options as JsonObject | null) || {}) as JsonObject;
     const existingSched = ((existing.scheduler_config as JsonObject | null) || {}) as JsonObject;
     const canEditModels = await isRealAdminActor(auth);
+    const canConfigureSiteFeatures = auth.isAdmin && !auth.impersonating;
+    const rawClaimsFeatures = (auth.claims as { features?: Record<string, boolean> } | undefined)?.features;
+    const hasProposalsFeature = isFeatureEnabledForSession("proposals", {
+      isAdmin: auth.isAdmin,
+      impersonating: auth.impersonating,
+      features: rawClaimsFeatures ?? {},
+    });
     let updatePayload: JsonObject;
 
     if (section === "identity") {
       const limits = await getTenantSaasLimits(auth.clientId, auth.isAdmin);
       const incomingOpts = ((body.options as JsonObject | undefined) || {}) as JsonObject;
-      const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
+      const requestedCloserMode = incomingOpts.autonomous_closer_mode;
+      const existingCloserMode = existingOpts.autonomous_closer_mode;
+      const resolvedCloserMode = canConfigureSiteFeatures
+        ? typeof requestedCloserMode === "string" &&
+          (AUTONOMOUS_CLOSER_MODES as readonly string[]).includes(requestedCloserMode)
+          ? requestedCloserMode
+          : typeof existingCloserMode === "string" &&
+              (AUTONOMOUS_CLOSER_MODES as readonly string[]).includes(existingCloserMode)
+            ? existingCloserMode
+            : undefined
+        : hasProposalsFeature
+          ? requestedCloserMode === "off" || requestedCloserMode === "proposal_generic"
+            ? requestedCloserMode
+            : existingCloserMode === "proposal_generic"
+              ? "proposal_generic"
+              : "off"
+          : "off";
+
+      const resolvedDeliveryTiming = canConfigureSiteFeatures
+        ? typeof incomingOpts.site_preview_delivery_timing === "string" &&
+          (SITE_PREVIEW_DELIVERY_TIMINGS as readonly string[]).includes(
+            incomingOpts.site_preview_delivery_timing,
+          )
+          ? incomingOpts.site_preview_delivery_timing
+          : typeof existingOpts.site_preview_delivery_timing === "string" &&
+              (SITE_PREVIEW_DELIVERY_TIMINGS as readonly string[]).includes(
+                existingOpts.site_preview_delivery_timing,
+              )
+            ? existingOpts.site_preview_delivery_timing
+            : undefined
+        : undefined;
+
+      const resolvedDeliveryMode = canConfigureSiteFeatures
+        ? typeof incomingOpts.site_preview_delivery_mode === "string" &&
+          (SITE_PREVIEW_DELIVERY_MODES as readonly string[]).includes(
+            incomingOpts.site_preview_delivery_mode,
+          )
+          ? incomingOpts.site_preview_delivery_mode
+          : typeof existingOpts.site_preview_delivery_mode === "string" &&
+              (SITE_PREVIEW_DELIVERY_MODES as readonly string[]).includes(
+                existingOpts.site_preview_delivery_mode,
+              )
+            ? existingOpts.site_preview_delivery_mode
+            : undefined
+        : undefined;
+
+      const rawMergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         app_url: incomingOpts.app_url ?? existingOpts.app_url ?? "",
         message_buffer_seconds: Math.min(
@@ -553,10 +689,29 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         custom_goal_pause_mode:
           incomingOpts.custom_goal_pause_mode === "indefinite" ? "indefinite" : "timed",
         custom_goal_pause_minutes: Math.max(1, Number(incomingOpts.custom_goal_pause_minutes) || 30),
-        web_search_enabled: auth.isAdmin
+        ...(resolvedCloserMode !== undefined ? { autonomous_closer_mode: resolvedCloserMode } : {}),
+        ...(resolvedDeliveryTiming !== undefined
+          ? { site_preview_delivery_timing: resolvedDeliveryTiming }
+          : {}),
+        ...(resolvedDeliveryMode !== undefined
+          ? { site_preview_delivery_mode: resolvedDeliveryMode }
+          : {}),
+        ...(canConfigureSiteFeatures || hasProposalsFeature
+          ? {
+              closer_partner_objection_ptt_enabled:
+                incomingOpts.closer_partner_objection_ptt_enabled !== undefined
+                  ? Boolean(incomingOpts.closer_partner_objection_ptt_enabled)
+                  : Boolean(existingOpts.closer_partner_objection_ptt_enabled),
+              closer_allow_direct_contract_in_chat:
+                incomingOpts.closer_allow_direct_contract_in_chat !== undefined
+                  ? Boolean(incomingOpts.closer_allow_direct_contract_in_chat)
+                  : Boolean(existingOpts.closer_allow_direct_contract_in_chat),
+            }
+          : {}),
+        web_search_enabled: canConfigureSiteFeatures
           ? Boolean(incomingOpts.web_search_enabled)
           : Boolean(existingOpts.web_search_enabled),
-        custom_tools: auth.isAdmin
+        custom_tools: canConfigureSiteFeatures
           ? (Array.isArray(incomingOpts.custom_tools)
             ? incomingOpts.custom_tools.filter((t): t is { name: string; description: string; webhook_url: string } => {
               if (!t || typeof t !== "object") return false;
@@ -565,15 +720,15 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             })
             : [])
           : (Array.isArray(existingOpts.custom_tools) ? existingOpts.custom_tools : []),
-        site_preview_auto_detect: auth.isAdmin
+        site_preview_auto_detect: canConfigureSiteFeatures
           ? Boolean(incomingOpts.site_preview_auto_detect)
-          : Boolean(existingOpts.site_preview_auto_detect),
-        sdr_enrichment_dossier_enabled: auth.isAdmin
+          : false,
+        sdr_enrichment_dossier_enabled: canConfigureSiteFeatures
           ? (incomingOpts.sdr_enrichment_dossier_enabled !== undefined
             ? Boolean(incomingOpts.sdr_enrichment_dossier_enabled)
             : Boolean(existingOpts.sdr_enrichment_dossier_enabled))
-          : Boolean(existingOpts.sdr_enrichment_dossier_enabled),
-        sdr_enrichment_dossier_mode: auth.isAdmin
+          : false,
+        sdr_enrichment_dossier_mode: canConfigureSiteFeatures
           ? (incomingOpts.sdr_enrichment_dossier_mode === "strategic" ||
             incomingOpts.sdr_enrichment_dossier_mode === "full" ||
             incomingOpts.sdr_enrichment_dossier_mode === "off"
@@ -583,22 +738,22 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
               existingOpts.sdr_enrichment_dossier_mode === "off"
               ? existingOpts.sdr_enrichment_dossier_mode
               : undefined)
-          : existingOpts.sdr_enrichment_dossier_mode,
-        site_preview_confirm_before_link: auth.isAdmin
+          : undefined,
+        site_preview_confirm_before_link: canConfigureSiteFeatures
           ? (incomingOpts.site_preview_confirm_before_link !== undefined
             ? Boolean(incomingOpts.site_preview_confirm_before_link)
             : true)
-          : (existingOpts.site_preview_confirm_before_link ?? true),
-        site_preview_eval_prompt: auth.isAdmin
+          : undefined,
+        site_preview_eval_prompt: canConfigureSiteFeatures
           ? (typeof incomingOpts.site_preview_eval_prompt === "string"
             ? incomingOpts.site_preview_eval_prompt
             : existingOpts.site_preview_eval_prompt)
-          : existingOpts.site_preview_eval_prompt,
-        site_preview_ping_message: auth.isAdmin
+          : undefined,
+        site_preview_ping_message: canConfigureSiteFeatures
           ? (typeof incomingOpts.site_preview_ping_message === "string"
             ? incomingOpts.site_preview_ping_message
             : existingOpts.site_preview_ping_message)
-          : existingOpts.site_preview_ping_message,
+          : undefined,
         site_preview_eval_model: canEditModels
           ? (typeof incomingOpts.site_preview_eval_model === "string"
             ? incomingOpts.site_preview_eval_model
@@ -624,6 +779,9 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             }
           : {}),
       });
+      const mergedOpts: JsonObject = canConfigureSiteFeatures
+        ? rawMergedOpts
+        : sanitizeNonAdminSiteOptions(rawMergedOpts, hasProposalsFeature);
 
       if (canEditModels) {
         mergedOpts.reasoning_mode =
@@ -822,10 +980,14 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
           delete incomingFollowUp.contextual_ai_model;
         }
       }
+      if (!canConfigureSiteFeatures) {
+        delete incomingFollowUp.is_post_preview_schedule;
+        delete incomingFollowUp.post_preview_delays_days;
+      }
 
       const hasChannelSettings =
         body.channel_settings && typeof body.channel_settings === "object";
-      const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
+      const rawMergedFollowUpOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         follow_up: incomingFollowUp,
         ...(hasChannelSettings
@@ -857,8 +1019,14 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             delete incomingStrategy.ai_model;
           }
         }
-        mergedOpts.followup_strategy = incomingStrategy;
+        rawMergedFollowUpOpts.followup_strategy = canConfigureSiteFeatures
+          ? incomingStrategy
+          : sanitizeNonAdminFollowupStrategy(incomingStrategy, hasProposalsFeature);
       }
+
+      const mergedOpts: JsonObject = canConfigureSiteFeatures
+        ? rawMergedFollowUpOpts
+        : sanitizeNonAdminSiteOptions(rawMergedFollowUpOpts, hasProposalsFeature);
 
       updatePayload = {
         options: mergedOpts,

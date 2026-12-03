@@ -476,6 +476,7 @@ export interface AgentFollowupMessageDecision {
   cancelReason?: string;
   rescheduleAtIso?: string;
   deferReason?: string;
+  nextDelayMinutes?: number;
 }
 
 export async function messageFor(
@@ -812,10 +813,17 @@ export async function messageFor(
       };
     }
 
+    const nextDelayMinutes = computeAgentFollowupStepDelayMinutes(
+      typedAgent.options,
+      row.current_step + 1,
+      evalRes.stage,
+    );
+
     return {
       text: evalRes.message || "",
       contextualAiUsed: evalRes.usedAi,
       intelligentFollowupUsed: true,
+      nextDelayMinutes,
     };
   }
 
@@ -941,10 +949,17 @@ export async function messageFor(
         agentId: row.agent_id,
       });
 
+      const legacyNextDelayMinutes = computeAgentFollowupStepDelayMinutes(
+        typedAgent.options,
+        row.current_step + 1,
+        null,
+      );
+
       if (contextualText) {
         return {
           text: contextualText,
           contextualAiUsed: true,
+          nextDelayMinutes: legacyNextDelayMinutes,
         };
       }
     }
@@ -953,6 +968,11 @@ export async function messageFor(
   return {
     text: fallbackText,
     contextualAiUsed: false,
+    nextDelayMinutes: computeAgentFollowupStepDelayMinutes(
+      typedAgent.options,
+      row.current_step + 1,
+      null,
+    ),
   };
 }
 
@@ -1088,7 +1108,40 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
       const attempt = randomUUID();
       // Após tentar persistir intenção, uma resposta perdida também é ambígua.
       hasIntent = true;
-      const prepared = await rpc("prepare_agent_followup", { ...ownership(row), p_attempt: attempt, p_content: message }) as { action?: string } | null;
+      const basePrepareArgs: Record<string, unknown> = {
+        ...ownership(row),
+        p_attempt: attempt,
+        p_content: message,
+      };
+      const hasNextDelay =
+        typeof rendered.nextDelayMinutes === "number" &&
+        Number.isFinite(rendered.nextDelayMinutes) &&
+        rendered.nextDelayMinutes > 0;
+
+      let prepared: { action?: string } | null = null;
+      if (hasNextDelay && supabaseAdmin) {
+        const { data: prepData, error: prepErr } = await supabaseAdmin.rpc("prepare_agent_followup", {
+          ...basePrepareArgs,
+          p_next_delay_minutes: Math.round(rendered.nextDelayMinutes!),
+        });
+        if (prepErr) {
+          const errCode = String((prepErr as { code?: string }).code || "");
+          const errMsg = String((prepErr as { message?: string }).message || "");
+          const isSignatureFallback =
+            errCode === "42883" ||
+            errCode === "PGRST202" ||
+            /could not find the function|prepare_agent_followup/i.test(errMsg);
+          if (isSignatureFallback) {
+            prepared = (await rpc("prepare_agent_followup", basePrepareArgs)) as { action?: string } | null;
+          } else {
+            throw new Error("Operação persistida de follow-up não confirmada.");
+          }
+        } else {
+          prepared = prepData as { action?: string } | null;
+        }
+      } else {
+        prepared = (await rpc("prepare_agent_followup", basePrepareArgs)) as { action?: string } | null;
+      }
       if (prepared?.action === "cancelled" || prepared?.action === "skipped") return;
       if (prepared?.action !== "send") throw new Error("Intenção de follow-up não confirmada.");
 

@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { promisify } from "node:util";
 import postcss from "postcss";
+
+const execFileAsync = promisify(execFile);
 
 export interface ImpeccableDetectResult {
   clean: boolean;
@@ -11,6 +14,15 @@ export interface ImpeccableDetectResult {
   blockingIssues: number;
   issues: string[];
   rawOutput: string;
+}
+
+export interface ImpeccableDetectOptions {
+  /** Força modo fail-closed quando o binário não existe ou falha na execução. */
+  strictMode?: boolean;
+  /** Timeout da execução assíncrona em ms (padrão: 15_000). */
+  timeoutMs?: number;
+  /** Override opcional do caminho do binário (útil para testes). */
+  binaryPath?: string | null;
 }
 
 export interface CssValidationResult {
@@ -25,11 +37,14 @@ export interface CssValidationResult {
 export function resolveImpeccableBinary(): string | null {
   const isWin = process.platform === "win32";
   const scriptName = isWin ? "impeccable.cmd" : "impeccable";
+  const envBin = process.env.IMPECCABLE_BIN?.trim();
 
   const candidates = [
+    ...(envBin ? [envBin] : []),
     path.resolve(process.cwd(), ".opencode", "skills", "impeccable", "scripts", scriptName),
     path.join(os.homedir(), ".config", "opencode", "skills", "impeccable", "scripts", scriptName),
     path.join(os.homedir(), ".claude", "skills", "impeccable", "scripts", scriptName),
+    "/app/.opencode/skills/impeccable/scripts/impeccable",
     "/root/.config/opencode/skills/impeccable/scripts/impeccable",
     "/home/nextjs/.config/opencode/skills/impeccable/scripts/impeccable",
   ];
@@ -59,24 +74,26 @@ function parseDetectorOutput(raw: string): ParsedDetectorOutput {
 
   if (jsonStart >= 0) {
     try {
-      const parsed = JSON.parse(text.slice(jsonStart));
+      const parsed: unknown = JSON.parse(text.slice(jsonStart));
       if (Array.isArray(parsed)) {
         const issues = Array.from(
           new Set<string>(
             parsed
-              .map((item: any) =>
-                typeof item?.antipattern === "string"
-                  ? item.antipattern
-                  : typeof item?.name === "string"
-                    ? item.name
-                    : null
-              )
+              .map((item: unknown) => {
+                if (!item || typeof item !== "object") return null;
+                const rec = item as Record<string, unknown>;
+                if (typeof rec.antipattern === "string") return rec.antipattern;
+                if (typeof rec.name === "string") return rec.name;
+                return null;
+              })
               .filter((v: string | null): v is string => Boolean(v))
           )
         );
-        const blockingIssues = parsed.filter(
-          (item: any) => String(item?.severity || "").toLowerCase() !== "warning"
-        ).length;
+        const blockingIssues = parsed.filter((item: unknown) => {
+          if (!item || typeof item !== "object") return true;
+          const rec = item as Record<string, unknown>;
+          return String(rec.severity ?? "").toLowerCase() !== "warning";
+        }).length;
         return { issuesCount: parsed.length, blockingIssues, issues };
       }
     } catch {
@@ -84,7 +101,7 @@ function parseDetectorOutput(raw: string): ParsedDetectorOutput {
     }
   }
 
-  const issueMatches = text.match(/\[([a-z-]+)\]/g) || [];
+  const issueMatches = text.match(/\[([a-z0-9-]+)\]/gi) || [];
   const issues = Array.from(new Set<string>(issueMatches.map((i: string) => i.replace(/[\[\]]/g, ""))));
   const countMatch = text.match(/(\d+)\s+anti-patterns?\s+found/i);
   const issuesCount = countMatch ? parseInt(countMatch[1], 10) : issues.length;
@@ -92,15 +109,49 @@ function parseDetectorOutput(raw: string): ParsedDetectorOutput {
 }
 
 /**
- * Executa o detector oficial do Impeccable em um arquivo HTML.
+ * Define se o detector deve operar em modo fail-closed (bloquear quando binário
+ * está ausente ou falha). Ativo quando `AUTONOMOUS_SITE_WORKER_ENABLED === "true"`,
+ * `strictMode === true`, ou em produção (a menos que `strictMode === false` explícito sem worker).
+ */
+export function isImpeccableStrictMode(options?: ImpeccableDetectOptions): boolean {
+  if (options?.strictMode === true) return true;
+  if (process.env.AUTONOMOUS_SITE_WORKER_ENABLED === "true") return true;
+  if (options?.strictMode === false) return false;
+  if (process.env.NODE_ENV === "production") return true;
+  return false;
+}
+
+function extractExecFailureOutput(err: unknown): string {
+  if (!err || typeof err !== "object") return String(err ?? "");
+  const rec = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
+  const stdout = typeof rec.stdout === "string" || Buffer.isBuffer(rec.stdout) ? rec.stdout.toString() : "";
+  const stderr = typeof rec.stderr === "string" || Buffer.isBuffer(rec.stderr) ? rec.stderr.toString() : "";
+  const message = typeof rec.message === "string" ? rec.message : "";
+  return (stdout || stderr || message || "").trim();
+}
+
+/**
+ * Executa o detector oficial do Impeccable de forma assíncrona (sem bloquear o event loop).
  * O detector retorna exit code 0 quando o arquivo está 100% limpo,
  * e exit code 1 ou 2 quando detecta anti-patterns (listando-os no stdout).
  */
 export async function detectImpeccableAntiPatterns(
-  htmlPath: string
+  htmlPath: string,
+  options?: ImpeccableDetectOptions
 ): Promise<ImpeccableDetectResult> {
-  const bin = resolveImpeccableBinary();
+  const strict = isImpeccableStrictMode(options);
+  const bin = options?.binaryPath !== undefined ? options.binaryPath : resolveImpeccableBinary();
+
   if (!bin) {
+    if (strict) {
+      return {
+        clean: false,
+        issuesCount: 1,
+        blockingIssues: 1,
+        issues: ["impeccable-binary-missing"],
+        rawOutput: "Detector binary not found in system (fail-closed).",
+      };
+    }
     return {
       clean: true,
       issuesCount: 0,
@@ -111,29 +162,55 @@ export async function detectImpeccableAntiPatterns(
   }
 
   try {
-    const stdout = execFileSync(/*turbopackIgnore: true*/ bin, ["detect", htmlPath], {
+    const { stdout } = await execFileAsync(/*turbopackIgnore: true*/ bin, ["detect", htmlPath], {
       encoding: "utf-8",
       shell: process.platform === "win32",
-      timeout: 15_000,
+      timeout: options?.timeoutMs ?? 15_000,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
     });
 
-    const parsed = parseDetectorOutput(stdout);
+    const text = typeof stdout === "string" ? stdout : String(stdout ?? "");
+    const parsed = parseDetectorOutput(text);
     return {
       clean: parsed.issuesCount === 0,
       ...parsed,
-      rawOutput: stdout.trim(),
+      rawOutput: text.trim(),
     };
-  } catch (err: any) {
-    const rawOutput = (err.stdout || err.stderr || err.message || "").toString();
+  } catch (err: unknown) {
+    const rawOutput = extractExecFailureOutput(err);
     const parsed = parseDetectorOutput(rawOutput);
 
+    if (parsed.issuesCount > 0) {
+      return {
+        clean: false,
+        ...parsed,
+        rawOutput,
+      };
+    }
+
+    if (strict) {
+      return {
+        clean: false,
+        issuesCount: 1,
+        blockingIssues: 1,
+        issues: ["impeccable-detector-failed"],
+        rawOutput: rawOutput || "Detector execution failed without diagnostic output (fail-closed).",
+      };
+    }
+
     return {
-      clean: parsed.issuesCount === 0,
-      ...parsed,
-      rawOutput: rawOutput.trim(),
+      clean: true,
+      issuesCount: 0,
+      blockingIssues: 0,
+      issues: [],
+      rawOutput,
     };
   }
 }
+
+/** Alias assíncrono canônico para compatibilidade com callers externos. */
+export const runImpeccableDetector = detectImpeccableAntiPatterns;
 
 /**
  * Valida a sintaxe dos blocos `<style>` com o parser real do CSS (postcss).
@@ -146,9 +223,15 @@ export function validateHtmlCss(html: string): CssValidationResult {
   blocks.forEach((css, index) => {
     try {
       postcss.parse(css);
-    } catch (err: any) {
-      const location = err?.line ? ` (linha ${err.line}:${err.column})` : "";
-      errors.push(`<style> bloco ${index + 1}${location}: ${err?.reason || err?.message || "CSS inválido"}`);
+    } catch (err: unknown) {
+      const cssErr = err && typeof err === "object" ? (err as { line?: unknown; column?: unknown; reason?: unknown; message?: unknown }) : {};
+      const location = cssErr.line ? ` (linha ${String(cssErr.line)}:${String(cssErr.column ?? 0)})` : "";
+      const reason = typeof cssErr.reason === "string"
+        ? cssErr.reason
+        : typeof cssErr.message === "string"
+          ? cssErr.message
+          : "CSS inválido";
+      errors.push(`<style> bloco ${index + 1}${location}: ${reason}`);
     }
   });
 
@@ -160,6 +243,8 @@ const CENSORED_FONTS: ReadonlyArray<readonly [string, string]> = [
   ["Fraunces", "Syne"],
   ["Inter", "DM Sans"],
   ["Roboto", "DM Sans"],
+  ["Arial", "DM Sans"],
+  ["Open Sans", "DM Sans"],
   ["Geist", "DM Sans"],
   ["Space Grotesk", "Syne"],
   ["Cormorant Garamond", "Syne"],

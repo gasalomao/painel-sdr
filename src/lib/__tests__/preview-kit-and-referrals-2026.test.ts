@@ -140,6 +140,7 @@ import {
 import {
   __resetReferralEngineLocksForTests,
   calculateReferralIncentives,
+  DEFAULT_REFERRAL_CONFIG,
   registerReferralAttribution,
   runPostClosureReferralTick,
   saveReferralConfig,
@@ -372,16 +373,24 @@ describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", (
     expect(blockedCapture.code).toBe("ssrf_blocked");
   });
 
-  it("motor de indicações D+7 respeita idempotência, opt-out, domingo e registra créditos 20%/10%", async () => {
+  it("motor de indicações D+7 é opt-in por padrão, respeita idempotência, opt-out, domingo e registra créditos 20%/10%", async () => {
+    expect(DEFAULT_REFERRAL_CONFIG.enabled).toBe(false);
+    const businessTuesday = new Date("2026-05-12T14:00:00.000Z"); // 11:00 BRT terça-feira
+    const sundayNoon = new Date("2026-05-10T15:00:00.000Z"); // 12:00 BRT domingo
+
+    const disabledByDefault = await runPostClosureReferralTick({
+      clientId: "client-optin-check",
+      instanceName: "chip-01",
+      now: businessTuesday,
+    });
+    expect(disabledByDefault.sent).toBe(0);
+
     await saveReferralConfig("client-1", {
       enabled: true,
       delayDays: 7,
       referrerCreditPct: 20,
       referredDiscountPct: 10,
     });
-
-    const businessTuesday = new Date("2026-05-12T14:00:00.000Z"); // 11:00 BRT terça-feira
-    const sundayNoon = new Date("2026-05-10T15:00:00.000Z"); // 12:00 BRT domingo
 
     leadsStore.set("101", {
       id: 101,

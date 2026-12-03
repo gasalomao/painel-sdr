@@ -24,7 +24,59 @@ import {
 export * from "@/lib/proposals-shared";
 
 export function generateProposalToken(): string {
-  return crypto.randomBytes(12).toString("base64url");
+  return crypto.randomBytes(24).toString("base64url");
+}
+
+function getProposalMenuSigningSecret(): string {
+  const configured =
+    process.env.PROPOSAL_MENU_SECRET ||
+    process.env.INTERNAL_SECRET ||
+    process.env.AUTH_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    "";
+  if (configured) return configured;
+  if (process.env.NODE_ENV !== "production") {
+    return "dev-test-proposal-menu-hmac-secret";
+  }
+  throw new Error("PROPOSAL_MENU_SECRET ou AUTH_SECRET ausente — não é possível assinar cardápio PNG.");
+}
+
+export function signProposalMenuImageParams(clientId: string, version: string): string {
+  const secret = getProposalMenuSigningSecret();
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`menu-png:v1:${clientId}:${version}`)
+    .digest("hex");
+}
+
+export function verifyProposalMenuImageSignature(
+  clientId: string,
+  version: string,
+  sig: string,
+): boolean {
+  if (!clientId || !version || !sig) return false;
+  try {
+    const expected = signProposalMenuImageParams(clientId, version);
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(sig.trim(), "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+export function buildSignedProposalMenuImageUrl(
+  clientId: string,
+  version = String(Date.now()),
+): string {
+  const sig = signProposalMenuImageParams(clientId, version);
+  const params = new URLSearchParams({
+    clientId,
+    v: version,
+    sig,
+  });
+  return `/api/proposals/menu-image?${params.toString()}`;
 }
 
 function safeJsonParse<T>(raw: unknown): T | null {
@@ -238,6 +290,7 @@ export function buildProposalDocument(params: {
   customWhatsappCopy?: string | null;
   proposalUrl?: string | null;
   createdAt?: string;
+  isGenericTenant?: boolean;
 }): ProposalDocument {
   const now = new Date();
   const nowIso = now.toISOString();
@@ -252,7 +305,8 @@ export function buildProposalDocument(params: {
   const status: ProposalStatus =
     params.status === "sent" || params.status === "approved" ? params.status : "draft";
 
-  const template = normalizeProposalTemplate(params.template);
+  const isGenericTenant = Boolean(params.isGenericTenant);
+  const template = normalizeProposalTemplate(params.template, { isGenericTenant });
   const clientInfo = normalizeProposalClientInfo(params.clientInfo);
   const applyReferralDiscount = Boolean(params.applyReferralDiscount);
   const pricing = calculateProposalPricing({
@@ -277,6 +331,7 @@ export function buildProposalDocument(params: {
           selectedPlan,
           paymentMode,
           issuedAtIso: createdAt,
+          isGenericTenant,
         });
 
   const whatsappCopy =
@@ -288,6 +343,7 @@ export function buildProposalDocument(params: {
           pricing,
           selectedPlan,
           proposalUrl: params.proposalUrl,
+          isGenericTenant,
         });
 
   const resolvedLeadId =

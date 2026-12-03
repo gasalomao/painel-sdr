@@ -34,3 +34,56 @@ export function truncForLog(text: string | null | undefined, max = 60): string {
   const t = String(text).replace(/\s+/g, " ").trim();
   return t.length <= max ? t : `${t.slice(0, max)}…`;
 }
+
+/** Mascara CPF para logs/exibição segura ("123.456.789-01" → "123.***.***-01"). */
+export function maskCpf(cpf: string | null | undefined): string {
+  if (!cpf) return "";
+  if (DEBUG_PII) return cpf;
+  const digits = String(cpf).replace(/\D/g, "");
+  if (digits.length === 11) {
+    return `${digits.slice(0, 3)}.***.***-${digits.slice(9, 11)}`;
+  }
+  if (digits.length >= 4) {
+    return `${digits.slice(0, 2)}***${digits.slice(-2)}`;
+  }
+  return "***";
+}
+
+/** Mascara CNPJ para logs e exibição segura (preserva apenas prefixo e dígito verificador). */
+export function maskCnpj(cnpj: string | null | undefined): string {
+  if (!cnpj) return "";
+  if (DEBUG_PII) return cnpj;
+  const digits = String(cnpj).replace(/\D/g, "");
+  if (digits.length === 14) {
+    return `${digits.slice(0, 2)}.***.***/****-${digits.slice(12, 14)}`;
+  }
+  if (digits.length >= 4) {
+    return `${digits.slice(0, 2)}***${digits.slice(-2)}`;
+  }
+  return "***";
+}
+
+/** Mascara e-mail preservando apenas início do usuário e domínio ("joao@empresa.com" → "jo***@empresa.com"). */
+export function maskEmail(email: string | null | undefined): string {
+  if (!email) return "";
+  if (DEBUG_PII) return email;
+  const clean = String(email).trim();
+  if (!clean) return "";
+  const at = clean.indexOf("@");
+  if (at <= 0 || at === clean.length - 1) return "***";
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+/** Mascara endereço ocultando números, CEP e miolo do logradouro. */
+export function maskAddress(address: string | null | undefined): string {
+  if (!address) return "";
+  if (DEBUG_PII) return address;
+  const clean = String(address).replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const redactedDigits = clean.replace(/\d+/g, "***");
+  if (redactedDigits.length <= 8) return "***";
+  return `${redactedDigits.slice(0, 6).trimEnd()}***${redactedDigits.slice(-6).trimStart()}`;
+}

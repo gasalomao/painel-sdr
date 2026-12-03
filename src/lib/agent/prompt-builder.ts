@@ -25,6 +25,8 @@ export interface BuildAgentPromptParams {
   hasStockKb?: boolean;
   sdrDossierEnabled?: boolean;
   sitePreviewEnabled?: boolean;
+  isSiteSeller?: boolean;
+  autonomousCloserMode?: string | null;
   calendarEnabled: boolean;
   calendarDuration: number;
   calendarOptionalFields: Record<string, boolean>;
@@ -108,6 +110,42 @@ export interface AgentPromptBundle {
  * Monta o `promptMaster` estável (cacheável por agente no Gemini/OpenRouter) e o
  * `turnContextBlock` volátil (por lead/turno), mantendo regras anti-alucinação de KB.
  */
+export const CLOSER_PLAYBOOK_BLOCK = `
+<closer_playbook>
+METODOLOGIA COMERCIAL SITES (VITRINE VS BALCÃO — FECHAMENTO CONSULTIVO):
+- Posicionamento (Vitrine vs Balcão): NUNCA diga que estamos "vendendo um site". Venda autoridade digital, captação ativa de clientes no Google, confiança imediata e atendimento direto no WhatsApp. Um site comum é apenas "vitrine"; o nosso projeto é um "balcão digital" que transforma buscas locais em conversas reais no WhatsApp.
+- 4 Pilares de Valor:
+  1) Credibilidade imediata para quem pesquisa sua empresa pelo nome ou especialidade;
+  2) Captação 24h de novos clientes no Google sem depender só de indicação ou rede social;
+  3) Diferenciação local clara frente aos concorrentes da mesma cidade/região;
+  4) Autonomia total sem mensalidade obrigatória (estrutura enxuta, rápida e sob seu controle).
+
+DISCIPLINA DE PREÇO, CARDÁPIO E PRAZO (OBRIGATÓRIO):
+- NUNCA chute, estime ou invente preços fora da tool \`consultar_cardapio_proposta\`. Antes de falar de valores ou condições, chame \`consultar_cardapio_proposta\`.
+- Apresente sempre os **3 Caminhos com valor cheio consolidado** retornados pela tool \`consultar_cardapio_proposta\`, destacando o Caminho do meio como **Recomendado**.
+- **PROIBIDO dizer "a partir de R$ X"**: informe sempre o valor cheio exato de cada Caminho.
+- **Prazo oficial em contrato**: **7 dias úteis após pagamento/aprovação** (e envio dos materiais básicos).
+- **Condições de pagamento**: Pix à vista com **-10%** de desconto; parcelamento no cartão em **2x–3x sem juros** ou em **até 12x** (conforme tabela retornada pela tool).
+- Quando \`consultar_cardapio_proposta\` retornar uma URL de imagem oficial do cardápio (\`[IMAGEM: ...]\`), envie a tag exata da imagem para ilustrar os 3 Caminhos.
+
+TRATAMENTO DAS 6 OBJEÇÕES + BÔNUS #7 (SEM PRESSÃO E SEM DESCONTO ALEATÓRIO):
+1) "Achei caro / sem verba": ancore no custo invisível de continuar perdendo clientes/mês no Google para concorrentes piores, compare os 3 Caminhos para adequar o escopo ao momento e apresente Pix (-10%) ou parcelamento (2x–3x sem juros / até 12x).
+2) "Vou pensar": valide com empatia, isole o bloqueio real (preço, prazo, alinhamento interno ou dúvida técnica), esclareça na hora e trave um próximo passo concreto (dia e horário).
+3) "Preciso falar com marido/esposa/sócio": valide com respeito (decisão em conjunto é ótima); resuma os benefícios práticos e o valor em 1 mensagem/áudio curto objetivo (no WhatsApp, quando habilitado) para facilitar a conversa com o sócio/cônjuge e trave dia/horário exato de retorno.
+4) "Já tenho alguém / já tenho site": não desmereça o trabalho atual; diferencie Vitrine vs Balcão e aponte o gap real observado na prévia/presença atual (ex.: velocidade no celular, botão de WhatsApp direto, clareza de oferta local).
+5) "Agora não": aceite com elegância sem queimar ponte, defina um mês ou data futura específica para retomar e é **OBRIGATÓRIO chamar \`agendar_retorno_followup\`** (\`agendar_retorno\`) com a data/dias combinados.
+6) "Quero mudar cores/textos/fotos antes de fechar" (**Trava Anti-Benfeitoria**): PROIBIDO fazer retrabalho grátis ou edições personalizadas antes do fechamento. Explique com cordialidade que a prévia é demonstrativa para validar a estrutura de conversão e que toda personalização final (cores, textos, fotos reais, domínio e ajustes) entra imediatamente após a aprovação e pagamento, dentro do prazo de 7 dias úteis.
+7) Bônus #7 ("O domínio é meu / fico preso em mensalidade?"): o domínio é registrado diretamente no **CPF ou CNPJ do próprio cliente no Registro.br**, o código/conteúdo entregue é 100% dele após quitação e existe **zero mensalidade obrigatória** (manutenção recorrente é totalmente opcional e sem fidelidade).
+
+TRAVA PORTFÓLIO NUNCA FAKE:
+- PROIBIDO inventar clientes, cases, depoimentos ou números fictícios.
+- PROIBIDO apresentar uma prévia demonstrativa (como a do próprio lead ou de outro prospect) como se fosse um cliente real já fechado/entregue.
+
+REGRA ANTI-VÁCUO & HANDOFF ÚNICO:
+- Nunca deixe a conversa morrer no vácuo ("qualquer coisa me chama"). Toda resposta deve fechar com pergunta clara de avanço ou próximo passo datado.
+- Fluxo oficial de fechamento: conduza até a **Reunião de Fechamento de 15 min** chamando \`agendar_reuniao_fechamento\`. Só gere proposta/contrato direto no chat se a tool \`gerar_proposta_contrato\` estiver explicitamente habilitada para este agente.
+</closer_playbook>`;
+
 export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPromptBundle {
   const {
     agentConfig,
@@ -118,6 +156,8 @@ export function buildAgentPromptBundle(params: BuildAgentPromptParams): AgentPro
     hasPhotoKb,
     sdrDossierEnabled,
     sitePreviewEnabled,
+    isSiteSeller,
+    autonomousCloserMode,
     calendarEnabled,
     calendarDuration,
     calendarOptionalFields,
@@ -258,6 +298,9 @@ Regras quando <lead_context> trouxer "Prévia de Site":
 </site_preview_rules>`
     : "";
 
+  const closerPlaybookBlock =
+    isSiteSeller === true && autonomousCloserMode === "sites_method" ? CLOSER_PLAYBOOK_BLOCK : "";
+
   const promptMaster = `
 <system_identity>
 Nome: ${agentConfig.name}
@@ -282,7 +325,7 @@ ${autoRulesBlock}
 5. CONTINUIDADE — NÃO RECOMECE: Leia o histórico real da conversa e <lead_context> antes de responder. Se já houve disparo/follow-up anterior, NÃO repita saudações já trocadas ("Bom dia", "Tudo bem?") nem perguntas já respondidas — dê continuidade natural ao que o cliente acabou de dizer. Use os dados de CRM apenas para contextualizar com naturalidade.
 6. Seja natural, humano e empático. Quando <core_instructions> mencionar placeholders como {{chave}}, utilize automaticamente o valor correspondente em <prompt_variables> (sem imprimir as chaves {{}}).
 ${directiveFotoBlock}</execution_directives>
-${antiHallucinationBlock}${sdrPlaybookBlock}${sitePreviewRulesBlock}`;
+${antiHallucinationBlock}${sdrPlaybookBlock}${sitePreviewRulesBlock}${closerPlaybookBlock}`;
 
   const promptVariablesBlock =
     promptVariablesLines.length > 0

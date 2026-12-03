@@ -21,8 +21,10 @@ import {
   FileCheck2,
   FileText,
   Globe,
+  ImageIcon,
   Link2,
   Loader2,
+  Lock,
   MessageSquare,
   Plus,
   Printer,
@@ -30,15 +32,19 @@ import {
   Save,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   calculateProposalPricing,
+  containsStartingFromPhrase,
   createDefaultProposalTemplate,
+  createDefaultProposalTiers,
   formatBrl,
   generateProposalWhatsAppCopy,
   renderGovBrContract,
+  roundMoney,
   sanitizePhoneDigits,
   type ProposalAddonBillingCycle,
   type ProposalAddonItem,
@@ -47,6 +53,7 @@ import {
   type ProposalPaymentMode,
   type ProposalPlanChoice,
   type ProposalStudioTemplate,
+  type ProposalTier,
   type PublicProposalView,
 } from "@/lib/proposals-shared";
 
@@ -67,6 +74,7 @@ export interface ProposalGeneratorDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   lead?: ProposalDrawerLeadSeed | null;
+  isSiteSeller?: boolean;
   onSendToWhatsApp?: (message: string) => Promise<void> | void;
   onProposalSaved?: (proposal: ProposalDocument, publicUrl: string) => void;
 }
@@ -104,6 +112,7 @@ export function ProposalGeneratorDrawer({
   open,
   onOpenChange,
   lead,
+  isSiteSeller = false,
   onSendToWhatsApp,
   onProposalSaved,
 }: ProposalGeneratorDrawerProps) {
@@ -115,7 +124,7 @@ export function ProposalGeneratorDrawer({
   const [sendingWhatsapp, setSendingWhatsapp] = useState<boolean>(false);
 
   const [template, setTemplate] = useState<ProposalStudioTemplate>(() =>
-    createDefaultProposalTemplate(),
+    createDefaultProposalTemplate({ isGenericTenant: !isSiteSeller }),
   );
   const [clientInfo, setClientInfo] = useState<ProposalClientInfo>(() =>
     buildInitialClientInfo(lead),
@@ -261,6 +270,32 @@ export function ProposalGeneratorDrawer({
 
   const effectiveWhatsappCopy = whatsappOverride ?? generatedWhatsappCopy;
 
+  const resolvedTiers = useMemo<ProposalTier[]>(() => {
+    if (Array.isArray(template.tiers) && template.tiers.length >= 3) {
+      return template.tiers.slice(0, 3);
+    }
+    return createDefaultProposalTiers({
+      isGenericTenant: !isSiteSeller,
+      siteBasePrice: template.siteBasePrice,
+    });
+  }, [template.tiers, template.siteBasePrice, isSiteSeller]);
+
+  const hasStartingFromViolation = useMemo(
+    () =>
+      resolvedTiers.some(
+        (tier) =>
+          containsStartingFromPhrase(tier.name) ||
+          containsStartingFromPhrase(tier.badge) ||
+          containsStartingFromPhrase(tier.summary) ||
+          tier.highlights.some((h) => containsStartingFromPhrase(h)),
+      ) ||
+      containsStartingFromPhrase(template.optionATitle) ||
+      containsStartingFromPhrase(template.optionADescription) ||
+      containsStartingFromPhrase(template.optionBTitle) ||
+      containsStartingFromPhrase(template.optionBDescription),
+    [resolvedTiers, template.optionATitle, template.optionADescription, template.optionBTitle, template.optionBDescription],
+  );
+
   const updateTemplateField = useCallback(
     <K extends keyof ProposalStudioTemplate>(key: K, value: ProposalStudioTemplate[K]) => {
       setTemplate((prev) => ({ ...prev, [key]: value }));
@@ -268,12 +303,56 @@ export function ProposalGeneratorDrawer({
     [],
   );
 
+  const updateTier = useCallback(
+    (index: number, patch: Partial<ProposalTier>) => {
+      setTemplate((prev) => {
+        const base =
+          Array.isArray(prev.tiers) && prev.tiers.length >= 3
+            ? prev.tiers.slice(0, 3)
+            : createDefaultProposalTiers({
+                isGenericTenant: !isSiteSeller,
+                siteBasePrice: prev.siteBasePrice,
+              });
+        const nextTiers = base.map((tier, idx) => (idx === index ? { ...tier, ...patch } : tier));
+        return { ...prev, tiers: nextTiers };
+      });
+    },
+    [isSiteSeller],
+  );
+
+  const setRecommendedTier = useCallback(
+    (index: number) => {
+      setTemplate((prev) => {
+        const base =
+          Array.isArray(prev.tiers) && prev.tiers.length >= 3
+            ? prev.tiers.slice(0, 3)
+            : createDefaultProposalTiers({
+                isGenericTenant: !isSiteSeller,
+                siteBasePrice: prev.siteBasePrice,
+              });
+        const nextTiers = base.map((tier, idx) => ({
+          ...tier,
+          isRecommended: idx === index,
+          badge: idx === index ? "RECOMENDADO" : tier.badge === "RECOMENDADO" ? undefined : tier.badge,
+        }));
+        return { ...prev, tiers: nextTiers };
+      });
+    },
+    [isSiteSeller],
+  );
+
   const updateAddon = useCallback(
     (id: string, patch: Partial<ProposalAddonItem>) => {
-      setTemplate((prev) => ({
-        ...prev,
-        addons: prev.addons.map((addon) => (addon.id === id ? { ...addon, ...patch } : addon)),
-      }));
+      setTemplate((prev) => {
+        const nextAddons = prev.addons.map((addon) =>
+          addon.id === id ? { ...addon, ...patch } : addon,
+        );
+        return {
+          ...prev,
+          addons: nextAddons,
+          selectedAddonIds: nextAddons.filter((addon) => addon.selected).map((addon) => addon.id),
+        };
+      });
     },
     [],
   );
@@ -287,23 +366,43 @@ export function ProposalGeneratorDrawer({
       billingCycle: "one_time",
       selected: true,
     };
-    setTemplate((prev) => ({ ...prev, addons: [...prev.addons, nextAddon] }));
+    setTemplate((prev) => {
+      const nextAddons = [...prev.addons, nextAddon];
+      return {
+        ...prev,
+        addons: nextAddons,
+        selectedAddonIds: nextAddons.filter((addon) => addon.selected).map((addon) => addon.id),
+      };
+    });
   }, []);
 
   const handleRemoveAddon = useCallback((id: string) => {
-    setTemplate((prev) => ({
-      ...prev,
-      addons: prev.addons.filter((addon) => addon.id !== id),
-    }));
+    setTemplate((prev) => {
+      const nextAddons = prev.addons.filter((addon) => addon.id !== id);
+      return {
+        ...prev,
+        addons: nextAddons,
+        selectedAddonIds: nextAddons.filter((addon) => addon.selected).map((addon) => addon.id),
+      };
+    });
   }, []);
 
   const handleSaveTemplate = async () => {
+    if (hasStartingFromViolation) {
+      toast.error('Use sempre valor cheio consolidado exato. Remova expressões como "a partir de".');
+      return;
+    }
     setSavingTemplate(true);
     try {
+      const payloadTemplate: ProposalStudioTemplate = {
+        ...template,
+        tiers: resolvedTiers,
+        selectedAddonIds: template.addons.filter((addon) => addon.selected).map((addon) => addon.id),
+      };
       const res = await fetch("/api/proposals/template", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ template }),
+        body: JSON.stringify({ template: payloadTemplate }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -314,7 +413,7 @@ export function ProposalGeneratorDrawer({
         throw new Error(data.error || "Não foi possível salvar o padrão da conta.");
       }
       if (data.template) setTemplate(data.template);
-      toast.success("Padrão de proposta e contrato salvo para sua conta.");
+      toast.success("Padrão, 3 Caminhos e Cardápio PNG salvos para sua conta.");
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Erro ao salvar padrão.");
     } finally {
@@ -338,7 +437,11 @@ export function ProposalGeneratorDrawer({
           leadId: clientInfo.leadId,
           remoteJid: clientInfo.remoteJid,
           clientInfo,
-          template,
+          template: {
+            ...template,
+            tiers: resolvedTiers,
+            selectedAddonIds: template.addons.filter((addon) => addon.selected).map((addon) => addon.id),
+          },
           selectedPlan,
           paymentMode,
           applyReferralDiscount,
@@ -661,7 +764,9 @@ export function ProposalGeneratorDrawer({
               {/* Plano pré-selecionado & Condição */}
               <section className="space-y-3 border-b border-[#303a32] pb-5">
                 <h3 className="text-sm font-semibold text-[#edf2ee]">
-                  Opção A (Pagamento Único) vs Opção B (+ Manutenção Opcional)
+                  {isSiteSeller
+                    ? "Opção A (Pagamento Único) vs Opção B (+ Manutenção Opcional)"
+                    : "Opção A (Pagamento Único) vs Opção B (+ Recorrência Opcional)"}
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
@@ -683,7 +788,9 @@ export function ProposalGeneratorDrawer({
                       </span>
                     </div>
                     <p className="text-[11px] text-[#a5b1a8] mt-1">
-                      Sem mensalidade obrigatória. Domínio no CPF/CNPJ do cliente.
+                      {isSiteSeller
+                        ? "Sem mensalidade obrigatória. Domínio no CPF/CNPJ do cliente."
+                        : "Sem mensalidade obrigatória. Contratação direta e transparente."}
                     </p>
                   </button>
 
@@ -699,14 +806,18 @@ export function ProposalGeneratorDrawer({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[#edf2ee]">
-                        Opção B — + Manutenção Mensal
+                        {isSiteSeller
+                          ? "Opção B — + Manutenção Mensal"
+                          : "Opção B — + Recorrência Mensal"}
                       </span>
                       <span className="text-xs font-semibold text-[#6ee7b7] tabular-nums">
                         + {formatBrl(template.maintenanceMonthlyPrice)}/mês
                       </span>
                     </div>
                     <p className="text-[11px] text-[#a5b1a8] mt-1">
-                      Até {template.maintenanceMonthlyRevisionsLimit} alterações/mês, suporte e backups sem fidelidade.
+                      {isSiteSeller
+                        ? `Até ${template.maintenanceMonthlyRevisionsLimit} alterações/mês, suporte e backups sem fidelidade.`
+                        : `Até ${template.maintenanceMonthlyRevisionsLimit} solicitações/mês com acompanhamento contínuo sem fidelidade.`}
                     </p>
                   </button>
                 </div>
@@ -714,7 +825,7 @@ export function ProposalGeneratorDrawer({
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
                   <div>
                     <label htmlFor="prop-price" className="text-xs text-[#a5b1a8] block mb-1">
-                      Preço Site (R$)
+                      {isSiteSeller ? "Preço Site (R$)" : "Valor Principal (R$)"}
                     </label>
                     <Input
                       id="prop-price"
@@ -749,7 +860,7 @@ export function ProposalGeneratorDrawer({
                   </div>
                   <div>
                     <label htmlFor="prop-maint" className="text-xs text-[#a5b1a8] block mb-1">
-                      Manutenção (R$/mês)
+                      {isSiteSeller ? "Manutenção (R$/mês)" : "Mensalidade / Recorrência (R$/mês)"}
                     </label>
                     <Input
                       id="prop-maint"
@@ -890,6 +1001,164 @@ export function ProposalGeneratorDrawer({
                 </div>
               </section>
 
+              {/* Cardápio Comercial — 3 Caminhos & Preview PNG */}
+              <section className="space-y-4 border-b border-[#303a32] pb-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#edf2ee]">
+                      Cardápio Comercial — 3 Caminhos (Valor Cheio Consolidado)
+                    </h3>
+                    <p className="text-xs text-[#a5b1a8]">
+                      Sempre preço exato consolidado (nunca &ldquo;a partir de&rdquo;), com opção do meio recomendada e prazo oficial de {template.contractDeliveryBusinessDays} dias úteis.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleSaveTemplate}
+                    disabled={savingTemplate || hasStartingFromViolation}
+                    className="h-8 px-2.5 text-xs border-[#274d3c] bg-[#142920] text-[#6ee7b7] hover:bg-[#1c382b]"
+                  >
+                    {savingTemplate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" aria-hidden="true" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+                    )}
+                    Gerar / Atualizar Cardápio PNG
+                  </Button>
+                </div>
+
+                {hasStartingFromViolation ? (
+                  <div className="rounded-lg border border-[#572b33] bg-[#2b171b] p-3 text-xs text-[#fda4af] flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      Expressão &ldquo;a partir de&rdquo; não é permitida. Informe sempre o valor cheio consolidado exato.
+                    </span>
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-1 gap-3">
+                  {resolvedTiers.map((tier, idx) => {
+                    const pixTierTotal = roundMoney(
+                      Math.max(0, tier.fullPriceBrl * (1 - template.pixDiscountPercent / 100)),
+                    );
+                    const freeInstValue = roundMoney(
+                      tier.fullPriceBrl / Math.max(1, template.interestFreeInstallments),
+                    );
+                    return (
+                      <div
+                        key={tier.id}
+                        className={`rounded-lg border p-3.5 space-y-2.5 ${
+                          tier.isRecommended
+                            ? "border-[#6ee7b7] bg-[#142920]"
+                            : "border-[#303a32] bg-[#181d19]"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                            <Input
+                              value={tier.name}
+                              aria-label={`Nome do caminho ${idx + 1}`}
+                              onChange={(e) => updateTier(idx, { name: e.target.value })}
+                              className="h-8 max-w-[180px] bg-[#111612] border-[#3b483e] text-xs font-semibold text-[#edf2ee]"
+                            />
+                            <Input
+                              type="number"
+                              min={0}
+                              step={10}
+                              aria-label={`Valor cheio consolidado ${tier.name}`}
+                              value={tier.fullPriceBrl}
+                              onChange={(e) =>
+                                updateTier(idx, {
+                                  fullPriceBrl: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="h-8 w-32 bg-[#111612] border-[#3b483e] text-xs font-semibold text-[#edf2ee] tabular-nums"
+                            />
+                            <span className="text-[11px] text-[#6ee7b7] tabular-nums">
+                              Pix: {formatBrl(pixTierTotal)} · {template.interestFreeInstallments}x{" "}
+                              {formatBrl(freeInstValue)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setRecommendedTier(idx)}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                              tier.isRecommended
+                                ? "bg-[#6ee7b7] text-[#10251b]"
+                                : "border border-[#3b483e] text-[#a5b1a8] hover:text-[#edf2ee]"
+                            }`}
+                          >
+                            {tier.isRecommended ? "RECOMENDADO" : "Marcar recomendado"}
+                          </button>
+                        </div>
+
+                        <Input
+                          value={tier.summary}
+                          aria-label={`Resumo do caminho ${tier.name}`}
+                          onChange={(e) => updateTier(idx, { summary: e.target.value })}
+                          placeholder="Resumo comercial direto sem 'a partir de'"
+                          className="h-8 bg-[#111612] border-[#3b483e] text-xs text-[#d5e0d7]"
+                        />
+
+                        <Textarea
+                          rows={2}
+                          aria-label={`Destaques do caminho ${tier.name}`}
+                          value={tier.highlights.join("\n")}
+                          onChange={(e) =>
+                            updateTier(idx, { highlights: linesToArray(e.target.value) })
+                          }
+                          placeholder="Um entregável por linha"
+                          className="bg-[#111612] border-[#3b483e] text-xs text-[#edf2ee]"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {template.visualMenuImageUrl ? (
+                  <div className="rounded-lg border border-[#274d3c] bg-[#111612] p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#6ee7b7] inline-flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                        Cardápio PNG 1x pronto (1200×675)
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText(template.visualMenuImageUrl || "", "URL do Cardápio PNG")
+                          }
+                          className="text-xs text-[#6ee7b7] hover:underline cursor-pointer"
+                        >
+                          Copiar URL
+                        </button>
+                        <a
+                          href={template.visualMenuImageUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs text-[#edf2ee] hover:underline inline-flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          Abrir PNG
+                        </a>
+                      </div>
+                    </div>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={template.visualMenuImageUrl}
+                      alt="Prévia do cardápio comercial 3 Caminhos (PNG 1x)"
+                      className="w-full rounded-md border border-[#303a32] aspect-video object-cover"
+                    />
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#a5b1a8]">
+                    Clique em &ldquo;Gerar / Atualizar Cardápio PNG&rdquo; para criar a imagem 1200×675 assinada para envio no WhatsApp e Instagram.
+                  </p>
+                )}
+              </section>
+
               {/* Esteira de Add-ons Editáveis */}
               <section className="space-y-3 border-b border-[#303a32] pb-5">
                 <div className="flex items-center justify-between gap-2">
@@ -977,14 +1246,18 @@ export function ProposalGeneratorDrawer({
                 </div>
               </section>
 
-              {/* Domínio & Entregáveis */}
+              {/* Condições & Entregáveis */}
               <section className="space-y-3">
                 <h3 className="text-sm font-semibold text-[#edf2ee]">
-                  Domínio no CPF/CNPJ e entregáveis incluídos
+                  {isSiteSeller
+                    ? "Domínio no CPF/CNPJ e entregáveis incluídos"
+                    : "Garantias e entregáveis incluídos"}
                 </h3>
                 <div>
                   <label htmlFor="prop-domain-note" className="text-xs text-[#a5b1a8] block mb-1">
-                    Transparência de domínio próprio
+                    {isSiteSeller
+                      ? "Transparência de domínio próprio"
+                      : "Nota de garantia e transparência"}
                   </label>
                   <Textarea
                     id="prop-domain-note"
@@ -1011,7 +1284,9 @@ export function ProposalGeneratorDrawer({
                   </div>
                   <div>
                     <label htmlFor="prop-inc-b" className="text-xs text-[#a5b1a8] block mb-1">
-                      Itens da Manutenção Mensal (1 por linha)
+                      {isSiteSeller
+                        ? "Itens da Manutenção Mensal (1 por linha)"
+                        : "Itens da Recorrência Mensal (1 por linha)"}
                     </label>
                     <Textarea
                       id="prop-inc-b"
@@ -1351,6 +1626,9 @@ export function PublicProposalDocumentView({
   }, [autoPrint]);
 
   const { studio, offer, pricing, clientInfo } = proposal;
+  const isWebsiteOffer = /site|website|dom[ií]nio|registro\.br/i.test(
+    `${offer.optionATitle} ${offer.optionADescription} ${offer.domainOwnershipNote}`,
+  );
   const selectedAddons = offer.addons.filter((addon) => addon.selected);
   const issuedDate = new Date(proposal.createdAt).toLocaleDateString("pt-BR");
   const expiresDate = new Date(proposal.expiresAt).toLocaleDateString("pt-BR");
@@ -1503,7 +1781,11 @@ export function PublicProposalDocumentView({
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="space-y-2 max-w-2xl">
                     <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight text-[#111814] leading-tight">
-                      Proposta Comercial — {clientInfo.companyName || "Seu Novo Website"}
+                      {clientInfo.companyName
+                        ? `Proposta Comercial — ${clientInfo.companyName}`
+                        : isWebsiteOffer
+                          ? "Proposta Comercial — Seu Novo Website"
+                          : "Proposta Comercial"}
                     </h1>
                     <p className="text-sm sm:text-base text-[#425248] leading-relaxed">
                       Preparada especialmente para{" "}
@@ -1532,6 +1814,87 @@ export function PublicProposalDocumentView({
                 </div>
               </header>
 
+              {/* Cardápio Comercial — 3 Caminhos */}
+              {Array.isArray(offer.tiers) && offer.tiers.length >= 3 ? (
+                <section aria-label="Cardápio comercial em 3 caminhos" className="space-y-4">
+                  <div>
+                    <h2 className="text-xl font-semibold tracking-tight text-[#111814]">
+                      3 Caminhos com Valor Cheio Consolidado
+                    </h2>
+                    <p className="text-sm text-[#425248] mt-1">
+                      Valores exatos sem surpresas, com Pix (-{pricing.pixDiscountPercent}%), parcelamento sem juros e entrega em até {offer.contractDeliveryBusinessDays} dias úteis.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {offer.tiers.slice(0, 3).map((tier, idx) => {
+                      const isRec = Boolean(tier.isRecommended);
+                      const tierPix = roundMoney(
+                        Math.max(0, tier.fullPriceBrl * (1 - pricing.pixDiscountPercent / 100)),
+                      );
+                      const tierFree = roundMoney(
+                        tier.fullPriceBrl / Math.max(1, pricing.interestFreeInstallments),
+                      );
+                      return (
+                        <div
+                          key={tier.id || idx}
+                          className={`proposal-avoid-break rounded-xl border p-5 flex flex-col justify-between ${
+                            isRec
+                              ? "border-[#0f5c41] bg-[#f7fbf9] ring-1 ring-[#0f5c41]/20"
+                              : "border-[#dde3dc] bg-[#ffffff]"
+                          }`}
+                        >
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <h3 className="text-base font-semibold text-[#111814]">
+                                {tier.name}
+                              </h3>
+                              {isRec || tier.badge ? (
+                                <span
+                                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                    isRec
+                                      ? "bg-[#0f5c41] text-[#ffffff]"
+                                      : "bg-[#edf2ee] text-[#425248]"
+                                  }`}
+                                >
+                                  {isRec ? "RECOMENDADO" : tier.badge}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="border-y border-[#e4e8e3] py-3 space-y-1">
+                              <div className="text-2xl font-semibold text-[#111814] tabular-nums">
+                                {formatBrl(tier.fullPriceBrl)}
+                              </div>
+                              <div className="text-xs font-semibold text-[#0f5c41] tabular-nums">
+                                Pix (-{pricing.pixDiscountPercent}%): {formatBrl(tierPix)}
+                              </div>
+                              <div className="text-xs text-[#425248] tabular-nums">
+                                {pricing.interestFreeInstallments}x de {formatBrl(tierFree)} s/ juros · até{" "}
+                                {pricing.maxInstallments}x
+                              </div>
+                            </div>
+                            <p className="text-xs text-[#425248] leading-relaxed">{tier.summary}</p>
+                            <ul className="space-y-1.5 text-xs text-[#243028]">
+                              {tier.highlights.map((item, hIdx) => (
+                                <li key={hIdx} className="flex items-start gap-2">
+                                  <CheckCircle2
+                                    className="w-3.5 h-3.5 text-[#0f5c41] shrink-0 mt-0.5"
+                                    aria-hidden="true"
+                                  />
+                                  <span>{item}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                          <p className="mt-4 pt-3 border-t border-[#e4e8e3] text-[11px] font-medium text-[#425248]">
+                            Prazo contratual: {offer.contractDeliveryBusinessDays} dias úteis
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ) : null}
+
               {/* Comparativo Opção A vs Opção B */}
               <section aria-label="Opções de contratação" className="space-y-5">
                 <div className="flex flex-wrap items-end justify-between gap-3">
@@ -1540,7 +1903,9 @@ export function PublicProposalDocumentView({
                       Escolha o formato ideal para o seu momento
                     </h2>
                     <p className="text-sm text-[#425248] mt-1">
-                      Sem letras miúdas: o site é seu e você decide se quer pagamento único ou acompanhamento mensal.
+                      {isWebsiteOffer
+                        ? "Sem letras miúdas: o site é seu e você decide se quer pagamento único ou acompanhamento mensal."
+                        : "Sem letras miúdas: escolha entre pagamento único ou acompanhamento mensal."}
                     </p>
                   </div>
                 </div>
@@ -1635,7 +2000,9 @@ export function PublicProposalDocumentView({
                     </div>
 
                     <p className="mt-6 pt-4 border-t border-[#e4e8e3] text-xs font-medium text-[#425248]">
-                      Sem mensalidade obrigatória. O site pertence ao seu negócio.
+                      {isWebsiteOffer
+                        ? "Sem mensalidade obrigatória. O site pertence ao seu negócio."
+                        : "Sem mensalidade obrigatória. Contratação transparente e direta."}
                     </p>
                   </div>
 
@@ -1672,7 +2039,7 @@ export function PublicProposalDocumentView({
                       <div className="border-y border-[#e4e8e3] py-4 space-y-2">
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="text-xs font-medium text-[#425248]">
-                            Acréscimo opcional de manutenção
+                            {isWebsiteOffer ? "Acréscimo opcional de manutenção" : "Acréscimo opcional mensal"}
                           </span>
                           <span className="text-2xl font-semibold tracking-tight text-[#111814] tabular-nums">
                             + {formatBrl(offer.maintenanceMonthlyPrice)}
@@ -1763,7 +2130,7 @@ export function PublicProposalDocumentView({
                   <div className="space-y-2">
                     <div className="inline-flex items-center gap-2 text-sm font-semibold text-[#111814]">
                       <Globe className="w-4 h-4 text-[#0f5c41]" aria-hidden="true" />
-                      <span>Domínio no seu CPF/CNPJ</span>
+                      <span>{isWebsiteOffer ? "Domínio no seu CPF/CNPJ" : "Garantia e titularidade"}</span>
                     </div>
                     <p className="text-xs text-[#425248] leading-relaxed">
                       {offer.domainOwnershipNote}
@@ -1799,7 +2166,9 @@ export function PublicProposalDocumentView({
               >
                 <div className="space-y-2">
                   <h2 className="text-lg font-semibold text-[#111814]">
-                    Pronto para colocar seu novo site no ar?
+                    {isWebsiteOffer
+                      ? "Pronto para colocar seu novo site no ar?"
+                      : "Pronto para confirmar esta proposta?"}
                   </h2>
                   <p className="text-xs text-[#425248] max-w-xl leading-relaxed">
                     Revise o contrato Gov.br, baixe em PDF para assinatura gratuita em assinador.iti.br ou confirme diretamente no WhatsApp.
@@ -1920,6 +2289,52 @@ export function PublicProposalDocumentView({
                   <li>Envie o PDF baixado, posicione sua assinatura digital e envie o PDF assinado no WhatsApp.</li>
                 </ol>
               </div>
+
+              {proposal.security?.requiresVerification && !proposal.security?.contractUnlocked ? (
+                <div className="proposal-print-hide rounded-xl border border-[#d6ddd5] bg-[#f7fbf9] p-5 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <Lock className="w-5 h-5 text-[#0f5c41] shrink-0 mt-0.5" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <h2 className="text-sm font-semibold text-[#111814]">
+                        Confirmação de segurança para exibir dados pessoais completos
+                      </h2>
+                      <p className="text-xs text-[#425248] leading-relaxed">
+                        Por proteção de dados (LGPD), CPF/CNPJ, telefone, e-mail e endereço aparecem mascarados abaixo. Informe os <strong>4 últimos dígitos</strong> do telefone ou CPF/CNPJ cadastrado para liberar o contrato completo.
+                      </p>
+                    </div>
+                  </div>
+                  <form
+                    method="GET"
+                    action={`/proposta/${proposal.token}`}
+                    className="flex flex-wrap items-center gap-2.5"
+                  >
+                    <input type="hidden" name="tab" value="contrato" />
+                    <input
+                      type="text"
+                      name="code"
+                      inputMode="numeric"
+                      maxLength={4}
+                      pattern="[0-9]{4}"
+                      required
+                      aria-label="4 últimos dígitos do telefone ou CPF/CNPJ"
+                      placeholder="4 últimos dígitos"
+                      className="h-9 w-44 rounded-lg border border-[#cfd8ce] bg-[#ffffff] px-3 text-sm text-[#111814] tabular-nums"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f5c41] px-4 py-2 text-xs font-semibold text-[#ffffff] hover:bg-[#0c4a34] cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                      Desbloquear dados do contrato
+                    </button>
+                  </form>
+                  {proposal.security.verificationFailed ? (
+                    <p className="text-xs font-medium text-[#9f2b38]">
+                      Código inválido. Confira os 4 últimos dígitos do telefone ou CPF/CNPJ informado na proposta.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="whitespace-pre-wrap text-sm leading-7 text-[#1a241e] font-serif">
                 {proposal.contractText}

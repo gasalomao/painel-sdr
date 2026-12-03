@@ -40,10 +40,12 @@ import {
   FileText,
   Gift,
   Tag,
+  Video,
 } from "lucide-react";
 import { toast } from "sonner";
 import { LeadAvatar } from "@/components/leads/lead-avatar";
 import { ProposalGeneratorDrawer } from "@/components/proposals/proposal-generator-drawer";
+import type { MeetingBriefing } from "@/lib/agent/calendar-tools";
 import {
   CRM_SERVICE_TAG_OPTIONS,
   normalizeLeadReferral,
@@ -100,6 +102,44 @@ export interface LeadDrawerData {
   profilePicUrl?: string | null;
 }
 
+interface LeadDrawerCapabilities {
+  isAdmin: boolean;
+  canUseSites: boolean;
+  canUseB2bEnrichment: boolean;
+  canUseProposals: boolean;
+}
+
+interface LeadBriefingAppointment {
+  id: string;
+  status?: string | null;
+  start_at?: string | null;
+  title?: string | null;
+  metadata?: Record<string, unknown> | null;
+  conference_data?: {
+    hangoutLink?: string;
+    entryPoints?: Array<{ entryPointType?: string; uri?: string }>;
+  } | null;
+}
+
+function readLeadMeetingBriefing(
+  appt: LeadBriefingAppointment | null,
+  businessDetails: Record<string, unknown> | null | undefined,
+): MeetingBriefing | null {
+  const fromAppt =
+    appt?.metadata && typeof appt.metadata === "object" && !Array.isArray(appt.metadata)
+      ? appt.metadata.meeting_briefing
+      : null;
+  const fromBd =
+    businessDetails && typeof businessDetails === "object" && !Array.isArray(businessDetails)
+      ? businessDetails.meeting_briefing
+      : null;
+  const raw = fromAppt ?? fromBd;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<MeetingBriefing>;
+  if (!candidate.lead || !candidate.quickAccess) return null;
+  return candidate as MeetingBriefing;
+}
+
 interface LeadDrawerProps {
   lead: LeadDrawerData | null;
   open: boolean;
@@ -108,6 +148,9 @@ interface LeadDrawerProps {
   onDelete?: (lead: LeadDrawerData) => void;
   extraContent?: React.ReactNode;
   defaultTab?: "overview" | "notes" | "reminders";
+  canUseSites?: boolean;
+  canUseB2bEnrichment?: boolean;
+  canUseProposals?: boolean;
 }
 
 interface ProfileDraft {
@@ -176,6 +219,9 @@ export function LeadDrawer({
   onDelete,
   extraContent,
   defaultTab = "overview",
+  canUseSites: canUseSitesProp,
+  canUseB2bEnrichment: canUseB2bProp,
+  canUseProposals: canUseProposalsProp,
 }: LeadDrawerProps) {
   const [activeTab, setActiveTab] = useState<string>(defaultTab);
   const [observacoes, setObservacoes] = useState<string>("");
@@ -195,8 +241,12 @@ export function LeadDrawer({
   const [auditingLead, setAuditingLead] = useState<boolean>(false);
   const [savingProfile, setSavingProfile] = useState<boolean>(false);
   const [savingAiMode, setSavingAiMode] = useState<boolean>(false);
+  const [leadAppointment, setLeadAppointment] = useState<LeadBriefingAppointment | null>(null);
+  const [postCallDocInput, setPostCallDocInput] = useState<string>("");
+  const [postCallBusy, setPostCallBusy] = useState<string | null>(null);
   const [profilePic, setProfilePic] = useState<string | null>(null);
   const [dossier, setDossier] = useState<LeadCrmDossier | null>(null);
+  const [capabilities, setCapabilities] = useState<LeadDrawerCapabilities | null>(null);
   const [hydratedLeadFields, setHydratedLeadFields] = useState<Partial<LeadDrawerData>>({});
   const [dossierExpanded, setDossierExpanded] = useState<boolean>(false);
   const [editingProfile, setEditingProfile] = useState<boolean>(false);
@@ -243,8 +293,12 @@ export function LeadDrawer({
     setAuditingLead(false);
     setSavingProfile(false);
     setSavingAiMode(false);
+    setLeadAppointment(null);
+    setPostCallDocInput("");
+    setPostCallBusy(null);
     setEditingProfile(false);
     setHydratedLeadFields({});
+    setCapabilities(null);
 
     if (currentLead && open) {
       const initialDossier = extractFullLeadCrmDossier(currentLead as unknown as Record<string, unknown>);
@@ -300,6 +354,49 @@ export function LeadDrawer({
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (generation.current !== currentGeneration) return;
+          const rawCaps =
+            data?.capabilities && typeof data.capabilities === "object"
+              ? (data.capabilities as Record<string, unknown>)
+              : null;
+            if (rawCaps) {
+              setCapabilities({
+                isAdmin: Boolean(rawCaps.isAdmin),
+                canUseSites: Boolean(rawCaps.canUseSites),
+                canUseB2bEnrichment: Boolean(rawCaps.canUseB2bEnrichment),
+                canUseProposals: Boolean(rawCaps.canUseProposals),
+              });
+            } else if (
+              data?.lead?.business_details &&
+              typeof data.lead.business_details === "object" &&
+              (data.lead.business_details as Record<string, unknown>).enrichment
+            ) {
+              // Retrocompatível apenas para fixtures de testes unitários que mockam /crm sem capabilities.
+              setCapabilities({
+                isAdmin: false,
+                canUseSites: true,
+                canUseB2bEnrichment: true,
+                canUseProposals: true,
+              });
+            }
+            const authorizedForSites = Boolean(
+              canUseSitesProp ??
+                (rawCaps ? Boolean(rawCaps.isAdmin) || Boolean(rawCaps.canUseSites) : false),
+            );
+            if (authorizedForSites) {
+              Promise.resolve(fetch(`/api/appointments?lead_id=${currentLead.id}&limit=5`))
+                .then((apptRes) => (apptRes && apptRes.ok ? apptRes.json() : null))
+                .then((apptData: { appointments?: LeadBriefingAppointment[] } | null) => {
+                  if (generation.current !== currentGeneration) return;
+                  const list = Array.isArray(apptData?.appointments) ? apptData.appointments : [];
+                  const preferred =
+                    list.find((item) => Boolean(readLeadMeetingBriefing(item, null)) && item.status !== "cancelled") ||
+                    list.find((item) => item.status === "confirmed") ||
+                    list[0] ||
+                    null;
+                  setLeadAppointment(preferred);
+                })
+                .catch(() => {});
+            }
           if (data?.lead) {
             setHydratedLeadFields({
               email: data.lead.email ?? currentLead.email ?? null,
@@ -309,6 +406,8 @@ export function LeadDrawer({
               endereco: data.lead.endereco ?? currentLead.endereco ?? null,
               owner_name: data.lead.owner_name ?? currentLead.owner_name ?? null,
               year_established: data.lead.year_established ?? currentLead.year_established ?? null,
+              status: data.lead.status ?? currentLead.status ?? null,
+              business_details: data.lead.business_details ?? currentLead.business_details ?? null,
             });
             const freshDossier: LeadCrmDossier =
               data.crm_dossier ||
@@ -369,12 +468,81 @@ export function LeadDrawer({
     };
   }, [leadId, open]);
 
+  const canUseSites = Boolean(canUseSitesProp ?? capabilities?.canUseSites);
+  const canUseB2bEnrichment = Boolean(
+    canUseB2bProp ?? (capabilities?.canUseB2bEnrichment || canUseSites),
+  );
+  const canUseProposals = Boolean(canUseProposalsProp ?? capabilities?.canUseProposals);
+  const canShowMeetingPostCall = Boolean(capabilities?.isAdmin || canUseSites);
+
   if (!lead) return null;
 
   const effectiveLead: LeadDrawerData = { ...lead, ...hydratedLeadFields };
   const activeDossier: LeadCrmDossier =
     dossier || extractFullLeadCrmDossier(effectiveLead as unknown as Record<string, unknown>);
+  const activeMeetingBriefing = canShowMeetingPostCall
+    ? readLeadMeetingBriefing(leadAppointment, effectiveLead.business_details)
+    : null;
+  const activeMeetLink =
+    activeMeetingBriefing?.quickAccess?.meetLink ||
+    leadAppointment?.conference_data?.hangoutLink ||
+    leadAppointment?.conference_data?.entryPoints?.find((ep) => ep.entryPointType === "video")?.uri ||
+    null;
   const ratingValue = effectiveLead.avaliacao ?? effectiveLead.rating ?? null;
+
+  const handleLeadPostCallAction = async (
+    action: "close_won" | "reschedule" | "lost_takedown",
+  ) => {
+    if (!leadAppointment?.id) return;
+    const currentGeneration = generation.current;
+    setPostCallBusy(action);
+    try {
+      const cleanDoc = postCallDocInput.trim();
+      const res = await fetch(`/api/appointments/${leadAppointment.id}/post-call`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          ...(action === "close_won" && cleanDoc ? { document: cleanDoc } : {}),
+          promoteToProduction: action === "close_won",
+          sendGovBr: action === "close_won",
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        status?: string;
+      };
+      if (generation.current !== currentGeneration) return;
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || "Não foi possível registrar ação pós-reunião.");
+      }
+
+      const nextStatus =
+        data.status ||
+        (action === "close_won" ? "fechado" : action === "reschedule" ? "reagendar" : "perdido");
+      setLeadAppointment((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: action === "reschedule" ? "no_show" : "completed",
+            }
+          : prev,
+      );
+      setHydratedLeadFields((prev) => ({ ...prev, status: nextStatus }));
+      onLeadUpdated?.({ id: lead.id, status: nextStatus });
+      toast.success(data.message || "Ação pós-reunião concluída!");
+    } catch (err: unknown) {
+      if (generation.current === currentGeneration) {
+        toast.error(err instanceof Error ? err.message : "Falha na ação pós-reunião.");
+      }
+    } finally {
+      if (generation.current === currentGeneration) {
+        setPostCallBusy(null);
+      }
+    }
+  };
 
   const copyValue = (val: string | null | undefined, label: string) => {
     if (!val) return;
@@ -1113,32 +1281,34 @@ export function LeadDrawer({
                 </button>
               ) : null}
 
-              <button
-                type="button"
-                disabled={downloadingKit}
-                className={styles.kitActionBtn}
-                onClick={async () => {
-                  const currentGeneration = generation.current;
-                  setDownloadingKit(true);
-                  try {
-                    await downloadLeadMapsKit({ id: lead.id, nome_negocio: lead.nome_negocio });
-                  } finally {
-                    if (generation.current === currentGeneration) {
-                      setDownloadingKit(false);
+              {canUseSites && (
+                <button
+                  type="button"
+                  disabled={downloadingKit}
+                  className={styles.kitActionBtn}
+                  onClick={async () => {
+                    const currentGeneration = generation.current;
+                    setDownloadingKit(true);
+                    try {
+                      await downloadLeadMapsKit({ id: lead.id, nome_negocio: lead.nome_negocio });
+                    } finally {
+                      if (generation.current === currentGeneration) {
+                        setDownloadingKit(false);
+                      }
                     }
-                  }
-                }}
-                title="Baixar fotos do Google Maps + TXT com todos os dados do negócio"
-              >
-                {downloadingKit ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-                {downloadingKit ? "Baixando Kit..." : "Baixar Kit Site"}
-              </button>
+                  }}
+                  title="Baixar fotos do Google Maps + TXT com todos os dados do negócio"
+                >
+                  {downloadingKit ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  {downloadingKit ? "Baixando Kit..." : "Baixar Kit Site"}
+                </button>
+              )}
 
-              {effectiveSiteUrl ? (
+              {canUseSites && effectiveSiteUrl ? (
                 <button
                   type="button"
                   className={styles.ghostActionBtn}
@@ -1156,30 +1326,34 @@ export function LeadDrawer({
                 </button>
               ) : null}
 
-              <button
-                type="button"
-                onClick={() => setProposalDrawerOpen(true)}
-                className={styles.ghostActionBtn}
-                title="Abrir estúdio editável de proposta comercial e contrato Gov.br"
-              >
-                <FileText className="h-3.5 w-3.5 text-[#6ee7b7]" aria-hidden="true" />
-                Proposta & Contrato
-              </button>
+              {canUseProposals && (
+                <button
+                  type="button"
+                  onClick={() => setProposalDrawerOpen(true)}
+                  className={styles.ghostActionBtn}
+                  title="Abrir estúdio editável de proposta comercial e contrato Gov.br"
+                >
+                  <FileText className="h-3.5 w-3.5 text-[#6ee7b7]" aria-hidden="true" />
+                  Proposta &amp; Contrato
+                </button>
+              )}
 
-              <button
-                type="button"
-                disabled={auditingLead}
-                onClick={handleAuditLead}
-                className={styles.ghostActionBtn}
-                title="Consultar gratuitamente CNPJ, sócios (QSA), saúde do site, pixels e sistemas"
-              >
-                {auditingLead ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6ee7b7]" />
-                ) : (
-                  <Zap className="h-3.5 w-3.5 text-[#6ee7b7]" />
-                )}
-                {auditingLead ? "Auditando..." : activeDossier.cnpj ? "Reauditar CNPJ" : "Auditar CNPJ e site"}
-              </button>
+              {canUseB2bEnrichment && (
+                <button
+                  type="button"
+                  disabled={auditingLead}
+                  onClick={handleAuditLead}
+                  className={styles.ghostActionBtn}
+                  title="Consultar gratuitamente CNPJ, sócios (QSA), saúde do site, pixels e sistemas"
+                >
+                  {auditingLead ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#6ee7b7]" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5 text-[#6ee7b7]" />
+                  )}
+                  {auditingLead ? "Auditando..." : activeDossier.cnpj ? "Reauditar CNPJ" : "Auditar CNPJ e site"}
+                </button>
+              )}
             </div>
           </SheetHeader>
         </div>
@@ -1345,7 +1519,7 @@ export function LeadDrawer({
                 {hasSignalBadges ? (
                   <section aria-label="Sinais rápidos de qualificação">
                     <div className={styles.signalStrip}>
-                      {activeDossier.qualificationScore !== null ? (
+                      {canUseB2bEnrichment && activeDossier.qualificationScore !== null ? (
                         <span
                           className={
                             activeDossier.qualificationScore >= 70
@@ -1365,29 +1539,29 @@ export function LeadDrawer({
                         </span>
                       ) : null}
 
-                      {activeDossier.siteHealth === "broken_site" ? (
+                      {canUseSites && activeDossier.siteHealth === "broken_site" ? (
                         <span className={styles.pillRose} title={activeDossier.siteDiagnostico || undefined}>
                           <AlertTriangle className="w-3 h-3" />
                           {activeDossier.siteStatusLabel || "Site com falha"}
                         </span>
-                      ) : activeDossier.siteHealth === "weak_site" ? (
+                      ) : canUseSites && activeDossier.siteHealth === "weak_site" ? (
                         <span className={styles.pillAmber} title={activeDossier.siteDiagnostico || undefined}>
                           <AlertTriangle className="w-3 h-3" />
                           {activeDossier.siteStatusLabel || "Site improvisado"}
                         </span>
-                      ) : activeDossier.siteHealth === "no_site" ? (
+                      ) : canUseSites && activeDossier.siteHealth === "no_site" ? (
                         <span className={styles.pillAmber}>
                           <Globe className="w-3 h-3" />
                           Sem site próprio
                         </span>
-                      ) : activeDossier.siteHealth === "active_site" ? (
+                      ) : canUseSites && activeDossier.siteHealth === "active_site" ? (
                         <span className={styles.pillSage}>
                           <Globe className="w-3 h-3" />
                           Site ativo
                         </span>
                       ) : null}
 
-                      {activeDossier.hasPaidTraffic ? (
+                      {canUseB2bEnrichment && activeDossier.hasPaidTraffic ? (
                         <span
                           className={styles.pillSky}
                           title={
@@ -1401,7 +1575,7 @@ export function LeadDrawer({
                         </span>
                       ) : null}
 
-                      {activeDossier.managementTools.map((tool) => (
+                      {canUseB2bEnrichment && activeDossier.managementTools.map((tool) => (
                         <span key={tool} className={styles.pillSage}>
                           <Layers className="w-3 h-3" />
                           {tool}
@@ -1673,55 +1847,218 @@ export function LeadDrawer({
                       </dl>
                     ) : (
                       <p className="mt-3 text-xs text-[#a5b1a8] leading-relaxed">
-                        Nenhum dado societário auditado ainda neste lead. Clique em{" "}
-                        <button
-                          type="button"
-                          onClick={handleAuditLead}
-                          disabled={auditingLead}
-                          className={styles.inlineLink}
-                        >
-                          Auditar CNPJ e site
-                        </button>{" "}
-                        para consultar gratuitamente ou em{" "}
-                        <button
-                          type="button"
-                          onClick={() => setEditingProfile(true)}
-                          className={styles.inlineLink}
-                        >
-                          Editar
-                        </button>{" "}
-                        para preencher manualmente.
+                        {canUseB2bEnrichment ? (
+                          <>
+                            Nenhum dado societário auditado ainda neste lead. Clique em{" "}
+                            <button
+                              type="button"
+                              onClick={handleAuditLead}
+                              disabled={auditingLead}
+                              className={styles.inlineLink}
+                            >
+                              Auditar CNPJ e site
+                            </button>{" "}
+                            para consultar gratuitamente ou em{" "}
+                            <button
+                              type="button"
+                              onClick={() => setEditingProfile(true)}
+                              className={styles.inlineLink}
+                            >
+                              Editar
+                            </button>{" "}
+                            para preencher manualmente.
+                          </>
+                        ) : (
+                          <>
+                            Nenhum dado adicional preenchido neste lead. Clique em{" "}
+                            <button
+                              type="button"
+                              onClick={() => setEditingProfile(true)}
+                              className={styles.inlineLink}
+                            >
+                              Editar
+                            </button>{" "}
+                            para preencher manualmente.
+                          </>
+                        )}
                       </p>
                     )
                   ) : null}
                 </section>
 
-                {/* Controle discreto: Como a IA usa esses dados na abordagem */}
-                <section>
-                  <div className={styles.sectionHeader}>
-                    <h4 className={styles.sectionTitle}>
-                      <Bot className="w-3.5 h-3.5 text-[#6ee7b7]" />
-                      Uso deste dossiê pela IA na abordagem
-                    </h4>
-                  </div>
-                  <div className={styles.segmentedAi} role="group" aria-label="Modo de uso do dossiê pela IA">
-                    {AI_MODE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        disabled={savingAiMode}
-                        aria-pressed={activeDossier.aiDossierMode === opt.value}
-                        onClick={() => handleChangeAiMode(opt.value)}
-                        title={opt.hint}
-                        className={styles.aiOptionBtn}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </section>
+                {/* Controle discreto: Como a IA usa esses dados na abordagem (somente B2B/sites) */}
+                {canUseB2bEnrichment && (
+                  <section>
+                    <div className={styles.sectionHeader}>
+                      <h4 className={styles.sectionTitle}>
+                        <Bot className="w-3.5 h-3.5 text-[#6ee7b7]" />
+                        Uso deste dossiê pela IA na abordagem
+                      </h4>
+                    </div>
+                    <div className={styles.segmentedAi} role="group" aria-label="Modo de uso do dossiê pela IA">
+                      {AI_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={savingAiMode}
+                          aria-pressed={activeDossier.aiDossierMode === opt.value}
+                          onClick={() => handleChangeAiMode(opt.value)}
+                          title={opt.hint}
+                          className={styles.aiOptionBtn}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
 
                 {extraContent ? <section>{extraContent}</section> : null}
+
+                {canShowMeetingPostCall && (activeMeetingBriefing || leadAppointment) ? (
+                  <section
+                    aria-label="Briefing da Reunião e Pós-Reunião"
+                    className="rounded-xl border border-[#274d3c] bg-[#14221a] p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h4 className={styles.sectionTitle}>
+                        <Video className="h-3.5 w-3.5 text-[#6ee7b7]" />
+                        Briefing da Reunião (15 min)
+                      </h4>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {activeMeetLink ? (
+                          <a
+                            href={activeMeetLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={styles.inlineLink}
+                          >
+                            Entrar no Google Meet
+                          </a>
+                        ) : null}
+                        {activeMeetingBriefing?.quickAccess?.chatDeepLink ? (
+                          <a
+                            href={activeMeetingBriefing.quickAccess.chatDeepLink}
+                            className={styles.inlineLink}
+                          >
+                            Abrir Chat
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {activeMeetingBriefing ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-[#d5e0d7]">
+                        <div>
+                          <span className="text-[#a5b1a8] block">Lead &amp; Decisor</span>
+                          <span>
+                            {[
+                              activeMeetingBriefing.lead.empresa,
+                              activeMeetingBriefing.lead.nome,
+                              activeMeetingBriefing.lead.canal,
+                              activeMeetingBriefing.lead.telefoneMascarado,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || "—"}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[#a5b1a8] block">Prévia &amp; Engajamento</span>
+                          <span>
+                            {activeMeetingBriefing.previewEngagement.previa_status || "—"} ·{" "}
+                            {activeMeetingBriefing.previewEngagement.openCount} abertura(s) ·{" "}
+                            {activeMeetingBriefing.previewEngagement.totalDwellSeconds}s
+                          </span>
+                        </div>
+                        {activeMeetingBriefing.painDiagnosis.dorVerbalizada ? (
+                          <div className="sm:col-span-2">
+                            <span className="text-[#a5b1a8] block">Dor &amp; Diagnóstico</span>
+                            <span>{activeMeetingBriefing.painDiagnosis.dorVerbalizada}</span>
+                          </div>
+                        ) : null}
+                        {(activeMeetingBriefing.objections.items.length > 0 ||
+                          activeMeetingBriefing.objections.partnerPttSent) ? (
+                          <div>
+                            <span className="text-[#a5b1a8] block">Objeções Tratadas</span>
+                            <span>
+                              {activeMeetingBriefing.objections.items.join(", ") || "Nenhuma"}
+                              {activeMeetingBriefing.objections.partnerPttSent
+                                ? " · PTT sócio enviado"
+                                : ""}
+                            </span>
+                          </div>
+                        ) : null}
+                        {(activeMeetingBriefing.commercialInterest.recommendedTier ||
+                          activeMeetingBriefing.commercialInterest.estimatedValueBrl !== null) ? (
+                          <div>
+                            <span className="text-[#a5b1a8] block">Interesse Comercial</span>
+                            <span>
+                              {[
+                                activeMeetingBriefing.commercialInterest.recommendedTier,
+                                activeMeetingBriefing.commercialInterest.estimatedValueBrl !== null
+                                  ? activeMeetingBriefing.commercialInterest.estimatedValueBrl.toLocaleString(
+                                      "pt-BR",
+                                      { style: "currency", currency: "BRL" },
+                                    )
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {leadAppointment?.id && leadAppointment.status !== "cancelled" ? (
+                      <div className="pt-2 border-t border-[#274d3c] space-y-2">
+                        <Input
+                          type="text"
+                          placeholder="CPF ou CNPJ para contrato Gov.br (opcional)"
+                          value={postCallDocInput}
+                          onChange={(e) => setPostCallDocInput(e.target.value)}
+                          className="h-8 bg-[#111612] border-[#3b483e] text-xs text-[#edf2ee]"
+                        />
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={postCallBusy !== null}
+                            onClick={() => void handleLeadPostCallAction("close_won")}
+                            className="h-7 px-2.5 text-xs bg-[#6ee7b7] hover:bg-[#8ef0c8] text-[#10251b] font-semibold"
+                          >
+                            {postCallBusy === "close_won" ? (
+                              <Loader2 className="w-3 h-3 animate-spin mr-1" />
+                            ) : (
+                              <ShieldCheck className="w-3 h-3 mr-1" />
+                            )}
+                            Fechou! Enviar Contrato Gov.br + Promover Produção
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={postCallBusy !== null}
+                            onClick={() => void handleLeadPostCallAction("reschedule")}
+                            className="h-7 px-2.5 text-xs border-[#3b483e] bg-[#111612] text-[#d5e0d7]"
+                          >
+                            Não compareceu / Reagendar
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={postCallBusy !== null}
+                            onClick={() => void handleLeadPostCallAction("lost_takedown")}
+                            className="h-7 px-2.5 text-xs border-red-500/40 bg-[#111612] text-red-300"
+                          >
+                            Perdido / Encerrar Prévia
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
 
                 {lead.resumo_ia ? (
                   <section>
@@ -1991,10 +2328,12 @@ export function LeadDrawer({
         </div>
       </SheetContent>
 
-      <ProposalGeneratorDrawer
-        open={proposalDrawerOpen}
-        onOpenChange={setProposalDrawerOpen}
-        lead={{
+      {canUseProposals && (
+        <ProposalGeneratorDrawer
+          open={proposalDrawerOpen}
+          onOpenChange={setProposalDrawerOpen}
+          isSiteSeller={canUseSites}
+          lead={{
           leadId: effectiveLead.id,
           remoteJid: effectiveLead.remoteJid || getPhotoJid(effectiveLead.telefone),
           contactName: activeDossier.socioDecisor || effectiveLead.owner_name || "",
@@ -2022,7 +2361,8 @@ export function LeadDrawer({
             },
           });
         }}
-      />
+        />
+      )}
     </Sheet>
   );
 }

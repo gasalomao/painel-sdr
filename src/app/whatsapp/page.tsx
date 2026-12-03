@@ -424,6 +424,52 @@ type CloudForm = {
   agent_id: number;
 };
 
+type TrustedChannelCheckId =
+  | "wa_business"
+  | "sharp_photo"
+  | "coherent_bio"
+  | "privacy_signals"
+  | "warmup_rhythm";
+
+interface TrustedChannelCheckItem {
+  id: TrustedChannelCheckId;
+  title: string;
+  description: string;
+}
+
+const TRUSTED_CHANNEL_CHECKLIST_ITEMS: ReadonlyArray<TrustedChannelCheckItem> = [
+  {
+    id: "wa_business",
+    title: "WhatsApp Business ativo",
+    description:
+      "Use o aplicativo WhatsApp Business (em vez do pessoal comum) com nome comercial e categoria da empresa configurados.",
+  },
+  {
+    id: "sharp_photo",
+    title: "Foto profissional nítida",
+    description:
+      "Logo bem enquadrado ou foto real nítida do responsável/equipe transmite credibilidade imediata no primeiro contato.",
+  },
+  {
+    id: "coherent_bio",
+    title: "Bio coerente com a empresa/nicho",
+    description:
+      "Informe claramente o serviço, horário e região de atendimento — vale para qualquer operação (Academia, Clínicas, Serviços Locais ou Sarah / Sites).",
+  },
+  {
+    id: "privacy_signals",
+    title: "Visto por último e confirmação de leitura consistentes",
+    description:
+      "Mantenha visto por último/online e confirmações de leitura coerentes com atendimento humano real para evitar desconfiança ou sinal de automação.",
+  },
+  {
+    id: "warmup_rhythm",
+    title: "Aquecimento gradual antes de campanhas",
+    description:
+      "Antes de disparar em escala, mantenha conversas orgânicas diárias e respeite os limites de envio do número.",
+  },
+];
+
 function WhatsAppPageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -445,7 +491,55 @@ function WhatsAppPageContent() {
   const [hotswapNew, setHotswapNew] = useState("");
   const [hotswapBusy, setHotswapBusy] = useState(false);
   const connectionsRef = useRef(connections);
+  const [trustedChecklist, setTrustedChecklist] = useState<Record<TrustedChannelCheckId, boolean>>({
+    wa_business: false,
+    sharp_photo: false,
+    coherent_bio: false,
+    privacy_signals: false,
+    warmup_rhythm: false,
+  });
   useEffect(() => { statusMapRef.current = statusMap; }, [statusMap]);
+
+  useEffect(() => {
+    try {
+      const storageKey = `trusted_channel_checklist:${clientId || "default"}`;
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const record = parsed as Partial<Record<TrustedChannelCheckId, unknown>>;
+        setTrustedChecklist({
+          wa_business: Boolean(record.wa_business),
+          sharp_photo: Boolean(record.sharp_photo),
+          coherent_bio: Boolean(record.coherent_bio),
+          privacy_signals: Boolean(record.privacy_signals),
+          warmup_rhythm: Boolean(record.warmup_rhythm),
+        });
+      }
+    } catch {
+      // Silencioso em ambientes sem localStorage disponível
+    }
+  }, [clientId]);
+
+  const toggleTrustedCheck = (itemId: TrustedChannelCheckId) => {
+    setTrustedChecklist((prev) => {
+      const next: Record<TrustedChannelCheckId, boolean> = {
+        ...prev,
+        [itemId]: !prev[itemId],
+      };
+      try {
+        const storageKey = `trusted_channel_checklist:${clientId || "default"}`;
+        window.localStorage.setItem(storageKey, JSON.stringify(next));
+      } catch {
+        // Persistência local opcional — nunca bloqueia o usuário
+      }
+      return next;
+    });
+  };
+
+  const completedChecklistCount = TRUSTED_CHANNEL_CHECKLIST_ITEMS.filter(
+    (item) => trustedChecklist[item.id],
+  ).length;
 
   // === WHATSAPP CLOUD API (Meta oficial) ===
   const [cloudOpen, setCloudOpen] = useState<null | string>(null); // null=fechado, ""=criar, "<name>"=editar
@@ -1667,6 +1761,66 @@ function WhatsAppPageContent() {
             )}
 
             <p className={styles.syncNote}><CheckCircle2 className="w-4 h-4" aria-hidden="true" /> Ao conectar pelo QR Code, a sincronização das mensagens é configurada automaticamente.</p>
+
+            <section className={styles.advancedSection} aria-labelledby="trusted-channel-checklist-title">
+              <Card className="border-[#303a32] bg-[#141d17]">
+                <CardHeader className="border-b border-white/5 pb-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-emerald-500/15 flex items-center justify-center text-emerald-300 shrink-0">
+                        <ShieldCheck className="w-5 h-5" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <CardTitle id="trusted-channel-checklist-title" className={styles.panelTitle}>
+                          Checklist de Canal Confiável
+                        </CardTitle>
+                        <CardDescription className={styles.panelDescription}>
+                          Boas práticas recomendadas antes de iniciar campanhas (opcional e não bloqueante — útil para qualquer nicho, como Academia, Clínicas ou Sarah).
+                        </CardDescription>
+                      </div>
+                    </div>
+                    <Badge className="bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[11px] font-semibold">
+                      {completedChecklistCount}/{TRUSTED_CHANNEL_CHECKLIST_ITEMS.length} verificados · não bloqueante
+                    </Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="p-5">
+                  <ul className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-label="Itens recomendados de canal confiável">
+                    {TRUSTED_CHANNEL_CHECKLIST_ITEMS.map((item) => {
+                      const checked = trustedChecklist[item.id];
+                      return (
+                        <li key={item.id}>
+                          <label
+                            htmlFor={`trusted-check-${item.id}`}
+                            className={cn(
+                              "flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors",
+                              checked
+                                ? "bg-emerald-500/10 border-emerald-500/30"
+                                : "bg-black/25 border-white/10 hover:border-white/20",
+                            )}
+                          >
+                            <input
+                              id={`trusted-check-${item.id}`}
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleTrustedCheck(item.id)}
+                              className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400 cursor-pointer"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#edf2ee]">{item.title}</p>
+                              <p className="text-[11px] leading-relaxed text-[#a5b1a8] mt-0.5">
+                                {item.description}
+                              </p>
+                            </div>
+                          </label>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </CardContent>
+              </Card>
+            </section>
+
             <section className={styles.advancedSection} aria-labelledby="integrations-title">
               <div className={styles.sectionHeading}>
                 <h3 id="integrations-title">Outras formas de conectar e configurações</h3>

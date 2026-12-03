@@ -13,14 +13,398 @@ import {
 import { buildLeadJidCandidates } from "@/lib/jid-utils";
 import { normalizeBrPhoneDigits, toModern13DigitBrMobile } from "@/lib/br-crm-utils";
 import { promoteLeadBySystemSignal } from "@/lib/organizer-realtime";
-import { maskJid } from "@/lib/pii";
+import { maskAddress, maskCnpj, maskCpf, maskEmail, maskJid } from "@/lib/pii";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
+import { normalizeLeadReferral, normalizeServiceInterestTags, getServiceTagLabel } from "@/lib/proposals-shared";
+import type { PreviewTrackRecord } from "@/lib/preview-tracking";
 import type { CallLogEntry } from "./rag-tool";
+
+export interface MeetingBriefingMapsDiscrepancy {
+  score?: number | null;
+  reasons: string[];
+  hookText: string | null;
+}
+
+export interface MeetingBriefingLeadSection {
+  nome: string | null;
+  empresa: string | null;
+  ramo: string | null;
+  cidade: string | null;
+  canal: string;
+  telefoneMascarado: string;
+  contatoMascarado: string;
+  socioDecisor: string | null;
+  canalWhatsapp: string | null;
+}
+
+export interface MeetingBriefingPainSection {
+  dorVerbalizada: string | null;
+  siteHealth: string | null;
+  siteWeaknesses: string[];
+  mapsDiscrepancy: MeetingBriefingMapsDiscrepancy | null;
+  siteDiagnostico: string | null;
+  notaGoogle: number | null;
+  avaliacoesGoogle: number | null;
+}
+
+export interface MeetingBriefingPreviewSection {
+  link_previa: string | null;
+  previa_status: string | null;
+  openCount: number;
+  lastOpenedAt: string | null;
+  totalDwellSeconds: number;
+}
+
+export interface MeetingBriefingObjectionsSection {
+  items: string[];
+  partnerPttSent: boolean;
+  partnerPttSentAt: string | null;
+}
+
+export interface MeetingBriefingCommercialSection {
+  recommendedTier: string | null;
+  addOns: string[];
+  estimatedValueBrl: number | null;
+  indicacao: string | null;
+}
+
+export interface MeetingBriefingCollectedDataSection {
+  cpfMascarado: string | null;
+  cnpjMascarado: string | null;
+  emailMascarado: string | null;
+  enderecoMascarado: string | null;
+  telefoneMascarado: string | null;
+}
+
+export interface MeetingBriefingQuickAccessSection {
+  confirmedDateTime: string | null;
+  startAtIso: string | null;
+  endAtIso: string | null;
+  durationMinutes: number;
+  meetLink: string | null;
+  chatDeepLink: string;
+  appointmentId?: string | null;
+}
+
+export interface MeetingBriefing {
+  lead: MeetingBriefingLeadSection;
+  painDiagnosis: MeetingBriefingPainSection;
+  previewEngagement: MeetingBriefingPreviewSection;
+  objections: MeetingBriefingObjectionsSection;
+  commercialInterest: MeetingBriefingCommercialSection;
+  collectedData: MeetingBriefingCollectedDataSection;
+  quickAccess: MeetingBriefingQuickAccessSection;
+  generatedAtIso: string;
+}
+
+export interface BuildMeetingBriefingInput {
+  remoteJid: string;
+  channel?: string | null;
+  leadRow?: Record<string, unknown> | null;
+  contactRow?: Record<string, unknown> | null;
+  callArgs?: Record<string, unknown>;
+  previewTracking?: Partial<PreviewTrackRecord> & { totalDwellSeconds?: number } | null;
+  objections?: string[];
+  partnerPttSent?: boolean;
+  commercialInterest?: {
+    recommendedTier?: string | null;
+    addOns?: string[];
+    estimatedValueBrl?: number | null;
+    indicacao?: string | null;
+  };
+  confirmedDateTime?: string | null;
+  startAtIso?: string | null;
+  endAtIso?: string | null;
+  durationMinutes?: number;
+  meetLink?: string | null;
+  appointmentId?: string | null;
+}
+
+function readRecord(val: unknown): Record<string, unknown> {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : {};
+}
+
+function asCleanString(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  return trimmed ? trimmed : null;
+}
+
+function asStringList(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => Boolean(item));
+}
+
+function asFiniteNumber(val: unknown): number | null {
+  if (val === null || val === undefined || val === "") return null;
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function maskPhoneOrJid(raw: string | null | undefined): string {
+  const clean = String(raw || "").trim();
+  if (!clean) return "";
+  if (clean.includes("@")) return maskJid(clean);
+  const digits = clean.replace(/\D/g, "");
+  if (digits.length >= 8) return maskJid(digits);
+  return maskJid(clean);
+}
+
+function resolveChannelLabel(remoteJid: string, explicitChannel?: string | null): string {
+  const lower = String(explicitChannel || "").trim().toLowerCase();
+  if (lower === "instagram" || remoteJid.startsWith("ig:")) return "Instagram";
+  if (lower === "whatsapp" || remoteJid.includes("@s.whatsapp.net") || remoteJid.includes("@lid")) {
+    return "WhatsApp";
+  }
+  return explicitChannel ? String(explicitChannel).trim() : "WhatsApp";
+}
+
+function extractMapsDiscrepancy(
+  enr: Record<string, unknown>,
+  bd: Record<string, unknown>,
+): MeetingBriefingMapsDiscrepancy | null {
+  const raw = enr.mapsDiscrepancy ?? bd.mapsDiscrepancy ?? bd.maps_discrepancy;
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean ? { reasons: [], hookText: clean } : null;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const reasons = asStringList(obj.reasons);
+    const hookText = asCleanString(obj.hookText) ?? asCleanString(obj.summary);
+    const score = asFiniteNumber(obj.score);
+    if (!hookText && reasons.length === 0 && score === null) return null;
+    return { score, reasons, hookText };
+  }
+  return null;
+}
+
+export function buildMeetingBriefing(input: BuildMeetingBriefingInput): MeetingBriefing {
+  const lead = input.leadRow || {};
+  const contact = input.contactRow || {};
+  const callArgs = input.callArgs || {};
+  const bd = readRecord(lead.business_details);
+  const enr = readRecord(bd.enrichment);
+  const overrides = readRecord(bd.crm_overrides);
+  const previewDeploy = readRecord(bd.preview_deployment);
+  const previewTrackBd = readRecord(bd.preview_tracking);
+  const closerState = readRecord(bd.closer_state);
+
+  const remoteJid = String(input.remoteJid || lead.remoteJid || "").trim();
+  const phoneRaw =
+    asCleanString(lead.telefone) ||
+    asCleanString(contact.phone) ||
+    (remoteJid && !remoteJid.startsWith("ig:") ? remoteJid.replace(/@.*$/, "") : null);
+
+  const telefoneMascarado = maskPhoneOrJid(phoneRaw || remoteJid);
+  const contatoMascarado = maskJid(remoteJid) || telefoneMascarado;
+
+  const socioDecisor =
+    asCleanString(overrides.socioDecisor) ||
+    asCleanString(enr.socioDecisor) ||
+    asCleanString(lead.owner_name) ||
+    asCleanString(callArgs.nome) ||
+    asCleanString(contact.push_name) ||
+    asCleanString(contact.name);
+
+  const empresa =
+    asCleanString(callArgs.empresa) ||
+    asCleanString(lead.nome_negocio) ||
+    asCleanString(enr.empresaCurta);
+
+  const ramo =
+    asCleanString(overrides.servicoPrincipal) ||
+    asCleanString(enr.servicoPrincipal) ||
+    asCleanString(lead.ramo_negocio) ||
+    asCleanString(lead.categoria);
+
+  const cidadeParts = [
+    asCleanString(lead.cidade) || asCleanString(enr.cidade),
+    asCleanString(lead.uf) || asCleanString(enr.uf),
+  ].filter(Boolean);
+  const cidade = cidadeParts.length > 0 ? cidadeParts.join("/") : null;
+
+  const dorVerbalizada =
+    asCleanString(callArgs.resumo_necessidades) ||
+    asCleanString(callArgs.necessidade) ||
+    asCleanString(callArgs.dor) ||
+    asCleanString(lead.reuniao_resumo) ||
+    asCleanString(lead.observacoes);
+
+  const siteHealth = asCleanString(enr.siteHealth) || asCleanString(lead.site_health);
+  const siteWeaknesses = asStringList(enr.siteWeaknesses);
+  const mapsDiscrepancy = extractMapsDiscrepancy(enr, bd);
+  const siteDiagnostico = asCleanString(enr.siteDiagnostico) || asCleanString(enr.siteStatusLabel);
+
+  const track = input.previewTracking;
+  const openCount = Math.max(
+    0,
+    Math.floor(
+      asFiniteNumber(track?.openCount) ??
+        asFiniteNumber(previewTrackBd.openCount) ??
+        asFiniteNumber(bd.preview_open_count) ??
+        0,
+    ),
+  );
+  const lastOpenedAt =
+    asCleanString(track?.lastOpenedAt) ||
+    asCleanString(previewTrackBd.lastOpenedAt) ||
+    asCleanString(bd.preview_last_opened_at);
+  const dwellMs =
+    asFiniteNumber(track?.dwellMs) ??
+    asFiniteNumber(previewTrackBd.dwellMs) ??
+    asFiniteNumber(bd.preview_dwell_ms);
+  const explicitSeconds = asFiniteNumber(track?.totalDwellSeconds) ?? asFiniteNumber(bd.preview_total_dwell_seconds);
+  const totalDwellSeconds =
+    explicitSeconds !== null
+      ? Math.max(0, Math.round(explicitSeconds))
+      : dwellMs !== null
+        ? Math.max(0, Math.round(dwellMs / 1000))
+        : 0;
+
+  const rawObjections = [
+    ...(input.objections || []),
+    ...asStringList(callArgs.objecoes),
+    ...asStringList(callArgs.objections),
+    ...asStringList(bd.handled_objections),
+    ...asStringList(closerState.handled_objections),
+  ];
+  const uniqueObjections = Array.from(new Set(rawObjections.filter(Boolean)));
+  const partnerPttSentAt =
+    asCleanString(bd.partner_ptt_sent_at) ||
+    asCleanString(closerState.partner_ptt_sent_at);
+  const partnerPttSent = Boolean(
+    input.partnerPttSent ||
+      partnerPttSentAt ||
+      bd.partnerPttSent === true ||
+      closerState.partner_ptt_sent === true,
+  );
+
+  const rawServiceTags = normalizeServiceInterestTags(bd.servicos_interesse);
+  const tagLabels = rawServiceTags.map(getServiceTagLabel);
+  const argAddOns = [
+    ...asStringList(callArgs.add_ons),
+    ...asStringList(callArgs.addOns),
+    ...(input.commercialInterest?.addOns || []),
+  ];
+  const addOns = Array.from(new Set([...argAddOns, ...tagLabels]));
+
+  const recommendedTier =
+    asCleanString(input.commercialInterest?.recommendedTier) ||
+    asCleanString(callArgs.tier_recomendado) ||
+    asCleanString(callArgs.caminho_recomendado) ||
+    asCleanString(closerState.recommended_tier) ||
+    asCleanString(bd.recommended_tier);
+
+  const estimatedValueBrl =
+    input.commercialInterest?.estimatedValueBrl ??
+    asFiniteNumber(callArgs.valor_estimado) ??
+    asFiniteNumber(lead.valor_proposta) ??
+    asFiniteNumber(bd.valor_proposta);
+
+  const referral = normalizeLeadReferral(bd.indicacao ?? bd.indicado_por);
+  const indicacao =
+    asCleanString(input.commercialInterest?.indicacao) ||
+    referral?.indicatedByName ||
+    null;
+
+  const cpfRaw = asCleanString(callArgs.cpf) || asCleanString(bd.cpf) || asCleanString(overrides.cpf);
+  const cnpjRaw =
+    asCleanString(callArgs.cnpj) ||
+    asCleanString(overrides.cnpj) ||
+    asCleanString(enr.cnpj) ||
+    asCleanString(bd.cnpj);
+  const emailRaw =
+    asCleanString(callArgs.email) ||
+    asCleanString(overrides.email) ||
+    asCleanString(enr.emailValidado) ||
+    asCleanString(lead.email);
+  const enderecoRaw =
+    asCleanString(callArgs.endereco) ||
+    asCleanString(lead.endereco) ||
+    asCleanString(enr.endereco);
+
+  const confirmedDateTime =
+    asCleanString(input.confirmedDateTime) ||
+    asCleanString(callArgs.horario_confirmado) ||
+    asCleanString(lead.reuniao_horario_confirmado) ||
+    asCleanString(input.startAtIso);
+
+  const chatDeepLink = remoteJid
+    ? `/chat?jid=${encodeURIComponent(remoteJid)}`
+    : "/chat";
+
+  return {
+    lead: {
+      nome: asCleanString(callArgs.nome) || socioDecisor,
+      empresa,
+      ramo,
+      cidade,
+      canal: resolveChannelLabel(remoteJid, input.channel),
+      telefoneMascarado,
+      contatoMascarado,
+      socioDecisor,
+      canalWhatsapp: asCleanString(overrides.canalWhatsapp) || asCleanString(enr.whatsappChannelType),
+    },
+    painDiagnosis: {
+      dorVerbalizada,
+      siteHealth,
+      siteWeaknesses,
+      mapsDiscrepancy,
+      siteDiagnostico,
+      notaGoogle: asFiniteNumber(lead.avaliacao ?? lead.rating),
+      avaliacoesGoogle: asFiniteNumber(lead.reviews),
+    },
+    previewEngagement: {
+      link_previa:
+        asCleanString(lead.link_previa) ||
+        asCleanString(previewDeploy.trackedUrl) ||
+        asCleanString(previewDeploy.url),
+      previa_status: asCleanString(lead.previa_status),
+      openCount,
+      lastOpenedAt,
+      totalDwellSeconds,
+    },
+    objections: {
+      items: uniqueObjections,
+      partnerPttSent,
+      partnerPttSentAt,
+    },
+    commercialInterest: {
+      recommendedTier,
+      addOns,
+      estimatedValueBrl,
+      indicacao,
+    },
+    collectedData: {
+      cpfMascarado: cpfRaw ? maskCpf(cpfRaw) : null,
+      cnpjMascarado: cnpjRaw ? maskCnpj(cnpjRaw) : null,
+      emailMascarado: emailRaw ? maskEmail(emailRaw) : null,
+      enderecoMascarado: enderecoRaw ? maskAddress(enderecoRaw) : null,
+      telefoneMascarado: telefoneMascarado || null,
+    },
+    quickAccess: {
+      confirmedDateTime,
+      startAtIso: input.startAtIso || null,
+      endAtIso: input.endAtIso || null,
+      durationMinutes: input.durationMinutes ?? 15,
+      meetLink: input.meetLink || null,
+      chatDeepLink,
+      appointmentId: input.appointmentId ?? null,
+    },
+    generatedAtIso: new Date().toISOString(),
+  };
+}
 
 export interface CalendarToolContext {
   callArgs: Record<string, unknown>;
   agentConfig: {
     id?: number;
     name?: string | null;
+    role?: string | null;
     schedules?: unknown;
     is_24h?: boolean | null;
     options?: Record<string, unknown> | null;
@@ -41,6 +425,8 @@ export interface CalendarToolContext {
   leadRow: Record<string, unknown> | null;
   callLogs: CallLogEntry[];
   onMeetingScheduled?: (pauseAfterScheduleMinutes?: number) => void;
+  meetingBriefing?: MeetingBriefing;
+  skipOwnerSummary?: boolean;
 }
 
 function parseOAuthTokens(raw: unknown): { refresh_token?: string } | null {
@@ -82,6 +468,11 @@ function resolveAgentTimeZone(agentConfig: { options?: Record<string, unknown> |
   } catch {
     return "America/Sao_Paulo";
   }
+}
+
+function resolveCalendarId(agentConfig: { scheduler_config?: Record<string, unknown> | null }): string {
+  const raw = agentConfig?.scheduler_config?.calendar_id;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : "primary";
 }
 
 function collectPhoneVariantsForJid(jidOrDigits: string | null | undefined): {
@@ -134,6 +525,8 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
     leadRow,
     callLogs,
     onMeetingScheduled,
+    meetingBriefing,
+    skipOwnerSummary,
   } = ctx;
 
   if (isTestMode) {
@@ -164,6 +557,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
       throw new Error("Agente não está conectado ao Google via OAuth. Conecte sua conta do Google Calendar primeiro.");
     }
 
+    const calendarId = resolveCalendarId(agentConfig);
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
     const calendar = google.calendar({ version: "v3", auth });
 
@@ -271,10 +665,10 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             requestBody: {
               timeMin: startDt.toISOString(),
               timeMax: endDt.toISOString(),
-              items: [{ id: "primary" }],
+              items: [{ id: calendarId }],
             },
           });
-          const busyBlocks = fbRes.data.calendars?.["primary"]?.busy || [];
+          const busyBlocks = fbRes.data.calendars?.[calendarId]?.busy || [];
           googleBusyConflict = busyBlocks.some((b) => {
             const bStart = new Date(b.start || "").getTime();
             const bEnd = new Date(b.end || "").getTime();
@@ -327,7 +721,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
       }
 
       const instRes = await calendar.events.insert({
-        calendarId: "primary",
+        calendarId,
         conferenceDataVersion: shouldGenerateMeet ? 1 : 0,
         sendUpdates: Array.isArray(eventBody.attendees) && eventBody.attendees.length > 0 ? "all" : "none",
         requestBody: eventBody,
@@ -394,6 +788,18 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
 
       try {
         if (evId) {
+          const enrichedBriefing: MeetingBriefing | undefined = meetingBriefing
+            ? {
+                ...meetingBriefing,
+                quickAccess: {
+                  ...meetingBriefing.quickAccess,
+                  startAtIso: startDt.toISOString(),
+                  endAtIso: endDt.toISOString(),
+                  durationMinutes: duration,
+                  meetLink: meetUri || meetingBriefing.quickAccess.meetLink || null,
+                },
+              }
+            : undefined;
           const insertPayload: Record<string, unknown> = {
             client_id: clientId,
             agent_id: agentConfig.id || null,
@@ -401,7 +807,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             remote_jid: remoteJid,
             instance_name: instanceName,
             google_event_id: evId,
-            calendar_id: "primary",
+            calendar_id: calendarId,
             title: String(eventBody.summary || "Reunião"),
             description: eventBody.description || null,
             service_name: (callArgs.necessidade as string) || (callArgs.summary as string) || null,
@@ -418,6 +824,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
               attendee_name: (callArgs.nome as string) || null,
               attendee_email: attendeeEmail || null,
               meet_link: meetUri,
+              ...(enrichedBriefing ? { meeting_briefing: enrichedBriefing } : {}),
             },
           };
 
@@ -447,7 +854,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
             if ((apptInsErr as { code?: string }).code === "23505") {
               raceConflict = true;
               await calendar.events
-                .delete({ calendarId: "primary", eventId: evId, sendUpdates: "all" })
+                .delete({ calendarId, eventId: evId, sendUpdates: "all" })
                 .catch((delErr: unknown) =>
                   console.warn("[Agent/Schedule] rollback Google falhou:", delErr instanceof Error ? delErr.message : String(delErr)),
                 );
@@ -468,7 +875,7 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
                 .neq("google_event_id", evId);
               for (const old of (oldAppts || []) as Array<{ id: string; google_event_id?: string | null }>) {
                 if (old.google_event_id) {
-                  await calendar.events.delete({ calendarId: "primary", eventId: old.google_event_id, sendUpdates: "all" }).catch(() => {});
+                  await calendar.events.delete({ calendarId, eventId: old.google_event_id, sendUpdates: "all" }).catch(() => {});
                 }
                 await supabase
                   .from("appointments")
@@ -516,33 +923,47 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
           summary: (callArgs.necessidade as string) || `Reunião agendada para ${String(callArgs.start_datetime || "")}.`,
         }).catch(() => {});
 
-        try {
-          let summaryKind: "agendamento" | "reagendamento" = "agendamento";
-          const { data: recentCancel } = await supabase
-            .from("appointments")
-            .select("id")
-            .eq("client_id", clientId)
-            .in("remote_jid", jidCandidates)
-            .eq("status", "cancelled")
-            .gte("cancelled_at", new Date(Date.now() - 10 * 60_000).toISOString())
-            .limit(1)
-            .maybeSingle();
-          if (recentCancel) summaryKind = "reagendamento";
-          const { sendOwnerAppointmentSummary } = await import("@/lib/owner-summary");
-          await sendOwnerAppointmentSummary({
-            kind: summaryKind,
-            agentConfig,
-            clientId,
-            remoteJid,
-            instanceName,
-            appointment: {
-              title: String(eventBody.summary || "Reunião"),
-              service_name: (callArgs.necessidade as string) || (callArgs.summary as string) || null,
-              start_at: startDt.toISOString(),
-            },
-          });
-        } catch (sumErr: unknown) {
-          console.warn("[Agent/Schedule] resumo p/ dono falhou (não-fatal):", sumErr instanceof Error ? sumErr.message : String(sumErr));
+        if (!skipOwnerSummary) {
+          try {
+            let summaryKind: "agendamento" | "reagendamento" = "agendamento";
+            const { data: recentCancel } = await supabase
+              .from("appointments")
+              .select("id")
+              .eq("client_id", clientId)
+              .in("remote_jid", jidCandidates)
+              .eq("status", "cancelled")
+              .gte("cancelled_at", new Date(Date.now() - 10 * 60_000).toISOString())
+              .limit(1)
+              .maybeSingle();
+            if (recentCancel) summaryKind = "reagendamento";
+            const { sendOwnerAppointmentSummary } = await import("@/lib/owner-summary");
+            await sendOwnerAppointmentSummary({
+              kind: summaryKind,
+              agentConfig,
+              clientId,
+              remoteJid,
+              instanceName,
+              appointment: {
+                title: String(eventBody.summary || "Reunião"),
+                service_name: (callArgs.necessidade as string) || (callArgs.summary as string) || null,
+                start_at: startDt.toISOString(),
+              },
+              meetingBriefing: meetingBriefing
+                ? {
+                    ...meetingBriefing,
+                    quickAccess: {
+                      ...meetingBriefing.quickAccess,
+                      startAtIso: startDt.toISOString(),
+                      endAtIso: endDt.toISOString(),
+                      durationMinutes: duration,
+                      meetLink: meetUri || meetingBriefing.quickAccess.meetLink || null,
+                    },
+                  }
+                : undefined,
+            });
+          } catch (sumErr: unknown) {
+            console.warn("[Agent/Schedule] resumo p/ dono falhou (não-fatal):", sumErr instanceof Error ? sumErr.message : String(sumErr));
+          }
         }
 
         const startBRFormatted = startDt.toLocaleDateString("pt-BR", {
@@ -574,6 +995,10 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
           scheduled: true,
           event_id: evId,
           meet_link: sendMeetLinkToClient ? (meetUrl || null) : null,
+          raw_meet_link: meetUrl || null,
+          title: String(eventBody.summary || "Reunião"),
+          start_at: startDt.toISOString(),
+          end_at: endDt.toISOString(),
           pause_after_schedule_minutes: validPauseMin,
           start_datetime: callArgs.start_datetime,
           date_formatted: startBRFormatted,
@@ -603,7 +1028,13 @@ export async function executeScheduleGoogleCalendar(ctx: CalendarToolContext): P
 
 export async function executeCheckGoogleCalendarAvailability(ctx: {
   callArgs: Record<string, unknown>;
-  agentConfig: { id?: number; schedules?: unknown; is_24h?: boolean | null; options?: Record<string, unknown> | null };
+  agentConfig: {
+    id?: number;
+    schedules?: unknown;
+    is_24h?: boolean | null;
+    options?: Record<string, unknown> | null;
+    scheduler_config?: Record<string, unknown> | null;
+  };
   clientId?: string;
   calendarDuration: number;
   callLogs: CallLogEntry[];
@@ -627,6 +1058,7 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
       };
     }
 
+    const calendarId = resolveCalendarId(agentConfig);
     const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
     if (!oauthTokens?.refresh_token) throw new Error("Agente não autenticado no Google.");
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
@@ -651,9 +1083,9 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
       const timeMax = new Date(`${targetDate}T${daySchedule.endTime}:00${tzOffset}`).toISOString();
 
       const freeBusyRes = await calendar.freebusy.query({
-        requestBody: { timeMin, timeMax, items: [{ id: "primary" }] },
+        requestBody: { timeMin, timeMax, items: [{ id: calendarId }] },
       });
-      const googleBusy = freeBusyRes.data.calendars?.["primary"]?.busy || [];
+      const googleBusy = freeBusyRes?.data?.calendars?.[calendarId]?.busy || [];
 
       let apptQuery = supabase
         .from("appointments")
@@ -719,7 +1151,11 @@ export async function executeCheckGoogleCalendarAvailability(ctx: {
 
 export async function executeListGoogleCalendarEvents(ctx: {
   callArgs: Record<string, unknown>;
-  agentConfig: { id?: number; options?: Record<string, unknown> | null };
+  agentConfig: {
+    id?: number;
+    options?: Record<string, unknown> | null;
+    scheduler_config?: Record<string, unknown> | null;
+  };
   clientId: string;
   remoteJid: string;
   callLogs: CallLogEntry[];
@@ -748,6 +1184,7 @@ export async function executeListGoogleCalendarEvents(ctx: {
       };
     }
 
+    const calendarId = resolveCalendarId(agentConfig);
     const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
     if (!oauthTokens?.refresh_token) throw new Error("Agente não autenticado no Google.");
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
@@ -781,7 +1218,7 @@ export async function executeListGoogleCalendarEvents(ctx: {
       };
     } else {
       const list = await calendar.events.list({
-        calendarId: "primary",
+        calendarId,
         timeMin,
         timeMax,
         singleEvents: true,
@@ -827,9 +1264,18 @@ export async function executeCancelGoogleCalendarEvent(ctx: {
   clientId: string;
   remoteJid: string;
   instanceName: string;
+  isTestMode?: boolean;
   callLogs: CallLogEntry[];
 }): Promise<Record<string, unknown>> {
-  const { callArgs, agentConfig, clientId, remoteJid, instanceName, callLogs } = ctx;
+  const { callArgs, agentConfig, clientId, remoteJid, instanceName, isTestMode, callLogs } = ctx;
+  if (isTestMode) {
+    callLogs.push({ role: "system", content: "[TESTE] cancel_google_calendar_event suprimido" });
+    return {
+      simulated: true,
+      cancelled: false,
+      message: "Modo teste: cancelamento real suprimido.",
+    };
+  }
   console.log("[MCP] Cancelando evento do Google Calendar ->", {
     event_id: callArgs.event_id,
     jid: maskJid(remoteJid),
@@ -840,6 +1286,7 @@ export async function executeCancelGoogleCalendarEvent(ctx: {
   };
 
   try {
+    const calendarId = resolveCalendarId(agentConfig);
     const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
     if (!oauthTokens?.refresh_token) throw new Error("Agente não autenticado no Google.");
     const auth = await getOAuthClientForAgentOptions(agentConfig.id as number, agentConfig.options || {});
@@ -872,7 +1319,7 @@ export async function executeCancelGoogleCalendarEvent(ctx: {
       });
     } else {
       await calendar.events.delete({
-        calendarId: "primary",
+        calendarId,
         eventId,
         sendUpdates: "all",
       });
@@ -933,5 +1380,416 @@ export async function executeCancelGoogleCalendarEvent(ctx: {
     content: `[Google Calendar] Cancel ${String(callArgs.event_id || "")} | Status: ${functionResultRes.cancelled ? "Sucesso" : "Falha"}`,
   });
   return functionResultRes;
+}
+
+export interface ScheduleClosingMeetingInput {
+  clientId: string;
+  remoteJid: string;
+  instanceName: string;
+  agentConfig: CalendarToolContext["agentConfig"];
+  leadRow?: Record<string, unknown> | null;
+  contactRow?: Record<string, unknown> | null;
+  callArgs?: Record<string, unknown>;
+  sessionId?: string | null;
+  isTestMode?: boolean;
+  callLogs?: CallLogEntry[];
+  onMeetingScheduled?: (pauseAfterScheduleMinutes?: number) => void;
+  horarioConfirmado?: string;
+  startDatetime?: string;
+  resumoNecessidades?: string;
+  channel?: string | null;
+  previewTracking?: (Partial<PreviewTrackRecord> & { totalDwellSeconds?: number }) | null;
+  objections?: string[];
+  partnerPttSent?: boolean;
+  commercialInterest?: {
+    recommendedTier?: string | null;
+    addOns?: string[];
+    estimatedValueBrl?: number | null;
+    indicacao?: string | null;
+  };
+}
+
+export interface ScheduleClosingMeetingResult {
+  scheduled: boolean;
+  success: boolean;
+  simulated?: boolean;
+  slot_taken?: boolean;
+  calendar_mode: "google_meet" | "local_fallback" | "simulated" | "blocked";
+  event_id: string | null;
+  meet_link: string | null;
+  start_at: string | null;
+  end_at: string | null;
+  horario_confirmado: string;
+  briefing: MeetingBriefing;
+  message: string;
+}
+
+const CLOSING_MEETING_DURATION_MINUTES = 15;
+
+async function loadPreviewTrackingForLead(
+  lead: Record<string, unknown> | null,
+): Promise<Partial<PreviewTrackRecord> | null> {
+  if (!lead) return null;
+  const bd = readRecord(lead.business_details);
+  const deploy = readRecord(bd.preview_deployment);
+  const linkStr = asCleanString(lead.link_previa) || asCleanString(deploy.trackedUrl) || "";
+  const token =
+    asCleanString(deploy.token) ||
+    linkStr.match(/\/p\/([A-Za-z0-9_-]+)/)?.[1] ||
+    null;
+  if (!token) return null;
+
+  try {
+    const { data } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", `preview_track:${token}`)
+      .maybeSingle();
+    if (!data?.value) return null;
+    const parsed = JSON.parse(String(data.value)) as Partial<PreviewTrackRecord>;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function scheduleClosingMeetingWithBriefing(
+  ctx: ScheduleClosingMeetingInput,
+): Promise<ScheduleClosingMeetingResult> {
+  const {
+    clientId,
+    remoteJid,
+    instanceName,
+    agentConfig,
+    contactRow,
+    sessionId = null,
+    isTestMode = false,
+    callLogs = [],
+    onMeetingScheduled,
+  } = ctx;
+  const callArgs = ctx.callArgs || {};
+  const tz = resolveAgentTimeZone(agentConfig);
+  const jidCandidates = buildLeadJidCandidates(remoteJid);
+
+  const horarioConfirmado = String(
+    ctx.horarioConfirmado ??
+      callArgs.horario_confirmado ??
+      ctx.startDatetime ??
+      callArgs.start_datetime ??
+      "",
+  ).trim();
+  const resumo = String(
+    ctx.resumoNecessidades ??
+      callArgs.resumo_necessidades ??
+      callArgs.necessidade ??
+      "",
+  ).trim();
+
+  let effectiveLead = ctx.leadRow ?? null;
+  if (!effectiveLead) {
+    try {
+      const { data: fetchedLead } = await supabase
+        .from("leads_extraidos")
+        .select("*")
+        .eq("client_id", clientId)
+        .in("remoteJid", jidCandidates)
+        .limit(1)
+        .maybeSingle();
+      effectiveLead = (fetchedLead as Record<string, unknown> | null) ?? null;
+    } catch {
+      effectiveLead = null;
+    }
+  }
+
+  const resolvedTracking =
+    ctx.previewTracking ?? (await loadPreviewTrackingForLead(effectiveLead));
+
+  const baseBriefing = buildMeetingBriefing({
+    remoteJid,
+    channel: ctx.channel,
+    leadRow: effectiveLead,
+    contactRow,
+    callArgs,
+    previewTracking: resolvedTracking,
+    objections: ctx.objections,
+    partnerPttSent: ctx.partnerPttSent,
+    commercialInterest: ctx.commercialInterest,
+    confirmedDateTime: horarioConfirmado || null,
+    durationMinutes: CLOSING_MEETING_DURATION_MINUTES,
+  });
+
+  if (isTestMode) {
+    callLogs.push({
+      role: "system",
+      content: `[Reunião Fechamento 15m] Reunião simulada para ${horarioConfirmado || "horário a confirmar"}`,
+    });
+    return {
+      scheduled: true,
+      success: true,
+      simulated: true,
+      calendar_mode: "simulated",
+      event_id: null,
+      meet_link: null,
+      start_at: null,
+      end_at: null,
+      horario_confirmado: horarioConfirmado,
+      briefing: baseBriefing,
+      message: `Modo teste: reunião de 15 min para ${horarioConfirmado || "o horário combinado"} simulada com briefing completo.`,
+    };
+  }
+
+  const rawStartCandidate = String(
+    ctx.startDatetime ??
+      callArgs.start_datetime ??
+      ctx.horarioConfirmado ??
+      callArgs.horario_confirmado ??
+      "",
+  ).trim();
+
+  const looksLikeIsoDate = /^\d{4}-\d{2}-\d{2}/.test(rawStartCandidate);
+  const parsedCandidate =
+    rawStartCandidate && (!looksLikeIsoDate || isValidIsoDate(rawStartCandidate.slice(0, 10)))
+      ? parseAgendaDateTime(rawStartCandidate, tz)
+      : new Date(NaN);
+  const hasValidDate = !Number.isNaN(parsedCandidate.getTime());
+
+  const leadLabel =
+    asCleanString(effectiveLead?.nome_negocio) ||
+    asCleanString(contactRow?.push_name) ||
+    baseBriefing.lead.empresa ||
+    baseBriefing.lead.nome ||
+    "Lead";
+  const meetingTitle = String(
+    callArgs.summary || `Reunião Fechamento (15 min) — ${leadLabel}`,
+  ).trim();
+  const meetingService =
+    resumo ||
+    asCleanString(callArgs.necessidade) ||
+    "Fechamento / Demonstração 15 min";
+
+  const oauthTokens = parseOAuthTokens(agentConfig.options?.google_tokens);
+  const isGoogleConnected = Boolean(oauthTokens?.refresh_token && agentConfig.id);
+
+  let usedGoogle = false;
+  let eventId: string | null = null;
+  let meetLink: string | null = null;
+  let startDt = hasValidDate
+    ? parsedCandidate
+    : new Date(Date.now() + 24 * 60 * 60 * 1000);
+  let endDt = new Date(startDt.getTime() + CLOSING_MEETING_DURATION_MINUTES * 60_000);
+  let onMeetingAlreadyFired = false;
+
+  if (isGoogleConnected && hasValidDate) {
+    const calendarAgentConfig: CalendarToolContext["agentConfig"] = {
+      ...agentConfig,
+      options: {
+        ...(agentConfig.options || {}),
+        calendar_generate_meet: true,
+      },
+    };
+    const calRes = await executeScheduleGoogleCalendar({
+      callArgs: {
+        ...callArgs,
+        start_datetime: rawStartCandidate,
+        duration_minutes: CLOSING_MEETING_DURATION_MINUTES,
+        summary: meetingTitle,
+        necessidade: meetingService,
+        nome: baseBriefing.lead.nome || undefined,
+        empresa: baseBriefing.lead.empresa || undefined,
+      },
+      agentConfig: calendarAgentConfig,
+      clientId,
+      remoteJid,
+      instanceName,
+      sessionId,
+      isTestMode: false,
+      calendarDuration: CLOSING_MEETING_DURATION_MINUTES,
+      calendarAutoCapture: {
+        empresa: true,
+        necessidade: true,
+        telefone: true,
+      },
+      necessidadeLabel: "Objetivo / Dor",
+      leadRow: effectiveLead,
+      callLogs,
+      onMeetingScheduled: (pauseMin) => {
+        onMeetingAlreadyFired = true;
+        onMeetingScheduled?.(pauseMin);
+      },
+      meetingBriefing: baseBriefing,
+      skipOwnerSummary: true,
+    });
+
+    if (calRes.slot_taken) {
+      return {
+        scheduled: false,
+        success: false,
+        slot_taken: true,
+        calendar_mode: "blocked",
+        event_id: null,
+        meet_link: null,
+        start_at: null,
+        end_at: null,
+        horario_confirmado: horarioConfirmado,
+        briefing: baseBriefing,
+        message: String(
+          calRes.message ||
+            "Esse horário já está ocupado na agenda. Ofereça outro horário livre de 15 min.",
+        ),
+      };
+    }
+
+    if (calRes.scheduled) {
+      usedGoogle = true;
+      eventId = typeof calRes.event_id === "string" ? calRes.event_id : null;
+      const rawMeet =
+        typeof calRes.raw_meet_link === "string" && calRes.raw_meet_link
+          ? calRes.raw_meet_link
+          : typeof calRes.meet_link === "string" && calRes.meet_link
+            ? calRes.meet_link
+            : null;
+      meetLink = rawMeet;
+      if (typeof calRes.start_at === "string") {
+        const parsedResStart = new Date(calRes.start_at);
+        if (!Number.isNaN(parsedResStart.getTime())) startDt = parsedResStart;
+      }
+      if (typeof calRes.end_at === "string") {
+        const parsedResEnd = new Date(calRes.end_at);
+        if (!Number.isNaN(parsedResEnd.getTime())) endDt = parsedResEnd;
+      }
+    }
+  }
+
+  const finalBriefing: MeetingBriefing = {
+    ...baseBriefing,
+    quickAccess: {
+      ...baseBriefing.quickAccess,
+      confirmedDateTime: horarioConfirmado || startDt.toISOString(),
+      startAtIso: startDt.toISOString(),
+      endAtIso: endDt.toISOString(),
+      durationMinutes: CLOSING_MEETING_DURATION_MINUTES,
+      meetLink,
+    },
+  };
+
+  if (!usedGoogle) {
+    try {
+      await supabase.from("appointments").insert({
+        client_id: clientId,
+        agent_id: agentConfig.id || null,
+        lead_id: effectiveLead?.id || null,
+        remote_jid: remoteJid,
+        instance_name: instanceName,
+        calendar_id: "whatsapp",
+        title: meetingTitle,
+        description:
+          resumo ||
+          `Reunião de 15 min confirmada (${agentConfig.name || "IA"}): ${horarioConfirmado || startDt.toISOString()}`,
+        service_name: meetingService,
+        start_at: startDt.toISOString(),
+        end_at: endDt.toISOString(),
+        status: "confirmed",
+        created_by: "ia",
+        metadata: {
+          horario_combinado: horarioConfirmado || null,
+          link_previa: finalBriefing.previewEngagement.link_previa,
+          nome_negocio: finalBriefing.lead.empresa,
+          meet_link: null,
+          meeting_briefing: finalBriefing,
+        },
+      });
+    } catch (apptErr: unknown) {
+      console.warn(
+        "[ClosingMeeting] falha ao registrar em appointments (não-fatal):",
+        apptErr instanceof Error ? apptErr.message : String(apptErr),
+      );
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    let leadUpdate = supabase
+      .from("leads_extraidos")
+      .update({
+        previa_status: "REUNIAO_AGENDADA",
+        reuniao_agendada_em: nowIso,
+        reuniao_horario_confirmado: horarioConfirmado || startDt.toISOString(),
+        reuniao_resumo: resumo || null,
+      })
+      .eq("client_id", clientId);
+
+    if (effectiveLead?.id != null) {
+      leadUpdate = leadUpdate.eq("id", effectiveLead.id);
+    } else {
+      leadUpdate = leadUpdate.in("remoteJid", jidCandidates);
+    }
+    await leadUpdate;
+  } catch (leadErr: unknown) {
+    console.warn(
+      "[ClosingMeeting] falha ao atualizar leads_extraidos (não-fatal):",
+      leadErr instanceof Error ? leadErr.message : String(leadErr),
+    );
+  }
+
+  await cancelPendingFollowupsOnInbound(supabase, clientId, remoteJid, {
+    targetStatus: "skipped",
+    reason: "Reunião de 15 min agendada",
+    updatedAtIso: nowIso,
+  });
+
+  if (!usedGoogle) {
+    await promoteLeadBySystemSignal({
+      clientId,
+      remoteJid,
+      signal: "calendar_scheduled",
+      reason: `Reunião de 15 min agendada para ${horarioConfirmado || startDt.toISOString()}.`,
+      summary: resumo || `Reunião de fechamento de 15 min agendada.`,
+    }).catch(() => {});
+  }
+
+  if (!onMeetingAlreadyFired) {
+    const schedPause = (agentConfig.scheduler_config || {}) as Record<string, unknown>;
+    const rawPauseMin = Number(schedPause.pause_after_schedule_minutes);
+    const validPauseMin = Number.isFinite(rawPauseMin) && rawPauseMin > 0 ? rawPauseMin : 0;
+    onMeetingScheduled?.(validPauseMin);
+  }
+
+  try {
+    const { sendOwnerAppointmentSummary } = await import("@/lib/owner-summary");
+    await sendOwnerAppointmentSummary({
+      kind: "agendamento",
+      agentConfig,
+      clientId,
+      remoteJid,
+      instanceName,
+      appointment: {
+        title: meetingTitle,
+        service_name: meetingService,
+        start_at: startDt.toISOString(),
+      },
+      meetingBriefing: finalBriefing,
+    });
+  } catch (sumErr: unknown) {
+    console.warn(
+      "[ClosingMeeting] resumo p/ dono falhou (não-fatal):",
+      sumErr instanceof Error ? sumErr.message : String(sumErr),
+    );
+  }
+
+  const meetNotice = meetLink
+    ? ` Link do Google Meet: ${meetLink}.`
+    : "";
+  return {
+    scheduled: true,
+    success: true,
+    calendar_mode: usedGoogle ? "google_meet" : "local_fallback",
+    event_id: eventId,
+    meet_link: meetLink,
+    start_at: startDt.toISOString(),
+    end_at: endDt.toISOString(),
+    horario_confirmado: horarioConfirmado || startDt.toISOString(),
+    briefing: finalBriefing,
+    message: `Reunião de 15 min confirmada para ${horarioConfirmado || startDt.toISOString()}.${meetNotice} Briefing completo enviado.`,
+  };
 }
 

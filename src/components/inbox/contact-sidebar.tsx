@@ -141,6 +141,8 @@ interface ContactSidebarProps {
   instanceName?: string | null;
   /** @handle do Instagram quando a conversa ou lead possuir perfil vinculado. */
   instagramHandle?: string | null;
+  canUseSites?: boolean;
+  canUseB2bEnrichment?: boolean;
 }
 
 export function ContactSidebar(props: ContactSidebarProps): React.JSX.Element {
@@ -148,7 +150,7 @@ export function ContactSidebar(props: ContactSidebarProps): React.JSX.Element {
   return <ContactSidebarContent key={JSON.stringify([clientId, contact?.id, contact?.phone, contact?.remote_jid])} {...props} />;
 }
 
-function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpdate, sessionId, instanceName, instagramHandle }: ContactSidebarProps): React.JSX.Element {
+function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpdate, sessionId, instanceName, instagramHandle, canUseSites = false, canUseB2bEnrichment = false }: ContactSidebarProps): React.JSX.Element {
   const mounted = useRef(false);
   const latestContact = useRef(contact);
   useEffect(() => { latestContact.current = contact; }, [contact]);
@@ -930,15 +932,19 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
 
                   <div className="pt-2 border-t border-border/60 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleLeadDossier(lead.id)}
-                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary hover:underline cursor-pointer"
-                      >
-                        <Building2 className="h-3 w-3" />
-                        <span>Raio-X empresarial</span>
-                        <ChevronDown className={cn("h-3 w-3 transition-transform", dossierOpen && "rotate-180")} />
-                      </button>
+                      {(canUseB2bEnrichment || canUseSites) ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleLeadDossier(lead.id)}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                        >
+                          <Building2 className="h-3 w-3" />
+                          <span>Raio-X empresarial</span>
+                          <ChevronDown className={cn("h-3 w-3 transition-transform", dossierOpen && "rotate-180")} />
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">Dados do lead</span>
+                      )}
 
                       <a
                         href={`/leads?openLeadId=${lead.id}`}
@@ -950,7 +956,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                       </a>
                     </div>
 
-                    {dossierOpen && (
+                    {(canUseB2bEnrichment || canUseSites) && dossierOpen && (
                       <div className="rounded-md bg-card border border-border/70 p-2.5 text-[11px] space-y-1.5">
                         {dossierLoading ? (
                           <p className="text-muted-foreground flex items-center gap-1.5">
@@ -975,12 +981,12 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                                 {leadDossier.telefoneAlternativoFormatted}
                               </p>
                             )}
-                            {leadDossier.cnpj && (
+                            {canUseB2bEnrichment && leadDossier.cnpj && (
                               <p className="text-foreground tabular-nums">
                                 <span className="text-muted-foreground">CNPJ:</span> {leadDossier.cnpj}
                               </p>
                             )}
-                            {(leadDossier.porte || leadDossier.anosEmpresa !== null) && (
+                            {canUseB2bEnrichment && (leadDossier.porte || leadDossier.anosEmpresa !== null) && (
                               <p className="text-foreground">
                                 <span className="text-muted-foreground">Perfil:</span>{" "}
                                 {[
@@ -991,12 +997,12 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                                   .join(" · ")}
                               </p>
                             )}
-                            {leadDossier.siteStatusLabel && (
+                            {canUseSites && leadDossier.siteStatusLabel && (
                               <p className="text-foreground">
                                 <span className="text-muted-foreground">Site:</span> {leadDossier.siteStatusLabel}
                               </p>
                             )}
-                            {leadDossier.qualificationScore !== null && (
+                            {canUseB2bEnrichment && leadDossier.qualificationScore !== null && (
                               <p className="text-foreground tabular-nums">
                                 <span className="text-muted-foreground">Score ICP:</span>{" "}
                                 {leadDossier.qualificationScore}/100
@@ -1005,7 +1011,9 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                           </>
                         ) : (
                           <p className="text-muted-foreground">
-                            Sem dados extras auditados ainda. Abra a Ficha CRM para auditar CNPJ e site gratuitamente.
+                            {canUseB2bEnrichment
+                              ? "Sem dados extras auditados ainda. Abra a Ficha CRM para auditar CNPJ e site gratuitamente."
+                              : "Sem dados adicionais preenchidos. Abra a Ficha CRM para completar."}
                           </p>
                         )}
                       </div>

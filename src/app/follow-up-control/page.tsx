@@ -40,6 +40,26 @@ const DEFAULT_CONFIG: FollowUpConfig = {
   enabled: false,
   follow_up_1h_enabled: true,
   follow_up_1h_delay_minutes: 60,
+  follow_up_1h_template:
+    "{{nome}}, sei que a rotina é corrida em {{ramo}}.\n\nPassando rapidinho para confirmar se ficou alguma dúvida sobre nosso atendimento. Posso te ajudar agora?",
+  follow_up_4h_enabled: true,
+  follow_up_4h_delay_minutes: 240,
+  follow_up_4h_template:
+    "Passando novamente por aqui hoje, {{nome}}.\n\nSe ainda fizer sentido conversarmos sobre o seu atendimento, me avisa o melhor horário!",
+  follow_up_24h_enabled: true,
+  follow_up_24h_delay_minutes: 1440,
+  follow_up_24h_template:
+    "{{nome}}, sei que o dia a dia é corrido.\n\nAinda faz sentido seguirmos com o atendimento para a {{nome_empresa}} ou prefere falar em outro momento?",
+  follow_up_48h_enabled: true,
+  follow_up_48h_delay_minutes: 2880,
+  follow_up_48h_template:
+    "{{nome}}, entendo se não faz sentido agora.\n\nVou encerrar os avisos automáticos por aqui. Se precisar da {{nome_empresa}} ou quiser retomar depois, é só chamar!",
+};
+
+const SITE_SELLER_DEFAULT_CONFIG: FollowUpConfig = {
+  enabled: false,
+  follow_up_1h_enabled: true,
+  follow_up_1h_delay_minutes: 60,
   follow_up_1h_template: "{{nome}}, sei que a rotina é corrida em {{ramo}}.\n\nA prévia do site tá pronta aqui — é só dar um clique rápido quando tiver um minuto. Quer que eu mande?",
   follow_up_4h_enabled: true,
   follow_up_4h_delay_minutes: 240,
@@ -64,7 +84,13 @@ export default function FollowUpControlPage() {
   const [loadedAgentId, setLoadedAgentId] = useState<number | null>(null);
   const [workerStatus, setWorkerStatus] = useState<"unknown" | "enabled" | "disabled" | "db_pending">("unknown");
   const [workerHint, setWorkerHint] = useState<string | null>(null);
-  const { clientId } = useClientSession();
+  const { session, clientId } = useClientSession();
+  const isSiteSeller =
+    Boolean(session?.isAdmin && !session?.impersonating) ||
+    (!session?.impersonating &&
+      (session?.features?.prospeccao_sites === true ||
+        session?.features?.sarah_sites_closer === true));
+  const activeDefaultConfig = isSiteSeller ? SITE_SELLER_DEFAULT_CONFIG : DEFAULT_CONFIG;
   const canSaveConfig = loadedAgentId === selectedAgentId && loadedAgentId !== null;
   function toast(message: { title: string; description?: string; variant?: string }): void {
     if (message.variant === "destructive") notify.error(message.title, { description: message.description });
@@ -163,16 +189,16 @@ export default function FollowUpControlPage() {
         enabled: followUpConfig.enabled ?? false,
         follow_up_1h_enabled: followUpConfig.follow_up_1h_enabled ?? true,
         follow_up_1h_delay_minutes: followUpConfig.follow_up_1h_delay_minutes ?? 60,
-        follow_up_1h_template: followUpConfig.follow_up_1h_template ?? DEFAULT_CONFIG.follow_up_1h_template,
+        follow_up_1h_template: followUpConfig.follow_up_1h_template ?? activeDefaultConfig.follow_up_1h_template,
         follow_up_4h_enabled: followUpConfig.follow_up_4h_enabled ?? true,
         follow_up_4h_delay_minutes: followUpConfig.follow_up_4h_delay_minutes ?? 240,
-        follow_up_4h_template: followUpConfig.follow_up_4h_template ?? DEFAULT_CONFIG.follow_up_4h_template,
+        follow_up_4h_template: followUpConfig.follow_up_4h_template ?? activeDefaultConfig.follow_up_4h_template,
         follow_up_24h_enabled: followUpConfig.follow_up_24h_enabled ?? true,
         follow_up_24h_delay_minutes: followUpConfig.follow_up_24h_delay_minutes ?? 1440,
-        follow_up_24h_template: followUpConfig.follow_up_24h_template ?? DEFAULT_CONFIG.follow_up_24h_template,
+        follow_up_24h_template: followUpConfig.follow_up_24h_template ?? activeDefaultConfig.follow_up_24h_template,
         follow_up_48h_enabled: followUpConfig.follow_up_48h_enabled ?? true,
         follow_up_48h_delay_minutes: followUpConfig.follow_up_48h_delay_minutes ?? 2880,
-        follow_up_48h_template: followUpConfig.follow_up_48h_template ?? DEFAULT_CONFIG.follow_up_48h_template,
+        follow_up_48h_template: followUpConfig.follow_up_48h_template ?? activeDefaultConfig.follow_up_48h_template,
       });
       setLoadedAgentId(agentId);
     } catch (err: any) {
@@ -252,7 +278,7 @@ export default function FollowUpControlPage() {
 
   function resetToDefaults() {
     if (confirm("Tem certeza que deseja restaurar as configurações padrão?")) {
-      setConfig(DEFAULT_CONFIG);
+      setConfig(activeDefaultConfig);
       toast({
         title: "Restaurado",
         description: "Configurações padrão restauradas. Clique em Salvar para aplicar."

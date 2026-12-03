@@ -53,15 +53,35 @@ export interface IntelligentFollowupTemplates {
   scheduled_callback: string;
 }
 
+export type FollowupStrategyPreset =
+  | "felipe_consultive"
+  | "sites_closer_aula"
+  | "generic_neutral"
+  | "custom";
+
+export interface NicheSaturdayRules {
+  mode: "agent_default" | "smart_by_niche";
+  saturday_morning_start?: string; // default "09:00"
+  saturday_morning_end?: string; // default "13:00"
+  allow_saturday_niches?: string[];
+  block_saturday_niches?: string[];
+}
+
 export interface IntelligentFollowupStrategyConfig {
   enabled: boolean;
-  preset: "felipe_consultive" | "custom";
+  preset: FollowupStrategyPreset;
   cold_delays_days: number[];
   post_preview_delays_days: number[];
   max_attempts: number;
+  max_attempts_cold?: number;
+  max_attempts_post_preview?: number;
   min_interval_hours: number;
   business_hours: IntelligentFollowupBusinessHours;
   weekend_guard: WeekendGuardSetting;
+  niche_saturday_rules?: NicheSaturdayRules;
+  allow_same_day_for_secretary?: boolean;
+  secretary_same_day_delay_hours?: number;
+  use_initial_hook?: boolean;
   daily_cap_per_instance: number;
   daily_cap_per_tenant: number;
   allow_after_human_handoff_post_preview: boolean;
@@ -252,6 +272,122 @@ export const FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyCon
   },
 };
 
+export const PREVIEW_OWED_STATUSES = [
+  "PREVIA_SOLICITADA",
+  "GERANDO_WORKSPACE",
+  "EXECUTANDO_OPENCODE",
+  "FAZENDO_DEPLOY",
+  "INSPECIONANDO_QA",
+  "PREVIA_RETRY_PENDENTE",
+  "PREVIA_AGUARDANDO_ENTREGA",
+  "PREVIA_FALHA_DEFINITIVA",
+] as const;
+
+const PREVIEW_OWED_STATUS_SET = new Set<string>(PREVIEW_OWED_STATUSES);
+
+export const SITES_CLOSER_AULA_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  enabled: true,
+  preset: "sites_closer_aula",
+  cold_delays_days: [3, 7],
+  post_preview_delays_days: [1, 4, 7, 14],
+  max_attempts: 3,
+  max_attempts_cold: 2,
+  max_attempts_post_preview: 3,
+  min_interval_hours: 24,
+  business_hours: {
+    start: "08:30",
+    end: "19:30",
+    timezone: "America/Sao_Paulo",
+  },
+  weekend_guard: "sunday_only",
+  niche_saturday_rules: {
+    mode: "smart_by_niche",
+    saturday_morning_start: "09:00",
+    saturday_morning_end: "13:00",
+  },
+  allow_same_day_for_secretary: true,
+  secretary_same_day_delay_hours: 5,
+  use_initial_hook: true,
+  daily_cap_per_instance: 25,
+  daily_cap_per_tenant: 80,
+  allow_after_human_handoff_post_preview: true,
+  human_handoff_cooldown_hours: 24,
+  breakup_on_last_step: true,
+  ai_contextual_enabled: true,
+  tone_instructions:
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo, humano e direto. Sem asteriscos, sem emojis excessivos, sem pressão. NUNCA ofereça ajustes grátis nem prometa áudios de 30s. Após entrega da prévia, conduza para ver o material e marcar a conversa rápida de 15 minutos.",
+  templates: {
+    cold: [
+      "{{saudacao}}! {{gancho_inicial}} Faz sentido te mostrar uma prévia personalizada para a {{empresa_curta}} sem compromisso?",
+      "{{saudacao}}! Sei que a rotina é corrida, então vou encerrar por aqui para não incomodar. Se quiser ver a ideia de presença digital da {{empresa_curta}}, me avisa. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Passando só para confirmar se você conseguiu abrir a prévia da {{empresa_curta}} certinho aí no celular.",
+      "{{saudacao}}! Deixei a prévia da {{empresa_curta}} separada aqui pra você dar uma olhada rápida. Consegue conferir hoje e alinharmos em 15 minutos?",
+      "{{saudacao}}! Vou liberar o espaço da prévia da {{empresa_curta}} amanhã para não ocupar sua agenda. Se quiser ver ainda hoje, é só chamar por aqui!",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você chegou a abrir a prévia da {{empresa_curta}}. O que achou da estrutura inicial?",
+      "{{saudacao}}! Sobre a prévia da {{empresa_curta}} que você conferiu: consigo te mostrar em 15 minutos como colocamos ela no ar no domínio próprio de vocês. Qual melhor horário amanhã?",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento da prévia da {{empresa_curta}}, mas se quiser colocar no ar quando for melhor, continuo à disposição. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada nas condições da {{empresa_curta}}? Se tiver qualquer dúvida sobre prazo de entrega ou pagamento, me chama aqui.",
+      "{{saudacao}}! Passando só para saber se as condições da {{empresa_curta}} fizeram sentido ou se prefere tirar alguma dúvida em 15 minutos.",
+      "{{saudacao}}! Para não insistir demais, vou encerrar o acompanhamento por aqui. Se quiser retomar o projeto da {{empresa_curta}}, continuo à disposição!",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui para retomarmos sobre a {{empresa_curta}}. Tudo certo por aí?",
+  },
+};
+
+export const GENERIC_NEUTRAL_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  enabled: true,
+  preset: "generic_neutral",
+  cold_delays_days: [3, 6, 9],
+  post_preview_delays_days: [1, 3, 6],
+  max_attempts: 3,
+  min_interval_hours: 24,
+  business_hours: {
+    start: "08:30",
+    end: "19:30",
+    timezone: "America/Sao_Paulo",
+  },
+  weekend_guard: "sunday_only",
+  daily_cap_per_instance: 25,
+  daily_cap_per_tenant: 80,
+  allow_after_human_handoff_post_preview: false,
+  human_handoff_cooldown_hours: 24,
+  breakup_on_last_step: true,
+  ai_contextual_enabled: true,
+  tone_instructions:
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom atencioso, consultivo e respeitoso sem parecer insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
+  templates: {
+    cold: [
+      "{{saudacao}}! Passando rapidinho só para saber se você chegou a ver minha última mensagem. Faz sentido conversarmos por aqui?",
+      "{{saudacao}}! Sei que a rotina é corrida, então vou ser breve: ainda vale retomarmos nosso atendimento por aqui?",
+      "{{saudacao}}! Prometo não te incomodar mais por aqui. Se em algum momento quiser retomar a conversa, é só me dar um toque. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Passando só para confirmar se você recebeu as informações que enviei anteriormente.",
+      "{{saudacao}}! Se tiver qualquer dúvida sobre o que conversamos, fico à disposição por aqui.",
+      "{{saudacao}}! Para não te incomodar, vou encerrar o acompanhamento por aqui, mas continuo à disposição se precisar.",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você conferiu o material enviado. Ficou alguma dúvida ou ponto que gostaria de alinhar?",
+      "{{saudacao}}! Se quiser conversar sobre os próximos passos, me avisa por aqui que alinhamos tudo certinho.",
+      "{{saudacao}}! Deixo o convite aberto: se quiser avançar quando for melhor para você, é só chamar por aqui. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada nas condições que te enviei? Se tiver qualquer dúvida, me chama aqui.",
+      "{{saudacao}}! Passando só para saber se as condições enviadas fizeram sentido ou se prefere alinhar algum ponto antes de avançarmos.",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento para não incomodar, mas se quiser retomar a conversa, continuo à disposição.",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui para retomarmos nossa conversa. Tudo certo por aí?",
+  },
+};
+
 const TERMINAL_LEAD_STATUSES = new Set([
   "sem_interesse",
   "perdido",
@@ -428,11 +564,28 @@ function normalizeHhMm(raw: unknown, fallback: string): string {
  */
 export function normalizeIntelligentFollowupStrategy(
   raw: unknown,
+  opts?: { isGenericTenant?: boolean },
 ): IntelligentFollowupStrategyConfig {
   const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const preset: "felipe_consultive" | "custom" =
-    src.preset === "felipe_consultive" ? "felipe_consultive" : "custom";
-  const base = FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY;
+  const isGenericTenant = Boolean(opts?.isGenericTenant);
+  const rawPreset = typeof src.preset === "string" ? src.preset.trim() : "";
+  const preset: FollowupStrategyPreset = isGenericTenant
+    ? rawPreset === "custom"
+      ? "custom"
+      : "generic_neutral"
+    : rawPreset === "sites_closer_aula"
+      ? "sites_closer_aula"
+      : rawPreset === "felipe_consultive"
+        ? "felipe_consultive"
+        : rawPreset === "generic_neutral" || rawPreset === "neutral"
+          ? "generic_neutral"
+          : "custom";
+  const base =
+    !isGenericTenant && preset === "sites_closer_aula"
+      ? SITES_CLOSER_AULA_FOLLOWUP_STRATEGY
+      : !isGenericTenant && preset === "felipe_consultive"
+        ? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY
+        : GENERIC_NEUTRAL_FOLLOWUP_STRATEGY;
 
   const bhRaw = src.business_hours && typeof src.business_hours === "object"
     ? (src.business_hours as Record<string, unknown>)
@@ -456,12 +609,53 @@ export function normalizeIntelligentFollowupStrategy(
       ? wgRaw
       : base.weekend_guard;
 
+  const rawSatRules =
+    !isGenericTenant && src.niche_saturday_rules && typeof src.niche_saturday_rules === "object"
+      ? (src.niche_saturday_rules as Record<string, unknown>)
+      : null;
+  const nicheSaturdayRules: NicheSaturdayRules | undefined = !isGenericTenant
+    ? rawSatRules
+      ? {
+          mode: rawSatRules.mode === "smart_by_niche" ? "smart_by_niche" : "agent_default",
+          saturday_morning_start: normalizeHhMm(rawSatRules.saturday_morning_start, "09:00"),
+          saturday_morning_end: normalizeHhMm(rawSatRules.saturday_morning_end, "13:00"),
+          ...(Array.isArray(rawSatRules.allow_saturday_niches)
+            ? {
+                allow_saturday_niches: rawSatRules.allow_saturday_niches.filter(
+                  (v): v is string => typeof v === "string" && v.trim().length > 0,
+                ),
+              }
+            : {}),
+          ...(Array.isArray(rawSatRules.block_saturday_niches)
+            ? {
+                block_saturday_niches: rawSatRules.block_saturday_niches.filter(
+                  (v): v is string => typeof v === "string" && v.trim().length > 0,
+                ),
+              }
+            : {}),
+        }
+      : base.niche_saturday_rules
+        ? { ...base.niche_saturday_rules }
+        : undefined
+    : undefined;
+
+  const maxAttemptsCold =
+    src.max_attempts_cold !== undefined
+      ? clampNumber(src.max_attempts_cold, base.max_attempts_cold ?? base.max_attempts, 1, 6)
+      : base.max_attempts_cold;
+  const maxAttemptsPostPreview =
+    src.max_attempts_post_preview !== undefined
+      ? clampNumber(src.max_attempts_post_preview, base.max_attempts_post_preview ?? base.max_attempts, 1, 6)
+      : base.max_attempts_post_preview;
+
   return {
     enabled: Boolean(src.enabled),
     preset,
     cold_delays_days: normalizeDelayArray(src.cold_delays_days, base.cold_delays_days),
     post_preview_delays_days: normalizeDelayArray(src.post_preview_delays_days, base.post_preview_delays_days),
     max_attempts: clampNumber(src.max_attempts, base.max_attempts, 1, 6),
+    ...(maxAttemptsCold !== undefined ? { max_attempts_cold: maxAttemptsCold } : {}),
+    ...(maxAttemptsPostPreview !== undefined ? { max_attempts_post_preview: maxAttemptsPostPreview } : {}),
     min_interval_hours: clampNumber(src.min_interval_hours, base.min_interval_hours, 4, 168),
     business_hours: {
       start: normalizeHhMm(bhRaw.start, base.business_hours.start),
@@ -472,6 +666,31 @@ export function normalizeIntelligentFollowupStrategy(
           : base.business_hours.timezone,
     },
     weekend_guard: weekendGuard,
+    ...(nicheSaturdayRules ? { niche_saturday_rules: nicheSaturdayRules } : {}),
+    ...(src.allow_same_day_for_secretary !== undefined || base.allow_same_day_for_secretary !== undefined
+      ? {
+          allow_same_day_for_secretary:
+            src.allow_same_day_for_secretary !== undefined
+              ? Boolean(src.allow_same_day_for_secretary)
+              : Boolean(base.allow_same_day_for_secretary),
+        }
+      : {}),
+    ...(src.secretary_same_day_delay_hours !== undefined || base.secretary_same_day_delay_hours !== undefined
+      ? {
+          secretary_same_day_delay_hours: clampNumber(
+            src.secretary_same_day_delay_hours,
+            base.secretary_same_day_delay_hours ?? 5,
+            2,
+            8,
+          ),
+        }
+      : {}),
+    ...(src.use_initial_hook !== undefined || base.use_initial_hook !== undefined
+      ? {
+          use_initial_hook:
+            src.use_initial_hook !== undefined ? Boolean(src.use_initial_hook) : Boolean(base.use_initial_hook),
+        }
+      : {}),
     daily_cap_per_instance: clampNumber(src.daily_cap_per_instance, base.daily_cap_per_instance, 1, 200),
     daily_cap_per_tenant: clampNumber(src.daily_cap_per_tenant, base.daily_cap_per_tenant, 1, 1000),
     allow_after_human_handoff_post_preview: Boolean(src.allow_after_human_handoff_post_preview),
@@ -607,14 +826,18 @@ export function buildLegacyFollowUpConfigFromStrategy(
         : stage === "proposal_sent_silent"
           ? strategy.templates.proposal_sent
           : strategy.templates.cold;
+  const fallbackColdPool =
+    strategy.preset === "sites_closer_aula"
+      ? SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.cold
+      : strategy.preset === "felipe_consultive"
+        ? FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold
+        : GENERIC_NEUTRAL_FOLLOWUP_STRATEGY.templates.cold;
   const pickTpl = (idx: number): string =>
     tplPool[idx] ||
     tplPool[tplPool.length - 1] ||
-    FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold[
-      Math.min(idx, FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold.length - 1)
-    ];
+    fallbackColdPool[Math.min(idx, fallbackColdPool.length - 1)];
 
-  const toSafeMinutes = (days: number): number => Math.min(10080, Math.max(60, Math.round(days * 1440)));
+  const toSafeMinutes = (days: number): number => Math.min(43200, Math.max(60, Math.round(days * 1440)));
   const d1 = computeFollowupStepDelayDays(strategy, 1, stage);
   const d2 = computeFollowupStepDelayDays(strategy, 2, stage);
   const d3 = computeFollowupStepDelayDays(strategy, 3, stage);
@@ -772,14 +995,82 @@ function parseHhMmToMinutes(hhmm: string): number {
   return (Number.isFinite(h) ? h : 8) * 60 + (Number.isFinite(m) ? m : 30);
 }
 
+const GATEKEEPER_SECRETARY_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:sou\s+(?:a\s+|o\s+)?(?:secret[aá]ri[ao]|recepcionista|atendente|assistente)|aqui\s+[eé]\s+(?:da\s+|do\s+)?(?:recep[cç][aã]o|secretaria|atendimento))\b/i,
+  /\b(?:vou\s+(?:passar|encaminhar|repassar|transferir|anotar|avisar)|posso\s+(?:anotar|repassar)\s+(?:o\s+)?recado|deix[ae]\s+(?:o\s+)?(?:seu\s+)?recado)\b/i,
+  /\b(?:o\s+dr\.?|a\s+dra\.?|o\s+respons[aá]vel|a\s+respons[aá]vel|o\s+dono|a\s+dona|o\s+gerente|a\s+gerente|o\s+m[eé]dico|a\s+m[eé]dica|o\s+doutor|a\s+doutora|ele|ela)\s+(?:est[aá]\s+(?:em\s+(?:atendimento|consulta|reuni[aã]o|cirurgia|procedimento)|ocupad[oa]|ausente|fora)|n[aã]o\s+(?:pode\s+atender|est[aá]\s+no\s+momento)|j[aá]\s+te\s+retorna|assim\s+que\s+(?:ele|ela)\s+voltar)\b/i,
+];
+
 /**
- * Avalia expediente (ex: 08:30–19:30 BRT) + guarda de fim de semana (`sunday_only` / `sat_sun`)
+ * Detecta deterministicamente se o interlocutor na conversa é uma secretária/recepcionista
+ * atuando como filtro (exceção de follow-up no mesmo dia permitida uma única vez).
+ */
+export function detectGatekeeperSecretary(
+  input: string | ReadonlyArray<FollowupHistoryMessage>,
+): { isSecretary: boolean; reason: string | null } {
+  const texts =
+    typeof input === "string"
+      ? [input]
+      : input
+          .filter((m) => isChatRowInbound(m as { sender_type?: string | null; is_from_me?: boolean | null }))
+          .slice(-6)
+          .map((m) => String(m.content || "").trim())
+          .filter(Boolean);
+
+  for (const txt of texts) {
+    for (const rx of GATEKEEPER_SECRETARY_PATTERNS) {
+      if (rx.test(txt)) {
+        return { isSecretary: true, reason: "secretary_gatekeeper_detected" };
+      }
+    }
+  }
+  return { isSecretary: false, reason: null };
+}
+
+const STRICT_B2B_SATURDAY_BLOCKED_RE =
+  /\b(?:contabil(?:idade)?|cont[aá]bil|contador(?:es)?|advocacia|escrit[oó]rio\s+de\s+advocacia|ind[uú]stri(?:a|al)|metal[uú]rgica|f[aá]brica|manufatura|distribuidora|atacad(?:o|ista)|log[ií]stica|transportadora|consultoria\s+empresarial|engenharia\s+corporativa|ti\s+corporativo|software\s+b2b|b2b|holding)\b/i;
+
+const SATURDAY_MORNING_ALLOWED_RE =
+  /\b(?:m[eé]dic[oa]?|cl[ií]nica|sa[uú]de|odonto(?:logia)?|dentista|psic[oó]log|fisioterap|nutricion|veterin[aá]r|pet\s*shop|est[eé]tica|sal[aã]o|barbearia|beleza|manicure|spa|com[eé]rcio|loja|servi[cç]o|assist[eê]ncia|oficina|climatiza|ar\s+condicionado|academia|pilates|crossfit|personal|gastronomia|restaurante|pizzaria|hamburgueria|padaria|cafeteria|lanchonete|doceria|confeitaria|imobili[aá]ria|corretor)\b/i;
+
+export function classifySaturdayPolicyForLead(
+  lead: EvaluateFollowupLocksInput["lead"] | null | undefined,
+  rules?: NicheSaturdayRules | null,
+): "saturday_morning_allowed" | "saturday_blocked" {
+  const haystack = [lead?.ramo_negocio, lead?.categoria, lead?.nome_negocio]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ")
+    .toLowerCase();
+
+  if (rules?.block_saturday_niches?.length) {
+    for (const kw of rules.block_saturday_niches) {
+      if (kw && haystack.includes(kw.toLowerCase())) return "saturday_blocked";
+    }
+  }
+  if (rules?.allow_saturday_niches?.length) {
+    for (const kw of rules.allow_saturday_niches) {
+      if (kw && haystack.includes(kw.toLowerCase())) return "saturday_morning_allowed";
+    }
+  }
+
+  if (haystack && STRICT_B2B_SATURDAY_BLOCKED_RE.test(haystack) && !SATURDAY_MORNING_ALLOWED_RE.test(haystack)) {
+    return "saturday_blocked";
+  }
+  return "saturday_morning_allowed";
+}
+
+/**
+ * Avalia expediente (ex: 08:30–19:30 BRT) + guarda de fim de semana (`sunday_only` / `sat_sun` / `niche_saturday_rules`)
  * e calcula o próximo timestamp exato de abertura da janela comercial.
  */
 export function evaluateBusinessWindow(
   now: Date,
   businessHours: IntelligentFollowupBusinessHours,
   weekendGuard: WeekendGuardSetting,
+  opts?: {
+    nicheSaturdayRules?: NicheSaturdayRules | null;
+    lead?: EvaluateFollowupLocksInput["lead"] | null;
+  },
 ): { allowed: boolean; reason: string; nextWindowIso?: string } {
   const tz = businessHours.timezone || "America/Sao_Paulo";
   const startMin = parseHhMmToMinutes(businessHours.start || "08:30");
@@ -787,26 +1078,43 @@ export function evaluateBusinessWindow(
   const cur = getZonedParts(now, tz);
   const curMin = cur.hour * 60 + cur.minute;
 
-  const isDayBlocked = (weekday: number): boolean => {
-    if (weekendGuard === "sunday_only") return weekday === 0;
-    if (weekendGuard === "sat_sun") return weekday === 0 || weekday === 6;
-    return false;
+  const smartNicheMode = opts?.nicheSaturdayRules?.mode === "smart_by_niche";
+  const satStartMin = parseHhMmToMinutes(opts?.nicheSaturdayRules?.saturday_morning_start || "09:00");
+  const satEndMin = parseHhMmToMinutes(opts?.nicheSaturdayRules?.saturday_morning_end || "13:00");
+  const satPolicy = smartNicheMode ? classifySaturdayPolicyForLead(opts?.lead, opts?.nicheSaturdayRules) : null;
+
+  const getDayBounds = (weekday: number): { blocked: boolean; dayStartMin: number; dayEndMin: number } => {
+    if (smartNicheMode && weekday === 6) {
+      if (weekendGuard === "sat_sun" || satPolicy === "saturday_blocked") {
+        return { blocked: true, dayStartMin: startMin, dayEndMin: endMin };
+      }
+      return { blocked: false, dayStartMin: satStartMin, dayEndMin: satEndMin };
+    }
+    if (weekendGuard === "sunday_only") {
+      return { blocked: weekday === 0, dayStartMin: startMin, dayEndMin: endMin };
+    }
+    if (weekendGuard === "sat_sun") {
+      return { blocked: weekday === 0 || weekday === 6, dayStartMin: startMin, dayEndMin: endMin };
+    }
+    return { blocked: false, dayStartMin: startMin, dayEndMin: endMin };
   };
 
-  if (!isDayBlocked(cur.weekday) && curMin >= startMin && curMin < endMin) {
+  const todayBounds = getDayBounds(cur.weekday);
+  if (!todayBounds.blocked && curMin >= todayBounds.dayStartMin && curMin < todayBounds.dayEndMin) {
     return { allowed: true, reason: "within_business_hours" };
   }
 
-  // Avança minuto a minuto em saltos de 15 min / dia até achar a próxima abertura exata na timezone
+  // Avança minuto a minuto em saltos de dia até achar a próxima abertura exata na timezone
   const probe = new Date(now.getTime());
   for (let dayOffset = 0; dayOffset <= 8; dayOffset++) {
     const candidateDay = new Date(now.getTime() + dayOffset * 24 * 60 * 60 * 1000);
     const p = getZonedParts(candidateDay, tz);
-    if (isDayBlocked(p.weekday)) continue;
-    if (dayOffset === 0 && curMin >= endMin) continue;
+    const b = getDayBounds(p.weekday);
+    if (b.blocked) continue;
+    if (dayOffset === 0 && curMin >= b.dayEndMin) continue;
 
-    // Aproxima o horário de abertura `startMin` nessa data
-    const targetMin = startMin;
+    // Aproxima o horário de abertura nessa data
+    const targetMin = b.dayStartMin;
     const diffMinutes = dayOffset === 0 ? Math.max(1, targetMin - curMin) : targetMin - curMin + dayOffset * 1440;
     probe.setTime(now.getTime() + diffMinutes * 60 * 1000);
     // Ajuste fino caso haja diferença de DST
@@ -818,7 +1126,9 @@ export function evaluateBusinessWindow(
     }
     return {
       allowed: false,
-      reason: isDayBlocked(cur.weekday) ? "weekend_guard_blocked" : "outside_business_hours",
+      reason: todayBounds.blocked || (smartNicheMode && cur.weekday === 6 && curMin >= todayBounds.dayEndMin)
+        ? "weekend_guard_blocked"
+        : "outside_business_hours",
       nextWindowIso: probe.toISOString(),
     };
   }
@@ -898,9 +1208,10 @@ export function classifyFollowupStage(params: {
   if (
     status === "previa_solicitada" ||
     status === "previa_aceita" ||
-    previaStatus === "PREVIA_SOLICITADA" ||
+    PREVIEW_OWED_STATUS_SET.has(previaStatus) ||
     previaStatus === "PREVIA_ACEITA_X1" ||
-    previaStatus === "GERANDO"
+    previaStatus === "GERANDO" ||
+    previaStatus === "PREVIA_FALHOU"
   ) {
     return "do_not_send";
   }
@@ -985,9 +1296,20 @@ export function evaluateIntelligentFollowupLocks(
     String(input.lead?.telefone || "").replace(/\D/g, "").length >= 10;
   const waFallbackEnabled = input.instagramFollowupWaFallback !== false;
 
+  const isColdStage = stage === "no_reply_after_open" || stage === "replied_no_offer";
+  const isPostPreviewStageForLimits =
+    stage === "preview_sent_not_opened" ||
+    stage === "preview_opened_silent" ||
+    stage === "proposal_sent_silent";
+  const stageMaxAttempts = isColdStage
+    ? input.strategy.max_attempts_cold ?? input.strategy.max_attempts
+    : isPostPreviewStageForLimits
+      ? input.strategy.max_attempts_post_preview ?? input.strategy.max_attempts
+      : input.strategy.max_attempts;
+
   const isBreakupStep =
     input.strategy.breakup_on_last_step &&
-    input.attemptsSent + 1 >= input.strategy.max_attempts;
+    input.attemptsSent + 1 >= stageMaxAttempts;
 
   const finish = (
     blocking: FollowupGuardCheck | null,
@@ -1092,7 +1414,13 @@ export function evaluateIntelligentFollowupLocks(
     const isPausedManual =
       botStatus === "paused_manual" ||
       botStatus === "human_takeover" ||
-      (botStatus === "bot_paused" && (pausedBy === "human" || pausedBy === "manual"));
+      pausedBy === "paused_manual" ||
+      pausedBy === "bot_paused" ||
+      (botStatus === "bot_paused" &&
+        (pausedBy === "human" ||
+          pausedBy === "manual" ||
+          pausedBy === "manual_preview_delivery" ||
+          pausedBy === "sarah_preview_accepted"));
     const recentManualPause =
       isPausedManual && (!Number.isFinite(pausedAtMs) || nowMs - pausedAtMs < cooldownMs);
 
@@ -1168,7 +1496,7 @@ export function evaluateIntelligentFollowupLocks(
   // TRAVA 6: Limite máximo de tentativas + intervalo mínimo real entre follow-ups
   // No Instagram (janela 24h Meta): máx. 1 toque suave dentro da janela (T+18h..20h).
   {
-    const effectiveMaxAttempts = isInstagramChannel ? 1 : input.strategy.max_attempts;
+    const effectiveMaxAttempts = isInstagramChannel ? 1 : stageMaxAttempts;
     if (!isScheduledCallbackDue && input.attemptsSent >= effectiveMaxAttempts) {
       const check: FollowupGuardCheck = {
         lockNumber: 6,
@@ -1177,7 +1505,7 @@ export function evaluateIntelligentFollowupLocks(
         action: "cancel",
         reason: isInstagramChannel
           ? "Limite de 1 toque suave na janela de 24h do Instagram já atingido."
-          : `Limite máximo de ${input.strategy.max_attempts} tentativas atingido.`,
+          : `Limite máximo de ${effectiveMaxAttempts} tentativas atingido.`,
       };
       checks.push(check);
       return finish(check, {
@@ -1192,9 +1520,23 @@ export function evaluateIntelligentFollowupLocks(
       input.lastFollowupSentAt ? new Date(input.lastFollowupSentAt).getTime() : 0,
       lastOutboundMsg?.created_at ? new Date(lastOutboundMsg.created_at).getTime() : 0,
     );
+    const hasInboundMessage = sortedChrono.some((m) =>
+      isChatRowInbound(m as { sender_type?: string | null; is_from_me?: boolean | null }),
+    );
+    const isSecretaryGatekeeper =
+      input.strategy.allow_same_day_for_secretary === true &&
+      input.attemptsSent === 0 &&
+      hasInboundMessage &&
+      !isPostPreviewStageForLimits &&
+      (input.lead?.business_details?.interlocutor_role === "secretary_gatekeeper" ||
+        detectGatekeeperSecretary(sortedChrono).isSecretary);
+    const secretaryDelayHours = Math.min(8, Math.max(2, Number(input.strategy.secretary_same_day_delay_hours ?? 5)));
+
     const effectiveMinIntervalHours = isInstagramChannel
       ? Math.min(Math.max(1, input.strategy.min_interval_hours), 18)
-      : Math.max(1, input.strategy.min_interval_hours);
+      : isSecretaryGatekeeper
+        ? Math.min(Math.max(1, input.strategy.min_interval_hours), secretaryDelayHours)
+        : Math.max(1, input.strategy.min_interval_hours);
     const minIntervalMs = effectiveMinIntervalHours * 60 * 60 * 1000;
     if (!isScheduledCallbackDue && !isInstagramChannel && lastOutboundMs > 0 && nowMs - lastOutboundMs < minIntervalMs) {
       const nextAt = new Date(lastOutboundMs + minIntervalMs).toISOString();
@@ -1204,12 +1546,17 @@ export function evaluateIntelligentFollowupLocks(
         passed: false,
         action: "reschedule",
         rescheduleAtIso: nextAt,
-        reason: `Intervalo mínimo real de ${input.strategy.min_interval_hours}h ainda não atingido.`,
+        reason: `Intervalo mínimo real de ${effectiveMinIntervalHours}h ainda não atingido.`,
       };
       checks.push(check);
       return finish(check);
     }
-    checks.push({ lockNumber: 6, code: "max_attempts_and_interval", passed: true, reason: "OK" });
+    checks.push({
+      lockNumber: 6,
+      code: "max_attempts_and_interval",
+      passed: true,
+      reason: isSecretaryGatekeeper ? "OK (exceção secretária mesmo dia)" : "OK",
+    });
   }
 
   // TRAVA 9-IG (Pré-check de expiração): se canal Instagram e janela 24h já venceu (ou < 30 min),
@@ -1243,9 +1590,12 @@ export function evaluateIntelligentFollowupLocks(
     }
   }
 
-  // TRAVA 7: Expediente (08:30–19:30 BRT configurável) + guarda sunday_only / sat_sun
+  // TRAVA 7: Expediente (08:30–19:30 BRT configurável) + guarda sunday_only / sat_sun / niche_saturday_rules
   {
-    const win = evaluateBusinessWindow(now, input.strategy.business_hours, input.strategy.weekend_guard);
+    const win = evaluateBusinessWindow(now, input.strategy.business_hours, input.strategy.weekend_guard, {
+      nicheSaturdayRules: input.strategy.niche_saturday_rules ?? null,
+      lead: input.lead ?? null,
+    });
     if (!win.allowed) {
       if (isInstagramChannel && Number.isFinite(igWindowExpiresMs)) {
         const safeExpiryMs = igWindowExpiresMs - IG_WINDOW_SAFE_MARGIN_MS;
@@ -1429,9 +1779,10 @@ export function evaluateIntelligentFollowupLocks(
     const owesPreview =
       leadStatus === "previa_solicitada" ||
       leadStatus === "previa_aceita" ||
-      previaStatus === "PREVIA_SOLICITADA" ||
+      PREVIEW_OWED_STATUS_SET.has(previaStatus) ||
       previaStatus === "PREVIA_ACEITA_X1" ||
-      previaStatus === "GERANDO";
+      previaStatus === "GERANDO" ||
+      previaStatus === "PREVIA_FALHOU";
     const alreadyDelivered =
       Boolean(input.lead?.previa_link_enviado_em) ||
       hasPreviewLinkInHistory(sortedChrono, input.lead?.link_previa);
@@ -1451,6 +1802,20 @@ export function evaluateIntelligentFollowupLocks(
   }
 
   return finish(null);
+}
+
+export function extractOutreachHookFromBusinessDetails(
+  businessDetails: Record<string, unknown> | null | undefined,
+): string {
+  if (!businessDetails || typeof businessDetails !== "object") return "";
+  const raw = businessDetails.outreach_hook;
+  if (typeof raw === "string") return raw.trim();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj.hookText ?? obj.snippet ?? obj.text ?? obj.hook ?? obj.reason;
+    if (typeof candidate === "string") return candidate.trim();
+  }
+  return "";
 }
 
 /**
@@ -1486,11 +1851,21 @@ export function renderFollowupFallbackTemplate(params: {
     rawTemplate = arr[Math.min(idx, arr.length - 1)] || arr[0] || "";
   }
 
+  const bd =
+    params.lead?.business_details && typeof params.lead.business_details === "object"
+      ? (params.lead.business_details as Record<string, unknown>)
+      : null;
+  const outreachHook = strategy.use_initial_hook === false ? "" : extractOutreachHookFromBusinessDetails(bd);
+
+  const dynamicVars: Record<string, string | number | boolean | null | undefined> = {};
+  if (params.callbackReason) dynamicVars.callback_reason = params.callbackReason;
+  if (outreachHook) dynamicVars.gancho_inicial = outreachHook;
+
   const ctx: TemplateContext = leadRowToTemplateContext(params.lead ?? null, {
     remoteJid: params.remoteJid,
     push_name: params.pushName ?? null,
     now: params.now,
-    variables: params.callbackReason ? { callback_reason: params.callbackReason } : undefined,
+    variables: Object.keys(dynamicVars).length > 0 ? dynamicVars : undefined,
   });
 
   let rendered = renderTemplate(rawTemplate, ctx, { spintax: true });
@@ -1514,12 +1889,17 @@ function buildContextualClassifierPrompt(params: {
   leadName: string;
   historyLines: string;
   callbackContext?: ScheduledCallbackRecord | null;
+  outreachHook?: string | null;
   fallbackDraft: string;
 }): string {
   const promptExcerpt = params.agentMainPrompt.trim().slice(0, 1200);
   const callbackBlock = params.callbackContext
     ? `\nRETORNO AGENDADO PELO LEAD: Combinado para ${params.callbackContext.scheduled_at}. Motivo: "${params.callbackContext.reason}".\n`
     : "";
+  const hookBlock =
+    params.outreachHook && params.stageHint === "no_reply_after_open"
+      ? `\nGANCHO INICIAL DO DISPARO (reaproveite com naturalidade se ajudar): "${params.outreachHook}"\n`
+      : "";
 
   return `Você é o módulo classificador e redator de Follow-up Inteligente do agente "${params.agentName}".
 Sua função é analisar as últimas mensagens reais da conversa e decidir se DEVEMOS enviar um follow-up agora ou VETAR o envio.
@@ -1531,7 +1911,7 @@ ${promptExcerpt || "(Agente comercial consultivo padrão)"}
 - Tom: ${params.strategy.tone_instructions}
 - Estágio pré-classificado: ${params.stageHint}
 - Tentativa atual: ${params.attemptNumber} de ${params.maxAttempts}${params.isBreakupStep ? " (ÚLTIMO TOQUE — faça break-up elegante sem pressão)" : ""}
-${callbackBlock}
+${callbackBlock}${hookBlock}
 # EMPRESA / LEAD
 ${params.leadName || "Cliente"}
 
@@ -1705,17 +2085,36 @@ export async function evaluateIntelligentFollowupFull(
     .filter((line) => line.length > 5)
     .join("\n");
 
+  const outreachHook =
+    input.strategy.use_initial_hook === false
+      ? ""
+      : extractOutreachHookFromBusinessDetails(
+          input.lead?.business_details && typeof input.lead.business_details === "object"
+            ? (input.lead.business_details as Record<string, unknown>)
+            : null,
+        );
+
+  const stageMaxAttemptsForPrompt =
+    lockResult.stage === "no_reply_after_open" || lockResult.stage === "replied_no_offer"
+      ? input.strategy.max_attempts_cold ?? input.strategy.max_attempts
+      : lockResult.stage === "preview_sent_not_opened" ||
+          lockResult.stage === "preview_opened_silent" ||
+          lockResult.stage === "proposal_sent_silent"
+        ? input.strategy.max_attempts_post_preview ?? input.strategy.max_attempts
+        : input.strategy.max_attempts;
+
   const prompt = buildContextualClassifierPrompt({
     agentName: String(input.agentName || "Agente Comercial"),
     agentMainPrompt: String(input.agentMainPrompt || ""),
     strategy: input.strategy,
     stageHint: lockResult.stage,
     attemptNumber: input.attemptsSent + 1,
-    maxAttempts: input.strategy.max_attempts,
+    maxAttempts: stageMaxAttemptsForPrompt,
     isBreakupStep: lockResult.isBreakupStep,
     leadName: String(input.lead?.nome_negocio || input.pushName || "Lead"),
     historyLines,
     callbackContext: lockResult.callbackContext,
+    outreachHook,
     fallbackDraft: fallbackText,
   });
 

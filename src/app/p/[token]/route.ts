@@ -1,15 +1,69 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   DEFAULT_PREVIEW_KIT_CONFIG,
+  getPreviewTrackRecord,
+  isPreviewExpired,
   isSafePreviewTargetUrl,
   isValidPreviewToken,
   recordPreviewOpen,
   type PreviewTrackRecord,
 } from "@/lib/preview-tracking";
+import {
+  getAdminAppHostnames,
+  getVerifiedPreviewDomainOriginForClient,
+} from "@/lib/preview-domains";
 import { notifyOwnerPreviewOpened } from "@/lib/mentor-handoff";
 import { checkTenantRateLimit } from "@/lib/saas-limits";
 
 export const dynamic = "force-dynamic";
+
+function extractRequestHost(req: NextRequest): string {
+  const raw =
+    req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+    req.headers.get("host")?.trim() ||
+    req.nextUrl.host ||
+    req.nextUrl.hostname ||
+    "";
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("[")) {
+    const endBracket = lower.indexOf("]");
+    return endBracket >= 0 ? lower.slice(0, endBracket + 1) : lower;
+  }
+  return lower.split(":")[0] || "";
+}
+
+function buildPreviewSecurityHeaders(mode: "shell" | "expired" | "redirect"): Record<string, string> {
+  const base: Record<string, string> = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  };
+
+  if (mode === "shell") {
+    return {
+      ...base,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy":
+        "sandbox allow-scripts allow-forms allow-popups; default-src https: 'unsafe-inline' data:; frame-ancestors 'none';",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Frame-Options": "DENY",
+    };
+  }
+
+  if (mode === "expired") {
+    return {
+      ...base,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none';",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "X-Frame-Options": "DENY",
+    };
+  }
+
+  return base;
+}
 
 function extractClientIp(req: NextRequest): string {
   const cf = req.headers.get("cf-connecting-ip")?.trim();
@@ -205,7 +259,7 @@ function renderWatermarkPreviewHtml(record: PreviewTrackRecord, safeTargetUrl: s
       <span>${company}${validitySuffix}</span>
     </header>
     <div class="frame-wrap">
-      <iframe src="${iframeSrc}" title="Prévia do site para ${company}" allow="clipboard-read; clipboard-write" referrerpolicy="no-referrer-when-downgrade"></iframe>
+      <iframe src="${iframeSrc}" title="Prévia do site para ${company}" sandbox="allow-scripts allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
     </div>
     <footer class="bar bar-bottom">
       PRÉVIA EXCLUSIVA${validitySuffix} • Demonstração protegida contra cópia antes da aprovação
@@ -222,12 +276,12 @@ function renderWatermarkPreviewHtml(record: PreviewTrackRecord, safeTargetUrl: s
         lastSent = dwellMs;
         var body = JSON.stringify({ token: token, dwellMs: dwellMs });
         if (navigator.sendBeacon) {
-          var blob = new Blob([body], { type: "application/json" });
+          var blob = new Blob([body], { type: "text/plain;charset=UTF-8" });
           navigator.sendBeacon("/api/prospeccao-sites/preview-track", blob);
         } else {
           fetch("/api/prospeccao-sites/preview-track", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "text/plain;charset=UTF-8" },
             body: body,
             keepalive: true
           }).catch(function () {});
@@ -261,7 +315,40 @@ export async function GET(
   const cleanToken = String(token || "").trim();
 
   if (!isValidPreviewToken(cleanToken)) {
-    return NextResponse.json({ error: "Link de prévia inválido." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Link de prévia inválido." },
+      { status: 400, headers: { "X-Robots-Tag": "noindex, nofollow" } },
+    );
+  }
+
+  // Isolamento Same-Origin rigoroso: se o acesso chegou no host administrativo
+  // e o tenant possui um domínio isolado verificado, redireciona para a origem
+  // isolada antes de contabilizar a abertura (evita contagem dupla e cookies SaaS).
+  const preflightRecord = await getPreviewTrackRecord(cleanToken);
+  if (
+    preflightRecord &&
+    !isPreviewExpired(preflightRecord) &&
+    isSafePreviewTargetUrl(preflightRecord.targetUrl)
+  ) {
+    const requestHost = extractRequestHost(req);
+    const appHosts = getAdminAppHostnames();
+    if (requestHost && appHosts.has(requestHost)) {
+      const isolatedOrigin = await getVerifiedPreviewDomainOriginForClient(preflightRecord.clientId);
+      if (isolatedOrigin) {
+        try {
+          const isolatedHost = new URL(isolatedOrigin).hostname.toLowerCase();
+          if (isolatedHost && isolatedHost !== requestHost && !appHosts.has(isolatedHost)) {
+            const target = new URL(`/p/${encodeURIComponent(cleanToken)}${req.nextUrl.search}`, isolatedOrigin);
+            return NextResponse.redirect(target.toString(), {
+              status: 307,
+              headers: buildPreviewSecurityHeaders("redirect"),
+            });
+          }
+        } catch {
+          /* segue para fluxo padrão protegido por CSP sandbox */
+        }
+      }
+    }
   }
 
   const result = await recordPreviewOpen(cleanToken);
@@ -269,23 +356,29 @@ export async function GET(
     if (result.reason === "expired" && result.record) {
       return new NextResponse(renderExpiredPreviewHtml(result.record), {
         status: 410,
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        },
+        headers: buildPreviewSecurityHeaders("expired"),
       });
     }
     const status = result.reason === "unsafe_url" ? 400 : 404;
-    return NextResponse.json({ error: "Prévia não encontrada ou expirada." }, { status });
+    return NextResponse.json(
+      { error: "Prévia não encontrada ou expirada." },
+      { status, headers: { "X-Robots-Tag": "noindex, nofollow" } },
+    );
   }
 
   if (!result.record) {
-    return NextResponse.json({ error: "Prévia não encontrada ou expirada." }, { status: 404 });
+    return NextResponse.json(
+      { error: "Prévia não encontrada ou expirada." },
+      { status: 404, headers: { "X-Robots-Tag": "noindex, nofollow" } },
+    );
   }
 
   const targetUrl = result.record.targetUrl;
   if (!isSafePreviewTargetUrl(targetUrl)) {
-    return NextResponse.json({ error: "URL de destino não permitida." }, { status: 400 });
+    return NextResponse.json(
+      { error: "URL de destino não permitida." },
+      { status: 400, headers: { "X-Robots-Tag": "noindex, nofollow" } },
+    );
   }
 
   if (result.shouldNotify) {
@@ -306,14 +399,13 @@ export async function GET(
   if (result.record.watermarkEnabled === true && !isRaw) {
     return new NextResponse(renderWatermarkPreviewHtml(result.record, targetUrl), {
       status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-      },
+      headers: buildPreviewSecurityHeaders("shell"),
     });
   }
 
   const response = NextResponse.redirect(targetUrl, 302);
-  response.headers.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  for (const [k, v] of Object.entries(buildPreviewSecurityHeaders("redirect"))) {
+    response.headers.set(k, v);
+  }
   return response;
 }

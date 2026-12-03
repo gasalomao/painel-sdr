@@ -18,7 +18,7 @@ export const metadata: Metadata = {
 
 interface PublicProposalPageProps {
   params: Promise<{ token: string }>;
-  searchParams: Promise<{ tab?: string; print?: string }>;
+  searchParams: Promise<{ tab?: string; print?: string; code?: string }>;
 }
 
 export default async function PublicProposalPage({
@@ -71,7 +71,9 @@ export default async function PublicProposalPage({
     );
   }
 
-  const publicView = toPublicProposalView(doc);
+  const publicView = toPublicProposalView(doc, {
+    verificationCode: typeof query.code === "string" ? query.code : null,
+  });
   const initialTab = query.tab === "contrato" ? "contrato" : "proposta";
   const autoPrint = query.print === "1";
 

@@ -59,6 +59,7 @@ interface ConversationListProps {
   instances?: any[];
   initialFilter?: InboxFilter;
   realtimeConnected?: boolean;
+  canUseSites?: boolean;
 }
 
 const STATUS_COLORS: Record<ConversationStatus, string> = {
@@ -225,16 +226,17 @@ export function ConversationList({
   instances = [],
   initialFilter = "all",
   realtimeConnected = false,
+  canUseSites = false,
 }: ConversationListProps) {
   
   const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
     { label: "Todos", value: "all" },
-    { label: "Fila X1 (IA Pausada)", value: "x1_queue" },
+    { label: canUseSites ? "Fila X1 (IA Pausada)" : "Manual (IA Pausada)", value: "x1_queue" },
     { label: "Não lidos", value: "unread" },
     { label: "Humano (Pausados)", value: "open" },
     { label: "Robô (Ativos)", value: "pending" },
     { label: "Fechados", value: "closed" },
-  ], []);
+  ], [canUseSites]);
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<InboxFilter>(initialFilter);
@@ -1053,7 +1055,7 @@ export function ConversationList({
             aria-pressed={filter === "x1_queue"}
           >
             <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Fila X1 (IA Pausada)</span>
+            <span>{canUseSites ? "Fila X1 (IA Pausada)" : "Manual (IA Pausada)"}</span>
             <span
               className={cn(
                 "rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums",

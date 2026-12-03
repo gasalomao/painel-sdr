@@ -37,7 +37,16 @@ import {
   executeCheckGoogleCalendarAvailability,
   executeListGoogleCalendarEvents,
   executeScheduleGoogleCalendar,
+  scheduleClosingMeetingWithBriefing,
 } from "@/lib/agent/calendar-tools";
+import {
+  buildCloserFunctionDeclarations,
+  executeConsultarCardapioProposta,
+  executeGerarPropostaContrato,
+  executeRegistrarIndicacao,
+  shouldTriggerPartnerObjectionPtt,
+} from "@/lib/agent/closer-tools";
+import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 import { createWhatsAppDeliveryHelpers, loadRecentlySentMediaUrls } from "@/lib/agent/delivery";
 import {
   resolveMirrorAudioPttConfig,
@@ -296,11 +305,15 @@ export async function POST(req: NextRequest) {
   // (chamado pelo webhook do whatsapp via internal fetch).
   // Chamada via cookie (UI) carrega o escopo do tenant pra validações de
   // posse abaixo. Chamada interna (worker, X-Internal-Secret) não tem cookie.
-  let tenantCtx: { clientId: string; isAdmin: boolean } | null = null;
+  let tenantCtx: { clientId: string; isAdmin: boolean; features?: Record<string, boolean> | null } | null = null;
   if (!hasInternalSecret(req)) {
     const ctx = await requireClientId(req);
     if (!ctx.ok) return ctx.response;
-    tenantCtx = { clientId: ctx.clientId, isAdmin: ctx.isAdmin };
+    tenantCtx = {
+      clientId: ctx.clientId,
+      isAdmin: ctx.isAdmin,
+      features: ctx.claims?.features ?? null,
+    };
   }
 
   try {
@@ -584,16 +597,70 @@ export async function POST(req: NextRequest) {
     //    (respeitando opt-in/config do agente), para rodar evaluatePreviewAgreement(),
     //    carimbar contacts.preview_accepted_at, pausar em paused_manual, mover para
     //    previa_aceita e disparar notifyOwnerPreviewAccepted() no WhatsApp do dono.
+    const isAdminTenant = Boolean(tenantCtx?.isAdmin) || (clientId ? await isClientAdminCached(clientId) : false);
+    let clientFeatures: Record<string, boolean> =
+      tenantCtx?.features && typeof tenantCtx.features === "object" ? tenantCtx.features : {};
+    if (clientId && Object.keys(clientFeatures).length === 0) {
+      try {
+        const { data: clientMeta } = await supabase
+          .from("clients")
+          .select("features")
+          .eq("id", clientId)
+          .maybeSingle();
+        const rawFeatures = (clientMeta as { features?: Record<string, boolean> | null } | null)?.features;
+        if (rawFeatures && typeof rawFeatures === "object") {
+          clientFeatures = rawFeatures;
+        }
+      } catch {
+        // Fallback seguro para mocks parciais sem tabela clients
+      }
+    }
+
+    const agentOpts = (agentConfig?.options || {}) as Record<string, unknown>;
+    const autonomousCloserMode =
+      typeof agentOpts.autonomous_closer_mode === "string"
+        ? agentOpts.autonomous_closer_mode.trim().toLowerCase()
+        : null;
+    const closerAllowDirectContractInChat = agentOpts.closer_allow_direct_contract_in_chat === true;
+    const closerPartnerObjectionPttEnabled = agentOpts.closer_partner_objection_ptt_enabled === true;
+    const agentModeRaw = String(agentOpts.mode ?? agentOpts.agent_mode ?? "").trim().toLowerCase();
+    const hasSiteAgentMode = agentModeRaw === "sarah_sites_closer" || agentOpts.sarah_sites_closer === true;
     const sitePreviewConfigured = Boolean(agentConfig?.options?.site_preview_auto_detect);
     const explicitAcceptanceDetect = agentConfig?.options?.site_preview_acceptance_detect;
-    const sitePreviewAutoGenerateAllowed = sitePreviewConfigured
-      ? await isSitePreviewAllowedForLead(clientId, remoteJid).catch(() => true)
-      : false;
-    const effectiveSitePreviewAutoGenerate = sitePreviewConfigured && sitePreviewAutoGenerateAllowed;
+    const hasSiteAgentFlag = Boolean(
+      sitePreviewConfigured ||
+        agentOpts.site_preview_enabled === true ||
+        explicitAcceptanceDetect === true ||
+        hasSiteAgentMode,
+    );
+    const hasSiteTenantFeature = Boolean(
+      isAdminTenant ||
+        clientFeatures.sarah_sites_closer === true ||
+        clientFeatures.prospeccao_sites === true ||
+        clientFeatures.sites === true,
+    );
+    const agentExplicitlyDisabledSites =
+      agentOpts.site_preview_auto_detect === false &&
+      agentOpts.site_preview_enabled !== true &&
+      agentOpts.site_preview_acceptance_detect !== true &&
+      !hasSiteAgentMode;
+    const compatibleSiteMode =
+      !agentModeRaw ||
+      agentModeRaw === "sarah_sites_closer" ||
+      agentModeRaw === "sites" ||
+      agentModeRaw === "agency";
+    const isSiteSeller = !agentExplicitlyDisabledSites && compatibleSiteMode && (hasSiteAgentFlag || hasSiteTenantFeature);
+
+    const sitePreviewAutoGenerateAllowed =
+      isSiteSeller && sitePreviewConfigured
+        ? await isSitePreviewAllowedForLead(clientId, remoteJid).catch(() => true)
+        : false;
+    const effectiveSitePreviewAutoGenerate = isSiteSeller && sitePreviewConfigured && sitePreviewAutoGenerateAllowed;
     const effectivePreviewAcceptanceDetect =
-      explicitAcceptanceDetect !== undefined
+      isSiteSeller &&
+      (explicitAcceptanceDetect !== undefined
         ? Boolean(explicitAcceptanceDetect)
-        : sitePreviewConfigured;
+        : sitePreviewConfigured);
 
     let previaSiteRequestedInTurn = false;
     let meetingScheduledInTurn = false;
@@ -908,7 +975,7 @@ export async function POST(req: NextRequest) {
     // ============================================================
     const rawBufferSec = Number(agentConfig.options?.message_buffer_seconds) || 0;
     const bufferSeconds = Number.isFinite(rawBufferSec) ? Math.min(20, Math.max(0, rawBufferSec)) : 0;
-    const sessionLockKey = sessionId || `${clientId}:${remoteJid}`;
+    const sessionLockKey = sessionId || `${clientId}:${agentId}:${remoteJid}`;
     let batchStartTime: string | null = null;
     let skipBufferWait = false;
     let waitedInBuffer = false;
@@ -1500,9 +1567,11 @@ export async function POST(req: NextRequest) {
             const dias = Math.floor((Date.now() - new Date(lead.primeiro_contato_at).getTime()) / 86400000);
             lines.push(`Primeiro contato: ${new Date(lead.primeiro_contato_at).toLocaleDateString("pt-BR")} (há ${dias} dia${dias === 1 ? "" : "s"})`);
           }
-          appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoGenerate, {
-            compactForTurnContext: true,
-          });
+          if (isSiteSeller) {
+            appendSitePreviewContextLines(lines, lead, agentConfig, effectiveSitePreviewAutoGenerate, {
+              compactForTurnContext: true,
+            });
+          }
 
           if (effectiveDossierMode !== "off") {
             const dossierBlock = buildSdrLeadDossierBlock(lead, effectiveDossierMode, {
@@ -1557,9 +1626,11 @@ export async function POST(req: NextRequest) {
       if (testLeadData.endereco) lines.push(`Endereço: ${escapePromptDelimiters(String(testLeadData.endereco))}`);
       if (testLeadData.website) lines.push(`Website: ${escapePromptDelimiters(String(testLeadData.website))}`);
       if (testLeadData.telefone) lines.push(`Telefone: ${escapePromptDelimiters(String(testLeadData.telefone))}`);
-      appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoGenerate, {
-        compactForTurnContext: true,
-      });
+      if (isSiteSeller) {
+        appendSitePreviewContextLines(lines, leadRow || testLeadData, agentConfig, effectiveSitePreviewAutoGenerate, {
+          compactForTurnContext: true,
+        });
+      }
       const testEffectiveMode = resolveEffectiveAiDossierMode(
         (leadRow || testLeadData) as Record<string, unknown>,
         agentConfig?.options as Record<string, unknown> | undefined,
@@ -1582,7 +1653,13 @@ export async function POST(req: NextRequest) {
     }
 
     const agendaConfig = agentConfig.options || {};
-    const calendarEnabled = !!agendaConfig.calendar_enabled;
+    const hasGoogleCalendarTokens = Boolean(
+      (agendaConfig.google_tokens as { refresh_token?: string | null } | undefined)?.refresh_token,
+    );
+    const calendarEnabled =
+      typeof agendaConfig.calendar_enabled === "boolean"
+        ? agendaConfig.calendar_enabled
+        : hasGoogleCalendarTokens;
     const calendarDuration = Number(agendaConfig.calendar_default_duration) || 30;
     const calendarOptionalFields: Record<string, boolean> = agendaConfig.calendar_optional_fields || {};
     const calendarAutoCapture = {
@@ -1606,9 +1683,11 @@ export async function POST(req: NextRequest) {
     // REGRAS AUTO-INJETADAS + PROMPT ESTÁVEL + TURN CONTEXT VOLÁTIL
     // (Prefixo estável em promptMaster maximiza implicit caching; voláteis ficam em turnContextBlock.)
     // ============================================================
-    const hasPreviaOrLink = leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa);
+    const hasPreviaOrLink =
+      isSiteSeller && (leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa));
     const sitePreviewEnabled = Boolean(
-      sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink,
+      isSiteSeller &&
+        (sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink),
     );
 
     let channelContext: AgentChannelContext | null = null;
@@ -1641,6 +1720,8 @@ export async function POST(req: NextRequest) {
       hasStockKb,
       sdrDossierEnabled,
       sitePreviewEnabled,
+      isSiteSeller,
+      autonomousCloserMode,
       calendarEnabled,
       calendarDuration,
       calendarOptionalFields,
@@ -1675,9 +1756,10 @@ export async function POST(req: NextRequest) {
         sitePreviewConfigured ||
         effectiveSitePreviewAutoGenerate ||
         hasPreviaOrLink ||
-        hasFunnelStages,
+        hasFunnelStages ||
+        (isSiteSeller && autonomousCloserMode === "sites_method"),
     );
-    const functionDeclarations = buildAgentFunctionDeclarations({
+    const baseFunctionDeclarations = buildAgentFunctionDeclarations({
       knowledgeTopics,
       hasCatalogOrPhotoKb,
       hasStockKb,
@@ -1695,6 +1777,12 @@ export async function POST(req: NextRequest) {
       allStageVariables,
       followupCallbackEnabled,
     });
+    const closerFunctionDeclarations = buildCloserFunctionDeclarations({
+      isSiteSeller,
+      autonomousCloserMode,
+      allowDirectContractInChat: closerAllowDirectContractInChat,
+    });
+    const functionDeclarations = [...baseFunctionDeclarations, ...closerFunctionDeclarations];
 
     // Inicializa o roteamento de provedor (Gemini ou OpenRouter) pelo modelo em paralelo.
     const { resolveModel, mapModelAsync } = await import("@/lib/ai-default-model");
@@ -1982,6 +2070,59 @@ export async function POST(req: NextRequest) {
               }
             }
           }
+        } else if (call.name === "consultar_cardapio_proposta") {
+          if (!isSiteSeller || autonomousCloserMode !== "sites_method") {
+            functionResultRes = {
+              success: false,
+              error: "Tool consultar_cardapio_proposta indisponível para este perfil de agente.",
+            };
+          } else {
+            functionResultRes = await executeConsultarCardapioProposta({
+              clientId,
+              onValidImageUrl: (url) => {
+                validImageUrls.add(url);
+              },
+              callLogs,
+            });
+          }
+        } else if (call.name === "registrar_indicacao") {
+          if (!isSiteSeller || autonomousCloserMode !== "sites_method") {
+            functionResultRes = {
+              success: false,
+              error: "Tool registrar_indicacao indisponível para este perfil de agente.",
+            };
+          } else {
+            functionResultRes = await executeRegistrarIndicacao({
+              clientId,
+              remoteJid,
+              leadId: (leadRow?.id as number | string | undefined) ?? null,
+              existingBusinessDetails:
+                leadRow?.business_details && typeof leadRow.business_details === "object"
+                  ? (leadRow.business_details as Record<string, unknown>)
+                  : null,
+              isTestMode,
+              callArgs: callArgs as Record<string, unknown>,
+              callLogs,
+            });
+          }
+        } else if (call.name === "gerar_proposta_contrato") {
+          if (!isSiteSeller || autonomousCloserMode !== "sites_method") {
+            functionResultRes = {
+              success: false,
+              error: "Tool gerar_proposta_contrato indisponível para este perfil de agente.",
+            };
+          } else {
+            functionResultRes = await executeGerarPropostaContrato({
+              allowDirectContractInChat: closerAllowDirectContractInChat,
+              clientId,
+              remoteJid,
+              leadRow: (leadRow as Record<string, unknown> | null) ?? null,
+              contactRow: (contactRow as Record<string, unknown> | null) ?? null,
+              isTestMode,
+              callArgs: callArgs as Record<string, unknown>,
+              callLogs,
+            });
+          }
         } else if (call.name === "agendar_reuniao_fechamento") {
           const horario = String(callArgs.horario_confirmado || "").trim();
           const resumo = String(callArgs.resumo_necessidades || "").trim();
@@ -1995,181 +2136,47 @@ export async function POST(req: NextRequest) {
             callLogs.push({ role: "system", content: `[Reunião Fechamento] Reunião simulada para ${horario}` });
           } else {
             try {
-              await supabase
-                .from("leads_extraidos")
-                .update({
-                  previa_status: "REUNIAO_AGENDADA",
-                  reuniao_agendada_em: new Date().toISOString(),
-                  reuniao_horario_confirmado: horario,
-                  reuniao_resumo: resumo,
-                })
-                .eq("client_id", clientId)
-                .in("remoteJid", leadJidCandidates);
+              const bdObj =
+                leadRow?.business_details &&
+                typeof leadRow.business_details === "object" &&
+                !Array.isArray(leadRow.business_details)
+                  ? (leadRow.business_details as Record<string, unknown>)
+                  : {};
+              const partnerPttSent = Boolean(bdObj.partner_ptt_sent_at);
 
-              await promoteLeadBySystemSignal({
+              const unifiedRes = await scheduleClosingMeetingWithBriefing({
                 clientId,
                 remoteJid,
-                signal: "calendar_scheduled",
-                reason: `Reunião de fechamento agendada para ${horario}.`,
-                summary: resumo || `Reunião de fechamento agendada para ${horario}.`,
+                instanceName,
+                agentConfig,
+                leadRow: (leadRow as Record<string, unknown> | null) ?? null,
+                contactRow: (contactRow as Record<string, unknown> | null) ?? null,
+                callArgs: {
+                  ...(callArgs as Record<string, unknown>),
+                  horario_confirmado: horario,
+                  resumo_necessidades: resumo,
+                  duration_minutes: 15,
+                },
+                sessionId,
+                isTestMode,
+                callLogs,
+                horarioConfirmado: horario,
+                resumoNecessidades: resumo,
+                channel: isInstagramChannel ? "instagram" : "whatsapp",
+                partnerPttSent,
+                onMeetingScheduled: () => {
+                  meetingScheduledInTurn = true;
+                  meetingPauseIndefinite = true;
+                },
               });
-
-              // Pausa só será aplicada APÓS o Gate Final e o envio bem-sucedido da resposta
-              meetingScheduledInTurn = true;
-              meetingPauseIndefinite = true;
-              meetingPauseReason = `Reunião de fechamento agendada (${horario || "horário confirmado"})`;
-
-              // Reaproveitamento central da tabela appointments
-              try {
-                const parsedDate = parseAgendaDateTime(horario);
-                const startDt = !isNaN(parsedDate.getTime()) ? parsedDate : new Date(Date.now() + 24 * 60 * 60 * 1000);
-                const endDt = new Date(startDt.getTime() + 15 * 60 * 1000); // 15 min call rápida
-
-                const agentDisplayName = String(agentConfig?.name || "").trim() || "Atendente";
-                const isSiteAgency = Boolean(agentConfig?.options?.site_preview_auto_detect);
-                const leadLabel = leadRow?.nome_negocio || contactRow?.push_name || "Lead";
-                await supabase.from("appointments").insert({
-                  client_id: clientId,
-                  agent_id: agentConfig?.id || null,
-                  lead_id: leadRow?.id || null,
-                  remote_jid: remoteJid,
-                  instance_name: instanceName,
-                  calendar_id: "whatsapp",
-                  title: isSiteAgency ? `Reunião Fechamento - ${leadLabel}` : `Reunião Agendada - ${leadLabel}`,
-                  description: resumo || `Reunião confirmada (${agentDisplayName}): ${horario}`,
-                  service_name: isSiteAgency
-                    ? "Fechamento / Prévia"
-                    : (agentConfig?.role ? String(agentConfig.role).slice(0, 80) : "Atendimento / Reunião"),
-                  start_at: startDt.toISOString(),
-                  end_at: endDt.toISOString(),
-                  status: "confirmed",
-                  created_by: "ia",
-                  metadata: {
-                    horario_combinado: horario,
-                    link_previa: leadRow?.link_previa || null,
-                    nome_negocio: leadRow?.nome_negocio || null,
-                  },
-                });
-              } catch (apptErr: any) {
-                console.warn("[Agent/Appointment] falha ao registrar em appointments (não-fatal):", apptErr?.message);
+              if (unifiedRes.success && unifiedRes.scheduled) {
+                meetingScheduledInTurn = true;
+                meetingPauseIndefinite = true;
+                meetingPauseReason = `Reunião de fechamento agendada (${horario || "horário confirmado"})`;
               }
-
-              // Reaproveita scheduler_config.owner_phone (env fallback exclusivo para tenant admin)
-              const sched = (agentConfig?.scheduler_config || {}) as any;
-              const isAdminOwner = clientId ? await isClientAdminCached(clientId) : false;
-              const adminPhone =
-                sched.owner_phone ||
-                (isAdminOwner ? (process.env.ADMIN_WHATSAPP_PHONE || process.env.OWNER_PHONE) : null);
-              if (adminPhone) {
-                const adminJid = `${String(adminPhone).replace(/\D/g, "")}@s.whatsapp.net`;
-                const contactChannelLine = isInstagramChannel
-                  ? `📸 Instagram: ${contactRow?.push_name || remoteJid}`
-                  : `📱 WhatsApp: ${remoteJid.replace(/@.*$/, "")}`;
-                const agentNotifyName = String(agentConfig?.name || "Atendente").trim();
-                const linkLine = leadRow?.link_previa ? `\n🔗 Link: ${leadRow.link_previa}` : "";
-                const notifyMsg = `🎉 *REUNIÃO AGENDADA (${agentNotifyName.toUpperCase()})!*\n\n🏢 Empresa: ${leadRow?.nome_negocio || contactRow?.push_name || "Lead"}\n${contactChannelLine}\n⏰ Horário: ${horario}${linkLine}\n📝 Resumo: ${resumo || "Sem notas extras"}`;
-
-                // Trap #22: quando a conversa aconteceu no Instagram, resolve explicitamente uma conexão WhatsApp `open` do tenant para avisar o dono!
-                let ownerNotifyInstance: string | null = instanceName;
-                if (isInstagramChannel) {
-                  ownerNotifyInstance = null;
-                  try {
-                    const { data: waOpenConns } = await supabase
-                      .from("channel_connections")
-                      .select("instance_name, agent_id, provider, status")
-                      .eq("client_id", clientId)
-                      .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`)
-                      .in("status", ["open", "CONNECTED", "connected"])
-                      .limit(10);
-                    const waList = (waOpenConns || []) as Array<{
-                      instance_name: string;
-                      agent_id?: number | null;
-                      provider?: string | null;
-                    }>;
-                    const validWa = waList.filter((c) => !isInstagramProvider(c.provider));
-                    const preferredWa =
-                      validWa.find((c) => c.agent_id === agentId) || validWa[0] || null;
-                    ownerNotifyInstance = preferredWa?.instance_name || null;
-                  } catch {
-                    ownerNotifyInstance = null;
-                  }
-                }
-
-                if (ownerNotifyInstance) {
-                  const governedAdmin = !isTestMode
-                    ? await isAgentProcessInstanceGovernedByMeta(clientId, ownerNotifyInstance)
-                    : false;
-                  let adminSlot: ReserveSlotResult | null = null;
-                  let allowAdminNotify = true;
-                  if (governedAdmin) {
-                    const govAdmin = await canDispatchOnInstance({
-                      clientId,
-                      instanceName: ownerNotifyInstance,
-                      kind: "followup",
-                    });
-                    if (!govAdmin.allowed) {
-                      allowAdminNotify = false;
-                    } else {
-                      adminSlot = await reserveOutboundSlot({
-                        clientId,
-                        instanceName: ownerNotifyInstance,
-                        kind: "followup",
-                        remoteJid: adminJid,
-                      });
-                      if (!adminSlot.granted) allowAdminNotify = false;
-                    }
-                  }
-                  if (allowAdminNotify) {
-                    try {
-                      try {
-                        const { registerPendingAutomatedSend } = await import("@/lib/manual-send-registry");
-                        registerPendingAutomatedSend(ownerNotifyInstance, adminJid, notifyMsg);
-                      } catch { /* ignore */ }
-                      const { sendMessage } = await import("@/lib/channel");
-                      type NotifySendResult = {
-                        messageId?: string;
-                        key?: { id?: string };
-                        data?: { key?: { id?: string } };
-                      } | null;
-                      const notifyRes: NotifySendResult = await sendMessage(adminJid, notifyMsg, ownerNotifyInstance)
-                        .then((r) => r as NotifySendResult)
-                        .catch((e: unknown) => {
-                          console.warn("[Agent/NotifyAdmin] falhou:", e instanceof Error ? e.message : String(e));
-                          return null;
-                        });
-                      const notifyMsgId = notifyRes?.messageId || notifyRes?.key?.id || notifyRes?.data?.key?.id;
-                      if (governedAdmin && notifyMsgId) {
-                        await recordMessageAck({
-                          clientId,
-                          instanceName: ownerNotifyInstance,
-                          messageId: String(notifyMsgId),
-                          remoteJid: adminJid,
-                          ackLevel: "sent",
-                        }).catch(() => null);
-                      }
-                      if (notifyMsgId) {
-                        try {
-                          const { registerAiSend } = await import("@/lib/manual-send-registry");
-                          registerAiSend(notifyMsgId);
-                        } catch { /* ignore */ }
-                      }
-                    } finally {
-                      adminSlot?.release();
-                    }
-                  }
-                } else {
-                  console.warn("[Agent/NotifyAdmin] Nenhuma conexão WhatsApp conectada para notificar o dono sobre reunião vinda do Instagram.");
-                }
-              }
-
-              functionResultRes = {
-                success: true,
-                horario_confirmado: horario,
-                message: `Reunião agendada para ${horario}. Bot pausado para atendimento humano e administrador notificado.`,
-              };
-              callLogs.push({ role: "system", content: `[Reunião Fechamento] Agendada para ${horario} | Bot pausado` });
-            } catch (e: any) {
-              functionResultRes = { success: false, error: e?.message };
+              functionResultRes = { ...unifiedRes };
+            } catch (e: unknown) {
+              functionResultRes = { success: false, error: e instanceof Error ? e.message : String(e) };
             }
           }
         } else if (call.name === "schedule_google_calendar") {
@@ -2216,13 +2223,13 @@ export async function POST(req: NextRequest) {
             clientId,
             remoteJid,
             instanceName,
+            isTestMode,
             callLogs,
           });
-        } else if (call.name === "agendar_retorno_followup") {
+        } else if (call.name === "agendar_retorno_followup" || call.name === "agendar_retorno") {
           const daysFromNow = Number(callArgs.days_from_now);
           const reason = String(callArgs.reason || "Retorno combinado com o lead").trim();
           const targetDateIso = typeof callArgs.target_date_iso === "string" ? callArgs.target_date_iso.trim() : null;
-          callbackScheduledInTurn = true;
 
           if (isTestMode) {
             const simRec = buildScheduledCallbackRecord({
@@ -2233,6 +2240,7 @@ export async function POST(req: NextRequest) {
               targetDateIso,
               reason,
             });
+            callbackScheduledInTurn = true;
             functionResultRes = {
               success: true,
               scheduled_at: simRec.scheduled_at,
@@ -2258,6 +2266,7 @@ export async function POST(req: NextRequest) {
                 targetDateIso,
                 reason,
               });
+              callbackScheduledInTurn = true;
               if (leadRow) {
                 const existingBd =
                   leadRow.business_details && typeof leadRow.business_details === "object"
@@ -2588,7 +2597,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Se o lead está em PREVIA_PRONTA, rastreia envio de Ping e Link
-    if (leadRow?.previa_status === "PREVIA_PRONTA") {
+    if (isSiteSeller && leadRow?.previa_status === "PREVIA_PRONTA") {
       const nowIso = new Date().toISOString();
       const updates: Record<string, any> = {};
       if (!leadRow.previa_ping_enviado_em) {
@@ -2622,9 +2631,9 @@ export async function POST(req: NextRequest) {
 
     const effectiveCustomerText = String(finalProcessText || text || "");
 
-    // Detecção automática de sinais claros de cross-sell/upsell (sem sobrescrever interesses existentes)
-    const detectedCrossSell = detectCrossSellInterestSignals(effectiveCustomerText);
-    if (detectedCrossSell.length > 0 && leadRow) {
+    // Detecção automática de sinais claros de cross-sell/upsell (restrita a agentes/tenants de sites)
+    const detectedCrossSell = isSiteSeller ? detectCrossSellInterestSignals(effectiveCustomerText) : [];
+    if (isSiteSeller && detectedCrossSell.length > 0 && leadRow) {
       const prevBd =
         leadRow.business_details && typeof leadRow.business_details === "object"
           ? (leadRow.business_details as Record<string, unknown>)
@@ -2945,10 +2954,13 @@ export async function POST(req: NextRequest) {
 
     const closingPauseCheck =
       !meetingScheduledInTurn && !customGoalAchievedInTurn
-        ? shouldAutoPauseAfterClosing({
-          customerText: String(finalProcessText || text || ""),
-          assistantText: finalAnswer,
-        })
+        ? shouldAutoPauseAfterClosing(
+            {
+              customerText: String(finalProcessText || text || ""),
+              assistantText: finalAnswer,
+            },
+            { callbackScheduledInTurn },
+          )
         : { shouldPause: false as const, reason: null };
     const closingAutoPaused = closingPauseCheck.shouldPause;
 
@@ -3168,6 +3180,93 @@ export async function POST(req: NextRequest) {
           }
         } catch (pttErr: unknown) {
           console.warn("[AGENT] Falha inesperada no espelhamento PTT (fallback para texto):", pttErr instanceof Error ? pttErr.message : String(pttErr));
+        }
+      }
+
+      const partnerPttCheck = !sentAsAudioPtt
+        ? shouldTriggerPartnerObjectionPtt({
+            isSiteSeller,
+            autonomousCloserMode,
+            partnerObjectionPttEnabled: closerPartnerObjectionPttEnabled,
+            isInstagramChannel,
+            isTestMode,
+            answerHasAnyImages,
+            businessDetails:
+              leadRow?.business_details && typeof leadRow.business_details === "object"
+                ? (leadRow.business_details as Record<string, unknown>)
+                : null,
+            sessionVariables:
+              currentVariables && typeof currentVariables === "object"
+                ? (currentVariables as Record<string, unknown>)
+                : null,
+            customerText: effectiveCustomerText,
+            assistantText: finalAnswer,
+          })
+        : { shouldTrigger: false, reason: "already_sent_as_mirror_ptt" };
+
+      if (partnerPttCheck.shouldTrigger) {
+        try {
+          const partnerPttCfg = await resolveMirrorAudioPttConfig(
+            clientId,
+            (agentConfig?.options || null) as Record<string, unknown> | null,
+          );
+          const tts = await synthesizePttAudioOggOpus({
+            clientId,
+            text: finalAnswer,
+            maxChars: Math.max(partnerPttCfg.maxChars, 550),
+            dailyCap: partnerPttCfg.dailyCap,
+            voice: partnerPttCfg.voice,
+            model: partnerPttCfg.model,
+          });
+          if (tts.ok) {
+            const pttMsgId = await delivery.sendAndPersistAudioPtt({
+              base64: tts.base64,
+              mimetype: tts.mimetype,
+              fileName: tts.fileName,
+              transcriptText: finalAnswer,
+              customDelayMs: Math.max(1, Math.round(typingDelaySeconds * 1000)),
+            });
+            if (pttMsgId) {
+              sentAsAudioPtt = true;
+              sentAckIds.push(pttMsgId);
+              const sentAtIso = new Date().toISOString();
+              if (sessionId) {
+                const nextVars = {
+                  ...(currentVariables && typeof currentVariables === "object" ? currentVariables : {}),
+                  partner_ptt_sent_at: sentAtIso,
+                };
+                currentVariables = nextVars;
+                await supabase
+                  .from("sessions")
+                  .update({ variables: nextVars })
+                  .eq("id", sessionId)
+                  .eq("client_id", clientId)
+                  .then(() => {}, () => {});
+              }
+              if (leadRow?.id) {
+                const prevBd =
+                  leadRow.business_details && typeof leadRow.business_details === "object"
+                    ? (leadRow.business_details as Record<string, unknown>)
+                    : {};
+                const nextBd = { ...prevBd, partner_ptt_sent_at: sentAtIso };
+                leadRow.business_details = nextBd;
+                await supabase
+                  .from("leads_extraidos")
+                  .update({ business_details: nextBd, updated_at: sentAtIso })
+                  .eq("id", leadRow.id)
+                  .eq("client_id", clientId)
+                  .then(() => {}, () => {});
+              }
+              console.log(`[AGENT] Áudio PTT único de objeção de sócio/cônjuge enviado (${tts.chars} chars) para ${maskJid(remoteJid)}.`);
+            }
+          } else {
+            console.log(`[AGENT] PTT objeção de sócio ignorado (${tts.reason}) — enviando resposta em texto.`);
+          }
+        } catch (partnerPttErr: unknown) {
+          console.warn(
+            "[AGENT] Falha inesperada no PTT objeção de sócio (fallback para texto):",
+            partnerPttErr instanceof Error ? partnerPttErr.message : String(partnerPttErr),
+          );
         }
       }
 
@@ -3445,6 +3544,7 @@ export async function POST(req: NextRequest) {
           instanceName,
           summary: `Prévia aceita durante atendimento (${agentConfig?.name || "Agente"}).`,
           sessionId: sessionId ?? null,
+          keepAiActive: autonomousCloserMode === "sites_method",
         });
       } catch {
         // Handoff best-effort — não derruba a resposta do agente

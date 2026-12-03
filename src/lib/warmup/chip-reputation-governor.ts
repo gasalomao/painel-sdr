@@ -14,6 +14,8 @@
  */
 
 import crypto from "crypto";
+import net from "node:net";
+import tls from "node:tls";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { canonicalBrazilPhoneKey } from "./warmup-phone-memory";
 import {
@@ -143,10 +145,163 @@ interface WaValidationCacheEntry {
 }
 
 const GOVERNOR_LEDGER_PREFIX = "governor_ledger:";
+const GOVERNOR_REDIS_MUTEX_PREFIX = "governor_mutex:";
+const GOVERNOR_REDIS_LEDGER_PREFIX = "governor_ledger_v1:";
+const GOVERNOR_REDIS_LEDGER_TTL_MS = 48 * 60 * 60 * 1000;
+const GOVERNOR_REDIS_TIMEOUT_MS = 2_000;
 const GOVERNOR_SHADOWBAN_PREFIX = "governor_shadowban:";
 const TAINTED_PROXIES_PREFIX = "tainted_proxies:";
 const ANCHOR_POOL_PREFIX = "warmup_anchors:";
 const WA_VALIDATION_CACHE_PREFIX = "wa_validation_cache:";
+
+export type GovernorRedisExecutor = (
+  args: string[],
+  timeoutMs?: number,
+) => Promise<string | number | null>;
+
+let _customGovernorRedisExecutor: GovernorRedisExecutor | null = null;
+
+export function setGovernorRedisExecutorForTests(executor: GovernorRedisExecutor | null): void {
+  _customGovernorRedisExecutor = executor;
+}
+
+function encodeGovernorRespCommand(args: string[]): Buffer {
+  const parts: string[] = [`*${args.length}\r\n`];
+  for (const arg of args) {
+    const str = String(arg);
+    parts.push(`$${Buffer.byteLength(str, "utf8")}\r\n${str}\r\n`);
+  }
+  return Buffer.from(parts.join(""), "utf8");
+}
+
+function parseGovernorRespReply(raw: string): {
+  complete: boolean;
+  value: string | number | null;
+  error?: string;
+} {
+  if (!raw) return { complete: false, value: null };
+  const firstCrlf = raw.indexOf("\r\n");
+  if (firstCrlf === -1) return { complete: false, value: null };
+
+  const prefix = raw[0];
+  const line = raw.slice(1, firstCrlf);
+
+  if (prefix === "+") return { complete: true, value: line };
+  if (prefix === "-") return { complete: true, value: null, error: line };
+  if (prefix === ":") return { complete: true, value: Number(line) };
+  if (prefix === "$") {
+    const len = Number(line);
+    if (len === -1) return { complete: true, value: null };
+    const bodyStart = firstCrlf + 2;
+    if (raw.length < bodyStart + len + 2) return { complete: false, value: null };
+    return { complete: true, value: raw.slice(bodyStart, bodyStart + len) };
+  }
+  return { complete: true, value: null, error: `Unexpected RESP reply: ${raw.slice(0, 40)}` };
+}
+
+async function runGovernorNativeRedisCommand(
+  redisUrl: string,
+  args: string[],
+  timeoutMs = GOVERNOR_REDIS_TIMEOUT_MS,
+): Promise<string | number | null> {
+  const parsed = new URL(redisUrl);
+  const useTls = parsed.protocol === "rediss:";
+  const host = parsed.hostname || "127.0.0.1";
+  const port = Number(parsed.port || (useTls ? 6380 : 6379));
+  const password = parsed.password ? decodeURIComponent(parsed.password) : "";
+  const username = parsed.username ? decodeURIComponent(parsed.username) : "";
+  const dbIndex = parsed.pathname && parsed.pathname.length > 1 ? Number(parsed.pathname.slice(1)) : 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const socket = useTls
+      ? tls.connect({ host, port, servername: host })
+      : net.createConnection({ host, port });
+
+    const finish = (err: Error | null, value?: string | number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(value ?? null);
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Redis timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const commands: string[][] = [];
+    if (password) {
+      commands.push(username ? ["AUTH", username, password] : ["AUTH", password]);
+    }
+    if (Number.isInteger(dbIndex) && dbIndex > 0) {
+      commands.push(["SELECT", String(dbIndex)]);
+    }
+    commands.push(args);
+
+    let stepIdx = 0;
+    let buffer = "";
+
+    const sendNext = () => {
+      const cmd = commands[stepIdx];
+      if (!cmd) {
+        finish(null, null);
+        return;
+      }
+      buffer = "";
+      socket.write(encodeGovernorRespCommand(cmd));
+    };
+
+    socket.once("error", (err) => finish(err));
+    socket.once(useTls ? "secureConnect" : "connect", () => {
+      sendNext();
+    });
+
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const reply = parseGovernorRespReply(buffer);
+      if (!reply.complete) return;
+      if (reply.error) {
+        finish(new Error(`Redis error: ${reply.error}`));
+        return;
+      }
+      stepIdx += 1;
+      if (stepIdx >= commands.length) {
+        finish(null, reply.value);
+      } else {
+        sendNext();
+      }
+    });
+  });
+}
+
+async function execGovernorRedis(
+  args: string[],
+): Promise<{ available: boolean; value?: string | number | null }> {
+  if (_customGovernorRedisExecutor) {
+    try {
+      const value = await _customGovernorRedisExecutor(args, GOVERNOR_REDIS_TIMEOUT_MS);
+      return { available: true, value };
+    } catch {
+      return { available: false };
+    }
+  }
+
+  const redisUrl = String(process.env.REDIS_URL || "").trim();
+  if (!redisUrl) return { available: false };
+
+  try {
+    const value = await runGovernorNativeRedisCommand(redisUrl, args, GOVERNOR_REDIS_TIMEOUT_MS);
+    return { available: true, value };
+  } catch {
+    return { available: false };
+  }
+}
+
+const GOVERNOR_REDIS_RELEASE_LUA =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
 
 const MUTEX_TTL_MS = 90_000;
 const SHADOWBAN_WINDOW_MS = 2 * 60 * 60 * 1000;
@@ -271,15 +426,50 @@ async function saveTenantLedgerMap(
   }
 }
 
+async function readRedisChipLedger(
+  clientId: string,
+  instanceName: string,
+): Promise<{ available: boolean; record: ChipLedgerRecord | null }> {
+  const res = await execGovernorRedis(["GET", `${GOVERNOR_REDIS_LEDGER_PREFIX}${clientId}:${instanceName}`]);
+  if (!res.available) return { available: false, record: null };
+  if (typeof res.value !== "string" || !res.value.trim()) {
+    return { available: true, record: null };
+  }
+  try {
+    const parsed = JSON.parse(res.value) as ChipLedgerRecord;
+    return { available: true, record: parsed && typeof parsed === "object" ? parsed : null };
+  } catch {
+    return { available: true, record: null };
+  }
+}
+
+async function writeRedisChipLedger(
+  clientId: string,
+  instanceName: string,
+  record: ChipLedgerRecord,
+): Promise<void> {
+  await execGovernorRedis([
+    "SET",
+    `${GOVERNOR_REDIS_LEDGER_PREFIX}${clientId}:${instanceName}`,
+    JSON.stringify(record),
+    "PX",
+    String(GOVERNOR_REDIS_LEDGER_TTL_MS),
+  ]);
+}
+
 async function getChipLedger(
   clientId: string,
   instanceName: string,
   nowMs: number
 ): Promise<{ map: Record<string, ChipLedgerRecord>; record: ChipLedgerRecord }> {
   const map = await readTenantLedgerMap(clientId);
+  const redisLedger = await readRedisChipLedger(clientId, instanceName);
   const today = getBrazilDayKeyLocal(nowMs);
   const nowIso = new Date(nowMs).toISOString();
-  let rec = map[instanceName];
+  let rec = redisLedger.available && redisLedger.record ? redisLedger.record : map[instanceName];
+  if (rec) {
+    map[instanceName] = rec;
+  }
   if (!rec) {
     rec = createEmptyLedger(today, nowIso);
     map[instanceName] = rec;
@@ -655,13 +845,85 @@ export async function reserveOutboundSlot(
   }
 
   const slotId = `slot_${nowMs.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+  const redisMutexKey = `${GOVERNOR_REDIS_MUTEX_PREFIX}${clientId}:${instanceName}`;
+  const redisLockRes = await execGovernorRedis([
+    "SET",
+    redisMutexKey,
+    slotId,
+    "NX",
+    "PX",
+    String(MUTEX_TTL_MS),
+  ]);
+  const hasRedisMutex = redisLockRes.available && redisLockRes.value === "OK";
+  if (redisLockRes.available && redisLockRes.value !== "OK") {
+    return {
+      granted: false,
+      reason: "Instância já possui um envio em andamento (governor_mutex distribuído ativo).",
+      retryAfterMs: 5000,
+      slotId: null,
+      release: noop,
+      budget: decision.budget,
+    };
+  }
+
   _activeMutexByInstance.set(mutexKey, {
     slotId,
     acquiredAtMs: nowMs,
     expiresAtMs: nowMs + MUTEX_TTL_MS,
   });
 
+  const releaseDistributedAndLocal = (): void => {
+    const held = _activeMutexByInstance.get(mutexKey);
+    if (held && held.slotId === slotId) {
+      _activeMutexByInstance.delete(mutexKey);
+    }
+    if (hasRedisMutex) {
+      void execGovernorRedis(["EVAL", GOVERNOR_REDIS_RELEASE_LUA, "1", redisMutexKey, slotId]);
+    }
+  };
+
   const { map, record } = await getChipLedger(clientId, instanceName, nowMs);
+  const freshHourlyUsed = (record.hourlyTimestamps || []).filter((ts) => nowMs - ts < 3_600_000).length;
+
+  // Revalida cotas após adquirir mutex distribuído (impede corrida entre web e autonomous-site-worker)
+  if (kind === "cold" && !bypassColdShield && decision.budget.coldCap > 0 && record.coldUsed >= decision.budget.coldCap) {
+    releaseDistributedAndLocal();
+    return {
+      granted: false,
+      reason: `Orçamento diário de disparos frios atingido (${record.coldUsed}/${decision.budget.coldCap}).`,
+      retryAfterMs: 10 * 60 * 1000,
+      slotId: null,
+      release: noop,
+      budget: { ...decision.budget, coldUsed: record.coldUsed, hourlyUsed: freshHourlyUsed },
+    };
+  }
+  if (
+    kind === "followup" &&
+    decision.budget.followupCap > 0 &&
+    record.followupUsed >= decision.budget.followupCap
+  ) {
+    releaseDistributedAndLocal();
+    return {
+      granted: false,
+      reason: `Orçamento diário de follow-up atingido (${record.followupUsed}/${decision.budget.followupCap}).`,
+      retryAfterMs: 10 * 60 * 1000,
+      slotId: null,
+      release: noop,
+      budget: { ...decision.budget, followupUsed: record.followupUsed, hourlyUsed: freshHourlyUsed },
+    };
+  }
+  if (!exemptFromHourlyBucket && decision.budget.hourlyCap > 0 && freshHourlyUsed >= decision.budget.hourlyCap) {
+    releaseDistributedAndLocal();
+    return {
+      granted: false,
+      reason: `Teto horário atingido (${freshHourlyUsed}/${decision.budget.hourlyCap} envios na última hora).`,
+      retryAfterMs: 10 * 60 * 1000,
+      slotId: null,
+      release: noop,
+      budget: { ...decision.budget, hourlyUsed: freshHourlyUsed },
+    };
+  }
+
   record.hourlyTimestamps.push(nowMs);
   record.lastDispatchAtMs = nowMs;
   record.updatedAt = new Date(nowMs).toISOString();
@@ -677,7 +939,10 @@ export async function reserveOutboundSlot(
     }
   }
 
-  await saveTenantLedgerMap(clientId, map);
+  await Promise.all([
+    writeRedisChipLedger(clientId, instanceName, record),
+    saveTenantLedgerMap(clientId, map),
+  ]);
 
   const updatedBudget: GovernorBudgetSnapshot = {
     ...decision.budget,
@@ -692,10 +957,7 @@ export async function reserveOutboundSlot(
   const release = (): void => {
     if (released) return;
     released = true;
-    const held = _activeMutexByInstance.get(mutexKey);
-    if (held && held.slotId === slotId) {
-      _activeMutexByInstance.delete(mutexKey);
-    }
+    releaseDistributedAndLocal();
   };
 
   return {

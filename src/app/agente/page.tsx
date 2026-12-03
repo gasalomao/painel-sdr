@@ -17,6 +17,16 @@ import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_EVAL_PROMPT, DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "@/lib/sites/agreement-detector-constants";
 import { sandboxSuppressionMessage, normalizeSplitIntensity, DEFAULT_SPLIT_INTENSITY, type SplitIntensity } from "@/lib/agent-format";
+import {
+  buildSandboxRemoteJid,
+  buildSandboxScopeKey,
+  clearSandboxMessages,
+  purgeLegacyUnscopedSandboxKeys,
+  readSandboxMessages,
+  writeSandboxMessages,
+  type SandboxStoredMessage,
+} from "@/lib/agent-sandbox-storage";
+import { openGoogleCalendarOAuth } from "@/lib/google-oauth-popup";
 import { cn } from "@/lib/utils";
 import { mergeRealtimeLog } from "@/lib/realtime-logs";
 import styles from "./agente.module.css";
@@ -36,8 +46,11 @@ import { SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
 import { DEFAULT_PREVIEW_SAMPLE, leadToPreviewSample, type PreviewLead, type PreviewSample } from "./_components/lead-selector";
 import dynamic from "next/dynamic";
 import type {
+  AutonomousCloserMode,
   IntelligentFollowupStrategyConfig,
   ScheduleRow,
+  SitePreviewDeliveryMode,
+  SitePreviewDeliveryTiming,
   WeekendGuardSetting,
 } from "./_tabs/ajustes-tab";
 import type { LogsFilterState, WebhookLogItem } from "./_tabs/logs-tab";
@@ -52,7 +65,7 @@ const TestesTab = dynamic(() => import("./_tabs/testes-tab").then((m) => m.Teste
 
 const DEFAULT_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
   enabled: false,
-  preset: "felipe_consultive",
+  preset: "custom",
   cold_delays_days: [3, 6, 9],
   post_preview_delays_days: [1, 3, 6],
   max_attempts: 3,
@@ -67,6 +80,35 @@ const DEFAULT_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
   ai_contextual_enabled: true,
   tone_instructions:
     "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo e respeitoso sem parecer vendedor insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
+  templates: {
+    cold: [
+      "{{saudacao}}! Passando rapidinho só pra confirmar se você chegou a ver minha última mensagem. Faz sentido conversarmos por aqui?",
+      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda faz sentido seguirmos com o seu atendimento?",
+      "{{saudacao}}! Prometo não insistir mais por aqui. Se em algum momento quiser retomar nossa conversa, é só me dar um toque. Bom trabalho!",
+    ],
+    post_preview_not_opened: [
+      "{{saudacao}}! Só confirmando se você conseguiu ver o material que enviamos por aqui.",
+      "{{saudacao}}! Queria saber se ficou alguma dúvida sobre o material compartilhado.",
+      "{{saudacao}}! Caso queira retomar quando estiver com mais tempo, sigo à disposição por aqui.",
+    ],
+    post_preview_opened: [
+      "{{saudacao}}! Vi que você conferiu o material que enviamos. Ficou alguma dúvida?",
+      "{{saudacao}}! Se quiser alinhar os próximos passos ou tirar dúvidas, me avisa por aqui.",
+      "{{saudacao}}! Vou deixar o convite aberto caso faça sentido avançarmos em outro momento. Sucesso!",
+    ],
+    proposal_sent: [
+      "{{saudacao}}! Conseguiu dar uma olhada na nossa proposta? Se tiver qualquer dúvida sobre prazo ou condições, me chama aqui.",
+      "{{saudacao}}! Passando só pra saber se a proposta fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
+      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta, continuo à disposição.",
+    ],
+    scheduled_callback:
+      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos nossa conversa. Tudo certo por aí?",
+  },
+};
+
+const SITE_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
+  ...DEFAULT_FOLLOWUP_STRATEGY,
+  preset: "felipe_consultive",
   templates: {
     cold: [
       "{{saudacao}}! Passando rapidinho só pra ver se você chegou a ver minha mensagem sobre a {{empresa_curta}}. Faz sentido conversarmos rapidinho por aqui?",
@@ -93,9 +135,10 @@ const DEFAULT_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
   },
 };
 
-function normalizeFollowupStrategy(raw: unknown): IntelligentFollowupStrategyConfig {
+function normalizeFollowupStrategy(raw: unknown, allowSitePreset = false): IntelligentFollowupStrategyConfig {
   const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const base = DEFAULT_FOLLOWUP_STRATEGY;
+  const useSiteBase = allowSitePreset && src.preset === "felipe_consultive";
+  const base = useSiteBase ? SITE_CONSULTIVE_FOLLOWUP_STRATEGY : DEFAULT_FOLLOWUP_STRATEGY;
   const bh = src.business_hours && typeof src.business_hours === "object"
     ? (src.business_hours as Record<string, unknown>)
     : {};
@@ -116,7 +159,7 @@ function normalizeFollowupStrategy(raw: unknown): IntelligentFollowupStrategyCon
 
   return {
     enabled: Boolean(src.enabled),
-    preset: src.preset === "felipe_consultive" ? "felipe_consultive" : "custom",
+    preset: useSiteBase ? "felipe_consultive" : "custom",
     cold_delays_days: toDays(src.cold_delays_days, base.cold_delays_days),
     post_preview_delays_days: toDays(src.post_preview_delays_days, base.post_preview_delays_days),
     max_attempts: Math.max(1, Math.min(6, Math.round(Number(src.max_attempts) || base.max_attempts))),
@@ -201,6 +244,10 @@ export default function AgentePage() {
   const [fallbackModel, setFallbackModel] = useState(""); // modelo reserva de failover
   const [modelOptions, setModelOptions] = useState<GroupableModel[]>([]);
   const [isAdmin, setIsAdmin] = useState(false);  // ações restritas de admin global (ex: public_url, web search)
+  const [canUseSitesCloser, setCanUseSitesCloser] = useState(false);
+  const [canUseProposals, setCanUseProposals] = useState(false);
+  const canUseSitesCloserRef = useRef(false);
+  const rawFollowupStrategyRef = useRef<unknown>(null);
   const [canConfigureAiModels, setCanConfigureAiModels] = useState(false);  // admin real (inclusive impersonando) altera modelos de IA
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
   const [appUrl, setAppUrl] = useState("");
@@ -245,6 +292,12 @@ export default function AgentePage() {
   const [sitePreviewEvalPrompt, setSitePreviewEvalPrompt] = useState(DEFAULT_SITE_PREVIEW_EVAL_PROMPT);
   const [sitePreviewPingMessage, setSitePreviewPingMessage] = useState(DEFAULT_SITE_PREVIEW_PING_MESSAGE);
   const [sitePreviewEvalModel, setSitePreviewEvalModel] = useState("");
+  const [autonomousCloserMode, setAutonomousCloserMode] = useState<AutonomousCloserMode>("off");
+  const [sitePreviewDeliveryTiming, setSitePreviewDeliveryTiming] =
+    useState<SitePreviewDeliveryTiming>("same_day_afternoon");
+  const [sitePreviewDeliveryMode, setSitePreviewDeliveryMode] =
+    useState<SitePreviewDeliveryMode>("ping_confirm");
+  const [closerPartnerObjectionPttEnabled, setCloserPartnerObjectionPttEnabled] = useState(false);
 
   // ============= GOOGLE CALENDAR =============
   const [calendarEnabled, setCalendarEnabled] = useState(false);
@@ -349,8 +402,13 @@ export default function AgentePage() {
   const [customTools, setCustomTools] = useState<{ name: string; description: string; webhook_url: string }[]>([]);
 
   // ============= TESTES (SANDBOX) =============
-  type SandboxMsg = { role: "user" | "agent" | "tool"; content: string; isError?: boolean };
+  type SandboxMsg = SandboxStoredMessage;
   const [sandboxChannel, setSandboxChannel] = useState<SandboxChannel>("whatsapp");
+  const [confirmedSandboxScope, setConfirmedSandboxScope] = useState<{
+    clientId: string;
+    agentId: number;
+  } | null>(null);
+  const [applyCalendarAllAgents, setApplyCalendarAllAgents] = useState(false);
   const [testMessages, setTestMessages] = useState<SandboxMsg[]>([]);
   const [testInput, setTestInput] = useState("");
   const [testLoading, setTestLoading] = useState(false);
@@ -374,7 +432,63 @@ export default function AgentePage() {
   const testMessageBufferRef = useRef<string[]>([]);
   const testMessagesStateRef = useRef<SandboxMsg[]>([]);
   const testHistoryBeforeQueueRef = useRef<SandboxMsg[] | null>(null);
-  const loadedTestMessagesAgentRef = useRef<number | null>(null);
+  const loadedSandboxScopeRef = useRef<string | null>(null);
+  const sandboxGenerationRef = useRef<number>(0);
+  const sandboxAbortRef = useRef<AbortController | null>(null);
+  const loadAgentSeqRef = useRef<number>(0);
+
+  const abortableSleep = useCallback((ms: number, signal: AbortSignal): Promise<boolean> => {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(!signal.aborted);
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolve(false);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }, []);
+
+  const resetVolatileSandboxState = useCallback(() => {
+    sandboxGenerationRef.current += 1;
+    if (sandboxAbortRef.current) {
+      try {
+        sandboxAbortRef.current.abort();
+      } catch {}
+      sandboxAbortRef.current = null;
+    }
+    if (testBufferTimerRef.current) {
+      clearTimeout(testBufferTimerRef.current);
+      testBufferTimerRef.current = null;
+    }
+    if (testBufferIntervalRef.current) {
+      clearInterval(testBufferIntervalRef.current);
+      testBufferIntervalRef.current = null;
+    }
+    testMessageBufferRef.current = [];
+    testHistoryBeforeQueueRef.current = null;
+    setTestInput("");
+    setTestLoading(false);
+    setTestIsTyping(false);
+    setTestTypingSeconds(undefined);
+    setTestBufferRemaining(0);
+    setTestQueuedCount(0);
+    setTestVariables({});
+    setTestStageIndex(0);
+    setTestSkippedStages([]);
+    setTestCustomGoalPaused(false);
+    setTestCustomGoalPauseMode(null);
+    setTestCustomGoalPauseMinutes(null);
+    setTestCustomGoalResumeAt(null);
+    setTestPreviaStatus(null);
+    setTestLinkPrevia(null);
+    setTestPreviaPingAt(null);
+    setTestPreviaLinkAt(null);
+  }, []);
 
   // ============= TESTES (DISPARO INICIAL) =============
   const [sandboxTemplate, setSandboxTemplate] = useState("Olá {{nome_negocio}}, vi que vocês são do ramo de {{ramo_negocio}}...");
@@ -410,7 +524,16 @@ export default function AgentePage() {
   useEffect(() => {
     fetch("/api/auth/session").then(r => r.json()).then(s => {
       const realNonImpersonatingAdmin = Boolean(s?.isAdmin && !s?.impersonating);
+      const features = (s?.features && typeof s.features === "object" ? s.features : {}) as Record<string, unknown>;
+      const sitesCloserAllowed = realNonImpersonatingAdmin || (!s?.impersonating && features.sarah_sites_closer === true);
+      const proposalsAllowed = realNonImpersonatingAdmin || features.proposals === true;
       setIsAdmin(realNonImpersonatingAdmin);
+      canUseSitesCloserRef.current = sitesCloserAllowed;
+      setCanUseSitesCloser(sitesCloserAllowed);
+      setCanUseProposals(proposalsAllowed);
+      if (sitesCloserAllowed && rawFollowupStrategyRef.current) {
+        setFollowupStrategy(normalizeFollowupStrategy(rawFollowupStrategyRef.current, true));
+      }
       setCanConfigureAiModels(
         Boolean(
           (s as { canConfigureAiModels?: boolean } | null)?.canConfigureAiModels ??
@@ -475,6 +598,10 @@ export default function AgentePage() {
     site_preview_eval_prompt?: string | null;
     site_preview_ping_message?: string | null;
     site_preview_eval_model?: string | null;
+    autonomous_closer_mode?: string | null;
+    site_preview_delivery_timing?: string | null;
+    site_preview_delivery_mode?: string | null;
+    closer_partner_objection_ptt_enabled?: boolean | null;
   };
 
   type AgentBundleSchedulerConfig = {
@@ -556,18 +683,20 @@ export default function AgentePage() {
       }
       setChannelSettings(normalizeAgentChannelSettings(opts.channel_settings));
       setMirrorAudioPtt(opts.mirror_audio_ptt === true);
+      rawFollowupStrategyRef.current = opts.followup_strategy ?? null;
       setFollowupStrategy(
         opts.followup_strategy
-          ? normalizeFollowupStrategy(opts.followup_strategy)
+          ? normalizeFollowupStrategy(opts.followup_strategy, canUseSitesCloserRef.current)
           : { ...DEFAULT_FOLLOWUP_STRATEGY },
       );
       // Segredos não retornam do BFF — campo fica vazio para digitar apenas se quiser substituir.
       setGoogleJson("");
-      setIsCalendarConnected(Boolean(opts.google_connected ?? opts.google_tokens?.refresh_token));
+      const connectedCal = Boolean(opts.google_connected ?? opts.google_tokens?.refresh_token);
+      setIsCalendarConnected(connectedCal);
       setCalendarConnectedEmail(opts.calendar_connected_email || null);
       setCalendarGenerateMeet(opts.calendar_generate_meet ?? false);
       setCalendarSendMeetLink(opts.calendar_send_meet_link ?? false);
-      setCalendarEnabled(opts.calendar_enabled ?? false);
+      setCalendarEnabled(typeof opts.calendar_enabled === "boolean" ? opts.calendar_enabled : connectedCal);
       setCalendarDefaultDuration(Number(opts.calendar_default_duration) || 30);
       setCalendarOptionalFields(opts.calendar_optional_fields || {});
       // Scheduler (lembretes + auto-promote) — reset completo ao trocar agente
@@ -653,6 +782,22 @@ export default function AgentePage() {
       setSitePreviewEvalPrompt(opts.site_preview_eval_prompt || DEFAULT_SITE_PREVIEW_EVAL_PROMPT);
       setSitePreviewPingMessage(opts.site_preview_ping_message || DEFAULT_SITE_PREVIEW_PING_MESSAGE);
       setSitePreviewEvalModel(opts.site_preview_eval_model || "");
+      setAutonomousCloserMode(
+        opts.autonomous_closer_mode === "sites_method" || opts.autonomous_closer_mode === "proposal_generic"
+          ? opts.autonomous_closer_mode
+          : "off",
+      );
+      setSitePreviewDeliveryTiming(
+        opts.site_preview_delivery_timing === "immediate" ||
+        opts.site_preview_delivery_timing === "next_day" ||
+        opts.site_preview_delivery_timing === "d_plus_2"
+          ? opts.site_preview_delivery_timing
+          : "same_day_afternoon",
+      );
+      setSitePreviewDeliveryMode(
+        opts.site_preview_delivery_mode === "direct_link" ? "direct_link" : "ping_confirm",
+      );
+      setCloserPartnerObjectionPttEnabled(Boolean(opts.closer_partner_objection_ptt_enabled));
     }
     setKnowledge(Array.isArray(payload?.knowledge) ? payload.knowledge : []);
     setVinculoInstance(payload?.vinculoInstance || "");
@@ -870,16 +1015,22 @@ export default function AgentePage() {
   );
 
   const loadAgent = useCallback(async (id: number) => {
-    if (!clientId) return;
+    const targetClientId = clientId;
+    if (!targetClientId) return;
+    const seq = ++loadAgentSeqRef.current;
     await flushPendingChannelSave();
     setLoadingConfig(true);
     try {
       const res = await fetch(`/api/agent/settings?agent_id=${id}`, { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok || seq !== loadAgentSeqRef.current) return;
       const payload = await res.json();
+      if (seq !== loadAgentSeqRef.current) return;
+      setConfirmedSandboxScope({ clientId: targetClientId, agentId: id });
       applyAgentBundle(payload);
     } finally {
-      setLoadingConfig(false);
+      if (seq === loadAgentSeqRef.current) {
+        setLoadingConfig(false);
+      }
     }
   }, [clientId, applyAgentBundle, flushPendingChannelSave]);
 
@@ -947,22 +1098,46 @@ export default function AgentePage() {
     }
   }, [activeAgentId, agentsList]);
 
+  // Remove chaves legadas sem escopo de conta para impedir vazamento entre perfis no mesmo navegador.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    purgeLegacyUnscopedSandboxKeys(window.localStorage);
+  }, []);
+
   /* ====================================================================
-     EFFECTS de boot — corre uma vez no mount.
+     EFFECTS de boot — corre a cada troca de conta (clientId).
   ==================================================================== */
   useEffect(() => {
-    const saved = clientId ? localStorage.getItem(`sdr_active_agent_id_${clientId}`) : null;
-    const savedAgentId = saved ? Number(saved) : activeAgentId;
-    if (saved) setActiveAgentId(savedAgentId);
+    resetVolatileSandboxState();
+    setConfirmedSandboxScope(null);
+    loadedSandboxScopeRef.current = null;
+    testMessagesStateRef.current = [];
+    setTestMessages([]);
+    setPreviewLeads([]);
+    setPreviewSelectedLeadId(null);
+    setPreviewLeadQuery("");
+    setPreviewSample(DEFAULT_PREVIEW_SAMPLE);
 
     if (!clientId) return;
+
+    let bootCancelled = false;
+    const saved = localStorage.getItem(`sdr_active_agent_id_${clientId}`);
+    const parsedSaved = saved ? Number(saved) : NaN;
+    const savedAgentId =
+      Number.isSafeInteger(parsedSaved) && parsedSaved > 0 ? parsedSaved : null;
+    if (savedAgentId) setActiveAgentId(savedAgentId);
+
     (async () => {
       setLoadingConfig(true);
       try {
-        const bootUrl = `/api/agent/settings?include_boot=1&agent_id=${savedAgentId || 1}`;
+        const bootUrl = savedAgentId
+          ? `/api/agent/settings?include_boot=1&agent_id=${savedAgentId}`
+          : "/api/agent/settings?include_boot=1";
         const bootRes = await fetch(bootUrl, { cache: "no-store" });
+        if (bootCancelled) return;
         if (bootRes.ok) {
           const boot = await bootRes.json();
+          if (bootCancelled) return;
           const bootPublicUrl =
             (typeof boot.publicUrl === "string" && boot.publicUrl.trim()) ||
             (typeof boot.appUrl === "string" && boot.appUrl.trim()) ||
@@ -970,8 +1145,15 @@ export default function AgentePage() {
           if (bootPublicUrl) setAppUrl(bootPublicUrl);
           if (Array.isArray(boot.agents) && boot.agents.length > 0) {
             setAgentsList(boot.agents);
-            if (boot.selectedAgentId) setActiveAgentId(boot.selectedAgentId);
+            const resolvedAgentId = Number(boot.selectedAgentId || boot.agents[0]?.id || 0);
+            if (resolvedAgentId > 0) {
+              setActiveAgentId(resolvedAgentId);
+              setConfirmedSandboxScope({ clientId, agentId: resolvedAgentId });
+            }
             applyAgentBundle(boot);
+          } else {
+            setAgentsList([]);
+            setConfirmedSandboxScope(null);
           }
           if (Array.isArray(boot.instances)) {
             setAllInstances(boot.instances);
@@ -985,7 +1167,7 @@ export default function AgentePage() {
       } catch (err) {
         console.error("[AGENTE] Erro no boot:", err);
       } finally {
-        setLoadingConfig(false);
+        if (!bootCancelled) setLoadingConfig(false);
       }
 
       // Instâncias da Evolution API (caso tenha alguma que o banco não conhece ainda)
@@ -993,7 +1175,7 @@ export default function AgentePage() {
       fetch("/api/whatsapp")
         .then((r) => r.json())
         .then((data) => {
-          if (!data.instances) return;
+          if (bootCancelled || !data.instances) return;
           const evoNames = data.instances
             .map((i: { instanceName?: string; instance_name?: string }) => i.instanceName || i.instance_name)
             .filter(Boolean) as string[];
@@ -1007,7 +1189,7 @@ export default function AgentePage() {
     })();
 
     fetch("/api/ai-models").then((r) => r.json()).then((data) => {
-      if (data.success && data.models) setModelOptions(data.models);
+      if (!bootCancelled && data.success && data.models) setModelOptions(data.models);
     });
 
     let unsubscribeStream = () => {};
@@ -1059,44 +1241,59 @@ export default function AgentePage() {
     }, 12_000);
 
     return () => {
+      bootCancelled = true;
       clearInterval(pollLogs);
       unsubscribeStream();
-      if (testBufferTimerRef.current) clearTimeout(testBufferTimerRef.current);
-      if (testBufferIntervalRef.current) clearInterval(testBufferIntervalRef.current);
+      resetVolatileSandboxState();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadAgent, clientId]);
+  }, [clientId, resetVolatileSandboxState]);
 
-  // Persiste agente selecionado entre sessões
-  useEffect(() => {
-    if (activeAgentId && clientId) localStorage.setItem(`sdr_active_agent_id_${clientId}`, activeAgentId.toString());
-  }, [activeAgentId, clientId]);
+  const confirmedScopeKey = useMemo(() => {
+    if (
+      !clientId ||
+      !confirmedSandboxScope ||
+      confirmedSandboxScope.clientId !== clientId ||
+      confirmedSandboxScope.agentId !== activeAgentId
+    ) {
+      return null;
+    }
+    return buildSandboxScopeKey(clientId, activeAgentId);
+  }, [clientId, confirmedSandboxScope, activeAgentId]);
 
-  // Sandbox de testes: carrega histórico do agente ativo sem sobrescrever o novo agente com mensagens antigas
+  // Persiste agente selecionado entre sessões somente após o agente ser confirmado no tenant atual
   useEffect(() => {
-    if (!activeAgentId) return;
-    loadedTestMessagesAgentRef.current = null;
-    try {
-      const raw = localStorage.getItem(`sdr_test_messages_${activeAgentId}`);
-      const parsed = raw ? (JSON.parse(raw) as SandboxMsg[]) : [];
-      const safeList = Array.isArray(parsed) ? parsed : [];
-      testMessagesStateRef.current = safeList;
-      setTestMessages(safeList);
-    } catch {
+    if (confirmedScopeKey && activeAgentId && clientId) {
+      localStorage.setItem(`sdr_active_agent_id_${clientId}`, activeAgentId.toString());
+    }
+  }, [confirmedScopeKey, activeAgentId, clientId]);
+
+  // Sandbox de testes: carrega histórico isolado por (clientId, agentId) e reseta estado volátil ao trocar
+  useEffect(() => {
+    resetVolatileSandboxState();
+    loadedSandboxScopeRef.current = null;
+    if (!confirmedScopeKey || !clientId || !activeAgentId) {
       testMessagesStateRef.current = [];
       setTestMessages([]);
+      return;
     }
-    loadedTestMessagesAgentRef.current = activeAgentId;
-  }, [activeAgentId]);
+    const safeList =
+      typeof window !== "undefined"
+        ? readSandboxMessages(window.localStorage, clientId, activeAgentId)
+        : [];
+    testMessagesStateRef.current = safeList;
+    setTestMessages(safeList);
+    loadedSandboxScopeRef.current = confirmedScopeKey;
+  }, [confirmedScopeKey, clientId, activeAgentId, resetVolatileSandboxState]);
 
   useEffect(() => {
-    if (!activeAgentId) return;
     testMessagesStateRef.current = testMessages;
-    if (loadedTestMessagesAgentRef.current !== activeAgentId) return;
-    try {
-      localStorage.setItem(`sdr_test_messages_${activeAgentId}`, JSON.stringify(testMessages));
-    } catch { /* quota, ignora */ }
-  }, [testMessages, activeAgentId]);
+    if (!confirmedScopeKey || !clientId || !activeAgentId) return;
+    if (loadedSandboxScopeRef.current !== confirmedScopeKey) return;
+    if (typeof window !== "undefined") {
+      writeSandboxMessages(window.localStorage, clientId, activeAgentId, testMessages);
+    }
+  }, [testMessages, confirmedScopeKey, clientId, activeAgentId]);
 
   // Recarrega logs filtrados quando o usuário altera filtros na aba Logs
   const logsFilterMountedRef = useRef(false);
@@ -1188,6 +1385,16 @@ export default function AgentePage() {
             site_preview_eval_prompt: sitePreviewEvalPrompt,
             site_preview_ping_message: sitePreviewPingMessage,
             site_preview_eval_model: sitePreviewEvalModel,
+            ...(isAdmin || canUseSitesCloser || canUseProposals
+              ? { autonomous_closer_mode: autonomousCloserMode }
+              : {}),
+            ...(isAdmin || canUseSitesCloser
+              ? {
+                  site_preview_delivery_timing: sitePreviewDeliveryTiming,
+                  site_preview_delivery_mode: sitePreviewDeliveryMode,
+                  closer_partner_objection_ptt_enabled: closerPartnerObjectionPttEnabled,
+                }
+              : {}),
             fallback_model: fallbackModel,
           },
         }),
@@ -1233,7 +1440,7 @@ export default function AgentePage() {
     if (!activeAgentId) return;
     setSavingConfig(true);
     try {
-      const [res, fupRes] = await Promise.all([
+      const [res, fupRes, closerSaved] = await Promise.all([
         fetch("/api/agent/settings", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -1256,11 +1463,15 @@ export default function AgentePage() {
             mirror_audio_ptt: mirrorAudioPtt,
           }),
         }),
+        isAdmin || canUseSitesCloser || canUseProposals
+          ? saveIdentity(true)
+          : Promise.resolve(true),
       ]);
       const json = await res.json().catch(() => null);
       const fupJson = await fupRes.json().catch(() => null);
       if (!res.ok) alert("Erro: " + (json?.error || "falha ao salvar"));
       else if (!fupRes.ok) alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
+      else if (closerSaved === false) return;
       else alert("Configurações salvas!");
     } finally {
       setSavingConfig(false);
@@ -1306,10 +1517,10 @@ export default function AgentePage() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        if (!silent) alert("Erro: " + (json?.error || "falha ao salvar"));
+        if (!silent) toast.error("Erro: " + (json?.error || "falha ao salvar"));
         return false;
       }
-      if (!silent) alert("Agenda salva!");
+      if (!silent) toast.success("Agenda salva!");
       return true;
     } finally {
       setSavingConfig(false);
@@ -1322,37 +1533,20 @@ export default function AgentePage() {
   const testGoogleConnection = async () => {
     if (!activeAgentId) return;
     setTestingGoogle(true);
-    // Abre o popup JÁ no clique (gesto do usuário) pra não ser bloqueado pelo navegador.
-    const popup = window.open("about:blank", "google-oauth", "width=520,height=660");
     try {
-      // 1) Se houver googleJson customizado, salva; senão conecta via plataforma (1 clique)
-      const r = await fetch("/api/calendario/connect-google", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agent_id: activeAgentId,
-          google_credentials_json: googleJson.trim() ? googleJson.trim() : undefined,
-        }),
+      const out = await openGoogleCalendarOAuth({
+        agentId: activeAgentId,
+        applyAllAgents: agentsList.length > 1 ? applyCalendarAllAgents : false,
+        returnTo: "/agente",
+        googleCredentialsJson: googleJson.trim() ? googleJson.trim() : undefined,
       });
-      const d = await r.json();
-      if (!d.ok) {
-        popup?.close();
-        alert("Não foi possível iniciar a conexão: " + (d.error || "erro desconhecido"));
+      if (!out.ok) {
+        toast.error("Não foi possível iniciar a conexão: " + (out.error || "erro desconhecido"));
         return;
       }
-
-      // 2) Gera a URL OAuth do Google e navega o popup pra ela
-      const u = await fetch(`/api/auth/google/url?agentId=${activeAgentId}`, { cache: "no-store" }).then((x) => x.json());
-      if (!u?.url) {
-        popup?.close();
-        alert("Falha ao gerar URL do Google: " + (u?.error || "desconhecido"));
-        return;
+      if (out.mode === "popup") {
+        toast.info("Conclua a autorização na janela do Google para ativar agenda e MCP.");
       }
-      if (popup) popup.location.href = u.url;
-      else window.open(u.url, "_blank");
-    } catch (e) {
-      popup?.close();
-      alert("Erro de rede: " + ((e as Error)?.message || e));
     } finally {
       setTestingGoogle(false);
     }
@@ -1372,29 +1566,52 @@ export default function AgentePage() {
       if (!d.ok) throw new Error(d.error || "Erro ao desconectar");
       setIsCalendarConnected(false);
       setCalendarConnectedEmail(null);
+      setCalendarEnabled(false);
       await loadAgent(activeAgentId);
-      alert("Conta Google desconectada com sucesso.");
-    } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.success("Conta Google desconectada com sucesso.");
+    } catch (e: unknown) {
+      toast.error("Erro: " + (e instanceof Error ? e.message : String(e)));
     }
   };
 
-  // Recebe o aviso do popup OAuth (postMessage) quando o Google conecta —
-  // recarrega o agente (puxa google_tokens) e confirma pro usuário.
+  // Recebe confirmação do popup OAuth (postMessage com validação estrita de origem)
   useEffect(() => {
     function onMsg(ev: MessageEvent) {
-      if (ev?.data?.type === "google-calendar") {
-        if (ev.data.ok) {
-          if (activeAgentId) loadAgent(activeAgentId);
-          alert("✓ Google Calendar conectado com sucesso! A IA já pode agendar.");
-        } else {
-          alert("⚠ A conexão com o Google não foi concluída. Tente novamente.");
-        }
+      if (ev.origin !== window.location.origin) return;
+      if (ev?.data?.type !== "google-calendar") return;
+      if (ev.data.ok) {
+        const targetId = Number(ev.data.agentId || activeAgentId || 0);
+        if (targetId > 0) void loadAgent(targetId);
+        const emailLabel = typeof ev.data.email === "string" && ev.data.email ? ` (${ev.data.email})` : "";
+        toast.success(`Google Calendar conectado${emailLabel} — MCP e sincronização ativos!`);
+      } else {
+        toast.error("A conexão com o Google não foi concluída. Tente novamente.");
       }
     }
     window.addEventListener("message", onMsg);
     return () => window.removeEventListener("message", onMsg);
   }, [activeAgentId, loadAgent]);
+
+  // Tratamento quando o fluxo OAuth retorna na mesma aba (popup bloqueado / mobile)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sp = new URLSearchParams(window.location.search);
+    const connected = sp.get("google_connected") === "1";
+    const err = sp.get("google_error") === "1";
+    if (!connected && !err) return;
+
+    if (connected) {
+      toast.success("Google Calendar conectado — MCP e sincronização ativos!");
+      if (activeAgentId && clientId) void loadAgent(activeAgentId);
+    } else if (err) {
+      toast.error("A conexão com o Google não foi concluída. Tente novamente.");
+    }
+    sp.delete("google_connected");
+    sp.delete("google_error");
+    const nextSearch = sp.toString();
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanUrl);
+  }, [activeAgentId, clientId, loadAgent]);
 
   const toggleAgentActive = async () => {
     const nv = !isActiveAgente;
@@ -1685,6 +1902,19 @@ export default function AgentePage() {
   const simulateInitialMessage = async () => {
     if (!sandboxTemplate.trim()) return;
     if (!sandboxSimulationEnabled) return;
+    if (!confirmedScopeKey || !clientId || !activeAgentId) return;
+
+    const gen = sandboxGenerationRef.current;
+    const scopeClientId = clientId;
+    const scopeAgentId = activeAgentId;
+    const controller = new AbortController();
+    if (sandboxAbortRef.current) {
+      try {
+        sandboxAbortRef.current.abort();
+      } catch {}
+    }
+    sandboxAbortRef.current = controller;
+
     setSandboxSimulating(true);
     try {
       const baseMessage = renderTemplate(sandboxTemplate, leadRowToTemplateContext(previewSample as Record<string, unknown>));
@@ -1694,17 +1924,21 @@ export default function AgentePage() {
         const res = await fetch("/api/agent/rewrite", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             baseMessage, model: targetModel, customPrompt: sandboxAiPrompt,
             nomeEmpresa: previewSample.nome_negocio, ramo: previewSample.ramo_negocio,
             useWebSearch: isAdmin ? sandboxUseWebSearch : false,
           }),
         });
+        if (sandboxGenerationRef.current !== gen || controller.signal.aborted) return;
         const data = await res.json();
+        if (sandboxGenerationRef.current !== gen || controller.signal.aborted) return;
         if (data.success && data.text) finalMessage = data.text;
         else { toast.error("Erro na IA: " + (data.error || "falha ao personalizar")); return; }
       }
 
+      if (sandboxGenerationRef.current !== gen || controller.signal.aborted) return;
       const agentMessage: SandboxMsg = { role: "agent", content: finalMessage };
       testHistoryBeforeQueueRef.current = null;
       testMessageBufferRef.current = [];
@@ -1718,16 +1952,39 @@ export default function AgentePage() {
       setTestCustomGoalPauseMode(null);
       setTestCustomGoalPauseMinutes(null);
       setTestCustomGoalResumeAt(null);
-      try { localStorage.setItem(`sdr_test_messages_${activeAgentId}`, JSON.stringify([agentMessage])); } catch {}
+      if (typeof window !== "undefined") {
+        writeSandboxMessages(window.localStorage, scopeClientId, scopeAgentId, [agentMessage]);
+      }
     } catch (e) {
+      if (controller.signal.aborted || sandboxGenerationRef.current !== gen) return;
+      if (e instanceof Error && e.name === "AbortError") return;
       toast.error("Erro ao simular: " + (e as Error).message);
     } finally {
-      setSandboxSimulating(false);
+      if (sandboxAbortRef.current === controller) {
+        sandboxAbortRef.current = null;
+      }
+      if (sandboxGenerationRef.current === gen || controller.signal.aborted) {
+        setSandboxSimulating(false);
+      }
     }
   };
 
   const processSandboxQueue = async () => {
     if (testMessageBufferRef.current.length === 0) return;
+    if (!confirmedScopeKey || !clientId || !activeAgentId) return;
+
+    const gen = sandboxGenerationRef.current;
+    const scopeClientId = clientId;
+    const scopeAgentId = activeAgentId;
+    const scopeChannel = sandboxChannel;
+    const controller = new AbortController();
+    if (sandboxAbortRef.current) {
+      try {
+        sandboxAbortRef.current.abort();
+      } catch {}
+    }
+    sandboxAbortRef.current = controller;
+    const isStale = () => sandboxGenerationRef.current !== gen || controller.signal.aborted;
 
     if (testBufferTimerRef.current) {
       clearTimeout(testBufferTimerRef.current);
@@ -1753,11 +2010,12 @@ export default function AgentePage() {
     try {
       const res = await fetch("/api/agent/process", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "x-test-agent-id": activeAgentId.toString() },
+        headers: { "Content-Type": "application/json", "x-test-agent-id": scopeAgentId.toString() },
+        signal: controller.signal,
         body: JSON.stringify({
           isTestMode: true,
-          channel: sandboxChannel,
-          remoteJid: sandboxChannel === "instagram" ? "ig:sandbox_teste" : "sandbox_teste",
+          channel: scopeChannel,
+          remoteJid: buildSandboxRemoteJid(scopeChannel, scopeClientId, scopeAgentId),
           text: consolidatedText,
           testHistory: historyPayload,
           testState: {
@@ -1776,7 +2034,9 @@ export default function AgentePage() {
           testLeadData: previewSample,
         }),
       });
+      if (isStale()) return;
       const data = await res.json();
+      if (isStale()) return;
 
       if (!data.success || data.error) {
         commitTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `Erro: ${data.error || "Erro desconhecido no servidor."}` }]);
@@ -1847,8 +2107,9 @@ export default function AgentePage() {
       setTestTypingSeconds(simulatedDelaySec);
       setTestIsTyping(true);
 
-      // Aguarda o delay com animação de "digitando..."
-      await new Promise((r) => setTimeout(r, Math.min(simulatedDelaySec, 30) * 1000));
+      // Aguarda o delay com animação de "digitando..." cancelável caso o usuário troque de agente/conta
+      const delayCompleted = await abortableSleep(Math.min(simulatedDelaySec, 30) * 1000, controller.signal);
+      if (!delayCompleted || isStale()) return;
       setTestIsTyping(false);
       setTestTypingSeconds(undefined);
 
@@ -1857,23 +2118,32 @@ export default function AgentePage() {
           const chunkTyping = Math.min(Math.max(chunks[i].length / 15, 1.5), 4);
           setTestTypingSeconds(Math.round(chunkTyping));
           setTestIsTyping(true);
-          await new Promise((r) => setTimeout(r, chunkTyping * 1000));
+          const chunkCompleted = await abortableSleep(chunkTyping * 1000, controller.signal);
+          if (!chunkCompleted || isStale()) return;
           setTestIsTyping(false);
           setTestTypingSeconds(undefined);
         }
+        if (isStale()) return;
         commitTestMessages((prev) => [...prev, { role: "agent", content: chunks[i] }]);
       }
     } catch (e) {
+      if (isStale() || (e instanceof Error && e.name === "AbortError")) return;
       commitTestMessages((prev) => [...prev, { role: "agent", isError: true, content: `Falha ao contatar servidor: ${(e as Error).message}` }]);
     } finally {
-      setTestLoading(false);
-      setTestIsTyping(false);
-      setTestTypingSeconds(undefined);
+      if (sandboxAbortRef.current === controller) {
+        sandboxAbortRef.current = null;
+      }
+      if (sandboxGenerationRef.current === gen) {
+        setTestLoading(false);
+        setTestIsTyping(false);
+        setTestTypingSeconds(undefined);
+      }
     }
   };
 
   const handleTestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!confirmedScopeKey || !clientId || !activeAgentId) return;
     if (!testInput.trim()) return;
     if (testLoading && testBufferRemaining <= 0) return;
     const currentInput = testInput.trim();
@@ -1931,31 +2201,11 @@ export default function AgentePage() {
   };
 
   const clearTestSession = () => {
-    if (testBufferTimerRef.current) {
-      clearTimeout(testBufferTimerRef.current);
-      testBufferTimerRef.current = null;
-    }
-    if (testBufferIntervalRef.current) {
-      clearInterval(testBufferIntervalRef.current);
-      testBufferIntervalRef.current = null;
-    }
-    testMessageBufferRef.current = [];
-    testHistoryBeforeQueueRef.current = null;
-    setTestBufferRemaining(0);
-    setTestQueuedCount(0);
+    resetVolatileSandboxState();
     commitTestMessages(() => []);
-    setTestVariables({});
-    setTestStageIndex(0);
-    setTestSkippedStages([]);
-    setTestCustomGoalPaused(false);
-    setTestCustomGoalPauseMode(null);
-    setTestCustomGoalPauseMinutes(null);
-    setTestCustomGoalResumeAt(null);
-    setTestPreviaStatus(null);
-    setTestLinkPrevia(null);
-    setTestPreviaPingAt(null);
-    setTestPreviaLinkAt(null);
-    try { localStorage.removeItem(`sdr_test_messages_${activeAgentId}`); } catch {}
+    if (typeof window !== "undefined") {
+      clearSandboxMessages(window.localStorage, clientId, activeAgentId);
+    }
   };
 
   const resumeTestAi = () => {
@@ -1990,6 +2240,12 @@ export default function AgentePage() {
       );
       if (!ok) return;
     }
+    if (nextAgentId !== activeAgentId) {
+      resetVolatileSandboxState();
+      if (clientId && agentsList.some((a) => a.id === nextAgentId)) {
+        setConfirmedSandboxScope({ clientId, agentId: nextAgentId });
+      }
+    }
     setActiveAgentId(nextAgentId);
   };
 
@@ -2023,11 +2279,16 @@ export default function AgentePage() {
           loadAgent={loadAgent}
           clientId={clientId}
           allInstances={allInstances}
-          onApplyMentorPreset={() => {
-            setPrompt(SARAH_MENTOR_2STEP_PROMPT);
-            handleTabChange("info");
-            toast.success("Prompt oficial Método Mentor (Fase 1) carregado no editor. Clique em Salvar para aplicar.");
-          }}
+          canUseSitesCloser={canUseSitesCloser}
+          onApplyMentorPreset={
+            canUseSitesCloser
+              ? () => {
+                  setPrompt(SARAH_MENTOR_2STEP_PROMPT);
+                  handleTabChange("info");
+                  toast.success("Prompt oficial Método Mentor (Fase 1) carregado no editor. Clique em Salvar para aplicar.");
+                }
+              : undefined
+          }
         />
 
         <div className={cn(styles.content, "max-w-6xl mx-auto px-4 py-6 sm:px-8 sm:py-8 space-y-6")}>
@@ -2052,6 +2313,7 @@ export default function AgentePage() {
                 fallbackModel={fallbackModel} setFallbackModel={setFallbackModel}
                 modelOptions={modelOptions}
                 isAdmin={isAdmin}
+                canUseSites={canUseSitesCloser}
                 canConfigureAiModels={canConfigureAiModels}
                 defaultAiModel={defaultAiModel}
                 appUrl={appUrl} setAppUrl={setAppUrl}
@@ -2086,6 +2348,9 @@ export default function AgentePage() {
                 isCalendarConnected={isCalendarConnected}
                 calendarConnectedEmail={calendarConnectedEmail}
                 onDisconnectGoogle={disconnectGoogle}
+                applyCalendarAllAgents={applyCalendarAllAgents}
+                setApplyCalendarAllAgents={setApplyCalendarAllAgents}
+                agentsCount={agentsList.length}
                 calendarDefaultDuration={calendarDefaultDuration} setCalendarDefaultDuration={setCalendarDefaultDuration}
                 calendarGenerateMeet={calendarGenerateMeet} setCalendarGenerateMeet={setCalendarGenerateMeet}
                 calendarSendMeetLink={calendarSendMeetLink} setCalendarSendMeetLink={setCalendarSendMeetLink}
@@ -2161,6 +2426,17 @@ export default function AgentePage() {
                 transcriptionMethod={transcriptionMethod} setTranscriptionMethod={setTranscriptionMethod}
                 mirrorAudioPtt={mirrorAudioPtt} setMirrorAudioPtt={setMirrorAudioPtt}
                 followupStrategy={followupStrategy} setFollowupStrategy={setFollowupStrategy}
+                isAdmin={isAdmin}
+                canUseSitesCloser={canUseSitesCloser}
+                canUseProposals={canUseProposals}
+                autonomousCloserMode={autonomousCloserMode}
+                setAutonomousCloserMode={setAutonomousCloserMode}
+                sitePreviewDeliveryTiming={sitePreviewDeliveryTiming}
+                setSitePreviewDeliveryTiming={setSitePreviewDeliveryTiming}
+                sitePreviewDeliveryMode={sitePreviewDeliveryMode}
+                setSitePreviewDeliveryMode={setSitePreviewDeliveryMode}
+                closerPartnerObjectionPttEnabled={closerPartnerObjectionPttEnabled}
+                setCloserPartnerObjectionPttEnabled={setCloserPartnerObjectionPttEnabled}
                 channelSettings={channelSettings}
                 onUpdateChannelSettings={handleChannelSettingsImmediate}
                 agentId={activeAgentId}

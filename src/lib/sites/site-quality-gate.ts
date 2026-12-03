@@ -1,5 +1,6 @@
 import postcss from "postcss";
 import { validateHtmlCss } from "./impeccable-detector";
+import type { SiteBuildStage } from "./opencode-runner";
 
 export interface QualityViolation {
   code: string;
@@ -9,17 +10,46 @@ export interface QualityViolation {
 export interface StaticScanOptions {
   /** Ativa a exigência de fotos reais de ./fotos/ (só quando o workspace tem fotos). */
   requirePhotos?: boolean;
+  /** Quantidade real de fotos disponíveis em ./fotos/ (para calibrar mínimo de diversidade). */
+  availablePhotosCount?: number;
+  /** Estágio de build: "preview" exige noindex, form travado e zero preço R$ de criação no rodapé. */
+  buildStage?: SiteBuildStage;
+  /** Exige ao menos 2 módulos interativos (tabs, accordion/<details>, calculadora, filtro, slider). */
+  requireInteractiveModules?: boolean;
+  /** Exige links de rota (Google Maps / Waze / Uber) quando há endereço ou coordenadas no briefing. */
+  requireMapLinks?: boolean;
+  /** Conteúdo de arquivos auxiliares (.css, .js) no workspace para varredura de `fotos/`, fontes e interatividade. */
+  extraSources?: Array<{ filename: string; content: string }>;
 }
 
-const BANNED_FONT_TOKENS = ["Inter", "Roboto", "Fraunces", "Geist", "Space Grotesk", "Plus Jakarta Sans"];
-const PHOTO_REF = /fotos\/foto-\d+\.(?:jpe?g|png|webp)/gi;
+const BANNED_FONT_TOKENS = [
+  "Inter",
+  "Roboto",
+  "Arial",
+  "Open Sans",
+  "Fraunces",
+  "Geist",
+  "Space Grotesk",
+  "Plus Jakarta Sans",
+  "Cormorant Garamond",
+];
+const PHOTO_REF = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
 /** Motions obrigatórios pelo pipeline (pedido do produto). */
 const REQUIRED_EASING = /cubic-bezier\(\s*0?\.16\s*,\s*1\s*,\s*0?\.3\s*,\s*1\s*\)/i;
+const MAP_ROUTE_LINK_RE =
+  /<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:google\.com\/maps|maps\.google\.com|goo\.gl\/maps|maps\.app\.goo\.gl|waze\.com\/ul|ul\.waze\.com|m\.uber\.com)[^"']*["']/i;
 
 function extractStyleCss(html: string): string {
   return Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi))
     .map((m) => m[1])
     .join("\n");
+}
+
+function extractInlineStyleValues(html: string): string[] {
+  const values: string[] = [];
+  for (const m of html.matchAll(/\bstyle\s*=\s*"([^"]*)"/gi)) values.push(m[1]);
+  for (const m of html.matchAll(/\bstyle\s*=\s*'([^']*)'/gi)) values.push(m[1]);
+  return values;
 }
 
 function isZeroValue(value: string): boolean {
@@ -47,13 +77,145 @@ function findBannedFonts(css: string): string[] {
   return Array.from(found);
 }
 
+function hasNoIndexMeta(html: string): boolean {
+  const metas = html.match(/<meta\b[^>]*>/gi) || [];
+  return metas.some((tag) => {
+    const isRobots = /\bname\s*=\s*["']robots["']/i.test(tag);
+    const hasNoIndex = /\bcontent\s*=\s*["'][^"']*\bnoindex\b[^"']*["']/i.test(tag);
+    return isRobots && hasNoIndex;
+  });
+}
+
+function findUnlockedPreviewForms(html: string): number {
+  let unlockedCount = 0;
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  for (const match of html.matchAll(formRe)) {
+    const attrs = match[1] || "";
+    const body = match[2] || "";
+
+    if (/\bdata-(?:preview-locked|locked|demo-only)\b/i.test(attrs)) continue;
+    if (/\bonsubmit\s*=\s*["'][^"']*(?:return\s+false|preventDefault)[^"']*["']/i.test(attrs)) continue;
+    if (/<fieldset\b[^>]*\bdisabled\b/i.test(body)) continue;
+
+    const hasRealAction = /\baction\s*=\s*["'](?!#|javascript:)[^"']+["']/i.test(attrs);
+    const submitInputs = Array.from(body.matchAll(/<input\b([^>]*\btype\s*=\s*["']submit["'][^>]*)>/gi));
+    const buttons = Array.from(body.matchAll(/<button\b([^>]*)>/gi)).filter(
+      (b) => !/\btype\s*=\s*["'](?:button|reset)["']/i.test(b[1] || "")
+    );
+    const textInputs = Array.from(body.matchAll(/<(?:input|textarea|select)\b([^>]*)>/gi)).filter(
+      (inp) => !/\btype\s*=\s*["'](?:hidden)["']/i.test(inp[1] || "")
+    );
+
+    const hasEnabledSubmit =
+      submitInputs.some((m) => !/\bdisabled\b/i.test(m[1] || "")) ||
+      buttons.some((m) => !/\bdisabled\b/i.test(m[1] || ""));
+    const hasEnabledInputs = textInputs.some((m) => !/\bdisabled\b/i.test(m[1] || ""));
+
+    if (hasRealAction || hasEnabledSubmit || (hasEnabledInputs && submitInputs.length + buttons.length === 0)) {
+      unlockedCount += 1;
+    }
+  }
+  return unlockedCount;
+}
+
+function stripTags(htmlFragment: string): string {
+  return htmlFragment
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasPreviewPricingLeak(html: string): boolean {
+  const siteSaleTerms =
+    /\b(?:site|sites|cria[çc][aã]o|desenvolvimento|plano|planos|mensalidade|hospedagem|dom[ií]nio|implanta[çc][aã]o|pacote|landing)\b/i;
+  const priceRe = /R\$\s*\d[\d.,]*/i;
+
+  const footerMatches = Array.from(html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/gi)).map((m) =>
+    stripTags(m[1] || "")
+  );
+  const ctaSectionMatches = Array.from(
+    html.matchAll(/<section\b[^>]*(?:id|class)\s*=\s*["'][^"']*(?:cta|final|closing|fechamento|rodape)[^"']*["'][^>]*>([\s\S]*?)<\/section>/gi)
+  ).map((m) => stripTags(m[1] || ""));
+
+  const sections = Array.from(html.matchAll(/<section\b[^>]*>([\s\S]*?)<\/section>/gi)).map((m) =>
+    stripTags(m[1] || "")
+  );
+  const lastSection = sections.length > 0 ? [sections[sections.length - 1]] : [];
+
+  for (const text of [...footerMatches, ...ctaSectionMatches, ...lastSection]) {
+    if (priceRe.test(text) && siteSaleTerms.test(text)) {
+      return true;
+    }
+  }
+
+  // Também bloqueia ofertas explícitas de preço de criação de site em qualquer lugar da prévia.
+  const fullText = stripTags(html);
+  const explicitSitePricingRe =
+    /(?:(?:cria[çc][aã]o|desenvolvimento)\s+de\s+site|seu\s+site\s+(?:por|a\s+partir\s+de)|plano\s+(?:do\s+)?site)[^.]{0,60}R\$\s*\d|R\$\s*\d[\d.,]*[^.]{0,60}(?:cria[çc][aã]o\s+de\s+site|desenvolvimento\s+(?:de|do)\s+site|plano\s+(?:do\s+)?site)/i;
+  return explicitSitePricingRe.test(fullText);
+}
+
+export function countInteractiveModules(html: string, extraJsSources: string[] = []): number {
+  const jsBundle = extraJsSources.join("\n");
+  const combined = `${html}\n${jsBundle}`;
+  let modules = 0;
+
+  // 1. FAQ / Accordion nativo <details><summary> ou accordion JS
+  if (/<details\b[\s\S]*?<summary\b/i.test(html)) {
+    modules += 1;
+  } else if (/(?:data-accordion|class\s*=\s*["'][^"']*accordion|aria-expanded)/i.test(combined)) {
+    modules += 1;
+  }
+
+  // 2. Tabs de especialidades / serviços
+  if (/(?:role\s*=\s*["']tablist["']|role\s*=\s*["']tab["']|data-tab(?:-target)?\s*=|class\s*=\s*["'][^"']*\btab-btn\b)/i.test(combined)) {
+    modules += 1;
+  }
+
+  // 3. Filtro de serviços / portfólio
+  if (/(?:data-filter\s*=|data-category\s*=|class\s*=\s*["'][^"']*\bfilter-btn\b)/i.test(combined)) {
+    modules += 1;
+  }
+
+  // 4. Calculadora / Simulador interativo
+  if (
+    /<input\b[^>]*\btype\s*=\s*["']range["']/i.test(html) ||
+    /(?:data-calculator|data-simulator|\bcalculadora\b|\bsimulador\b)/i.test(combined)
+  ) {
+    modules += 1;
+  }
+
+  // 5. Slider / Carrossel
+  if (/(?:data-slider|data-carousel|class\s*=\s*["'][^"']*(?:carousel|slider-track|swiper))/i.test(combined)) {
+    modules += 1;
+  }
+
+  // 6. Modal / Drawer / Agenda visual interativa
+  if (/(?:role\s*=\s*["']dialog["']|data-modal|data-booking|data-schedule-slot)/i.test(combined)) {
+    modules += 1;
+  }
+
+  return modules;
+}
+
 /**
- * Camada 2 — scanner estático (sem browser): sintaxe CSS real + regras de
- * movimento e de layout que o detector oficial do Impeccable não cobre.
+ * Camada 2 — scanner estático (sem browser): sintaxe CSS real, movimento,
+ * regras do estágio (preview vs production), módulos interativos, links de rota
+ * e diversidade real de `fotos/` em `.html`, `.css` e `.js`.
  */
 export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): QualityViolation[] {
   const violations: QualityViolation[] = [];
-  const css = extractStyleCss(html);
+  const extraCss = (options.extraSources ?? [])
+    .filter((s) => /\.css$/i.test(s.filename))
+    .map((s) => s.content)
+    .join("\n");
+  const extraJs = (options.extraSources ?? [])
+    .filter((s) => /\.m?js$/i.test(s.filename))
+    .map((s) => s.content);
+
+  const css = [extractStyleCss(html), extraCss].filter(Boolean).join("\n");
   const cssValidation = validateHtmlCss(html);
 
   if (!cssValidation.valid) {
@@ -83,11 +245,12 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
     // já foi sinalizado por css-invalid
   }
 
-  const bannedFonts = findBannedFonts(css);
+  const inlineCss = extractInlineStyleValues(html).join(";\n");
+  const bannedFonts = findBannedFonts(`${css}\n${inlineCss}`);
   if (bannedFonts.length > 0) {
     violations.push({
       code: "banned-font",
-      message: `Fontes proibidas pelo Craft Floor: ${bannedFonts.join(", ")}. Use DM Sans + Syne/Outfit.`,
+      message: `Fontes proibidas pelo Craft Floor: ${bannedFonts.join(", ")}. Escolha tipografias editoriais fora da blacklist (ex: DM Sans, Syne, Outfit, Manrope, Satoshi, Bricolage Grotesque, Instrument Serif).`,
     });
   }
 
@@ -98,7 +261,7 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
     });
   }
 
-  if (!/IntersectionObserver/.test(html)) {
+  if (!/IntersectionObserver/.test(`${html}\n${extraJs.join("\n")}`)) {
     violations.push({
       code: "missing-scroll-reveal",
       message: "Sem IntersectionObserver: não há revelação progressiva por scroll. Adicione o observer que aplica a classe de reveal em [data-reveal].",
@@ -120,13 +283,63 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
   }
 
   if (options.requirePhotos) {
-    const refs = new Set((html.match(PHOTO_REF) || []).map((r) => r.toLowerCase()));
-    if (refs.size < 3) {
+    const allSources = [html, ...(options.extraSources ?? []).map((s) => s.content)];
+    const allMatches = allSources.flatMap((src) => src.match(PHOTO_REF) || []);
+    const refs = new Set(allMatches.map((r) => r.toLowerCase()));
+    const available = options.availablePhotosCount;
+    const minRequired = typeof available === "number" && available > 0 && available < 3 ? available : 3;
+    const repeatedMonophoto =
+      (typeof available !== "number" || available >= 2) &&
+      allMatches.length >= 2 &&
+      refs.size <= 1;
+
+    if (refs.size < minRequired || repeatedMonophoto) {
       violations.push({
         code: "missing-real-photos",
-        message: `Apenas ${refs.size} foto(s) real(is) de ./fotos/ usadas. Distribua no mínimo 3 fotos distintas entre hero, serviços e galeria.`,
+        message: `Diversidade insuficiente de imagens: apenas ${refs.size} foto(s) distinta(s) de ./fotos/ encontrada(s) em HTML/CSS/JS (${allMatches.length} referência(s) totais). Distribua no mínimo ${minRequired} fotos distintas entre hero, serviços e galeria.`,
       });
     }
+  }
+
+  if (options.buildStage === "preview") {
+    if (!hasNoIndexMeta(html)) {
+      violations.push({
+        code: "missing-noindex",
+        message: 'Prévia em buildStage="preview" exige <meta name="robots" content="noindex, nofollow"> no <head>.',
+      });
+    }
+
+    const unlockedForms = findUnlockedPreviewForms(html);
+    if (unlockedForms > 0) {
+      violations.push({
+        code: "unlocked-preview-form",
+        message: `Prévia contém ${unlockedForms} <form> destravado(s) com envio ativo antes da compra. Trave os formulários com disabled / data-preview-locked="true".`,
+      });
+    }
+
+    if (hasPreviewPricingLeak(html)) {
+      violations.push({
+        code: "preview-pricing-leak",
+        message: "Prévia contém preço comercial de criação/desenvolvimento/plano de site (R$) no rodapé ou CTA final. Remova qualquer preço de venda do site na prévia.",
+      });
+    }
+  }
+
+  if (options.requireInteractiveModules) {
+    const interactiveCount = countInteractiveModules(html, extraJs);
+    if (interactiveCount < 2) {
+      violations.push({
+        code: "missing-interactive-modules",
+        message: `Apenas ${interactiveCount} módulo(s) interativo(s) detectado(s). Exija ao menos 2 módulos reais (ex: FAQ <details>, tabs, filtros, calculadora/simulador, slider).`,
+      });
+    }
+  }
+
+  if (options.requireMapLinks && !MAP_ROUTE_LINK_RE.test(html)) {
+    violations.push({
+      code: "missing-map-links",
+      message: "Endereço ou coordenadas presentes no briefing, mas faltam links de rota (Google Maps, Waze ou Uber) na página.",
+    });
   }
 
   return violations;
