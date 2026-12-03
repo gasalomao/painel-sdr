@@ -995,5 +995,50 @@ describe("Wave 2 — Estado Unificado, Delivery Timing, Follow-up Aula & Locks R
       expect(memOnly).toBe(false);
       expect(await isPendingAutomatedSendAsync("chip-mem", "5511911112222", "Olá")).toBe(true);
     });
+
+    it("UI normalizer preserva sites_closer_aula para autorizados e isola Academia para neutro; mentor-presets sem ajustes grátis", async () => {
+      const { normalizeUiFollowupStrategy } = await import("@/lib/followup-presets");
+      const {
+        POST_PREVIEW_FOLLOWUP_PRESET,
+        SARAH_AUTONOMOUS_CLOSER_PROMPT,
+        SARAH_MENTOR_2STEP_PROMPT,
+      } = await import("@/lib/mentor-presets");
+
+      const sarahUi = normalizeUiFollowupStrategy(
+        { ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY, enabled: true },
+        true,
+      );
+      expect(sarahUi.preset).toBe("sites_closer_aula");
+      expect(sarahUi.max_attempts_cold).toBe(2);
+      expect(sarahUi.max_attempts_post_preview).toBe(3);
+      expect(sarahUi.niche_saturday_rules?.mode).toBe("smart_by_niche");
+      expect(sarahUi.allow_same_day_for_secretary).toBe(true);
+      expect(sarahUi.use_initial_hook).toBe(true);
+
+      const academiaUi = normalizeUiFollowupStrategy(
+        { ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY, enabled: true },
+        false,
+      );
+      expect(academiaUi.preset).toBe("generic_neutral");
+      expect(academiaUi.niche_saturday_rules).toBeUndefined();
+      expect(academiaUi.allow_after_human_handoff_post_preview).toBe(false);
+
+      const postTexts = [
+        ...POST_PREVIEW_FOLLOWUP_PRESET.steps.map((s) => s.template),
+        ...(POST_PREVIEW_FOLLOWUP_PRESET.steps_opened ?? []).map((s) => s.template),
+      ].join("\n").toLowerCase();
+      expect(postTexts).not.toContain("ajusto na hora");
+      expect(postTexts).not.toContain("áudio rapidinho de 30s");
+
+      expect(SARAH_MENTOR_2STEP_PROMPT).toBe(SARAH_AUTONOMOUS_CLOSER_PROMPT);
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("{{avaliacoes}}");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).not.toContain("{{avaliações}}");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).not.toContain("SUGESTAO_HORARIOS");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).not.toContain("[R$ XXX]");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).not.toContain("[NOME_DA_SUA_MARCA]");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("consultar_cardapio_proposta");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("solicitar_previa_site");
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("check_google_calendar_availability");
+    });
   });
 });

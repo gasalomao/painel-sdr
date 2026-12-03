@@ -42,16 +42,21 @@ import {
 } from "@/components/instagram/types";
 
 import { AgentSwitcher } from "./_components/agent-switcher";
-import { SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
+import { SARAH_AUTONOMOUS_CLOSER_PROMPT, SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
+import {
+  GENERIC_IDLE_FOLLOWUP_STRATEGY,
+  SITES_CLOSER_AULA_FOLLOWUP_STRATEGY,
+  normalizeUiFollowupStrategy,
+  type IntelligentFollowupStrategyConfig,
+  type WeekendGuardSetting,
+} from "@/lib/followup-presets";
 import { DEFAULT_PREVIEW_SAMPLE, leadToPreviewSample, type PreviewLead, type PreviewSample } from "./_components/lead-selector";
 import dynamic from "next/dynamic";
 import type {
   AutonomousCloserMode,
-  IntelligentFollowupStrategyConfig,
   ScheduleRow,
   SitePreviewDeliveryMode,
   SitePreviewDeliveryTiming,
-  WeekendGuardSetting,
 } from "./_tabs/ajustes-tab";
 import type { LogsFilterState, WebhookLogItem } from "./_tabs/logs-tab";
 import type { SandboxChannel } from "./_tabs/testes-tab";
@@ -63,135 +68,10 @@ const InfoTab = dynamic(() => import("./_tabs/info-tab").then((m) => m.InfoTab),
 const LogsTab = dynamic(() => import("./_tabs/logs-tab").then((m) => m.LogsTab), { ssr: false });
 const TestesTab = dynamic(() => import("./_tabs/testes-tab").then((m) => m.TestesTab), { ssr: false });
 
-const DEFAULT_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
-  enabled: false,
-  preset: "custom",
-  cold_delays_days: [3, 6, 9],
-  post_preview_delays_days: [1, 3, 6],
-  max_attempts: 3,
-  min_interval_hours: 24,
-  business_hours: { start: "08:30", end: "19:30", timezone: "America/Sao_Paulo" },
-  weekend_guard: "sunday_only",
-  daily_cap_per_instance: 25,
-  daily_cap_per_tenant: 80,
-  allow_after_human_handoff_post_preview: false,
-  human_handoff_cooldown_hours: 24,
-  breakup_on_last_step: true,
-  ai_contextual_enabled: true,
-  tone_instructions:
-    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo e respeitoso sem parecer vendedor insistente. Sem emojis excessivos, sem asteriscos e sem pressão. No último toque, faça um encerramento elegante deixando a porta aberta.",
-  templates: {
-    cold: [
-      "{{saudacao}}! Passando rapidinho só pra confirmar se você chegou a ver minha última mensagem. Faz sentido conversarmos por aqui?",
-      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda faz sentido seguirmos com o seu atendimento?",
-      "{{saudacao}}! Prometo não insistir mais por aqui. Se em algum momento quiser retomar nossa conversa, é só me dar um toque. Bom trabalho!",
-    ],
-    post_preview_not_opened: [
-      "{{saudacao}}! Só confirmando se você conseguiu ver o material que enviamos por aqui.",
-      "{{saudacao}}! Queria saber se ficou alguma dúvida sobre o material compartilhado.",
-      "{{saudacao}}! Caso queira retomar quando estiver com mais tempo, sigo à disposição por aqui.",
-    ],
-    post_preview_opened: [
-      "{{saudacao}}! Vi que você conferiu o material que enviamos. Ficou alguma dúvida?",
-      "{{saudacao}}! Se quiser alinhar os próximos passos ou tirar dúvidas, me avisa por aqui.",
-      "{{saudacao}}! Vou deixar o convite aberto caso faça sentido avançarmos em outro momento. Sucesso!",
-    ],
-    proposal_sent: [
-      "{{saudacao}}! Conseguiu dar uma olhada na nossa proposta? Se tiver qualquer dúvida sobre prazo ou condições, me chama aqui.",
-      "{{saudacao}}! Passando só pra saber se a proposta fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
-      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta, continuo à disposição.",
-    ],
-    scheduled_callback:
-      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos nossa conversa. Tudo certo por aí?",
-  },
-};
-
-const SITE_CONSULTIVE_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyConfig = {
-  ...DEFAULT_FOLLOWUP_STRATEGY,
-  preset: "felipe_consultive",
-  templates: {
-    cold: [
-      "{{saudacao}}! Passando rapidinho só pra ver se você chegou a ver minha mensagem sobre a {{empresa_curta}}. Faz sentido conversarmos rapidinho por aqui?",
-      "{{saudacao}}! Sei que a rotina aí é corrida, então vou ser breve: ainda vale te mostrar aquela ideia de presença no Google pra {{empresa_curta}}?",
-      "{{saudacao}}! Prometo não te incomodar mais por aqui. Se em algum momento fizer sentido revisarmos o site da {{empresa_curta}}, é só me dar um toque. Bom trabalho!",
-    ],
-    post_preview_not_opened: [
-      "{{saudacao}}! Só confirmando se você conseguiu abrir a prévia da {{empresa_curta}} certinho pelo celular.",
-      "{{saudacao}}! Queria saber o que achou da ideia da prévia da {{empresa_curta}}. Se quiser ajustar fotos, cores ou textos, me fala que alinhamos certinho.",
-      "{{saudacao}}! Prometo não insistir mais por aqui. Vou deixar a prévia da {{empresa_curta}} disponível só até amanhã caso queira dar uma olhada com calma.",
-    ],
-    post_preview_opened: [
-      "{{saudacao}}! Vi que você chegou a dar uma olhada na prévia da {{empresa_curta}}. Ficou alguma dúvida ou tem algum detalhe que você mudaria?",
-      "{{saudacao}}! Sobre a prévia da {{empresa_curta}} que você conferiu: se quiser, te explico rapidinho como funciona pra colocar no ar no domínio próprio de vocês.",
-      "{{saudacao}}! Vou liberar o espaço da prévia da {{empresa_curta}} amanhã, então deixo o convite aberto: se quiser colocar no ar, me avisa por aqui. Sucesso!",
-    ],
-    proposal_sent: [
-      "{{saudacao}}! Conseguiu dar uma olhada na proposta da {{empresa_curta}}? Se tiver qualquer dúvida sobre prazo ou forma de pagamento, me chama aqui.",
-      "{{saudacao}}! Passando só pra saber se a proposta da {{empresa_curta}} fez sentido ou se prefere ajustar alguma condição antes de avançarmos.",
-      "{{saudacao}}! Sem pressão por aqui — vou encerrar o acompanhamento pra não te incomodar, mas se quiser retomar a proposta da {{empresa_curta}}, continuo à disposição.",
-    ],
-    scheduled_callback:
-      "{{saudacao}}! Conforme combinamos de falar hoje ({{callback_reason}}), passando por aqui pra retomarmos sobre a {{empresa_curta}}. Tudo certo por aí?",
-  },
-};
+const DEFAULT_FOLLOWUP_STRATEGY = GENERIC_IDLE_FOLLOWUP_STRATEGY;
 
 function normalizeFollowupStrategy(raw: unknown, allowSitePreset = false): IntelligentFollowupStrategyConfig {
-  const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const useSiteBase = allowSitePreset && src.preset === "felipe_consultive";
-  const base = useSiteBase ? SITE_CONSULTIVE_FOLLOWUP_STRATEGY : DEFAULT_FOLLOWUP_STRATEGY;
-  const bh = src.business_hours && typeof src.business_hours === "object"
-    ? (src.business_hours as Record<string, unknown>)
-    : {};
-  const tpl = src.templates && typeof src.templates === "object"
-    ? (src.templates as Record<string, unknown>)
-    : {};
-  const wg = String(src.weekend_guard || "").trim().toLowerCase();
-  const weekendGuard: WeekendGuardSetting =
-    wg === "sat_sun" || wg === "none" || wg === "sunday_only" ? wg : base.weekend_guard;
-  const toDays = (val: unknown, fb: number[]) =>
-    Array.isArray(val) && val.length > 0
-      ? val.map((n) => Math.max(1, Math.min(30, Math.round(Number(n) || 1)))).slice(0, 6)
-      : [...fb];
-  const toStrings = (val: unknown, fb: string[]) =>
-    Array.isArray(val) && val.some((s) => typeof s === "string" && s.trim())
-      ? val.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-      : [...fb];
-
-  return {
-    enabled: Boolean(src.enabled),
-    preset: useSiteBase ? "felipe_consultive" : "custom",
-    cold_delays_days: toDays(src.cold_delays_days, base.cold_delays_days),
-    post_preview_delays_days: toDays(src.post_preview_delays_days, base.post_preview_delays_days),
-    max_attempts: Math.max(1, Math.min(6, Math.round(Number(src.max_attempts) || base.max_attempts))),
-    min_interval_hours: Math.max(4, Math.min(168, Math.round(Number(src.min_interval_hours) || base.min_interval_hours))),
-    business_hours: {
-      start: typeof bh.start === "string" && /^\d{2}:\d{2}$/.test(bh.start) ? bh.start : base.business_hours.start,
-      end: typeof bh.end === "string" && /^\d{2}:\d{2}$/.test(bh.end) ? bh.end : base.business_hours.end,
-      timezone: typeof bh.timezone === "string" && bh.timezone.trim() ? bh.timezone.trim() : base.business_hours.timezone,
-    },
-    weekend_guard: weekendGuard,
-    daily_cap_per_instance: Math.max(1, Math.min(200, Math.round(Number(src.daily_cap_per_instance) || base.daily_cap_per_instance))),
-    daily_cap_per_tenant: Math.max(1, Math.min(1000, Math.round(Number(src.daily_cap_per_tenant) || base.daily_cap_per_tenant))),
-    allow_after_human_handoff_post_preview: Boolean(src.allow_after_human_handoff_post_preview),
-    human_handoff_cooldown_hours: Math.max(1, Math.min(168, Math.round(Number(src.human_handoff_cooldown_hours) || base.human_handoff_cooldown_hours))),
-    breakup_on_last_step: src.breakup_on_last_step !== false,
-    ai_contextual_enabled: src.ai_contextual_enabled !== false,
-    ai_model: typeof src.ai_model === "string" && src.ai_model.trim() ? src.ai_model.trim() : undefined,
-    tone_instructions:
-      typeof src.tone_instructions === "string" && src.tone_instructions.trim()
-        ? src.tone_instructions.trim()
-        : base.tone_instructions,
-    templates: {
-      cold: toStrings(tpl.cold, base.templates.cold),
-      post_preview_not_opened: toStrings(tpl.post_preview_not_opened, base.templates.post_preview_not_opened),
-      post_preview_opened: toStrings(tpl.post_preview_opened, base.templates.post_preview_opened),
-      proposal_sent: toStrings(tpl.proposal_sent, base.templates.proposal_sent),
-      scheduled_callback:
-        typeof tpl.scheduled_callback === "string" && tpl.scheduled_callback.trim()
-          ? tpl.scheduled_callback.trim()
-          : base.templates.scheduled_callback,
-    },
-  };
+  return normalizeUiFollowupStrategy(raw, allowSitePreset);
 }
 
 type Tab = "info" | "ajustes" | "etapas" | "testes" | "logs";
@@ -298,6 +178,7 @@ export default function AgentePage() {
   const [sitePreviewDeliveryMode, setSitePreviewDeliveryMode] =
     useState<SitePreviewDeliveryMode>("ping_confirm");
   const [closerPartnerObjectionPttEnabled, setCloserPartnerObjectionPttEnabled] = useState(false);
+  const [closerAllowDirectContractInChat, setCloserAllowDirectContractInChat] = useState(false);
 
   // ============= GOOGLE CALENDAR =============
   const [calendarEnabled, setCalendarEnabled] = useState(false);
@@ -602,6 +483,7 @@ export default function AgentePage() {
     site_preview_delivery_timing?: string | null;
     site_preview_delivery_mode?: string | null;
     closer_partner_objection_ptt_enabled?: boolean | null;
+    closer_allow_direct_contract_in_chat?: boolean | null;
   };
 
   type AgentBundleSchedulerConfig = {
@@ -798,6 +680,7 @@ export default function AgentePage() {
         opts.site_preview_delivery_mode === "direct_link" ? "direct_link" : "ping_confirm",
       );
       setCloserPartnerObjectionPttEnabled(Boolean(opts.closer_partner_objection_ptt_enabled));
+      setCloserAllowDirectContractInChat(Boolean(opts.closer_allow_direct_contract_in_chat));
     }
     setKnowledge(Array.isArray(payload?.knowledge) ? payload.knowledge : []);
     setVinculoInstance(payload?.vinculoInstance || "");
@@ -1393,6 +1276,7 @@ export default function AgentePage() {
                   site_preview_delivery_timing: sitePreviewDeliveryTiming,
                   site_preview_delivery_mode: sitePreviewDeliveryMode,
                   closer_partner_objection_ptt_enabled: closerPartnerObjectionPttEnabled,
+                  closer_allow_direct_contract_in_chat: closerAllowDirectContractInChat,
                 }
               : {}),
             fallback_model: fallbackModel,
@@ -1473,6 +1357,173 @@ export default function AgentePage() {
       else if (!fupRes.ok) alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
       else if (closerSaved === false) return;
       else alert("Configurações salvas!");
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleSitePreviewDeliveryModeChange = (nextMode: SitePreviewDeliveryMode) => {
+    setSitePreviewDeliveryMode(nextMode);
+    setSitePreviewConfirmBeforeLink(nextMode === "ping_confirm");
+  };
+
+  const applyCompleteSarahSetup = async () => {
+    if (!activeAgentId || !(isAdmin || canUseSitesCloser)) return;
+    const nextName =
+      nomeAgente.trim() && !/^(agente\s*sdr|novo\s*agente)$/i.test(nomeAgente.trim())
+        ? nomeAgente.trim()
+        : "Sarah";
+    const nextRole = "Consultora especialista em posicionamento no Google e páginas de conversão";
+    const nextPersonality = "Simpática, leve, consultiva e objetiva. Escreve como humana no WhatsApp sem tom de telemarketing.";
+    const nextTone = "Humanizado, consultivo e direto (1 a 2 parágrafos curtos, sem asteriscos)";
+    const nextPrompt = SARAH_AUTONOMOUS_CLOSER_PROMPT;
+    const nextStrategy: IntelligentFollowupStrategyConfig = {
+      ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY,
+      enabled: true,
+    };
+    const nextSchedules =
+      Array.isArray(schedules) && schedules.length === 7
+        ? schedules
+        : DAYS.map((day) => ({
+            day,
+            active: day !== "Domingo",
+            start: "08:30",
+            end: day === "Sábado" ? "13:00" : "19:30",
+          }));
+
+    setNomeAgente(nextName);
+    setFuncaoAgente(nextRole);
+    setPersonalidadeAgente(nextPersonality);
+    setTomAgente(nextTone);
+    setPrompt(nextPrompt);
+    setAutonomousCloserMode("sites_method");
+    setSitePreviewAutoDetect(true);
+    setSdrEnrichmentDossierEnabled(true);
+    setSdrEnrichmentDossierMode("strategic");
+    setSitePreviewDeliveryMode("ping_confirm");
+    setSitePreviewConfirmBeforeLink(true);
+    setCloserPartnerObjectionPttEnabled(true);
+    setCloserAllowDirectContractInChat(false);
+    setHumanizeMessages(true);
+    setMessageBufferSeconds(12);
+    setSplitIntensity(3);
+    setMaxOutputTokens("");
+    setTranscriptionMethod("auto");
+    setMirrorAudioPtt(false);
+    setCalendarDefaultDuration(15);
+    setCalendarGenerateMeet(true);
+    setCalendarSendMeetLink(true);
+    setFollowupStrategy(nextStrategy);
+    setSchedules(nextSchedules);
+
+    setSavingConfig(true);
+    try {
+      const [idRes, promptRes, schedRes, fupRes, calRes] = await Promise.all([
+        fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            section: "identity",
+            name: nextName,
+            role: nextRole,
+            personality: nextPersonality,
+            tone: nextTone,
+            target_model: targetModel,
+            lead_intelligence_enabled: leadIntelligenceEnabled,
+            options: {
+              app_url: appUrl,
+              channel_settings: channelSettings,
+              message_buffer_seconds: 12,
+              humanize_messages: true,
+              split_intensity: 3,
+              typing_delay_mode: typingDelayMode,
+              typing_delay_seconds: typingDelaySeconds,
+              typing_delay_min_seconds: typingDelayMinSeconds,
+              typing_delay_max_seconds: typingDelayMaxSeconds,
+              custom_goal_enabled: customGoalEnabled,
+              custom_goal_text: customGoalText,
+              custom_goal_pause_mode: customGoalPauseMode,
+              custom_goal_pause_minutes: customGoalPauseMinutes,
+              web_search_enabled: webSearchEnabled,
+              reasoning_mode: reasoningMode,
+              thinking_budget: reasoningMode,
+              max_output_tokens: null,
+              temperature:
+                temperature.trim() !== "" && Number.isFinite(Number(temperature))
+                  ? Math.min(2, Math.max(0, Number(temperature)))
+                  : undefined,
+              custom_tools: customTools.filter((t) => t.name.trim() && t.webhook_url.trim()),
+              site_preview_auto_detect: true,
+              sdr_enrichment_dossier_enabled: true,
+              sdr_enrichment_dossier_mode: "strategic",
+              site_preview_confirm_before_link: true,
+              site_preview_eval_prompt: sitePreviewEvalPrompt,
+              site_preview_ping_message: sitePreviewPingMessage,
+              site_preview_eval_model: sitePreviewEvalModel,
+              autonomous_closer_mode: "sites_method",
+              site_preview_delivery_timing: sitePreviewDeliveryTiming,
+              site_preview_delivery_mode: "ping_confirm",
+              closer_partner_objection_ptt_enabled: true,
+              closer_allow_direct_contract_in_chat: false,
+              fallback_model: fallbackModel,
+            },
+          }),
+        }),
+        fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            section: "prompt",
+            main_prompt: nextPrompt,
+          }),
+        }),
+        fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            section: "schedules",
+            schedules: nextSchedules,
+            is_24h: is24h,
+            away_message: awayMessage,
+            disable_groups: disableGroups,
+            transcription_method: "auto",
+          }),
+        }),
+        fetch("/api/agent/followup-preview", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            followup_strategy: nextStrategy,
+            mirror_audio_ptt: false,
+          }),
+        }),
+        fetch("/api/agent/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_id: activeAgentId,
+            section: "calendar",
+            is_scheduler: isScheduler,
+            options: {
+              calendar_enabled: calendarEnabled,
+              calendar_generate_meet: true,
+              calendar_send_meet_link: true,
+              calendar_default_duration: 15,
+              calendar_optional_fields: calendarOptionalFields,
+              calendar_auto_capture: calendarAutoCapture,
+            },
+          }),
+        }),
+      ]);
+      if (!idRes.ok || !promptRes.ok || !schedRes.ok || !fupRes.ok || !calRes.ok) {
+        toast.error("Alguns blocos do Setup Sarah falharam ao salvar. Verifique e tente novamente.");
+        return;
+      }
+      toast.success("Setup operacional completo da Sarah (Prompt + Closer + Prévia + Agenda 15m + Follow-up) aplicado e salvo!");
     } finally {
       setSavingConfig(false);
     }
@@ -2088,7 +2139,7 @@ export default function AgentePage() {
       }
 
       const chunks: string[] = Array.isArray(data.chunks) && data.chunks.length > 0
-        ? data.chunks
+        ? data.chunks.filter((c: unknown): c is string => typeof c === "string" && c.trim().length > 0)
         : [data.text || "[Sem retorno]"];
 
       commitTestMessages((prev) => [
@@ -2145,7 +2196,13 @@ export default function AgentePage() {
     e.preventDefault();
     if (!confirmedScopeKey || !clientId || !activeAgentId) return;
     if (!testInput.trim()) return;
+    if (sandboxSimulating) return;
     if (testLoading && testBufferRemaining <= 0) return;
+    if (testBufferRemaining > 0 && sandboxAbortRef.current) {
+      try {
+        sandboxAbortRef.current.abort();
+      } catch {}
+    }
     const currentInput = testInput.trim();
 
     const wasQueueEmpty = testMessageBufferRef.current.length === 0;
@@ -2434,9 +2491,12 @@ export default function AgentePage() {
                 sitePreviewDeliveryTiming={sitePreviewDeliveryTiming}
                 setSitePreviewDeliveryTiming={setSitePreviewDeliveryTiming}
                 sitePreviewDeliveryMode={sitePreviewDeliveryMode}
-                setSitePreviewDeliveryMode={setSitePreviewDeliveryMode}
+                setSitePreviewDeliveryMode={handleSitePreviewDeliveryModeChange}
                 closerPartnerObjectionPttEnabled={closerPartnerObjectionPttEnabled}
                 setCloserPartnerObjectionPttEnabled={setCloserPartnerObjectionPttEnabled}
+                closerAllowDirectContractInChat={closerAllowDirectContractInChat}
+                setCloserAllowDirectContractInChat={setCloserAllowDirectContractInChat}
+                onApplyCompleteSarahSetup={applyCompleteSarahSetup}
                 channelSettings={channelSettings}
                 onUpdateChannelSettings={handleChannelSettingsImmediate}
                 agentId={activeAgentId}
