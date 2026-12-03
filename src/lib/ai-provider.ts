@@ -655,6 +655,33 @@ export interface ControlledNvidiaOptions {
   allowEmptyContent?: boolean;
 }
 
+/** Calcula novo `max_tokens` quando reasoning/limite trunca a resposta antes de gerar texto ou tools. */
+function resolveEmptyReasoningRescueTokens(
+  body: Record<string, unknown>,
+  json: any,
+  allowEmpty: boolean,
+): number | null {
+  const msg0 = json?.choices?.[0]?.message || {};
+  const emptyOut =
+    !String(msg0.content || "").trim() &&
+    !(Array.isArray(msg0.tool_calls) && msg0.tool_calls.length > 0);
+  const requestedMax = Number(body?.max_tokens);
+  if (
+    !emptyOut ||
+    allowEmpty ||
+    !(requestedMax > 0 && requestedMax < 2048) ||
+    !(
+      Number(json?.usage?.completion_tokens_details?.reasoning_tokens) > 0 ||
+      json?.choices?.[0]?.finish_reason === "length"
+    )
+  ) {
+    return null;
+  }
+  // Chamadas ultra-curtas (<= 64 tokens, ex.: avaliadores binários) preservam 384;
+  // chats com teto baixo/médio (ex.: 320–1500) sobem para >= 1024 para não cortar no thinking.
+  return requestedMax <= 64 ? 384 : Math.max(requestedMax * 2, 1024);
+}
+
 /**
  * FAILOVER 9Router-style entre múltiplas contas/chaves da NVIDIA NIM.
  * Tenta as contas disponíveis sequencialmente (pulando as em cooldown/mortas).
@@ -683,54 +710,40 @@ export async function nvidiaChatWithFailover(
     rawList.unshift({ id: "custom", label: "NVIDIA NIM", apiKey: opts.nvidiaApiKey.trim() });
   }
 
-  let dbFallbackLoaded = Array.isArray(opts.nvidiaAccounts) && opts.nvidiaAccounts.length > 0;
-  const loadDbNvidiaAccounts = async (): Promise<NvCandidate[]> => {
-    dbFallbackLoaded = true;
-    const added: NvCandidate[] = [];
+  // Completa com contas multi-key do banco quando nenhuma lista explícita foi passada
+  if (!Array.isArray(opts.nvidiaAccounts) || opts.nvidiaAccounts.length === 0) {
     try {
       const { getAiKeys } = await import("@/lib/ai-keys");
       const keys = await getAiKeys();
       if (keys?.nvidiaAccounts?.length) {
         for (const a of keys.nvidiaAccounts) {
           if (a?.apiKey && !rawList.some((c) => c.apiKey === a.apiKey)) {
-            const item = { id: a.id, label: a.label, apiKey: a.apiKey };
-            rawList.push(item);
-            added.push(item);
+            rawList.push({ id: a.id, label: a.label, apiKey: a.apiKey });
           }
         }
       } else if (keys?.nvidia && !rawList.some((c) => c.apiKey === keys.nvidia!.trim())) {
-        const item = { id: "primary", label: "Principal", apiKey: keys.nvidia.trim() };
-        rawList.push(item);
-        added.push(item);
+        rawList.push({ id: "primary", label: "Principal", apiKey: keys.nvidia.trim() });
       }
     } catch {
       /* segue com o que tiver */
     }
-    return added;
-  };
-
-  if (rawList.length === 0) {
-    await loadDbNvidiaAccounts();
   }
 
   if (!rawList.length) {
     throw new Error("API Key da NVIDIA NIM não configurada.");
   }
 
-  const hashNvCandidates = (items: NvCandidate[]) =>
-    Promise.all(
-      items.map(async (c) => {
-        const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(c.apiKey));
-        const hashId = `nvidia:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
-        return {
-          id: hashId,
-          label: c.label || `nv_…${c.apiKey.slice(-4)}`,
-          apiKey: c.apiKey,
-        };
-      }),
-    );
-
-  const candidates = await hashNvCandidates(rawList);
+  const candidates = await Promise.all(
+    rawList.map(async (c) => {
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(c.apiKey));
+      const hashId = `nvidia:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+      return {
+        id: hashId,
+        label: c.label || `nv_…${c.apiKey.slice(-4)}`,
+        apiKey: c.apiKey,
+      };
+    })
+  );
 
   let lastErr: unknown = null;
   let accumulatedUsage = emptyUsage();
@@ -741,6 +754,9 @@ export async function nvidiaChatWithFailover(
   let attempts = 0;
   const maxAttempts = opts.maxAttempts === undefined ? Infinity : Math.max(1, Math.min(3, Math.trunc(opts.maxAttempts) || 1));
 
+  // Mesmo motivo do OpenRouter: cooldown é estado em memória e pode estar
+  // desatualizado. Se TODAS as contas estão em cooldown, sonda uma (não morta)
+  // para renovar o estado e devolver o erro real em vez de mensagem genérica.
   const unavailableForModel = (c: { id: string }) => {
     const coolId = model ? `${c.id}::${model}` : c.id;
     return isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
@@ -755,22 +771,14 @@ export async function nvidiaChatWithFailover(
     if (alive) probeKeyId = alive.id;
   }
 
-  let modelFatalStop = false;
-  for (let idx = 0; idx < candidates.length; idx++) {
-    const c = candidates[idx];
+  for (const c of candidates) {
     opts.signal?.throwIfAborted();
     if (attempts >= maxAttempts || (opts.attemptBudget && opts.attemptBudget.remaining <= 0)) break;
     const coolId = model ? `${c.id}::${model}` : c.id;
     const coolLabel = model ? `${c.label}::${model}` : c.label;
     const unavailable = isEndpointUnavailable(c.id) || isEndpointUnavailable(coolId);
     const isProbe = unavailable && probeKeyId === c.id;
-    if (unavailable && !isProbe) {
-      if (idx === candidates.length - 1 && !dbFallbackLoaded) {
-        const extra = await hashNvCandidates(await loadDbNvidiaAccounts());
-        candidates.push(...extra);
-      }
-      continue;
-    }
+    if (unavailable && !isProbe) continue;
     if (isProbe) {
       probeKeyId = null;
       console.warn(`[ai-provider:nvidia] Todas as contas em cooldown para "${model}". Probe único em ${coolLabel} para validar/renovar o estado.`);
@@ -791,23 +799,18 @@ export async function nvidiaChatWithFailover(
         opts.signal
       );
 
-      // Resgate contra truncamento de thinking em chamadas ultra-curtas (ex.: max_tokens=5 em avaliadores)
-      const msg0 = json?.choices?.[0]?.message || {};
-      const emptyOut = !String(msg0.content || "").trim() && !(Array.isArray(msg0.tool_calls) && msg0.tool_calls.length > 0);
-      const reasoningTruncated =
-        emptyOut &&
-        !opts.allowEmptyContent &&
-        Number(body?.max_tokens) > 0 &&
-        Number(body?.max_tokens) < 384 &&
-        (Number(json?.usage?.completion_tokens_details?.reasoning_tokens) > 0 || json?.choices?.[0]?.finish_reason === "length") &&
-        attempts < maxAttempts;
-      if (reasoningTruncated) {
+      // Resgate contra truncamento de thinking antes de gerar texto/tools
+      const rescueMaxTokens =
+        attempts < maxAttempts
+          ? resolveEmptyReasoningRescueTokens(body, json, Boolean(opts.allowEmptyContent))
+          : null;
+      if (rescueMaxTokens !== null) {
         accumulatedUsage = addAiUsage(accumulatedUsage, openRouterUsage(json, "nvidia", model));
         attempts++;
         if (opts.attemptBudget) opts.attemptBudget.remaining--;
         json = await openAICompatibleChat(
           NVIDIA_BASE,
-          { ...body, max_tokens: 384, reasoning: { effort: "minimal" } },
+          { ...body, max_tokens: rescueMaxTokens, reasoning: { effort: "minimal" } },
           { Authorization: `Bearer ${c.apiKey}`, "Content-Type": "application/json" },
           "NVIDIA NIM",
           coolId,
@@ -829,49 +832,38 @@ export async function nvidiaChatWithFailover(
         recordModelFailure("nvidia", model, { isEmpty: true });
         if (!isProbe) markEndpointCooldown(coolId);
         console.warn(`[ai-provider:nvidia] Conta ${coolLabel} retornou resposta vazia. Rotacionando para próxima conta NVIDIA.`);
-      } else {
-        const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
-        accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "nvidia", model));
-        if (err instanceof ProviderHttpError) {
-          if (err.status === 401 || err.status === 403) {
-            markEndpointDead(c.id);
-            console.warn(`[ai-provider:nvidia] Conta ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima conta NVIDIA.`);
-          } else if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
-            recordModelFailure("nvidia", model, { status: err.status, message: err.message });
-            markEndpointCooldown(coolId);
-            console.warn(`[ai-provider:nvidia] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando contas restantes e subindo escada.`);
-            modelFatalStop = true;
-          } else if (
-            err.status === 429 ||
-            err.status === 402 ||
-            isFailoverableStatus(err.status, err.message) ||
-            /credit|quota|insufficient|rate.?limit/i.test(err.message)
-          ) {
-            recordModelFailure("nvidia", model, { status: err.status, message: err.message });
-            if (!isProbe) markEndpointCooldown(coolId);
-            console.warn(`[ai-provider:nvidia] Conta ${coolLabel} em cooldown (${err.message.slice(0, 80)}). Rotacionando para próxima conta NVIDIA.`);
-          } else {
-            throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
-          }
-        } else {
-          recordModelFailure("nvidia", model, { isTimeout: true, message: (err as Error)?.message });
-          console.warn(`[ai-provider:nvidia] Conta ${c.label} falhou (rede/timeout). Rotacionando:`, err instanceof Error ? err.message : String(err));
-        }
+        continue;
       }
-      if (modelFatalStop) break;
-      if (idx === candidates.length - 1 && !dbFallbackLoaded && attempts < maxAttempts && (!opts.attemptBudget || opts.attemptBudget.remaining > 0)) {
-        const extra = await hashNvCandidates(await loadDbNvidiaAccounts());
-        if (extra.length > 0) {
-          candidates.push(...extra);
-          if (budgetAllowsProbe && extra.every(unavailableForModel)) {
-            const alive = extra.find((ec) => {
-              const cid = model ? `${ec.id}::${model}` : ec.id;
-              return !isEndpointDead(ec.id) && canProbeEndpoint(cid) && canProbeEndpoint(ec.id);
-            });
-            if (alive) probeKeyId = alive.id;
-          }
+      const failedUsage = aiUsageFromError(err) ?? openRouterResponseUsage(null);
+      accumulatedUsage = addAiUsage(accumulatedUsage, withUsageAttempt(failedUsage, "nvidia", model));
+      if (err instanceof ProviderHttpError) {
+        if (err.status === 401 || err.status === 403) {
+          markEndpointDead(c.id);
+          console.warn(`[ai-provider:nvidia] Conta ${c.label} marcada MORTA (HTTP ${err.status}). Rotacionando para próxima conta NVIDIA.`);
+          continue;
         }
+        if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
+          recordModelFailure("nvidia", model, { status: err.status, message: err.message });
+          markEndpointCooldown(coolId);
+          console.warn(`[ai-provider:nvidia] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando contas restantes e subindo escada.`);
+          break;
+        }
+        if (
+          err.status === 429 ||
+          err.status === 402 ||
+          isFailoverableStatus(err.status, err.message) ||
+          /credit|quota|insufficient|rate.?limit/i.test(err.message)
+        ) {
+          recordModelFailure("nvidia", model, { status: err.status, message: err.message });
+          if (!isProbe) markEndpointCooldown(coolId);
+          console.warn(`[ai-provider:nvidia] Conta ${coolLabel} em cooldown (${err.message.slice(0, 80)}). Rotacionando para próxima conta NVIDIA.`);
+          continue;
+        }
+        throw accumulatedUsage.attempts?.length ? setAiUsage(err, accumulatedUsage) : err;
       }
+      recordModelFailure("nvidia", model, { isTimeout: true, message: (err as Error)?.message });
+      console.warn(`[ai-provider:nvidia] Conta ${c.label} falhou (rede/timeout). Rotacionando:`, (err as any)?.message);
+      continue;
     }
   }
 
@@ -1010,23 +1002,18 @@ export async function openRouterChatWithFailover(
       const hasImages = opts.allowImages && Array.isArray(json?.choices?.[0]?.message?.images) && json.choices[0].message.images.length > 0;
       const allowEmpty = Boolean(opts.allowEmptyContent) || hasImages;
 
-      // Resgate contra truncamento de thinking em chamadas curtas (ex.: max_tokens=5 no avaliador binário)
-      const msg0 = json?.choices?.[0]?.message || {};
-      const emptyOut = !String(msg0.content || "").trim() && !(Array.isArray(msg0.tool_calls) && msg0.tool_calls.length > 0);
-      const reasoningTruncated =
-        emptyOut &&
-        !allowEmpty &&
-        Number(body?.max_tokens) > 0 &&
-        Number(body?.max_tokens) < 384 &&
-        (Number(json?.usage?.completion_tokens_details?.reasoning_tokens) > 0 || json?.choices?.[0]?.finish_reason === "length") &&
-        attempts < maxAttempts;
-      if (reasoningTruncated) {
+      // Resgate contra truncamento de thinking antes de gerar texto/tools
+      const rescueMaxTokens =
+        attempts < maxAttempts
+          ? resolveEmptyReasoningRescueTokens(body, json, Boolean(allowEmpty))
+          : null;
+      if (rescueMaxTokens !== null) {
         accumulatedUsage = addAiUsage(accumulatedUsage, openRouterUsage(json, "openrouter", model));
         attempts++;
         if (opts.attemptBudget) opts.attemptBudget.remaining--;
         json = await openRouterChat(
           c.key,
-          { ...body, max_tokens: 384, reasoning: { effort: "minimal" } },
+          { ...body, max_tokens: rescueMaxTokens, reasoning: { effort: "minimal" } },
           coolId,
           opts.signal,
         );
@@ -1075,7 +1062,7 @@ export async function openRouterChatWithFailover(
           }
         } else {
           recordModelFailure("openrouter", model, { isTimeout: true, message: (err as Error)?.message });
-          console.warn(`[ai-provider:openrouter] Chave ${c.label} falhou (rede/timeout). Rotacionando:`, err instanceof Error ? err.message : String(err));
+          console.warn(`[ai-provider:openrouter] Chave ${c.label} falhou (rede/timeout). Rotacionando:`, (err as any)?.message);
         }
       }
       if (modelFatalStop) break;
@@ -1660,15 +1647,15 @@ async function resolveDynamicOrStaticComboSteps(
     );
     const hasOpenRouter = Boolean(
       opts.openrouterApiKey ||
-        (opts.openrouterKeys?.length || 0) > 0 ||
-        keys?.openrouter ||
-        (keys?.openrouterKeys?.length || 0) > 0,
+      (opts.openrouterKeys?.length || 0) > 0 ||
+      keys?.openrouter ||
+      (keys?.openrouterKeys?.length || 0) > 0,
     );
     const hasNvidia = Boolean(
       opts.nvidiaApiKey ||
-        (opts.nvidiaAccounts?.length || 0) > 0 ||
-        keys?.nvidia ||
-        (keys?.nvidiaAccounts?.length || 0) > 0,
+      (opts.nvidiaAccounts?.length || 0) > 0 ||
+      keys?.nvidia ||
+      (keys?.nvidiaAccounts?.length || 0) > 0,
     );
     const hasGateway = Boolean(
       opts.gatewayBaseUrl || keys?.gatewayBaseUrl || (keys?.gatewayEndpoints?.length || 0) > 0,
@@ -2056,6 +2043,31 @@ export interface AiTurnResult {
   text: string;
   toolCalls: AiToolCall[];
   usage: AiUsage;
+}
+
+export function stitchTruncatedContinuation(partial: string, continuation: string): string {
+  const head = String(partial || "").trimEnd();
+  const tail = String(continuation || "").trimStart();
+  if (!head) return tail.trim();
+  if (!tail) return head.trim();
+
+  // Remove eventual palavra-âncora repetida no início da continuação (ex: "...Instagram e" + "e WhatsApp?")
+  const lastWordMatch = /([A-Za-zÀ-ÖØ-öø-ÿ0-9_-]{1,24})$/.exec(head);
+  const firstWordMatch = /^([A-Za-zÀ-ÖØ-öø-ÿ0-9_-]{1,24})(?=$|[\s,.;:!?])/.exec(tail);
+  let cleanTail = tail;
+  if (
+    lastWordMatch &&
+    firstWordMatch &&
+    lastWordMatch[1].toLowerCase() === firstWordMatch[1].toLowerCase()
+  ) {
+    cleanTail = tail.slice(firstWordMatch[1].length).trimStart();
+  }
+  if (!cleanTail) return head.trim();
+
+  if (/^[,.;:!?)\]]/.test(cleanTail) || head.endsWith("-")) {
+    return `${head}${cleanTail}`.trim();
+  }
+  return `${head} ${cleanTail}`.trim();
 }
 
 function requireUsableTurn(turn: AiTurnResult, provider: AiProvider, model: string): AiTurnResult {
@@ -2501,14 +2513,41 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
     return mdl.startChat({ history });
   }
 
-  function parse(result: any): AiTurnResult {
+  function parseRaw(result: any): { text: string; calls: AiToolCall[]; usage: AiUsage; finishReason: string } {
     const calls = (result?.response?.functionCalls?.() || []).map((c: any) => ({
       name: c.name,
       args: (c.args || {}) as Record<string, any>,
     }));
     let text = "";
     try { text = result.response.text().trim(); } catch { text = ""; }
-    return requireUsableTurn({ text, toolCalls: calls, usage: geminiUsage(result, usedModel) }, "gemini", usedModel);
+    const finishReason = String(result?.response?.candidates?.[0]?.finishReason || "").toUpperCase();
+    return { text, calls, usage: geminiUsage(result, usedModel), finishReason };
+  }
+
+  async function finalizeGeminiResult(result: any): Promise<AiTurnResult> {
+    const parsed0 = parseRaw(result);
+    let totalUsage = parsed0.usage;
+    let finalText = parsed0.text;
+
+    if (parsed0.finishReason === "MAX_TOKENS" && parsed0.calls.length === 0 && finalText.length > 0 && chat) {
+      try {
+        opts.signal?.throwIfAborted();
+        const contRaw = await withAiTimeout(
+          chat.sendMessage([{ text: "Continue exatamente do ponto onde o texto anterior foi cortado, concluindo apenas o restante da resposta no mesmo tom, sem repetir o que já foi escrito." }]),
+          `Gemini ${usedModel} continuation`,
+          opts.signal,
+        );
+        const parsedCont = parseRaw(contRaw);
+        totalUsage = addAiUsage(totalUsage, parsedCont.usage);
+        if (parsedCont.text) {
+          finalText = stitchTruncatedContinuation(finalText, parsedCont.text);
+        }
+      } catch {
+        // Mantém o texto já obtido caso a continuação falhe
+      }
+    }
+
+    return requireUsableTurn({ text: finalText, toolCalls: parsed0.calls, usage: totalUsage }, "gemini", usedModel);
   }
 
   return {
@@ -2523,7 +2562,7 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
           opts.signal?.throwIfAborted();
           chat = buildChat(usedModel);
           const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${usedModel}`, opts.signal);
-          return parse(r);
+          return finalizeGeminiResult(r);
         });
         recordModelSuccess("gemini", usedModel, Date.now() - t0);
         return res;
@@ -2541,7 +2580,7 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
         chat = buildChat(usedModel);
         const t1 = Date.now();
         const r = await withAiTimeout(chat.sendMessage([{ text }]), `Gemini ${fb}`, opts.signal);
-        const parsed = parse(r);
+        const parsed = await finalizeGeminiResult(r);
         recordModelSuccess("gemini", fb, Date.now() - t1);
         return parsed;
       }
@@ -2556,7 +2595,7 @@ function startGeminiChat(opts: StartAiChatOpts, requestedModel: string): AiChatS
           opts.signal?.throwIfAborted();
           return withAiTimeout(chat.sendMessage(parts), `Gemini ${usedModel} tool`, opts.signal);
         });
-        return parse(r);
+        return finalizeGeminiResult(r);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         if (isGeminiNetworkUnreachableError(err)) {
@@ -2626,14 +2665,14 @@ function startOpenAICompatibleChat(opts: StartAiChatOpts, model: string, deps: O
 
   const tools = opts.tools.length > 0
     ? opts.tools.map((d, idx) => ({
-        type: "function",
-        function: {
-          name: d.name,
-          description: d.description || "",
-          parameters: normalizeOpenAiToolSchema(d.parameters),
-        },
-        ...(cacheLastTool && idx === opts.tools.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
-      }))
+      type: "function",
+      function: {
+        name: d.name,
+        description: d.description || "",
+        parameters: normalizeOpenAiToolSchema(d.parameters),
+      },
+      ...(cacheLastTool && idx === opts.tools.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
+    }))
     : undefined;
 
   const messages: any[] = [buildSystemMessage(opts.systemInstruction, deps.provider, model)];
@@ -2700,24 +2739,78 @@ function startOpenAICompatibleChat(opts: StartAiChatOpts, model: string, deps: O
         throw err;
       }
     }
-    const msg = json?.choices?.[0]?.message || {};
-    // Guarda a mensagem do assistente (com tool_calls) — necessária antes das
-    // mensagens role:"tool" no próximo request.
-    messages.push({
-      role: "assistant",
-      content: msg.content ?? "",
-      ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}),
-    });
+    let msg = json?.choices?.[0]?.message || {};
+    let finishReason = String(json?.choices?.[0]?.finish_reason || "").toLowerCase();
+    let totalUsage = openRouterUsage(json, deps.provider, model);
+    let rawText = String(msg.content || "").trim();
+    const hasInitialToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+
+    // Resgate 1: se thinking consumiu todo o max_tokens sem gerar texto/tools, retenta com orçamento maior e reasoning minimal
+    if (finishReason === "length" && !rawText && !hasInitialToolCalls) {
+      try {
+        const rescueBody: Record<string, any> = {
+          ...body,
+          max_tokens: Math.max(Number(body.max_tokens || 0) * 2, 1024),
+        };
+        applyReasoning(rescueBody, 0, deps.provider, model);
+        const rescueJson = await withShortTransientRetry(() => deps.post(rescueBody));
+        totalUsage = addAiUsage(totalUsage, openRouterUsage(rescueJson, deps.provider, model));
+        msg = rescueJson?.choices?.[0]?.message || msg;
+        finishReason = String(rescueJson?.choices?.[0]?.finish_reason || "").toLowerCase();
+        rawText = String(msg.content || "").trim();
+      } catch {
+        /* fallback para requireUsableTurn se não recuperou */
+      }
+    }
+
     const toolCalls: AiToolCall[] = Array.isArray(msg.tool_calls)
       ? msg.tool_calls.map((tc: any) => {
-          let args: Record<string, any> = {};
-          try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; }
-          catch { args = {}; }
-          return { name: tc.function?.name, args, id: tc.id };
-        })
+        let args: Record<string, any> = {};
+        try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; }
+        catch { args = {}; }
+        return { name: tc.function?.name, args, id: tc.id };
+      })
       : [];
+
+    // Resgate 2: resposta textual foi cortada no meio por finish_reason === "length" -> continua automaticamente 1x sem repetir
+    if (finishReason === "length" && rawText.length > 0 && toolCalls.length === 0) {
+      try {
+        const contMessages = [
+          ...messages,
+          { role: "assistant", content: rawText },
+          {
+            role: "user",
+            content:
+              "Continue exatamente do ponto onde o texto anterior foi cortado, concluindo apenas o restante da frase ou parágrafo no mesmo tom, sem repetir o que já foi escrito.",
+          },
+        ];
+        const contBody: Record<string, any> = {
+          model,
+          messages: contMessages,
+          max_tokens: Math.max(Number(body.max_tokens || 0), 1024),
+        };
+        if (temp !== undefined) contBody.temperature = temp;
+        applyReasoning(contBody, 0, deps.provider, model);
+        const contJson = await withShortTransientRetry(() => deps.post(contBody));
+        totalUsage = addAiUsage(totalUsage, openRouterUsage(contJson, deps.provider, model));
+        const contText = String(contJson?.choices?.[0]?.message?.content || "").trim();
+        if (contText) {
+          rawText = stitchTruncatedContinuation(rawText, contText);
+        }
+      } catch {
+        /* fallback seguro: preserva texto parcial já gerado sem derrubar o turno */
+      }
+    }
+
+    // Guarda a mensagem final consolidada no histórico — necessária antes de role:"tool" ou próximo turno.
+    messages.push({
+      role: "assistant",
+      content: rawText || msg.content || "",
+      ...(msg.tool_calls ? { tool_calls: msg.tool_calls } : {}),
+    });
+
     return requireUsableTurn(
-      { text: String(msg.content || "").trim(), toolCalls, usage: openRouterUsage(json, deps.provider, model) },
+      { text: rawText, toolCalls, usage: totalUsage },
       deps.provider,
       model,
     );

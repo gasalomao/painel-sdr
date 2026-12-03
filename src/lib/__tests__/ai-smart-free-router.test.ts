@@ -24,7 +24,7 @@ import {
   invalidateGatewayModelsCache,
   seedGatewayModelsCache,
 } from "@/lib/gateway-model-discovery";
-import { generateText, parseModelRef, startAiChat } from "@/lib/ai-provider";
+import { generateText, parseModelRef, startAiChat, stitchTruncatedContinuation } from "@/lib/ai-provider";
 import { resetGatewayCooldown } from "@/lib/gateway-cooldown";
 
 const mockKeysState = vi.hoisted(() => ({
@@ -498,6 +498,86 @@ describe("ai-provider + Smart Free Router — Soberania do Seletor, Quarentena e
     const ragSource = fs.readFileSync("src/lib/rag.ts", "utf8");
     expect(embRouteSource).not.toContain("auto:free");
     expect(ragSource).not.toContain("ai-smart-free-router");
+  });
+
+  it("continua automaticamente quando startAiChat sofre corte no meio da frase (finish_reason === length)", async () => {
+    let calls = 0;
+    global.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      calls++;
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (calls === 1) {
+        expect(body.max_tokens).toBe(320);
+        return Response.json({
+          choices: [
+            {
+              finish_reason: "length",
+              message: { content: "Vocês já têm site ou atendem mais pelo Instagram e" },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 320, total_tokens: 420 },
+        });
+      }
+      expect(body.max_tokens).toBeGreaterThanOrEqual(1024);
+      expect(body.tools).toBeUndefined();
+      return Response.json({
+        choices: [
+          {
+            finish_reason: "stop",
+            message: { content: "WhatsApp?" },
+          },
+        ],
+        usage: { prompt_tokens: 140, completion_tokens: 5, total_tokens: 145 },
+      });
+    }) as typeof fetch;
+
+    const session = await startAiChat({
+      modelRef: "openrouter:baidu/ernie-5.5-flash-preview:free",
+      systemInstruction: "Você é a Sarah.",
+      history: [],
+      tools: [{ name: "solicitar_previa_site", description: "Prévia", parameters: { type: "OBJECT", properties: {} } }],
+      maxOutputTokens: 320,
+      reasoningMode: 0,
+      openrouterApiKey: "sk-or-test-key",
+    });
+
+    const turn = await session.sendUser("oi");
+    expect(calls).toBe(2);
+    expect(turn.text).toBe("Vocês já têm site ou atendem mais pelo Instagram e WhatsApp?");
+    expect(turn.usage.totalTokens).toBe(565);
+    expect(stitchTruncatedContinuation("atendem pelo Instagram e", "e WhatsApp?")).toBe("atendem pelo Instagram e WhatsApp?");
+  });
+
+  it("resgata resposta vazia quando reasoning consome 100% do max_tokens no startAiChat", async () => {
+    let calls = 0;
+    global.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      calls++;
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (calls === 1) {
+        return Response.json({
+          choices: [{ finish_reason: "length", message: { content: "" } }],
+          usage: { prompt_tokens: 90, completion_tokens: 320, total_tokens: 410 },
+        });
+      }
+      expect(body.max_tokens).toBeGreaterThanOrEqual(1024);
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "Oi! Tudo bem? Como posso ajudar?" } }],
+        usage: { prompt_tokens: 90, completion_tokens: 12, total_tokens: 102 },
+      });
+    }) as typeof fetch;
+
+    const session = await startAiChat({
+      modelRef: "openrouter:baidu/ernie-5.5-flash-preview:free",
+      systemInstruction: "Você é a Sarah.",
+      history: [],
+      tools: [],
+      maxOutputTokens: 320,
+      reasoningMode: 1,
+      openrouterApiKey: "sk-or-test-key",
+    });
+
+    const turn = await session.sendUser("oi");
+    expect(calls).toBe(2);
+    expect(turn.text).toBe("Oi! Tudo bem? Como posso ajudar?");
   });
 });
 

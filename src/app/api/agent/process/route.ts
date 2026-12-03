@@ -79,7 +79,7 @@ async function isAgentProcessInstanceGovernedByMeta(
   try {
     const metaMap = await loadMetaChipStateMap(clientId).catch(() => null);
     if (metaMap && metaMap[instanceName]) return true;
-  } catch {}
+  } catch { }
   try {
     const { data } = await supabase
       .from("whatsapp_warmup_configs")
@@ -372,13 +372,13 @@ export async function POST(req: NextRequest) {
     const sessionQuery =
       !isTestMode && sessionId
         ? (() => {
-            let q = supabase
-              .from("sessions")
-              .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, variables, current_stage_id, client_id, agent_id")
-              .eq("id", sessionId);
-            if (tenantCtx) q = q.eq("client_id", tenantCtx.clientId);
-            return q.single();
-          })()
+          let q = supabase
+            .from("sessions")
+            .select("id, contact_id, instance_name, bot_status, paused_by, paused_at, resume_at, variables, current_stage_id, client_id, agent_id")
+            .eq("id", sessionId);
+          if (tenantCtx) q = q.eq("client_id", tenantCtx.clientId);
+          return q.single();
+        })()
         : Promise.resolve({ data: null });
 
     const [sessionRes, channelRes, orgRes] = await Promise.all([
@@ -386,21 +386,21 @@ export async function POST(req: NextRequest) {
       isUiSandbox && !reqInstanceName
         ? Promise.resolve({ data: null })
         : supabase
-            .from("channel_connections")
-            .select("agent_id, client_id, provider, provider_config")
-            .eq("instance_name", instanceName)
-            .maybeSingle(),
+          .from("channel_connections")
+          .select("agent_id, client_id, provider, provider_config")
+          .eq("instance_name", instanceName)
+          .maybeSingle(),
       // Chaves de IA via cache (30s) — era um select(*) a cada mensagem recebida.
       getAiKeys().catch(() => null),
     ]);
 
     const channel = channelRes.data as
       | {
-          agent_id?: number | null;
-          client_id?: string | null;
-          provider?: string | null;
-          provider_config?: Record<string, unknown> | null;
-        }
+        agent_id?: number | null;
+        client_id?: string | null;
+        provider?: string | null;
+        provider_config?: Record<string, unknown> | null;
+      }
       | null;
     const isInstagramChannel = isInstagramProvider(channel?.provider) || isInstagramJid(remoteJid);
     const channelFamily: "whatsapp" | "instagram" = isInstagramChannel ? "instagram" : "whatsapp";
@@ -629,15 +629,15 @@ export async function POST(req: NextRequest) {
     const explicitAcceptanceDetect = agentConfig?.options?.site_preview_acceptance_detect;
     const hasSiteAgentFlag = Boolean(
       sitePreviewConfigured ||
-        agentOpts.site_preview_enabled === true ||
-        explicitAcceptanceDetect === true ||
-        hasSiteAgentMode,
+      agentOpts.site_preview_enabled === true ||
+      explicitAcceptanceDetect === true ||
+      hasSiteAgentMode,
     );
     const hasSiteTenantFeature = Boolean(
       isAdminTenant ||
-        clientFeatures.sarah_sites_closer === true ||
-        clientFeatures.prospeccao_sites === true ||
-        clientFeatures.sites === true,
+      clientFeatures.sarah_sites_closer === true ||
+      clientFeatures.prospeccao_sites === true ||
+      clientFeatures.sites === true,
     );
     const agentExplicitlyDisabledSites =
       agentOpts.site_preview_auto_detect === false &&
@@ -740,8 +740,8 @@ export async function POST(req: NextRequest) {
     // GATE de canal (WhatsApp / Instagram) + Master Switch da conexão (`provider_config.enabled`)
     const agentChannelSettings =
       agentConfig?.options?.channel_settings &&
-      typeof agentConfig.options.channel_settings === "object" &&
-      !Array.isArray(agentConfig.options.channel_settings)
+        typeof agentConfig.options.channel_settings === "object" &&
+        !Array.isArray(agentConfig.options.channel_settings)
         ? (agentConfig.options.channel_settings as Record<string, unknown>)
         : {};
     if (!isTestMode) {
@@ -764,7 +764,7 @@ export async function POST(req: NextRequest) {
             payload: { remote_jid: maskJid(remoteJid), agent_id: agentId, channel: channelFamily, reason: skipReason },
             created_at: new Date().toISOString(),
           })
-          .then(() => {}, () => {});
+          .then(() => { }, () => { });
         return NextResponse.json({ success: true, status: "channel_disabled", channel: channelFamily, reason: skipReason });
       }
     }
@@ -958,7 +958,7 @@ export async function POST(req: NextRequest) {
                 .update({ variables: nextAwayVars })
                 .eq("id", sessionId)
                 .eq("client_id", clientId)
-                .then(() => {}, () => {});
+                .then(() => { }, () => { });
             }
           }
         } finally {
@@ -1079,7 +1079,7 @@ export async function POST(req: NextRequest) {
             console.log(`[BUFFER] Lote FINAL consolidado com ${rawContents.length} mensagens para ${maskJid(remoteJid)}`);
           }
         } finally {
-          await deleteChatBufferLock(remoteJid, instanceName, clientId).catch(() => {});
+          await deleteChatBufferLock(remoteJid, instanceName, clientId).catch(() => { });
         }
       }
     }
@@ -1521,12 +1521,12 @@ export async function POST(req: NextRequest) {
             .maybeSingle(),
           shouldQueryWaBridge
             ? supabase
-                .from("channel_connections")
-                .select("agent_id, provider, provider_config, status")
-                .eq("client_id", clientId)
-                .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`)
-                .in("status", ["open", "CONNECTED", "connected"])
-                .limit(10)
+              .from("channel_connections")
+              .select("agent_id, provider, provider_config, status")
+              .eq("client_id", clientId)
+              .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`)
+              .in("status", ["open", "CONNECTED", "connected"])
+              .limit(10)
             : Promise.resolve({ data: null }),
         ]);
 
@@ -1687,7 +1687,7 @@ export async function POST(req: NextRequest) {
       isSiteSeller && (leadRow?.previa_status === "PREVIA_PRONTA" || Boolean(leadRow?.link_previa));
     const sitePreviewEnabled = Boolean(
       isSiteSeller &&
-        (sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink),
+      (sitePreviewConfigured || effectiveSitePreviewAutoGenerate || effectivePreviewAcceptanceDetect || hasPreviaOrLink),
     );
 
     let channelContext: AgentChannelContext | null = null;
@@ -1753,11 +1753,11 @@ export async function POST(req: NextRequest) {
     );
     const followupCallbackEnabled = Boolean(
       followUpEnabled ||
-        sitePreviewConfigured ||
-        effectiveSitePreviewAutoGenerate ||
-        hasPreviaOrLink ||
-        hasFunnelStages ||
-        (isSiteSeller && autonomousCloserMode === "sites_method"),
+      sitePreviewConfigured ||
+      effectiveSitePreviewAutoGenerate ||
+      hasPreviaOrLink ||
+      hasFunnelStages ||
+      (isSiteSeller && autonomousCloserMode === "sites_method"),
     );
     const baseFunctionDeclarations = buildAgentFunctionDeclarations({
       knowledgeTopics,
@@ -1838,10 +1838,10 @@ export async function POST(req: NextRequest) {
     const configuredMaxOut = Number(agentConfig.options?.max_output_tokens);
     const maxOutputTokens =
       Number.isFinite(configuredMaxOut) && configuredMaxOut > 0
-        ? configuredMaxOut
+        ? (reasoningMode > 0 ? Math.max(800, configuredMaxOut) : configuredMaxOut)
         : isInstagramChannel
-          ? 500
-          : 1000;
+          ? 800
+          : 1500;
 
     const timeContext = `[Sistema: Hoje é ${agora.toLocaleDateString("pt-BR")}, ${agora.toLocaleTimeString("pt-BR")}]`;
     let prefetchedWebResearch = "";
@@ -2138,8 +2138,8 @@ export async function POST(req: NextRequest) {
             try {
               const bdObj =
                 leadRow?.business_details &&
-                typeof leadRow.business_details === "object" &&
-                !Array.isArray(leadRow.business_details)
+                  typeof leadRow.business_details === "object" &&
+                  !Array.isArray(leadRow.business_details)
                   ? (leadRow.business_details as Record<string, unknown>)
                   : {};
               const partnerPttSent = Boolean(bdObj.partner_ptt_sent_at);
@@ -2955,12 +2955,12 @@ export async function POST(req: NextRequest) {
     const closingPauseCheck =
       !meetingScheduledInTurn && !customGoalAchievedInTurn
         ? shouldAutoPauseAfterClosing(
-            {
-              customerText: String(finalProcessText || text || ""),
-              assistantText: finalAnswer,
-            },
-            { callbackScheduledInTurn },
-          )
+          {
+            customerText: String(finalProcessText || text || ""),
+            assistantText: finalAnswer,
+          },
+          { callbackScheduledInTurn },
+        )
         : { shouldPause: false as const, reason: null };
     const closingAutoPaused = closingPauseCheck.shouldPause;
 
@@ -3098,7 +3098,7 @@ export async function POST(req: NextRequest) {
             reason: govDecision.reason,
           },
           created_at: new Date().toISOString(),
-        }).then(() => {}, () => {});
+        }).then(() => { }, () => { });
         return NextResponse.json({
           success: true,
           ai_responded: false,
@@ -3122,7 +3122,7 @@ export async function POST(req: NextRequest) {
             reason: deliverySlot.reason,
           },
           created_at: new Date().toISOString(),
-        }).then(() => {}, () => {});
+        }).then(() => { }, () => { });
         return NextResponse.json({
           success: true,
           ai_responded: false,
@@ -3185,23 +3185,23 @@ export async function POST(req: NextRequest) {
 
       const partnerPttCheck = !sentAsAudioPtt
         ? shouldTriggerPartnerObjectionPtt({
-            isSiteSeller,
-            autonomousCloserMode,
-            partnerObjectionPttEnabled: closerPartnerObjectionPttEnabled,
-            isInstagramChannel,
-            isTestMode,
-            answerHasAnyImages,
-            businessDetails:
-              leadRow?.business_details && typeof leadRow.business_details === "object"
-                ? (leadRow.business_details as Record<string, unknown>)
-                : null,
-            sessionVariables:
-              currentVariables && typeof currentVariables === "object"
-                ? (currentVariables as Record<string, unknown>)
-                : null,
-            customerText: effectiveCustomerText,
-            assistantText: finalAnswer,
-          })
+          isSiteSeller,
+          autonomousCloserMode,
+          partnerObjectionPttEnabled: closerPartnerObjectionPttEnabled,
+          isInstagramChannel,
+          isTestMode,
+          answerHasAnyImages,
+          businessDetails:
+            leadRow?.business_details && typeof leadRow.business_details === "object"
+              ? (leadRow.business_details as Record<string, unknown>)
+              : null,
+          sessionVariables:
+            currentVariables && typeof currentVariables === "object"
+              ? (currentVariables as Record<string, unknown>)
+              : null,
+          customerText: effectiveCustomerText,
+          assistantText: finalAnswer,
+        })
         : { shouldTrigger: false, reason: "already_sent_as_mirror_ptt" };
 
       if (partnerPttCheck.shouldTrigger) {
@@ -3241,7 +3241,7 @@ export async function POST(req: NextRequest) {
                   .update({ variables: nextVars })
                   .eq("id", sessionId)
                   .eq("client_id", clientId)
-                  .then(() => {}, () => {});
+                  .then(() => { }, () => { });
               }
               if (leadRow?.id) {
                 const prevBd =
@@ -3255,7 +3255,7 @@ export async function POST(req: NextRequest) {
                   .update({ business_details: nextBd, updated_at: sentAtIso })
                   .eq("id", leadRow.id)
                   .eq("client_id", clientId)
-                  .then(() => {}, () => {});
+                  .then(() => { }, () => { });
               }
               console.log(`[AGENT] Áudio PTT único de objeção de sócio/cônjuge enviado (${tts.chars} chars) para ${maskJid(remoteJid)}.`);
             }

@@ -198,6 +198,16 @@ describe("splitMessage", () => {
     expect(normalizeSplitIntensity("9")).toBe(3);
     expect(normalizeSplitIntensity("2")).toBe(2);
   });
+
+  test("intensidade 5 não deixa palavra solta antes de reticências nem quebra abreviações PT-BR", () => {
+    const brokenSample =
+      "Oi, Carlos! Tudo bem? Aqui é a Sarah, da equipe do Salomão.\n\nVi\n...que a Padaria Centro tem uma presença linda no Google.\n\nConversamos com o Dr. Roberto.\nEle gostou da prévia.";
+    const r = splitMessage(brokenSample, 5);
+    expect(r).not.toContain("Vi");
+    expect(r.some((c) => c.startsWith("Vi... que a Padaria Centro"))).toBe(true);
+    expect(r.some((c) => c.includes("Dr. Roberto."))).toBe(true);
+    expect(r).not.toContain("Dr.");
+  });
 });
 
 /* ============================================================

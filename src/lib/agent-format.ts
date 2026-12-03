@@ -225,29 +225,84 @@ export function normalizeSplitIntensity(value: unknown): SplitIntensity {
 const MEDIA_TAG_ANY_RE = /\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\s*https?:\/\/[^\s\]]+\]/i;
 const MEDIA_TAG_STANDALONE_RE = /^\s*\[(?:IMAGEM|IMAGE|MEDIA|FOTO):\s*https?:\/\/[^\s\]]+\]\s*$/i;
 
+const ABBREVIATION_END_RE = /\b(?:dr|dra|sr|sra|srta|prof|eng|av|ltda|etc|n[ºo]|ex|obs|p\.ex|seg|ter|qua|qui|sex|sáb|sab|dom)\.$/i;
+
+function coalesceOrphanPieces(pieces: string[], maxLen: number): string[] {
+  if (pieces.length <= 1) return pieces;
+  const maxMergedLen = Math.max(maxLen + 40, 160);
+  const out: string[] = [];
+
+  for (const rawPiece of pieces) {
+    const piece = rawPiece.trim();
+    if (!piece) continue;
+    const prev = out[out.length - 1];
+    if (!prev) {
+      out.push(piece);
+      continue;
+    }
+
+    const prevEndsSentence = /[.!?…:"”)]$/.test(prev) && !prev.endsWith("...") && !ABBREVIATION_END_RE.test(prev);
+    const nextIsContinuation = /^(?:\.{2,}|[,;:)\]]|[a-záàâãéêíóôõúç])/.test(piece);
+    const prevIsTinyOrphan = prev.length < 18 && !/[!?]$/.test(prev);
+
+    const mustMergeContinuation = (!prevEndsSentence && nextIsContinuation) || prev.endsWith("...");
+    const canMergeTiny = prevIsTinyOrphan && prev.length + 1 + piece.length <= maxMergedLen;
+
+    if (mustMergeContinuation || canMergeTiny) {
+      if (piece.startsWith("...") && prev.length <= 8 && !/[.!?]$/.test(prev)) {
+        out[out.length - 1] = `${prev}${piece.replace(/^\.\.\.\s*/, "... ")}`.trim();
+      } else {
+        out[out.length - 1] = `${prev} ${piece}`.trim();
+      }
+    } else {
+      out.push(piece);
+    }
+  }
+  return out;
+}
+
+function splitParagraphSentences(chunk: string, maxLen: number): string[] {
+  if (chunk.length <= maxLen) return [chunk];
+  // Não quebra no meio de reticências ("...") nem logo após abreviações comuns em PT-BR
+  const rawTokens = chunk.split(/(?<!\.\.)(?<=[.!?])\s+|\n/).map((s) => s.trim()).filter(Boolean);
+  const mergedSentences: string[] = [];
+  for (const tok of rawTokens) {
+    const prev = mergedSentences[mergedSentences.length - 1];
+    if (prev && ABBREVIATION_END_RE.test(prev)) {
+      mergedSentences[mergedSentences.length - 1] = `${prev} ${tok}`;
+    } else {
+      mergedSentences.push(tok);
+    }
+  }
+
+  const pieces: string[] = [];
+  let temp = "";
+  for (const s of mergedSentences) {
+    if (temp && temp.length + 1 + s.length < maxLen) {
+      temp = `${temp} ${s}`;
+    } else if (!temp) {
+      temp = s;
+    } else {
+      pieces.push(temp);
+      temp = s;
+    }
+  }
+  if (temp) pieces.push(temp);
+  return pieces;
+}
+
 function splitTextSegment(segment: string, profile: SplitProfile): string[] {
   const separator = profile.splitOnLineBreak ? /\n+/ : /\n\n+/;
-  const initialChunks = segment.split(separator).map((c) => c.trim()).filter(Boolean);
+  const initialChunks = coalesceOrphanPieces(
+    segment.split(separator).map((c) => c.trim()).filter(Boolean),
+    profile.maxLen,
+  );
   const pieces: string[] = [];
 
   for (const chunk of initialChunks) {
-    if (chunk.length > profile.maxLen) {
-      const sentences = chunk.split(/(?<=[.!?])\s+|\n/).map((s) => s.trim()).filter(Boolean);
-      let temp = "";
-      for (const s of sentences) {
-        if ((temp.length + s.length) < profile.maxLen) {
-          temp += (temp ? " " : "") + s;
-        } else {
-          if (temp) pieces.push(temp);
-          temp = s;
-        }
-      }
-      if (temp) pieces.push(temp);
-    } else {
-      pieces.push(chunk);
-    }
+    pieces.push(...splitParagraphSentences(chunk, profile.maxLen));
   }
-  return pieces;
+  return coalesceOrphanPieces(pieces, profile.maxLen);
 }
 
 function splitParagraphWithMedia(paragraph: string, profile: SplitProfile): string[] {

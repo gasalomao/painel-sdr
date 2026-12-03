@@ -1748,7 +1748,7 @@ export function InfoTab(p: InfoTabProps) {
                       className="bg-white/5 border-white/10 text-white h-10 rounded-xl text-sm"
                     />
                     <p className="text-[10px] text-white/45 leading-relaxed">
-                      Opcional. Recomenda-se <strong>350–700</strong> para WhatsApp enxuto. Vazio = padrão do modelo.
+                      Opcional. Recomenda-se <strong>1000–2000</strong> (ou deixar vazio = automático) para evitar cortes no meio da frase; controle o tamanho no prompt.
                     </p>
                   </div>
                 )}
