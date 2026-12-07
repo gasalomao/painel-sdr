@@ -201,10 +201,19 @@ export async function syncGoogleEventsForAgent(
           .eq("id", existing.id)
           .eq("client_id", agent.client_id)
           .eq("agent_id", agent.id);
-        if (r1.error && isSchemaMiss(r1.error)) {
-          await retryWithoutNewCols("update", patch, existing.id);
+        let finalErr = r1?.error ?? null;
+        if (r1?.error && isSchemaMiss(r1.error)) {
+          const r2 = await retryWithoutNewCols("update", patch, existing.id);
+          finalErr = r2?.error ?? null;
         }
-        upserted++;
+        if (finalErr) {
+          console.warn(
+            `[google-sync] update falhou pro agente ${agent.id} (appt ${existing.id}):`,
+            finalErr.message || String(finalErr),
+          );
+        } else {
+          upserted++;
+        }
       }
     } else {
       const fullPayload = {
@@ -218,13 +227,15 @@ export async function syncGoogleEventsForAgent(
         ...patch,
       };
       const r1 = await supabaseAdmin.from("appointments").insert(fullPayload);
-      let finalErr = r1.error;
-      if (r1.error && isSchemaMiss(r1.error)) {
+      let finalErr = r1?.error ?? null;
+      if (r1?.error && isSchemaMiss(r1.error)) {
         const r2 = await retryWithoutNewCols("insert", fullPayload);
-        finalErr = r2.error;
+        finalErr = r2?.error ?? null;
       }
-      if (finalErr && finalErr.code !== "23505") {
-        console.warn(`[google-sync] insert falhou pro agente ${agent.id}:`, finalErr.message);
+      if (finalErr) {
+        if (finalErr.code !== "23505") {
+          console.warn(`[google-sync] insert falhou pro agente ${agent.id}:`, finalErr.message);
+        }
       } else {
         upserted++;
       }

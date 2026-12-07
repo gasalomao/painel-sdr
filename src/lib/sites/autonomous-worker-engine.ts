@@ -682,6 +682,19 @@ export interface StorageGcResult {
   removedStorageDirs: number;
 }
 
+export interface StaleLeaseReapResult {
+  checked: number;
+  requeued: number;
+  failedPermanent: number;
+}
+
+const IN_FLIGHT_PREVIEW_STATUSES = [
+  "GERANDO_WORKSPACE",
+  "EXECUTANDO_OPENCODE",
+  "FAZENDO_DEPLOY",
+  "INSPECIONANDO_QA",
+] as const;
+
 const DEFAULT_PREVIEW_TTL_MS = 72 * 60 * 60 * 1000;
 const PREVIEW_JOB_LEASE_MS = 25 * 60 * 1000;
 const TMP_WORKSPACE_GC_TTL_MS = 6 * 60 * 60 * 1000;
@@ -1343,13 +1356,16 @@ export async function processSingleLeadPreview(
     await logAutonomousSiteEvent(lead, `[Site IA] 🌐 Site no ar na Vercel: ${deployResult.url}`, "success", { url: deployResult.url }, db);
 
     // 5. Auditoria Tripla de Qualidade pós-deploy (P0 #3: NUNCA gravar link_previa antes de passar no QA)
+    const qaHeartbeatIso = new Date().toISOString();
+    const qaLeaseUntilIso = new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString();
     const stagingBusinessDetails: Record<string, unknown> = {
       ...claimedBusinessDetails,
       preview_job: {
         ...claimedPreviewJob,
         staging_url: deployResult.url,
-        deployed_at: new Date().toISOString(),
-        heartbeat_at: new Date().toISOString(),
+        deployed_at: qaHeartbeatIso,
+        heartbeat_at: qaHeartbeatIso,
+        lease_until: qaLeaseUntilIso,
       },
     };
 
@@ -1896,6 +1912,138 @@ export async function runPreviewStorageGc(opts?: {
 }
 
 /**
+ * Recupera leads presos em estágios intermediários (`GERANDO_WORKSPACE`,
+ * `EXECUTANDO_OPENCODE`, `FAZENDO_DEPLOY`, `INSPECIONANDO_QA`) cujo `lease_until`
+ * expirou (ex.: crash/restart de worker). Rebaixa para `PREVIA_RETRY_PENDENTE`
+ * ou `PREVIA_FALHA_DEFINITIVA` quando `previa_tentativas >= 3`.
+ */
+export async function reapStaleSitePreviewLeases(
+  supabase = supabaseAdmin,
+  nowMs = Date.now()
+): Promise<StaleLeaseReapResult> {
+  const result: StaleLeaseReapResult = { checked: 0, requeued: 0, failedPermanent: 0 };
+  if (!supabase) return result;
+
+  const { data: stuckLeads, error } = await supabase
+    .from("leads_extraidos")
+    .select(
+      "id, client_id, remoteJid, nome_negocio, previa_status, previa_tentativas, previa_solicitada_em, previa_qa_score, business_details, updated_at",
+    )
+    .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+    .limit(50);
+
+  if (error || !Array.isArray(stuckLeads) || stuckLeads.length === 0) {
+    return result;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (const rawLead of stuckLeads) {
+    const lead = rawLead as Record<string, unknown>;
+    result.checked++;
+
+    const leadId = lead.id;
+    const clientId = typeof lead.client_id === "string" ? lead.client_id.trim() : "";
+    const currentStatus = typeof lead.previa_status === "string" ? lead.previa_status.trim() : "";
+    if (!leadId || !clientId || !currentStatus) continue;
+
+    const bd = asBusinessDetails(lead.business_details);
+    const previewJob = asBusinessDetails(bd.preview_job);
+
+    let effectiveLeaseUntilMs = NaN;
+    if (typeof previewJob.lease_until === "string" && previewJob.lease_until.trim()) {
+      effectiveLeaseUntilMs = Date.parse(previewJob.lease_until);
+    } else {
+      const fallbackStartRaw =
+        (typeof previewJob.heartbeat_at === "string" && previewJob.heartbeat_at.trim()
+          ? previewJob.heartbeat_at
+          : null) ||
+        (typeof lead.updated_at === "string" && lead.updated_at.trim() ? lead.updated_at : null) ||
+        (typeof lead.previa_solicitada_em === "string" && lead.previa_solicitada_em.trim()
+          ? lead.previa_solicitada_em
+          : null);
+      if (fallbackStartRaw) {
+        const parsedStart = Date.parse(fallbackStartRaw);
+        if (Number.isFinite(parsedStart)) {
+          effectiveLeaseUntilMs = parsedStart + PREVIEW_JOB_LEASE_MS;
+        }
+      }
+    }
+
+    if (!Number.isFinite(effectiveLeaseUntilMs) || effectiveLeaseUntilMs >= nowMs) {
+      continue;
+    }
+
+    const attempts = Number(lead.previa_tentativas || 0);
+    const isPermanent = attempts >= 3;
+    const reason = isPermanent
+      ? `Lease expirado em ${currentStatus} após ${attempts}/3 tentativas.`
+      : `Lease expirado em ${currentStatus}; reenfileirado automaticamente para retry.`;
+
+    const nextBusinessDetails: Record<string, unknown> = {
+      ...bd,
+      preview_retry_after: isPermanent ? null : nowIso,
+      preview_job: {
+        ...previewJob,
+        lease_until: null,
+        heartbeat_at: nowIso,
+        reaped_at: nowIso,
+        reaped_from_status: currentStatus,
+        last_error: reason,
+        ...(isPermanent ? { failed_at: nowIso } : {}),
+      },
+    };
+
+    const { data: updatedRow, error: updateErr } = await supabase
+      .from("leads_extraidos")
+      .update({
+        previa_status: isPermanent ? "PREVIA_FALHA_DEFINITIVA" : "PREVIA_RETRY_PENDENTE",
+        previa_error: reason,
+        business_details: nextBusinessDetails,
+      })
+      .eq("id", leadId)
+      .eq("client_id", clientId)
+      .eq("previa_status", currentStatus)
+      .select("id")
+      .maybeSingle();
+
+    if (updateErr || !updatedRow) {
+      continue;
+    }
+
+    if (isPermanent) {
+      result.failedPermanent++;
+      await logAutonomousSiteEvent(
+        lead,
+        `[Site IA] ❌ ${reason}`,
+        "error",
+        { reapedFrom: currentStatus, attempts },
+        supabase,
+      );
+      await notifyAdminPreviewPermanentFailure({
+        supabase,
+        lead,
+        clientId,
+        leadId: leadId as string | number,
+        errorMessage: reason,
+        qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
+      });
+    } else {
+      result.requeued++;
+      await logAutonomousSiteEvent(
+        lead,
+        `[Site IA] 🔄 ${reason}`,
+        "warning",
+        { reapedFrom: currentStatus, attempts },
+        supabase,
+      );
+    }
+  }
+
+  return result;
+}
+
+/**
  * Loop contínuo do worker consumindo a fila de prévias solicitadas/retry, takedown e GC.
  */
 export async function startAutonomousSiteWorker(signal?: AbortSignal, pollIntervalMs = 5000): Promise<void> {
@@ -1913,6 +2061,9 @@ export async function startAutonomousSiteWorker(signal?: AbortSignal, pollInterv
 
   while (!signal?.aborted) {
     try {
+      // 0. Reap de leases expirados em estágios intermediários antes de buscar nova fila
+      await reapStaleSitePreviewLeases(supabaseAdmin);
+
       // 1. Processa fila de geração de novas prévias + retries elegíveis
       const { data: leads, error } = await supabaseAdmin
         .from("leads_extraidos")

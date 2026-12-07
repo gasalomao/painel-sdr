@@ -965,6 +965,32 @@ async function buildReminderVars(appt: AppointmentRow, tz: string): Promise<Reco
   return vars;
 }
 
+type BoundedAppointmentResult = {
+  data: unknown;
+  error: { message: string } | null;
+};
+
+type BoundedAppointmentQuery = PromiseLike<BoundedAppointmentResult> & {
+  order?: (column: string, options?: { ascending?: boolean }) => BoundedAppointmentQuery;
+  limit?: (count: number) => BoundedAppointmentQuery;
+};
+
+const APPOINTMENT_WORKER_TICK_LIMIT = 200;
+
+async function applyDeterministicBounds(
+  query: BoundedAppointmentQuery,
+  orderColumn: string,
+): Promise<BoundedAppointmentResult> {
+  let bounded = query;
+  if (typeof bounded.order === "function") {
+    bounded = bounded.order(orderColumn, { ascending: true });
+  }
+  if (typeof bounded.limit === "function") {
+    bounded = bounded.limit(APPOINTMENT_WORKER_TICK_LIMIT);
+  }
+  return bounded;
+}
+
 /**
  * Tick principal de lembretes. Roda em loop a cada 60s.
  */
@@ -983,20 +1009,22 @@ export async function tickReminders(): Promise<{ checked: number; sent: number; 
   let appts: AppointmentRow[] | null = null;
   let error: { message: string } | null = null;
 
-  const firstRes = await supabase
+  const firstQuery = supabase
     .from("appointments")
     .select(fullSelect)
     .eq("status", "confirmed")
     .gt("start_at", minStart)
-    .lt("start_at", lookahead);
+    .lt("start_at", lookahead) as unknown as BoundedAppointmentQuery;
+  const firstRes = await applyDeterministicBounds(firstQuery, "start_at");
 
   if (firstRes.error) {
-    const fallbackRes = await supabase
+    const fallbackQuery = supabase
       .from("appointments")
       .select(baseSelect)
       .eq("status", "confirmed")
       .gt("start_at", minStart)
-      .lt("start_at", lookahead);
+      .lt("start_at", lookahead) as unknown as BoundedAppointmentQuery;
+    const fallbackRes = await applyDeterministicBounds(fallbackQuery, "start_at");
     appts = (fallbackRes.data as AppointmentRow[] | null) || null;
     error = fallbackRes.error;
   } else {
@@ -1288,20 +1316,22 @@ export async function tickAutoPromote(): Promise<{ promoted: number; pendingRevi
     "id, client_id, agent_id, lead_id, remote_jid, instance_name, title, service_name, start_at, end_at, status, metadata, description";
 
   let appts: AppointmentRow[] | null = null;
-  const firstRes = await supabase
+  const firstQuery = supabase
     .from("appointments")
     .select(fullSelect)
     .eq("status", "confirmed")
     .gte("end_at", minPast)
-    .lte("end_at", maxPast);
+    .lte("end_at", maxPast) as unknown as BoundedAppointmentQuery;
+  const firstRes = await applyDeterministicBounds(firstQuery, "end_at");
 
   if (firstRes.error) {
-    const fallbackRes = await supabase
+    const fallbackQuery = supabase
       .from("appointments")
       .select(baseSelect)
       .eq("status", "confirmed")
       .gte("end_at", minPast)
-      .lte("end_at", maxPast);
+      .lte("end_at", maxPast) as unknown as BoundedAppointmentQuery;
+    const fallbackRes = await applyDeterministicBounds(fallbackQuery, "end_at");
     appts = (fallbackRes.data as AppointmentRow[] | null) || null;
   } else {
     appts = (firstRes.data as AppointmentRow[] | null) || null;

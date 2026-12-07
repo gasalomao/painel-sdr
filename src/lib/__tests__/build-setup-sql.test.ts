@@ -4,14 +4,18 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
+import { PGlite } from "@electric-sql/pglite";
+import { SETUP_SQL } from "../setup-sql";
 
 const scriptPath = resolve(process.cwd(), "scripts/build-setup-sql.mjs");
 const readSql = (relPath: string) => readFileSync(resolve(process.cwd(), relPath), "utf8").replace(/\r\n/g, "\n");
 const websiteSql = readSql("migrations/016_website_studio.sql");
 const completionGuardSql = readSql("migrations/017_website_studio_completion_guard.sql");
+const websiteActivityLogsSql = readSql("migrations/017_website_activity_logs.sql");
 const dashboardTasksSql = readSql("migrations/017_dashboard_tasks.sql");
 const followupsTableSql = readSql("migrations/018_agent_followups_FINAL.sql");
 const impeccableSql = readSql("migrations/018_enable_impeccable_skill.sql");
+const removeDupImpeccableSql = readSql("migrations/019_remove_duplicate_impeccable.sql");
 const backupConfigSql = readSql("migrations/019_backup_config.sql");
 const backupSecurityRunsSql = readSql("migrations/020_backup_security_runs.sql");
 const followupClaimsSql = readSql("migrations/021_agent_followup_claims.sql");
@@ -26,6 +30,8 @@ const followupRescheduleSql = readSql("migrations/029_followup_reschedule.sql");
 const proxyPoolSql = readSql("migrations/030_proxy_pool.sql");
 const warmupPassportSql = readSql("migrations/031_warmup_passport_and_mentor.sql");
 const mmzapGovernorSql = readSql("migrations/032_mmzap_browser_governor.sql");
+const perfConversionSql = readSql("migrations/033_performance_and_conversion_indexes.sql");
+const metaAwareWarmupSql = readSql("migrations/036_meta_aware_warmup.sql");
 const instagramChannelSql = readSql("migrations/037_instagram_channel.sql");
 const enterpriseHardeningScaleSql = readSql("migrations/038_agent_enterprise_hardening_scale.sql");
 const saasSecurityAndBugfixesSql = readSql("migrations/039_saas_security_and_bugfixes.sql");
@@ -33,12 +39,45 @@ const autonomousCloserAndFollowupSql = readSql("migrations/040_autonomous_closer
 const lockdownRemainingRlsSql = readSql("migrations/041_lockdown_remaining_rls_and_actor_sessions.sql");
 const tempDirs: string[] = [];
 
+const expectedAppendedBody = [
+  websiteSql.trim(),
+  completionGuardSql.trim(),
+  websiteActivityLogsSql.trim(),
+  dashboardTasksSql.trim(),
+  followupsTableSql.trim(),
+  impeccableSql.trim(),
+  removeDupImpeccableSql.trim(),
+  backupConfigSql.trim(),
+  backupSecurityRunsSql.trim(),
+  followupClaimsSql.trim(),
+  backupDiagnosticsSql.trim(),
+  performanceLeadsSql.trim(),
+  enterpriseSecuritySql.trim(),
+  previaSql.trim(),
+  warmupSql.trim(),
+  warmupFixSql.trim(),
+  warmupSwarmSql.trim(),
+  followupRescheduleSql.trim(),
+  proxyPoolSql.trim(),
+  warmupPassportSql.trim(),
+  mmzapGovernorSql.trim(),
+  perfConversionSql.trim(),
+  metaAwareWarmupSql.trim(),
+  instagramChannelSql.trim(),
+  enterpriseHardeningScaleSql.trim(),
+  saasSecurityAndBugfixesSql.trim(),
+  autonomousCloserAndFollowupSql.trim(),
+  lockdownRemainingRlsSql.trim(),
+].join("\n\n\n");
+
 function writeAllAppendedMigrations(cwd: string): void {
   writeFileSync(join(cwd, "migrations", "016_website_studio.sql"), websiteSql, "utf8");
   writeFileSync(join(cwd, "migrations", "017_website_studio_completion_guard.sql"), completionGuardSql, "utf8");
+  writeFileSync(join(cwd, "migrations", "017_website_activity_logs.sql"), websiteActivityLogsSql, "utf8");
   writeFileSync(join(cwd, "migrations", "017_dashboard_tasks.sql"), dashboardTasksSql, "utf8");
   writeFileSync(join(cwd, "migrations", "018_agent_followups_FINAL.sql"), followupsTableSql, "utf8");
   writeFileSync(join(cwd, "migrations", "018_enable_impeccable_skill.sql"), impeccableSql, "utf8");
+  writeFileSync(join(cwd, "migrations", "019_remove_duplicate_impeccable.sql"), removeDupImpeccableSql, "utf8");
   writeFileSync(join(cwd, "migrations", "019_backup_config.sql"), backupConfigSql, "utf8");
   writeFileSync(join(cwd, "migrations", "020_backup_security_runs.sql"), backupSecurityRunsSql, "utf8");
   writeFileSync(join(cwd, "migrations", "021_agent_followup_claims.sql"), followupClaimsSql, "utf8");
@@ -53,6 +92,8 @@ function writeAllAppendedMigrations(cwd: string): void {
   writeFileSync(join(cwd, "migrations", "030_proxy_pool.sql"), proxyPoolSql, "utf8");
   writeFileSync(join(cwd, "migrations", "031_warmup_passport_and_mentor.sql"), warmupPassportSql, "utf8");
   writeFileSync(join(cwd, "migrations", "032_mmzap_browser_governor.sql"), mmzapGovernorSql, "utf8");
+  writeFileSync(join(cwd, "migrations", "033_performance_and_conversion_indexes.sql"), perfConversionSql, "utf8");
+  writeFileSync(join(cwd, "migrations", "036_meta_aware_warmup.sql"), metaAwareWarmupSql, "utf8");
   writeFileSync(join(cwd, "migrations", "037_instagram_channel.sql"), instagramChannelSql, "utf8");
   writeFileSync(join(cwd, "migrations", "038_agent_enterprise_hardening_scale.sql"), enterpriseHardeningScaleSql, "utf8");
   writeFileSync(join(cwd, "migrations", "039_saas_security_and_bugfixes.sql"), saasSecurityAndBugfixesSql, "utf8");
@@ -95,7 +136,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(generated).toContain("migrations/SETUP_COMPLETO.sql");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `SELECT 'CANONICA';\n\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n\n\n${autonomousCloserAndFollowupSql.trim()}\n\n\n${lockdownRemainingRlsSql.trim()}\n`,
+      `SELECT 'CANONICA';\n\n\n${expectedAppendedBody}\n`,
     );
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.website_complete_run");
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.reschedule_agent_followup");
@@ -105,6 +146,10 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.instagram_dm_queue");
     expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.agent_job_queue");
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.claim_agent_jobs");
+    expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.website_run_activities");
+    expect(sql).toContain("idx_campaign_targets_claim");
+    expect(sql).toContain("meta_fsm_state");
+    expect(sql).toContain("increment_warmup_daily_counters");
   });
 
   it("preserva as fontes SQL reais no round-trip e gera saída determinística", () => {
@@ -119,7 +164,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     const generated = readFileSync(output, "utf8");
     const sql = runInNewContext(generated.replace("export const SETUP_SQL =", "globalThis.sql =")) as string;
     expect(sql).toBe(
-      `${canonical}\n\n${websiteSql.trim()}\n\n\n${completionGuardSql.trim()}\n\n\n${dashboardTasksSql.trim()}\n\n\n${followupsTableSql.trim()}\n\n\n${impeccableSql.trim()}\n\n\n${backupConfigSql.trim()}\n\n\n${backupSecurityRunsSql.trim()}\n\n\n${followupClaimsSql.trim()}\n\n\n${backupDiagnosticsSql.trim()}\n\n\n${performanceLeadsSql.trim()}\n\n\n${enterpriseSecuritySql.trim()}\n\n\n${previaSql.trim()}\n\n\n${warmupSql.trim()}\n\n\n${warmupFixSql.trim()}\n\n\n${warmupSwarmSql.trim()}\n\n\n${followupRescheduleSql.trim()}\n\n\n${proxyPoolSql.trim()}\n\n\n${warmupPassportSql.trim()}\n\n\n${mmzapGovernorSql.trim()}\n\n\n${instagramChannelSql.trim()}\n\n\n${enterpriseHardeningScaleSql.trim()}\n\n\n${saasSecurityAndBugfixesSql.trim()}\n\n\n${autonomousCloserAndFollowupSql.trim()}\n\n\n${lockdownRemainingRlsSql.trim()}\n`,
+      `${canonical}\n\n${expectedAppendedBody}\n`,
     );
     expect(spawnSync(process.execPath, [scriptPath], { cwd, encoding: "utf8" }).status).toBe(0);
     expect(readFileSync(output, "utf8")).toBe(generated);
@@ -160,6 +205,7 @@ describe("scripts/build-setup-sql.mjs", () => {
     writeFileSync(join(cwd, "migrations", "SETUP_COMPLETO.sql"), "SELECT 1;");
     writeFileSync(join(cwd, "migrations", "016_website_studio.sql"), websiteSql);
     writeFileSync(join(cwd, "migrations", "017_website_studio_completion_guard.sql"), completionGuardSql);
+    writeFileSync(join(cwd, "migrations", "017_website_activity_logs.sql"), websiteActivityLogsSql);
     writeFileSync(join(cwd, "migrations", "017_dashboard_tasks.sql"), dashboardTasksSql);
     writeFileSync(join(cwd, "migrations", "018_agent_followups_FINAL.sql"), followupsTableSql);
     const output = join(cwd, "src", "lib", "setup-sql.ts");
@@ -179,9 +225,11 @@ describe("scripts/build-setup-sql.mjs", () => {
     writeFileSync(join(cwd, "migrations", "SETUP_COMPLETO.sql"), "SELECT 1;");
     writeFileSync(join(cwd, "migrations", "016_website_studio.sql"), websiteSql);
     writeFileSync(join(cwd, "migrations", "017_website_studio_completion_guard.sql"), completionGuardSql);
+    writeFileSync(join(cwd, "migrations", "017_website_activity_logs.sql"), websiteActivityLogsSql);
     writeFileSync(join(cwd, "migrations", "017_dashboard_tasks.sql"), dashboardTasksSql);
     writeFileSync(join(cwd, "migrations", "018_agent_followups_FINAL.sql"), followupsTableSql);
     writeFileSync(join(cwd, "migrations", "018_enable_impeccable_skill.sql"), impeccableSql);
+    writeFileSync(join(cwd, "migrations", "019_remove_duplicate_impeccable.sql"), removeDupImpeccableSql);
     writeFileSync(join(cwd, "migrations", "019_backup_config.sql"), backupConfigSql);
     writeFileSync(join(cwd, "migrations", "020_backup_security_runs.sql"), backupSecurityRunsSql);
     writeFileSync(join(cwd, "migrations", "021_agent_followup_claims.sql"), followupClaimsSql);
@@ -234,4 +282,117 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(existsSync(outputPath)).toBe(true);
     expect(readFileSync(outputPath, "utf8")).toBe("ARTEFATO_ANTIGO");
   });
+
+  it("executa SETUP_SQL em PGlite com idempotência e valida website_run_activities, meta_fsm_state, increment_warmup_daily_counters, idx_campaign_targets_claim e 041", async () => {
+    const db = new PGlite();
+    try {
+      await db.exec(`
+        CREATE ROLE anon NOINHERIT;
+        CREATE ROLE authenticated NOINHERIT;
+        CREATE ROLE service_role BYPASSRLS;
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS 'SELECT NULL::uuid';
+        CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''service_role''::text';
+        CREATE SCHEMA IF NOT EXISTS storage;
+        CREATE TABLE storage.buckets(id text PRIMARY KEY, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+        CREATE TABLE storage.objects(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), bucket_id text);
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+      `);
+
+      const pgliteSql = SETUP_SQL
+        .replace(/CREATE EXTENSION IF NOT EXISTS "pgcrypto";[^\n]*/g, "")
+        .replace(/CREATE EXTENSION IF NOT EXISTS "vector";[^\n]*/g, "")
+        .replace(/is_from_me[^\n]+,/i, "is_from_me boolean DEFAULT false,")
+        .replace(/embedding\s+vector\(768\)/g, "embedding float8[]")
+        .replace(/CREATE INDEX IF NOT EXISTS idx_agent_knowledge_chunks_embedding_hnsw[\s\S]*?;\n/g, "")
+        .replace(/CREATE OR REPLACE FUNCTION public\.match_knowledge_chunks\([\s\S]*?GRANT EXECUTE ON FUNCTION public\.match_knowledge_chunks TO anon, authenticated, service_role;/g, "");
+
+      // Executa 2x para garantir idempotência completa do SETUP_SQL gerado
+      await db.exec(pgliteSql);
+      await db.exec(pgliteSql);
+
+      // 1) website_run_activities + RLS service_role only (017 + 039 + 041)
+      const { rows: actReg } = await db.query<{ tbl: string | null }>(
+        "SELECT to_regclass('public.website_run_activities')::text AS tbl",
+      );
+      expect(actReg[0]?.tbl).toBe("website_run_activities");
+
+      const { rows: actRls } = await db.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+        `SELECT relrowsecurity, relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = 'website_run_activities'`,
+      );
+      expect(actRls[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+      const { rows: actPriv } = await db.query<{ anon_sel: boolean; auth_ins: boolean; srv_all: boolean }>(
+        `SELECT
+           has_table_privilege('anon', 'public.website_run_activities', 'SELECT') AS anon_sel,
+           has_table_privilege('authenticated', 'public.website_run_activities', 'INSERT') AS auth_ins,
+           has_table_privilege('service_role', 'public.website_run_activities', 'INSERT') AS srv_all`,
+      );
+      expect(actPriv[0]).toEqual({ anon_sel: false, auth_ins: false, srv_all: true });
+
+      const { rows: actPolicies } = await db.query<{ policyname: string; roles: string[] }>(
+        `SELECT policyname, roles
+         FROM pg_policies
+         WHERE schemaname = 'public' AND tablename = 'website_run_activities'`,
+      );
+      expect(actPolicies).toEqual([
+        { policyname: "website_run_activities_service_role_only", roles: ["service_role"] },
+      ]);
+
+      // 2) meta_fsm_state em whatsapp_warmup_configs (036)
+      const { rows: metaCol } = await db.query<{ column_name: string; column_default: string | null }>(
+        `SELECT column_name, column_default
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'whatsapp_warmup_configs'
+           AND column_name = 'meta_fsm_state'`,
+      );
+      expect(metaCol).toHaveLength(1);
+      expect(metaCol[0]?.column_default).toContain("S1_QR_QUARANTINE");
+
+      // 3) increment_warmup_daily_counters (033 -> 036) + privilégios restritos
+      const { rows: fnPriv } = await db.query<{ anon: boolean; auth: boolean; srv: boolean }>(
+        `SELECT
+           has_function_privilege('anon', 'public.increment_warmup_daily_counters(text,integer,integer,text,uuid)', 'EXECUTE') AS anon,
+           has_function_privilege('authenticated', 'public.increment_warmup_daily_counters(text,integer,integer,text,uuid)', 'EXECUTE') AS auth,
+           has_function_privilege('service_role', 'public.increment_warmup_daily_counters(text,integer,integer,text,uuid)', 'EXECUTE') AS srv`,
+      );
+      expect(fnPriv[0]).toEqual({ anon: false, auth: false, srv: true });
+
+      // 4) idx_campaign_targets_claim (033) + remoção de duplicata Impeccable (019)
+      const { rows: idxRows } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_campaign_targets_claim'`,
+      );
+      expect(idxRows).toHaveLength(1);
+
+      const { rows: impRows } = await db.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM public.website_skills WHERE slug = 'impeccable-design'`,
+      );
+      expect(Number(impRows[0]?.cnt)).toBe(1);
+
+      // 5) 041: actor_id + idx_auth_sessions_actor + lockdown total em public
+      const { rows: actorCol } = await db.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_sessions' AND column_name = 'actor_id'`,
+      );
+      expect(actorCol).toHaveLength(1);
+
+      const { rows: actorIdx } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_auth_sessions_actor'`,
+      );
+      expect(actorIdx).toHaveLength(1);
+
+      const { rows: permissivePolicies } = await db.query<{ tablename: string; policyname: string }>(
+        `SELECT tablename, policyname
+         FROM pg_policies
+         WHERE schemaname = 'public'
+           AND (roles::text[] && ARRAY['public', 'anon', 'authenticated'])`,
+      );
+      expect(permissivePolicies).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  }, 60_000);
 });

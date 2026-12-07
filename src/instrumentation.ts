@@ -7,6 +7,8 @@ declare global {
   var campaignTickerId: NodeJS.Timeout | undefined;
   var appointmentTickerId: NodeJS.Timeout | undefined;
   var agentFollowupTickerId: NodeJS.Timeout | undefined;
+  var agentJobQueueStarted: boolean | undefined;
+  var agentJobQueueHandle: { stop: () => void } | undefined;
   var backupTickerId: NodeJS.Timeout | undefined;
   var logRetentionTickerId: NodeJS.Timeout | undefined;
   // Flags in-flight pra impedir overlap quando um tick demora mais que o intervalo
@@ -242,6 +244,35 @@ export async function register() {
   // next_send_at <= agora.
   // ============================================================
 
+  const workerControllers: AbortController[] = [];
+
+  // ============================================================
+  // AGENT JOB QUEUE: consumidor interno idempotente (Redis wakeup + fallback polling)
+  // ============================================================
+  try {
+    const {
+      isAgentQueueConsumerConfigured,
+      isAgentQueueConsumerEnabled,
+      startAgentJobQueueConsumer,
+    } = await import("@/lib/agent/agent-job-queue");
+    if (!isAgentQueueConsumerEnabled()) {
+      console.info("[AGENT QUEUE] Consumidor desativado (AGENT_FOLLOWUP_WORKER_ENABLED=false).");
+    } else if (!isAgentQueueConsumerConfigured()) {
+      console.info("[AGENT QUEUE] Ambiente não configurado — consumidor da agent_job_queue não iniciado.");
+    } else if (!globalThis.agentJobQueueStarted) {
+      globalThis.agentJobQueueStarted = true;
+      const queueController = new AbortController();
+      workerControllers.push(queueController);
+      globalThis.agentJobQueueHandle = startAgentJobQueueConsumer({
+        signal: queueController.signal,
+      });
+      console.log("[AGENT QUEUE] Consumidor interno de agent_job_queue iniciado.");
+    }
+  } catch (e) {
+    globalThis.agentJobQueueStarted = false;
+    console.error("[AGENT QUEUE] Falha ao iniciar consumidor:", (e as Error).message);
+  }
+
   // ============================================================
   // AGENT FOLLOW-UPS: a cada 2 min, processa follow-ups agendados
   // de todos os agentes (multi-agente, multi-tenant).
@@ -385,38 +416,49 @@ export async function register() {
     if (globalThis.appointmentTicking) return;
     globalThis.appointmentTicking = true;
     try {
-      const { tickReminders, tickAutoPromote } = await import("@/lib/appointment-worker");
+      const { acquireDistributedTickLock, releaseDistributedTickLock } = await import("@/lib/tick-lock");
+      const lock = await acquireDistributedTickLock("appointments:tick", 55_000);
+      if (!lock.acquired) {
+        return;
+      }
       try {
-        const r = await tickReminders();
-        if (r.sent > 0 || r.errors > 0) console.log(`[APPOINTMENTS] reminders: ${r.sent} enviados, ${r.errors} erros, ${r.checked} verificados`);
-      } catch (e) {
-        console.error("[APPOINTMENTS] tickReminders falhou:", (e as Error).message);
-      }
-      // Auto-promote roda menos frequente — só a cada 5min (60*5 ticks de 60s).
-      const tickN = (globalThis.appointmentTickN || 0) + 1;
-      globalThis.appointmentTickN = tickN;
-      if (tickN % 5 === 0) {
+        const { tickReminders, tickAutoPromote } = await import("@/lib/appointment-worker");
         try {
-          const p = await tickAutoPromote();
-          if (p.promoted > 0 || p.errors > 0) console.log(`[APPOINTMENTS] auto-promote: ${p.promoted} leads movidos, ${p.errors} erros`);
+          const r = await tickReminders();
+          if (r.sent > 0 || r.errors > 0) console.log(`[APPOINTMENTS] reminders: ${r.sent} enviados, ${r.errors} erros, ${r.checked} verificados`);
         } catch (e) {
-          console.error("[APPOINTMENTS] tickAutoPromote falhou:", (e as Error).message);
+          console.error("[APPOINTMENTS] tickReminders falhou:", (e as Error).message);
         }
-      }
-      // Google sync server-side a cada 3min — espelho real-time independente
-      // de usuário ter o /calendario aberto. Pega eventos criados/editados
-      // direto no Google Calendar (fora do nosso painel).
-      if (tickN % 3 === 0) {
-        try {
-          const { tickGoogleSyncAll } = await import("@/lib/google-calendar-sync");
-          const g = await tickGoogleSyncAll();
-          if (g.totalSynced > 0) {
-            console.log(`[APPOINTMENTS] google-sync: ${g.totalSynced} eventos sincronizados em ${g.agents.length} agente(s)`);
+        // Auto-promote roda menos frequente — só a cada 5min (60*5 ticks de 60s).
+        const tickN = (globalThis.appointmentTickN || 0) + 1;
+        globalThis.appointmentTickN = tickN;
+        if (tickN % 5 === 0) {
+          try {
+            const p = await tickAutoPromote();
+            if (p.promoted > 0 || p.errors > 0) console.log(`[APPOINTMENTS] auto-promote: ${p.promoted} leads movidos, ${p.errors} erros`);
+          } catch (e) {
+            console.error("[APPOINTMENTS] tickAutoPromote falhou:", (e as Error).message);
           }
-        } catch (e) {
-          console.error("[APPOINTMENTS] tickGoogleSync falhou:", (e as Error).message);
         }
+        // Google sync server-side a cada 3min — espelho real-time independente
+        // de usuário ter o /calendario aberto. Pega eventos criados/editados
+        // direto no Google Calendar (fora do nosso painel).
+        if (tickN % 3 === 0) {
+          try {
+            const { tickGoogleSyncAll } = await import("@/lib/google-calendar-sync");
+            const g = await tickGoogleSyncAll();
+            if (g.totalSynced > 0) {
+              console.log(`[APPOINTMENTS] google-sync: ${g.totalSynced} eventos sincronizados em ${g.agents.length} agente(s)`);
+            }
+          } catch (e) {
+            console.error("[APPOINTMENTS] tickGoogleSync falhou:", (e as Error).message);
+          }
+        }
+      } finally {
+        await releaseDistributedTickLock("appointments:tick", lock.ownerId);
       }
+    } catch (e) {
+      console.error("[APPOINTMENTS] tick falhou:", (e as Error).message);
     } finally {
       globalThis.appointmentTicking = false;
     }
@@ -443,8 +485,6 @@ export async function register() {
     void tickBackup();
     globalThis.backupTickerId = setInterval(() => { void tickBackup(); }, 60_000);
   }
-
-  const workerControllers: AbortController[] = [];
 
   // ============================================================
   // SITE STUDIO — Worker de criação e edição de sites por IA
@@ -578,6 +618,9 @@ export async function register() {
     ]) {
       if (timer) clearInterval(timer);
     }
+    globalThis.agentJobQueueHandle?.stop();
+    globalThis.agentJobQueueHandle = undefined;
+    globalThis.agentJobQueueStarted = false;
     for (const controller of workerControllers) {
       controller.abort();
     }
