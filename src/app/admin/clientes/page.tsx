@@ -3,7 +3,14 @@
 import { useEffect, useState, type FormEvent, type JSX } from "react";
 import { Header } from "@/components/layout/header";
 import { Button } from "@/components/ui/button";
-import { DEFAULT_SAAS_CLIENT_FEATURES, SAAS_PLAN_PRESETS, type SaasPlanId, type SaasTenantLimits, normalizeSaasLimits } from "@/lib/saas-policy";
+import {
+  DEFAULT_SAAS_CLIENT_FEATURES,
+  SAAS_CLIENT_CONFIGURABLE_FEATURES,
+  SAAS_PLAN_PRESETS,
+  type SaasPlanId,
+  type SaasTenantLimits,
+  normalizeSaasLimits,
+} from "@/lib/saas-policy";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -35,29 +42,9 @@ type Client = {
   created_at: string;
 };
 
-// Mantém em sincronia com migrations/001_multi_tenant.sql:clients.features default
-// + migration 006 (campo "calendario" do módulo de agendamentos).
-// Cada cliente tem o próprio JSONB features na row de public.clients — mudar
-// uma flag aqui afeta SÓ o cliente sendo editado, nunca os outros tenants.
-const FEATURE_LIST = [
-  { key: "dashboard", label: "Dashboard" },
-  { key: "leads", label: "Leads / CRM" },
-  { key: "chat", label: "Chat" },
-  { key: "calendario", label: "Calendário" },
-  { key: "agente", label: "Agente IA" },
-  { key: "automacao", label: "Automação" },
-  { key: "disparo", label: "Disparo em Massa" },
-  { key: "followup", label: "Follow-up" },
-  { key: "captador", label: "Captador Maps" },
-  { key: "whatsapp", label: "WhatsApp" },
-  { key: "aquecer_chips", label: "Aquecer Chips" },
-  { key: "prospeccao_sites", label: "Prospecção Sites IA" },
-  { key: "historico", label: "Histórico IA" },
-  { key: "tokens", label: "Tokens IA" },
-  { key: "organizador", label: "Organizador IA" },
-  { key: "sites", label: "Sites IA" },
-  { key: "configuracoes", label: "Configurações" },
-];
+// Derivado diretamente de `src/lib/saas-policy.ts`, excluindo features admin-only
+// e `historico` (rota interna em deprecação no Lote 5).
+const FEATURE_LIST = SAAS_CLIENT_CONFIGURABLE_FEATURES.filter((f) => f.key !== "historico");
 
 // Modelos vêm 100% em tempo real de /api/ai-models. Sem default hardcoded —
 // quando o admin cria um cliente novo, o modelo arranca vazio e o componente

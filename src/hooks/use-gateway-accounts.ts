@@ -13,6 +13,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { useClientSession } from "@/lib/use-session";
 
 export type GatewayAccount = {
   name: string;
@@ -25,6 +26,10 @@ export type GatewayAccount = {
 let cached: { at: number; accounts: GatewayAccount[] } | null = null;
 const TTL_MS = 30_000;
 
+export function resetGatewayAccountsCacheForTests() {
+  cached = null;
+}
+
 async function fetchAccounts(): Promise<GatewayAccount[]> {
   try {
     const r = await fetch("/api/gateway-proxy", {
@@ -36,7 +41,7 @@ async function fetchAccounts(): Promise<GatewayAccount[]> {
     const d = await r.json();
     if (!d?.success) return [];
     const accs = Array.isArray(d?.status?.accounts) ? d.status.accounts : [];
-    return accs.map((a: any) => ({
+    return accs.map((a: Record<string, unknown>) => ({
       name: String(a?.name || ""),
       provider: String(a?.provider || "").toLowerCase(),
       email: a?.email ? String(a.email) : undefined,
@@ -49,21 +54,31 @@ async function fetchAccounts(): Promise<GatewayAccount[]> {
 }
 
 export function useGatewayAccounts() {
-  const [accounts, setAccounts] = useState<GatewayAccount[]>(() => cached?.accounts || []);
+  const { session } = useClientSession();
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
+  const [accounts, setAccounts] = useState<GatewayAccount[]>(() =>
+    isRealAdmin && cached ? cached.accounts : [],
+  );
 
   useEffect(() => {
+    if (!isRealAdmin) return;
     let cancelled = false;
-    // Cache fresco: o useState inicial já hidratou esses mesmos valores — pula o fetch.
-    if (cached && Date.now() - cached.at < TTL_MS) return;
+    // Cache fresco: sincroniza o estado de forma assíncrona e pula o fetch.
+    if (cached && Date.now() - cached.at < TTL_MS) {
+      Promise.resolve(cached.accounts).then((accs) => {
+        if (!cancelled) setAccounts(accs);
+      });
+      return () => { cancelled = true; };
+    }
     fetchAccounts().then((accs) => {
       if (cancelled) return;
       cached = { at: Date.now(), accounts: accs };
       setAccounts(accs);
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [isRealAdmin]);
 
-  return accounts;
+  return isRealAdmin ? accounts : [];
 }
 
 /**

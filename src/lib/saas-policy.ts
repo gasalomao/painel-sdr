@@ -61,6 +61,47 @@ export const ALL_ADMIN_FEATURES: Record<string, boolean> = Object.fromEntries(
   ALL_SAAS_FEATURES.map((k) => [k, true]),
 );
 
+export interface SaasFeatureMeta {
+  key: SaasFeatureKey;
+  label: string;
+}
+
+export const SAAS_FEATURE_LABELS: Record<SaasFeatureKey, string> = {
+  dashboard: "Dashboard",
+  leads: "Leads / CRM",
+  chat: "Chat",
+  calendario: "Calendário",
+  agente: "Agente IA",
+  whatsapp: "WhatsApp",
+  followup: "Follow-up",
+  captador: "Captador Maps",
+  automacao: "Automação",
+  prospeccao_sites: "Prospecção Sites IA",
+  sites: "Sites IA",
+  sarah_sites_closer: "Closer Sites IA",
+  proposals: "Propostas Comerciais",
+  referrals: "Indicações",
+  b2b_enrichment: "Enriquecimento B2B",
+  aquecer_chips: "Aquecer Chips",
+  disparo: "Disparo em Massa",
+  organizador: "Organizador IA",
+  tokens: "Tokens IA",
+  configuracoes: "Configurações",
+  historico: "Histórico IA",
+};
+
+/**
+ * Lista canônica de features configuráveis para clientes SaaS
+ * (`SAAS_CORE_FEATURES` + `SAAS_RESTRICTED_FEATURES` excluindo `SAAS_ADMIN_ONLY_FEATURES`).
+ */
+export const SAAS_CLIENT_CONFIGURABLE_FEATURES: readonly SaasFeatureMeta[] = [
+  ...SAAS_CORE_FEATURES,
+  ...SAAS_RESTRICTED_FEATURES.filter((k) => !ADMIN_ONLY_FEATURE_SET.has(k)),
+].map((key) => ({
+  key,
+  label: SAAS_FEATURE_LABELS[key],
+}));
+
 /**
  * Mapeia path raiz -> feature key em clients.features.
  * Qualquer página listada aqui é protegida tanto no proxy quanto na navegação.

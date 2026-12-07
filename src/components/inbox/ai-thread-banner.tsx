@@ -55,7 +55,7 @@ export function AiThreadBanner({
         (!session.impersonating &&
           (session.features?.prospeccao_sites === true ||
             session.features?.sarah_sites_closer === true))
-      : true);
+      : false);
   const [busy, setBusy] = useState(false);
   const [countdown, setCountdown] = useState<string | null>(null);
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);

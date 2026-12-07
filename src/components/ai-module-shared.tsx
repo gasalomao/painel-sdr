@@ -4,6 +4,7 @@ import {
   useGatewayAccounts,
   accountsForFamily,
   accountsLabelSnippet,
+  type GatewayAccount,
 } from "@/hooks/use-gateway-accounts";
 import { groupModels, isFreeModel, type GroupableModel } from "@/lib/model-grouping";
 import { SelectGroup, SelectLabel, SelectItem } from "@/components/ui/select";
@@ -30,7 +31,7 @@ export function formatModelLabel(m: GroupableModel, markNoTools = false): string
   return label;
 }
 
-export function formatSubGroupTitle(provider: string, subLabel: string, accounts: any[] = []): string {
+export function formatSubGroupTitle(provider: string, subLabel: string, accounts: GatewayAccount[] = []): string {
   const familyAccounts = provider === "gateway"
     ? accountsForFamily(accounts, subLabel)
     : [];

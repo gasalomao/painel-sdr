@@ -43,6 +43,8 @@ import {
 export interface InstagramDmQueueCockpitProps {
   campaignId?: string | null;
   className?: string;
+  agentName?: string;
+  proposalLabel?: string;
 }
 
 const SKIP_REASONS = [
@@ -56,7 +58,11 @@ type QueueTab = "pending" | "sent" | "replied";
 export function InstagramDmQueueCockpit({
   campaignId,
   className,
+  agentName,
+  proposalLabel,
 }: InstagramDmQueueCockpitProps) {
+  const resolvedAgentName = agentName?.trim() || "seu agente";
+  const resolvedProposalLabel = proposalLabel?.trim() || "Proposta Comercial";
   const [statusTab, setStatusTab] = useState<QueueTab>("pending");
   const [items, setItems] = useState<InstagramDmQueueItemClient[]>([]);
   const [stats, setStats] = useState<InstagramDmQueueStatsClient>({
@@ -387,7 +393,7 @@ export function InstagramDmQueueCockpit({
               </span>
             </div>
             <p className="text-xs text-[#a5b1a8] leading-relaxed [text-wrap:pretty]">
-              Foco em 1 empresa por vez com copy da Sarah pronta (sem links). Assim que responderem, puxe para o Chat e feche no X1!
+              Foco em 1 empresa por vez com copy de {resolvedAgentName} pronta (sem links). Assim que responderem, puxe para o Chat e feche no X1!
             </p>
           </div>
 
@@ -626,7 +632,7 @@ export function InstagramDmQueueCockpit({
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-semibold text-[#cedbd1]">
-                    Arquétipo de copy Sarah v3 (Convite Único)
+                    Arquétipo de copy{agentName?.trim() ? ` (${agentName.trim()})` : ""} (Convite Único)
                   </p>
                   {generatingCopy && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-[#6ee7b7]">
@@ -844,7 +850,7 @@ export function InstagramDmQueueCockpit({
                   {isRegisteringReply && (
                     <div className="rounded-lg border border-[#303a32] bg-[#101411] p-3.5 space-y-3">
                       <p className="text-xs text-[#cedbd1]">
-                        O cliente respondeu no celular? Cole a resposta abaixo (opcional) para registrar no histórico e abrir o Chat com <strong>Sugerir X1</strong> e <strong>Proposta Salomão AI</strong> prontos.
+                        O cliente respondeu no celular? Cole a resposta abaixo (opcional) para registrar no histórico e abrir o Chat com <strong>Sugerir X1</strong> e <strong>{resolvedProposalLabel}</strong> prontos.
                       </p>
                       <Textarea
                         value={replyTextDraft}

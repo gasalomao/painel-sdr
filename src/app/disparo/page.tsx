@@ -140,7 +140,8 @@ INSTRUÇÕES:
 - NÃO invente dados que não tem certeza.`;
 
 export default function DisparoPage() {
-  const { clientId } = useClientSession();
+  const { session, clientId } = useClientSession();
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
   const [tab, setTab] = useState<"create" | "list">("list");
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(true);
@@ -167,7 +168,7 @@ export default function DisparoPage() {
   const [weekendGuard, setWeekendGuard] = useState<WeekendB2BGuardMode>(false);
   const [coldShield, setColdShield] = useState(true);
   const [abEnabled, setAbEnabled] = useState(false);
-  const [abVariantBTemplate, setAbVariantBTemplate] = useState(MENTOR_VIDEO_PRAISE_TEMPLATE);
+  const [abVariantBTemplate, setAbVariantBTemplate] = useState("");
   const [mentorMetrics, setMentorMetrics] = useState<MentorMetricsSnapshot | null>(null);
   const [abCampaigns, setAbCampaigns] = useState<AbCampaignCardRow[]>([]);
   const [prioritizeByScore, setPrioritizeByScore] = useState(true);
@@ -321,7 +322,7 @@ export default function DisparoPage() {
           return changed ? next : prev;
         });
       }
-      if (initial) {
+      if (initial && isRealAdmin) {
         fetch("/api/prospeccao-sites/mentor-metrics", { cache: "no-store" })
           .then((mr) => mr.json())
           .then((md) => {
@@ -331,6 +332,9 @@ export default function DisparoPage() {
             }
           })
           .catch(() => {});
+      } else if (initial) {
+        setMentorMetrics(null);
+        setAbCampaigns([]);
       }
     } finally {
       if (initial) setLoadingCampaigns(false);
@@ -748,7 +752,7 @@ export default function DisparoPage() {
     setWeekendGuard(false);
     setColdShield(true);
     setAbEnabled(false);
-    setAbVariantBTemplate(MENTOR_VIDEO_PRAISE_TEMPLATE);
+    setAbVariantBTemplate(isRealAdmin ? MENTOR_VIDEO_PRAISE_TEMPLATE : "");
     setPrioritizeByScore(true);
     setUseWebSearch(false);
     setMediaUrl(null); setMediaType(null); setMediaFileName(null); setMediaMimetype(null); setMediaCaption("");
@@ -776,7 +780,7 @@ export default function DisparoPage() {
     setWeekendGuard(parseWeekendB2BGuardMode(c.weekend_guard));
     setColdShield(c.cold_shield !== false);
     setAbEnabled(Boolean(c.ab_test?.enabled));
-    setAbVariantBTemplate(c.ab_test?.variantB_template || MENTOR_VIDEO_PRAISE_TEMPLATE);
+    setAbVariantBTemplate(c.ab_test?.variantB_template || (isRealAdmin ? MENTOR_VIDEO_PRAISE_TEMPLATE : ""));
     setAiModel(c.ai_model || "");
     setAiPrompt(c.ai_prompt || "");
     setMediaUrl(c.media_url ?? null);
@@ -834,7 +838,7 @@ export default function DisparoPage() {
           ? {
               enabled: true,
               variantA_label: "Variante A (Template principal)",
-              variantB_label: "Variante B (Abridor Vídeo Nota Google)",
+              variantB_label: isRealAdmin ? "Variante B (Abridor Vídeo Nota Google)" : "Variante B (Template alternativo)",
               variantB_template: abVariantBTemplate,
             }
           : { enabled: false },
@@ -995,7 +999,7 @@ export default function DisparoPage() {
                 </strong> mensagens enviadas</span>
               </div>
             )}
-            {mentorMetrics && (mentorMetrics.overall.sent > 0 || abCampaigns.length > 0) && (
+            {isRealAdmin && mentorMetrics && (mentorMetrics.overall.sent > 0 || abCampaigns.length > 0) && (
               <div className={cn(styles.panel, "p-4 space-y-3")}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1128,7 +1132,7 @@ export default function DisparoPage() {
                       </div>
                     </div>}
                     <div className={styles.campaignActions}>
-                      {(c.channel === "instagram" || c.channel === "cascade" || c.outreach_channel === "instagram" || c.outreach_channel === "cascade") && (
+                      {isRealAdmin && (c.channel === "instagram" || c.channel === "cascade" || c.outreach_channel === "instagram" || c.outreach_channel === "cascade") && (
                         <Link
                           href={`/prospeccao-sites?tab=fila-ig&campaignId=${encodeURIComponent(c.id)}`}
                           className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#5c3048] bg-[#291722] px-3 text-xs font-semibold text-[#f4a8cc] hover:bg-[#351e2c] transition-[background-color] duration-150"
@@ -1321,22 +1325,24 @@ export default function DisparoPage() {
                   <div>
                     <div className={styles.fieldHeading}>
                       <label htmlFor="campaign-template" className={styles.fieldLabel}>Mensagem-base</label>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setTemplate(MENTOR_2STEP_TEMPLATE)}
-                          className={styles.inlineAction}
-                        >
-                          Abridor 2-Step (Mentor)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setTemplate(MENTOR_VIDEO_PRAISE_TEMPLATE)}
-                          className={styles.inlineAction}
-                        >
-                          Abridor Vídeo (Nota Google + Site/Insta)
-                        </button>
-                      </div>
+                      {isRealAdmin && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setTemplate(MENTOR_2STEP_TEMPLATE)}
+                            className={styles.inlineAction}
+                          >
+                            Abridor 2-Step (Mentor)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTemplate(MENTOR_VIDEO_PRAISE_TEMPLATE)}
+                            className={styles.inlineAction}
+                          >
+                            Abridor Vídeo (Nota Google + Site/Insta)
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <Textarea id="campaign-template" ref={templateRef} value={template} onChange={e => setTemplate(e.target.value)} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); const v = e.dataTransfer.getData("text/plain"); if (!v) return; const ta = e.currentTarget; const start = ta.selectionStart ?? template.length; const end = ta.selectionEnd ?? template.length; setTemplate(template.slice(0, start) + v + template.slice(end)); }} className={cn(styles.field, styles.template)} />
                   </div>
@@ -1387,7 +1393,7 @@ export default function DisparoPage() {
                     {abEnabled && (
                       <div>
                         <label htmlFor="campaign-ab-b" className={styles.fieldLabel}>
-                          Variante B (ex.: Abridor Vídeo Nota Google)
+                          Variante B {isRealAdmin ? "(ex.: Abridor Vídeo Nota Google)" : "(mensagem alternativa)"}
                         </label>
                         <Textarea
                           id="campaign-ab-b"
@@ -1480,7 +1486,12 @@ export default function DisparoPage() {
                           <ModelOptions models={aiModels} />
                         </select>
                         {!canConfigureAiModels && <p className={cn(styles.helper, "mt-2")}>Modelo definido pelo administrador: {defaultAiModel || "Não configurado"}.</p>}
-                        <p className={cn(styles.helper, "mt-2")}>Modelo e prompt exclusivos desta campanha. A chave da API é gerenciada em <a href="/configuracoes" className="text-primary underline underline-offset-4">Configurações</a>.</p>
+                        <p className={cn(styles.helper, "mt-2")}>
+                          Modelo e prompt exclusivos desta campanha.
+                          {isRealAdmin
+                            ? <> A chave da API é gerenciada em <a href="/configuracoes" className="text-primary underline underline-offset-4">Configurações</a>.</>
+                            : " A chave da API é gerenciada pelo administrador."}
+                        </p>
                       </div>
                       <div>
                         <div className={styles.fieldHeading}>

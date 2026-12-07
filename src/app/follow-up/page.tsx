@@ -13,11 +13,9 @@ import {
   Dialog, DialogContent, DialogTitle, DialogDescription,
 } from "@/components/ui/dialog";
 import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectGroup, SelectLabel,
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { RadixModelOptions } from "@/components/ai-module-shared";
-import { groupModels, PROVIDER_LABEL } from "@/lib/model-grouping";
-import { useGatewayAccounts, accountsForFamily, accountsLabelSnippet } from "@/hooks/use-gateway-accounts";
 import { Switch } from "@/components/ui/switch";
 import {
   Repeat, Plus, Play, Pause, Trash2, Send, Loader2, Bot, Clock,
@@ -103,7 +101,6 @@ export default function FollowUpPage(): ReactElement {
     includeSiteVars: canUseSites,
   });
   const [campaigns, setCampaigns] = useState<FollowupCampaign[]>([]);
-  const gwAccounts = useGatewayAccounts();
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [showForm, setShowForm] = useState(false);

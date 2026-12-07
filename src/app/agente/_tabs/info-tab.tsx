@@ -502,8 +502,9 @@ function AdvancedSection({ children, label = "Opções avançadas" }: { children
 }
 
 export function InfoTab(p: InfoTabProps) {
-  const canEditModels = Boolean(p.canConfigureAiModels ?? p.isAdmin);
-  const canUseSites = Boolean(p.canUseSites ?? p.isAdmin);
+  const isRealAdmin = Boolean(p.isAdmin);
+  const canEditModels = Boolean(p.canConfigureAiModels ?? isRealAdmin);
+  const canUseSites = Boolean(p.canUseSites ?? isRealAdmin);
   const promptVariables = getPromptVariables({
     isAdmin: p.isAdmin,
     includeSiteVars: canUseSites,
@@ -800,7 +801,7 @@ export function InfoTab(p: InfoTabProps) {
                 )}
                 {p.modelOptions.length === 0 && !p.targetModel && (
                   <option value="" className="bg-neutral-900 text-muted-foreground">
-                    Configure a API Key em Configurações primeiro…
+                    {isRealAdmin ? "Configure a API Key em Configurações primeiro…" : "Nenhum modelo disponível no momento…"}
                   </option>
                 )}
                 <ModelOptions models={p.modelOptions} markNoTools />
@@ -808,7 +809,9 @@ export function InfoTab(p: InfoTabProps) {
               <p className="text-[10px] text-muted-foreground mt-1 px-1">
                 {p.modelOptions.length > 0
                   ? <>{p.modelOptions.length} modelos disponíveis · só o admin altera. O agente usa ferramentas (agenda, base de conhecimento) — prefira modelos sem o aviso &quot;sem ferramentas&quot;.</>
-                  : <>Lista de modelos vazia. Configure a chave do Gemini ou OpenRouter em <a href="/configuracoes" className="text-primary underline decoration-dotted">Configurações</a>.</>}
+                  : isRealAdmin
+                    ? <>Lista de modelos vazia. Configure a chave do Gemini ou OpenRouter em <a href="/configuracoes" className="text-primary underline decoration-dotted">Configurações</a>.</>
+                    : <>Lista de modelos vazia. Solicite ao administrador a configuração da chave de IA.</>}
               </p>
 
               {p.setFallbackModel && (
@@ -1167,41 +1170,45 @@ export function InfoTab(p: InfoTabProps) {
           </div>
 
           <AdvancedSection label="Avançado · URL pública do app, webhook e Evolution API">
-            <Field label="URL Pública do App (Webhooks e Links)" copy={p.appUrl} copyLabel="URL">
-              <div className="flex flex-col sm:flex-row gap-2">
-                <Input
-                  value={p.appUrl}
-                  readOnly={!p.isAdmin}
-                  onChange={(e) => p.setAppUrl(e.target.value)}
-                  placeholder="https://seu-dominio.com"
-                  className="bg-white/5 border-white/10 h-10 rounded-xl text-xs flex-1"
-                />
-                {p.isAdmin && p.onSavePublicUrl && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={p.savingPublicUrl}
-                    onClick={() => void p.onSavePublicUrl?.(p.appUrl)}
-                    className="h-10 px-4 rounded-xl text-xs font-medium shrink-0"
-                  >
-                    {p.savingPublicUrl ? "Salvando..." : "Salvar URL pública"}
-                  </Button>
-                )}
-              </div>
+            <div>
+              <Field label="URL Pública do App (Webhooks e Links)" copy={p.appUrl} copyLabel="URL">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    value={p.appUrl}
+                    readOnly={!p.isAdmin}
+                    onChange={(e) => p.setAppUrl(e.target.value)}
+                    placeholder="https://seu-dominio.com"
+                    className="bg-white/5 border-white/10 h-10 rounded-xl text-xs flex-1"
+                  />
+                  {p.isAdmin && p.onSavePublicUrl && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={p.savingPublicUrl}
+                      onClick={() => void p.onSavePublicUrl?.(p.appUrl)}
+                      className="h-10 px-4 rounded-xl text-xs font-medium shrink-0"
+                    >
+                      {p.savingPublicUrl ? "Salvando..." : "Salvar URL pública"}
+                    </Button>
+                  )}
+                </div>
+              </Field>
               <p className="text-xs text-muted-foreground mt-1.5 leading-relaxed">
                 {p.isAdmin
                   ? "Sincronizada diretamente com a configuração global do servidor (app_settings.public_url) usada nos webhooks e pré-visualizações."
                   : "Definida globalmente pelo administrador do sistema para webhooks e links públicos."}
               </p>
-            </Field>
-
-            <div className="flex items-start gap-2 p-2.5 rounded-lg bg-primary/5 border border-primary/20">
-              <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
-              <p className="text-[10px] text-primary/90 leading-relaxed">
-                A <strong>API Key do Gemini</strong> agora é única para todo o sistema. Configure em{" "}
-                <a href="/configuracoes" className="underline decoration-dotted font-semibold hover:text-primary">Configurações</a>.
-              </p>
             </div>
+
+            {isRealAdmin && (
+              <div className="flex items-start gap-2 p-2.5 rounded-lg bg-primary/5 border border-primary/20">
+                <Info className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
+                <p className="text-[10px] text-primary/90 leading-relaxed">
+                  A <strong>API Key do Gemini</strong> agora é única para todo o sistema. Configure em{" "}
+                  <a href="/configuracoes" className="underline decoration-dotted font-semibold hover:text-primary">Configurações</a>.
+                </p>
+              </div>
+            )}
 
             {/* Webhook */}
             <div className="space-y-3">

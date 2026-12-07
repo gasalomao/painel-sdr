@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatBRL, formatUSD, formatTokens, formatPctMoney, SOURCE_META as SOURCE_COLORS } from "@/lib/token-format";
+import { useClientSession } from "@/lib/use-session";
 import dynamic from "next/dynamic";
 import styles from "./tokens.module.css";
 
@@ -63,6 +64,8 @@ function periodToRange(p: Period): { from?: string; to?: string } {
 }
 
 export default function TokensPage(): JSX.Element {
+  const { session } = useClientSession();
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
   const [period, setPeriod] = useState<Period>("7d");
   const [loading, setLoading] = useState(true);
   const [hasLoaded, setHasLoaded] = useState(false);
@@ -284,11 +287,13 @@ export default function TokensPage(): JSX.Element {
             <div><h4>Manutenção do registro</h4><p>Recalcule chamadas antigas com os preços atuais ou verifique o acesso aos dados.</p></div>
             <div className={styles.toolActions}>
               <Button onClick={recalcAll} disabled={busy} variant="outline" className={styles.secondaryAction}>{recalcing ? <Loader2 aria-hidden="true" className="animate-spin" /> : <Calculator aria-hidden="true" />}Recalcular histórico</Button>
-              <Button onClick={runDiagnose} disabled={busy} variant="outline" className={styles.secondaryAction}>{diagLoading ? <Loader2 aria-hidden="true" className="animate-spin" /> : <AlertCircle aria-hidden="true" />}Diagnosticar</Button>
+              {isRealAdmin && (
+                <Button onClick={runDiagnose} disabled={busy} variant="outline" className={styles.secondaryAction}>{diagLoading ? <Loader2 aria-hidden="true" className="animate-spin" /> : <AlertCircle aria-hidden="true" />}Diagnosticar</Button>
+              )}
             </div>
           </div>
           {recalcResult && <div className={styles.notice} data-tone="success" role="status"><CheckCircle2 aria-hidden="true" /><div><p>Histórico recalculado: <strong>{recalcResult.updated} de {recalcResult.scanned} chamadas</strong> atualizadas.</p>{recalcResult.unknownModels.length > 0 && <p>Modelos sem preço no cache: {recalcResult.unknownModels.join(", ")}</p>}</div></div>}
-          {diagResult && (
+          {isRealAdmin && diagResult && (
             <div className={styles.diagnosis} role="status">
               <div className={styles.diagnosisHeading}><h4>{diagResult.ok ? "Diagnóstico: tudo certo" : "Diagnóstico: verifique os registros"}</h4><button type="button" onClick={() => setDiagResult(null)} aria-label="Fechar diagnóstico"><X aria-hidden="true" /></button></div>
               {diagResult.checks?.map((check, i) => <div key={i} className={styles.diagnosticCheck} data-ok={check.ok}>{check.ok ? <CheckCircle2 aria-hidden="true" /> : <AlertCircle aria-hidden="true" />}<div><strong>{check.step}</strong><p>{check.message}</p>{check.hint && <p>{check.hint}</p>}</div></div>)}

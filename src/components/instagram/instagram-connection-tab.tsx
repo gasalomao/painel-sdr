@@ -243,7 +243,9 @@ export function InstagramConnectionTab({
     if (!primaryConn) {
       toast.info(
         nextMode === "assisted_1click"
-          ? "A Fila DM 1-Clique já está pronta para uso em Prospecção de Sites — não exige conexão Meta!"
+          ? canUseBrowserWorker
+            ? "A Fila DM 1-Clique já está pronta para uso em Prospecção de Sites — não exige conexão Meta!"
+            : "A Fila DM 1-Clique já está pronta para uso — não exige conexão Meta!"
           : "Conecte ou salve uma conta Instagram antes de habilitar o modo Browser Worker.",
       );
       return;
@@ -802,13 +804,15 @@ export function InstagramConnectionTab({
                     : "Você pode abrir o guia de 3 passos abaixo para configurar seu Meta App gratuito (R$ 0) — ou já prospectar hoje usando a Fila DM 1-Clique."}
                 </p>
               </div>
-              <Link
-                href="/prospeccao-sites?tab=fila-ig"
-                className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border border-[#5c3048] bg-[#291722] px-3.5 py-2 text-xs font-semibold text-[#f4a8cc] hover:bg-[#351e2c] transition-[background-color] duration-150 shrink-0"
-              >
-                <Zap className="w-3.5 h-3.5" aria-hidden="true" />
-                Abrir Fila DM 1-Clique
-              </Link>
+              {canUseBrowserWorker && (
+                <Link
+                  href="/prospeccao-sites?tab=fila-ig"
+                  className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border border-[#5c3048] bg-[#291722] px-3.5 py-2 text-xs font-semibold text-[#f4a8cc] hover:bg-[#351e2c] transition-[background-color] duration-150 shrink-0"
+                >
+                  <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+                  Abrir Fila DM 1-Clique
+                </Link>
+              )}
             </div>
           )}
 

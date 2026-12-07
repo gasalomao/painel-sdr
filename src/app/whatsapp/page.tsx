@@ -437,38 +437,41 @@ interface TrustedChannelCheckItem {
   description: string;
 }
 
-const TRUSTED_CHANNEL_CHECKLIST_ITEMS: ReadonlyArray<TrustedChannelCheckItem> = [
-  {
-    id: "wa_business",
-    title: "WhatsApp Business ativo",
-    description:
-      "Use o aplicativo WhatsApp Business (em vez do pessoal comum) com nome comercial e categoria da empresa configurados.",
-  },
-  {
-    id: "sharp_photo",
-    title: "Foto profissional nítida",
-    description:
-      "Logo bem enquadrado ou foto real nítida do responsável/equipe transmite credibilidade imediata no primeiro contato.",
-  },
-  {
-    id: "coherent_bio",
-    title: "Bio coerente com a empresa/nicho",
-    description:
-      "Informe claramente o serviço, horário e região de atendimento — vale para qualquer operação (Academia, Clínicas, Serviços Locais ou Sarah / Sites).",
-  },
-  {
-    id: "privacy_signals",
-    title: "Visto por último e confirmação de leitura consistentes",
-    description:
-      "Mantenha visto por último/online e confirmações de leitura coerentes com atendimento humano real para evitar desconfiança ou sinal de automação.",
-  },
-  {
-    id: "warmup_rhythm",
-    title: "Aquecimento gradual antes de campanhas",
-    description:
-      "Antes de disparar em escala, mantenha conversas orgânicas diárias e respeite os limites de envio do número.",
-  },
-];
+function getTrustedChannelChecklistItems(isRealAdmin: boolean): ReadonlyArray<TrustedChannelCheckItem> {
+  return [
+    {
+      id: "wa_business",
+      title: "WhatsApp Business ativo",
+      description:
+        "Use o aplicativo WhatsApp Business (em vez do pessoal comum) com nome comercial e categoria da empresa configurados.",
+    },
+    {
+      id: "sharp_photo",
+      title: "Foto profissional nítida",
+      description:
+        "Logo bem enquadrado ou foto real nítida do responsável/equipe transmite credibilidade imediata no primeiro contato.",
+    },
+    {
+      id: "coherent_bio",
+      title: "Bio coerente com a empresa/nicho",
+      description: isRealAdmin
+        ? "Informe claramente o serviço, horário e região de atendimento — vale para qualquer operação (Academia, Clínicas, Serviços Locais ou Sarah / Sites)."
+        : "Informe claramente o serviço, horário e região de atendimento — vale para qualquer operação (Academia, Clínicas, Serviços Locais ou E-commerce).",
+    },
+    {
+      id: "privacy_signals",
+      title: "Visto por último e confirmação de leitura consistentes",
+      description:
+        "Mantenha visto por último/online e confirmações de leitura coerentes com atendimento humano real para evitar desconfiança ou sinal de automação.",
+    },
+    {
+      id: "warmup_rhythm",
+      title: "Aquecimento gradual antes de campanhas",
+      description:
+        "Antes de disparar em escala, mantenha conversas orgânicas diárias e respeite os limites de envio do número.",
+    },
+  ];
+}
 
 function WhatsAppPageContent() {
   const router = useRouter();
@@ -477,6 +480,7 @@ function WhatsAppPageContent() {
   const [activeChannelTab, setActiveChannelTab] = useState<"whatsapp" | "instagram">(initialTab);
   const { clientId, session } = useClientSession();
   const canManageAutoProxy = Boolean(session?.isAdmin) && !session?.impersonating;
+  const trustedChannelChecklistItems = getTrustedChannelChecklistItems(canManageAutoProxy);
   const [connections, setConnections] = useState<InstanceData[]>([]);
   const [instagramConnectionsCount, setInstagramConnectionsCount] = useState(0);
   const [agents, setAgents] = useState<any[]>([]);
@@ -537,7 +541,7 @@ function WhatsAppPageContent() {
     });
   };
 
-  const completedChecklistCount = TRUSTED_CHANNEL_CHECKLIST_ITEMS.filter(
+  const completedChecklistCount = trustedChannelChecklistItems.filter(
     (item) => trustedChecklist[item.id],
   ).length;
 
@@ -1775,18 +1779,20 @@ function WhatsAppPageContent() {
                           Checklist de Canal Confiável
                         </CardTitle>
                         <CardDescription className={styles.panelDescription}>
-                          Boas práticas recomendadas antes de iniciar campanhas (opcional e não bloqueante — útil para qualquer nicho, como Academia, Clínicas ou Sarah).
+                          {canManageAutoProxy
+                            ? "Boas práticas recomendadas antes de iniciar campanhas (opcional e não bloqueante — útil para qualquer nicho, como Academia, Clínicas ou Sarah)."
+                            : "Boas práticas recomendadas antes de iniciar campanhas (opcional e não bloqueante — útil para qualquer nicho, como Academia, Clínicas ou Serviços Locais)."}
                         </CardDescription>
                       </div>
                     </div>
                     <Badge className="bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[11px] font-semibold">
-                      {completedChecklistCount}/{TRUSTED_CHANNEL_CHECKLIST_ITEMS.length} verificados · não bloqueante
+                      {completedChecklistCount}/{trustedChannelChecklistItems.length} verificados · não bloqueante
                     </Badge>
                   </div>
                 </CardHeader>
                 <CardContent className="p-5">
                   <ul className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-label="Itens recomendados de canal confiável">
-                    {TRUSTED_CHANNEL_CHECKLIST_ITEMS.map((item) => {
+                    {trustedChannelChecklistItems.map((item) => {
                       const checked = trustedChecklist[item.id];
                       return (
                         <li key={item.id}>
