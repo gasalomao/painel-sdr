@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import ConfiguracoesPage from "./page";
 
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() } }));
 vi.mock("@/components/layout/header", () => ({ Header: () => <header>Painel SDR</header> }));
 
 const demoCombo = { id: "demo", name: "Combo de teste", models: [
@@ -33,13 +35,16 @@ beforeEach(() => {
   impersonating = false;
   fetchMock.mockClear();
   vi.stubGlobal("fetch", fetchMock);
-  vi.spyOn(window, "alert").mockImplementation(() => {});
-  vi.spyOn(window, "confirm").mockReturnValue(false);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 async function openSettings() {
-  render(<ConfiguracoesPage />);
+  render(
+    <>
+      <ConfirmDialogHost />
+      <ConfiguracoesPage />
+    </>,
+  );
   await screen.findByRole("navigation", { name: "Categorias de configurações" });
 }
 
@@ -96,7 +101,10 @@ describe("Configurações: apresentação sem alterar integrações", () => {
       method: "POST", body: JSON.stringify({ combos: [{ ...demoCombo, models: [...demoCombo.models].reverse() }] }),
     })));
     fireEvent.click(screen.getByRole("button", { name: "Excluir combo Combo de teste" }));
-    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("Excluir o combo"));
+    const deleteDialog = await screen.findByRole("dialog");
+    expect(within(deleteDialog).getByText(/Excluir o combo/i)).toBeTruthy();
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(fetchMock.mock.calls.filter(([url, init]) => String(url) === "/api/ai-combos" && init?.method === "POST")).toHaveLength(1);
   });
 
@@ -109,7 +117,10 @@ describe("Configurações: apresentação sem alterar integrações", () => {
       method: "PATCH", body: JSON.stringify({ model: "gemini-2.5-flash" }),
     })));
     fireEvent.click(screen.getByRole("button", { name: "Re-indexar base agora" }));
-    expect(window.confirm).toHaveBeenCalled();
+    const reindexDialog = await screen.findByRole("dialog");
+    expect(within(reindexDialog).getByText(/Re-indexar TODA a base de conhecimento/i)).toBeTruthy();
+    fireEvent.click(within(reindexDialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(fetchMock.mock.calls.some(([url]) => String(url) === "/api/agent/reindex-kb")).toBe(false);
   });
 });

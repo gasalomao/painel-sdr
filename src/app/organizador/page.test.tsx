@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 
 vi.mock("@/components/layout/header", () => ({ Header: () => <header>Salomão AI</header> }));
 vi.mock("@/components/ai-module-shared", () => ({ ModelOptions: () => <option value="modelo-teste">Modelo de teste</option> }));
@@ -22,7 +23,6 @@ beforeEach(() => {
   admin = true;
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
-  vi.stubGlobal("confirm", vi.fn(() => true));
   fetchMock.mockImplementation(async (url, init) => {
     if (init?.method && init.method !== "GET") {
       if (url === "/api/organizer/suggest-kanban") return Response.json({ ok: true, suggestion: {
@@ -66,11 +66,18 @@ describe("Organizador IA: contratos da interface", () => {
   });
 
   it("preserva a confirmação da execução manual e a atualização do histórico", async () => {
-    render(<OrganizadorPage />);
+    render(
+      <>
+        <ConfirmDialogHost />
+        <OrganizadorPage />
+      </>,
+    );
     await ready();
     fireEvent.click(screen.getByRole("button", { name: "Rodar agora", exact: true }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Rodar o Organizador AGORA/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Rodar agora", exact: true }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/organizer/run-now", { method: "POST", credentials: "include" }));
-    expect(confirm).toHaveBeenCalled();
     expect(await screen.findByRole("status")).toHaveTextContent("Execução concluída");
   });
 
@@ -102,7 +109,12 @@ describe("Organizador IA: contratos da interface", () => {
   });
 
   it("mantém filtro, expansão e exclusão de uma movimentação", async () => {
-    render(<OrganizadorPage />);
+    render(
+      <>
+        <ConfirmDialogHost />
+        <OrganizadorPage />
+      </>,
+    );
     await ready();
     fireEvent.click(screen.getByRole("button", { name: "Histórico", exact: true }));
     fireEvent.change(screen.getByLabelText("Buscar movimentações"), { target: { value: "inexistente" } });
@@ -111,6 +123,9 @@ describe("Organizador IA: contratos da interface", () => {
     fireEvent.click(screen.getByRole("button", { name: /Lead de teste/ }));
     expect(screen.getByText("Resumo de teste")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Apagar", exact: true }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Apagar essa movimentação do histórico/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Apagar", exact: true }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/organizer/history?id=9", { method: "DELETE" }));
   });
 

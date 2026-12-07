@@ -105,7 +105,7 @@ describe("Chat — regressão da apresentação", () => {
     expect(screen.queryByText("Clínica Horizonte")).toBeNull();
     fireEvent.change(search, { target: { value: "" } });
     await openConversation();
-    expect(replace).toHaveBeenCalledWith(`/chat?c=${jid}`, { scroll: false });
+    expect(replace).toHaveBeenCalledWith(`/chat?c=${encodeURIComponent(jid)}`, { scroll: false });
     expect(await screen.findByText("Podemos conversar amanhã?", { selector: "p.whitespace-pre-wrap" })).toBeDefined();
     const toggle = screen.getByRole("button", { name: "Ocultar detalhes do contato" });
     fireEvent.click(toggle);

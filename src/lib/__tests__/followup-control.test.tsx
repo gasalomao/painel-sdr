@@ -52,7 +52,8 @@ describe("followup configuration safety", () => {
     const { container } = render(<Page />);
     const save = await screen.findByRole("button", { name: "Salvar Configuração" });
     expect(save).toBeDisabled();
-    expect(container.firstElementChild?.className).toContain("overflow-y-auto");
+    expect(container.firstElementChild?.className).toContain("flex flex-col h-full overflow-hidden");
+    expect(container.querySelector("main")?.className).toContain("overflow-y-auto");
   });
 
   it("never updates options when the server save fails", async () => {
