@@ -42,6 +42,7 @@ export function AgentSwitcher({
   const [cloneCalendarConfig, setCloneCalendarConfig] = useState(false);
   const [cloneAutomation, setCloneAutomation] = useState(false);
   const [cloning, setCloning] = useState(false);
+  const [busyAction, setBusyAction] = useState<"create" | "delete" | null>(null);
 
   const handleOpenClone = () => {
     const current = agentsList.find((a) => a.id === activeAgentId);
@@ -99,38 +100,54 @@ export function AgentSwitcher({
     }
   };
   const handleCreate = async () => {
-    const res = await fetch("/api/agent/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "create_agent", name: "Novo Agente" }),
-    });
-    const json = await res.json().catch(() => null);
-    if (!res.ok || !json?.agent) {
-      alert("Erro ao criar agente: " + (json?.error || "erro desconhecido"));
-      return;
+    if (busyAction || cloning) return;
+    setBusyAction("create");
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "create_agent", name: "Novo Agente" }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.agent) {
+        alert("Erro ao criar agente: " + (json?.error || "erro desconhecido"));
+        return;
+      }
+      const created: AgentRow = { id: json.agent.id, name: json.agent.name };
+      setAgentsList([...agentsList, created]);
+      setActiveAgentId(created.id);
+      loadAgent(created.id);
+    } catch {
+      alert("Erro de rede ao criar agente.");
+    } finally {
+      setBusyAction(null);
     }
-    const created: AgentRow = { id: json.agent.id, name: json.agent.name };
-    setAgentsList([...agentsList, created]);
-    setActiveAgentId(created.id);
-    loadAgent(created.id);
   };
 
   const handleDelete = async () => {
+    if (busyAction || cloning) return;
     if (!confirm("Deletar agente?")) return;
-    const res = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, {
-      method: "DELETE",
-    });
-    const json = await res.json().catch(() => null);
-    if (!res.ok) {
-      alert("Erro ao deletar agente: " + (json?.error || "erro desconhecido"));
-      return;
-    }
+    setBusyAction("delete");
+    try {
+      const res = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, {
+        method: "DELETE",
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        alert("Erro ao deletar agente: " + (json?.error || "erro desconhecido"));
+        return;
+      }
 
-    const filtered = agentsList.filter((a) => a.id !== activeAgentId);
-    setAgentsList(filtered);
-    if (filtered.length > 0) {
-      setActiveAgentId(filtered[0].id);
-      loadAgent(filtered[0].id);
+      const filtered = agentsList.filter((a) => a.id !== activeAgentId);
+      setAgentsList(filtered);
+      if (filtered.length > 0) {
+        setActiveAgentId(filtered[0].id);
+        loadAgent(filtered[0].id);
+      }
+    } catch {
+      alert("Erro de rede ao deletar agente.");
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -144,12 +161,13 @@ export function AgentSwitcher({
         <select
           id="active-agent"
           value={activeAgentId}
+          disabled={Boolean(busyAction) || cloning}
           onChange={(e) => {
             const id = Number(e.target.value);
             setActiveAgentId(id);
             loadAgent(id);
           }}
-          className="w-full min-w-0 h-11 rounded-lg border border-white/15 bg-background text-foreground text-sm font-medium pl-3 pr-8"
+          className="w-full min-w-0 h-11 rounded-lg border border-white/15 bg-background text-foreground text-sm font-medium pl-3 pr-8 disabled:opacity-60"
         >
           {agentsList.map((a) => (
             <option key={a.id} value={a.id} className="bg-neutral-900">
@@ -161,13 +179,15 @@ export function AgentSwitcher({
       <div className="flex flex-wrap items-center gap-2">
         <Button
           onClick={handleCreate}
+          disabled={Boolean(busyAction) || cloning}
           variant="secondary"
           className="h-11 rounded-lg text-sm font-medium gap-2 px-4 bg-white/5 text-foreground border border-white/10 hover:bg-white/10"
         >
-          <Plus className="w-3 h-3" /> Criar Novo
+          <Plus className="w-3 h-3" /> {busyAction === "create" ? "Criando..." : "Criar Novo"}
         </Button>
         <Button
           onClick={handleOpenClone}
+          disabled={Boolean(busyAction) || cloning}
           variant="secondary"
           className="h-11 rounded-lg text-sm font-medium gap-2 px-4 bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 hover:bg-emerald-500/20"
         >
@@ -176,6 +196,7 @@ export function AgentSwitcher({
         {canUseSitesCloser && onApplyMentorPreset && (
           <Button
             onClick={onApplyMentorPreset}
+            disabled={Boolean(busyAction) || cloning}
             variant="secondary"
             title="Carrega o prompt oficial da Sarah (Fase 1 · Método Mentor) neste agente"
             className="h-11 rounded-lg text-sm font-medium gap-2 px-3.5 bg-amber-500/10 text-amber-300 border border-amber-500/25 hover:bg-amber-500/20"
@@ -185,6 +206,7 @@ export function AgentSwitcher({
         )}
         <Button
           onClick={handleDelete}
+          disabled={Boolean(busyAction) || cloning || agentsList.length === 0}
           variant="ghost"
           size="icon"
           aria-label="Excluir agente selecionado"

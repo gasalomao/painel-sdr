@@ -173,6 +173,7 @@ export function MmzapLiveMonitor({
   );
   const [savingGovernor, setSavingGovernor] = useState(false);
   const [uploadingExt, setUploadingExt] = useState(false);
+  const [promotingId, setPromotingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (governorSettings) setGovForm(governorSettings);
@@ -198,6 +199,8 @@ export function MmzapLiveMonitor({
       if (json.governor) setGovForm(json.governor);
       toast.success("Governador MMZap atualizado.");
       await onRefreshAll();
+    } catch {
+      toast.error("Erro de rede ao salvar governador MMZap.");
     } finally {
       setSavingGovernor(false);
     }
@@ -231,6 +234,8 @@ export function MmzapLiveMonitor({
       }
       toast.success("Extensão MMZap instalada no volume do worker.");
       await onRefreshAll();
+    } catch {
+      toast.error("Erro de rede ao enviar extensão MMZap.");
     } finally {
       setUploadingExt(false);
     }
@@ -301,6 +306,8 @@ export function MmzapLiveMonitor({
         );
       }
       await Promise.all([loadQuarantine(), onRefreshAll()]);
+    } catch {
+      toast.error("Erro de rede ao simular recepção MMZap.");
     } finally {
       setSimulatingChip(null);
     }
@@ -333,27 +340,38 @@ export function MmzapLiveMonitor({
         await onRefreshAll();
       }
       setConfirmLogoutChip(null);
+    } catch {
+      toast.error("Erro de rede ao desconectar sessão MMZap.");
     } finally {
       setLoggingOutChip(null);
     }
   };
 
   const handlePromote = async (entry: QuarantineEntry) => {
-    const res = await fetch("/api/warmup/external-shield", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "promote",
-        entry_id: entry.id || entry.canonical_sender_phone,
-        instance_name: entry.instance_name,
-      }),
-    });
-    const json = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-    if (res.ok && json?.ok) {
-      toast.success(`Contato ${entry.canonical_sender_phone} liberado para o CRM.`);
-      await loadQuarantine();
-    } else {
-      toast.error("Não foi possível promover o contato.");
+    const entryKey = entry.id || `${entry.instance_name}-${entry.canonical_sender_phone}`;
+    if (promotingId === entryKey) return;
+    setPromotingId(entryKey);
+    try {
+      const res = await fetch("/api/warmup/external-shield", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "promote",
+          entry_id: entry.id || entry.canonical_sender_phone,
+          instance_name: entry.instance_name,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (res.ok && json?.ok) {
+        toast.success(`Contato ${entry.canonical_sender_phone} liberado para o CRM.`);
+        await loadQuarantine();
+      } else {
+        toast.error(json?.error || "Não foi possível promover o contato.");
+      }
+    } catch {
+      toast.error("Erro de rede ao promover o contato.");
+    } finally {
+      setPromotingId(null);
     }
   };
 
@@ -375,8 +393,10 @@ export function MmzapLiveMonitor({
       const json = (await res.json().catch(() => null)) as {
         success?: boolean;
         error?: string;
-        migrated_agent_ids?: string[];
+        migrated_agent_ids?: Array<number | string>;
         migrated_campaigns?: number;
+        migrated_followups?: number;
+        migrated_automations?: number;
       } | null;
 
       if (!res.ok || !json?.success) {
@@ -385,11 +405,13 @@ export function MmzapLiveMonitor({
       }
 
       toast.success(
-        `Troca concluída: ${json.migrated_agent_ids?.length || 0} agente(s) e ${json.migrated_campaigns || 0} campanha(s) transferidos.`
+        `Troca concluída: ${json.migrated_agent_ids?.length || 0} agente(s), ${json.migrated_campaigns || 0} campanha(s), ${json.migrated_followups || 0} follow-up(s) e ${json.migrated_automations || 0} automação(ões) transferidos.`
       );
       setHotswapOld("");
       setHotswapNew("");
       await onRefreshAll();
+    } catch {
+      toast.error("Erro de rede ao executar troca rápida.");
     } finally {
       setSwapping(false);
     }
@@ -951,11 +973,12 @@ export function MmzapLiveMonitor({
                   {!q.promoted_to_crm_at ? (
                     <button
                       type="button"
+                      disabled={promotingId === (q.id || `${q.instance_name}-${q.canonical_sender_phone}`)}
                       onClick={() => void handlePromote(q)}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#303a32] bg-[#141a15] px-2.5 py-1.5 text-[11px] font-medium text-[#d3ded6] hover:text-white shrink-0"
+                      className="inline-flex items-center gap-1 rounded-md border border-[#303a32] bg-[#141a15] px-2.5 py-1.5 text-[11px] font-medium text-[#d3ded6] hover:text-white disabled:opacity-50 shrink-0"
                     >
                       <ArrowUpRight className="w-3.5 h-3.5 text-emerald-400" />
-                      Promover p/ CRM
+                      {promotingId === (q.id || `${q.instance_name}-${q.canonical_sender_phone}`) ? "Promovendo..." : "Promover p/ CRM"}
                     </button>
                   ) : (
                     <span className="text-[11px] text-emerald-300 shrink-0">

@@ -23,7 +23,7 @@ export interface SaveButtonProps {
   /** Texto do botão. Ex: "Salvar Identidade". */
   label: string;
   /** Handler async — botão entra em loading enquanto ele resolve. */
-  onSave: () => Promise<any> | void;
+  onSave: () => Promise<boolean | void> | boolean | void;
   /** Bloqueia o botão (ex: campo obrigatório vazio). */
   disabled?: boolean;
   /** Variante visual. "primary" = roxo glow (default), "subtle" = ghost. */
@@ -50,8 +50,11 @@ export function SaveButton({
     if (status === "saving" || disabled) return;
     setStatus("saving");
     try {
-      const r = onSave();
-      if (r instanceof Promise) await r;
+      const result = await onSave();
+      if (result === false) {
+        setStatus("idle");
+        return;
+      }
       setStatus("saved");
       window.setTimeout(() => setStatus("idle"), 1800);
     } catch {

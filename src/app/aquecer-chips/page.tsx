@@ -282,6 +282,7 @@ export default function AquecerChipsPage() {
   const [importingGroups, setImportingGroups] = useState(false);
   const [syncingGroups, setSyncingGroups] = useState(false);
   const [groupBulkActionBusy, setGroupBulkActionBusy] = useState(false);
+  const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [globalModalOpen, setGlobalModalOpen] = useState(false);
@@ -477,26 +478,30 @@ export default function AquecerChipsPage() {
     action: "start_shift" | "stop_shift" | "toggle_enabled" | "reset_profile" | "logout",
     extra?: Record<string, unknown>
   ) => {
-    const res = await fetch("/api/warmup/mmzap-browser", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, instance_name: instanceName, ...extra }),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      success?: boolean;
-      error?: string;
-    } | null;
-    if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Falha ao acionar navegador MMZap.");
+    try {
+      const res = await fetch("/api/warmup/mmzap-browser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, instance_name: instanceName, ...extra }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao acionar navegador MMZap.");
+        await handleRefreshAll();
+        return;
+      }
+      if (action === "logout" || action === "reset_profile") {
+        toast.success(`Sessão MMZap de ${instanceName} desconectada e perfil apagado.`);
+      } else {
+        toast.success("Estado MMZap atualizado.");
+      }
       await handleRefreshAll();
-      return;
+    } catch {
+      toast.error("Erro de rede ao acionar navegador MMZap.");
     }
-    if (action === "logout" || action === "reset_profile") {
-      toast.success(`Sessão MMZap de ${instanceName} desconectada e perfil apagado.`);
-    } else {
-      toast.success("Estado MMZap atualizado.");
-    }
-    await handleRefreshAll();
   };
 
   const handleReleaseQuarantine = (instanceName: string, requiresBanConfirmHint = false) => {
@@ -552,108 +557,126 @@ export default function AquecerChipsPage() {
       );
       setReleaseModalOpen(false);
       await handleRefreshAll();
+    } catch {
+      toast.error("Erro de rede ao liberar quarentena.");
     } finally {
       setReleaseBusy(false);
     }
   };
 
   const handleChangeCohort = async (instanceName: string, cohort: ChipCohort) => {
-    const res = await fetch("/api/warmup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "set_cohort",
-        instance_name: instanceName,
-        cohort,
-      }),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      success?: boolean;
-      error?: string;
-    } | null;
-    if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Falha ao alterar perfil do chip.");
-      return;
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_cohort",
+          instance_name: instanceName,
+          cohort,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao alterar perfil do chip.");
+        return;
+      }
+      toast.success(`Perfil de ${instanceName} atualizado.`);
+      await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao alterar perfil do chip.");
     }
-    toast.success(`Perfil de ${instanceName} atualizado.`);
-    await loadData(true);
   };
 
   const handleUpdatePreflight = async (
     instanceName: string,
     patch: Partial<PreflightChecklist>
   ) => {
-    const res = await fetch("/api/warmup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "update_preflight",
-        instance_name: instanceName,
-        preflight: patch,
-      }),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      success?: boolean;
-      error?: string;
-    } | null;
-    if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Falha ao salvar item do checklist pré-voo.");
-      return;
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update_preflight",
+          instance_name: instanceName,
+          preflight: patch,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao salvar item do checklist pré-voo.");
+        return;
+      }
+      await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao salvar item do checklist pré-voo.");
     }
-    await loadData(true);
   };
 
   const handleConfirmPhoneCheckin = async (instanceName: string) => {
-    const res = await fetch("/api/warmup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "confirm_phone_checkin",
-        instance_name: instanceName,
-      }),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      success?: boolean;
-      error?: string;
-    } | null;
-    if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Falha ao registrar check-in do celular.");
-      return;
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "confirm_phone_checkin",
+          instance_name: instanceName,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao registrar check-in do celular.");
+        return;
+      }
+      toast.success(`Check-in físico registrado para ${instanceName}. Janela de 14 dias renovada.`);
+      await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao registrar check-in do celular.");
     }
-    toast.success(`Check-in físico registrado para ${instanceName}. Janela de 14 dias renovada.`);
-    await loadData(true);
   };
 
   const handleRunCanaryProbe = async (instanceName: string) => {
-    const res = await fetch("/api/warmup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "run_canary_probe",
-        instance_name: instanceName,
-      }),
-    });
-    const json = (await res.json().catch(() => null)) as {
-      success?: boolean;
-      probeOk?: boolean;
-      anchor?: { name: string; phone: string };
-      error?: string;
-    } | null;
-    if (!res.ok || !json?.success) {
-      toast.error(json?.error || "Não foi possível disparar a Sonda Canário.");
-      return;
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "run_canary_probe",
+          instance_name: instanceName,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        probeOk?: boolean;
+        anchor?: { name: string; phone: string };
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Não foi possível disparar a Sonda Canário.");
+        return;
+      }
+      if (json.probeOk === false) {
+        toast.warning(
+          json.error ||
+            `Sonda Canário falhou em ${instanceName}; freio preventivo D1 ativado.`
+        );
+      } else {
+        toast.success(
+          `Sonda Canário enviada para âncora ${json.anchor?.name || ""} (+${json.anchor?.phone || ""}).`
+        );
+      }
+      await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao disparar a Sonda Canário.");
     }
-    if (json.probeOk === false) {
-      toast.warning(
-        json.error ||
-          `Sonda Canário falhou em ${instanceName}; freio preventivo D1 ativado.`
-      );
-    } else {
-      toast.success(
-        `Sonda Canário enviada para âncora ${json.anchor?.name || ""} (+${json.anchor?.phone || ""}).`
-      );
-    }
-    await loadData(true);
   };
 
   const handleRunSelfHealing = async () => {
@@ -765,22 +788,26 @@ export default function AquecerChipsPage() {
     instanceName: string,
     mode: ExternalWarmupMode
   ) => {
-    const res = await fetch("/api/warmup/external-shield", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "set_mode",
-        instance_name: instanceName,
-        mode,
-      }),
-    });
-    const json = await res.json().catch(() => null);
-    if (!res.ok || !json?.ok) {
-      toast.error(json?.error || "Falha ao alterar modo MMZap.");
-      return;
+    try {
+      const res = await fetch("/api/warmup/external-shield", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_mode",
+          instance_name: instanceName,
+          mode,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) {
+        toast.error(json?.error || "Falha ao alterar modo MMZap.");
+        return;
+      }
+      toast.success(`Modo MMZap de ${instanceName} atualizado.`);
+      await Promise.all([loadData(true), loadDiagnostics()]);
+    } catch {
+      toast.error("Erro de rede ao alterar modo MMZap.");
     }
-    toast.success(`Modo MMZap de ${instanceName} atualizado.`);
-    await Promise.all([loadData(true), loadDiagnostics()]);
   };
 
   const handleReauditDay0 = async (instanceName: string) => {
@@ -791,8 +818,8 @@ export default function AquecerChipsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "reaudit_day0", instance_name: instanceName }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         if (data.ok) {
           toast.success(`Auditoria OK em ${instanceName}.`);
         } else {
@@ -800,8 +827,10 @@ export default function AquecerChipsPage() {
         }
         await loadData(true);
       } else {
-        toast.error(data.error || "Falha ao reauditar.");
+        toast.error(data?.error || "Falha ao reauditar.");
       }
+    } catch {
+      toast.error("Erro de rede ao reauditar chip.");
     } finally {
       setReauditLoadingMap((prev) => ({ ...prev, [instanceName]: false }));
     }
@@ -815,8 +844,8 @@ export default function AquecerChipsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(
           action === "enable_all"
             ? "Todos os chips ADM ativados."
@@ -824,8 +853,10 @@ export default function AquecerChipsPage() {
         );
         await loadData(true);
       } else {
-        toast.error(data.error || "Falha na ação em lote.");
+        toast.error(data?.error || "Falha na ação em lote.");
       }
+    } catch {
+      toast.error("Erro de rede na ação em lote.");
     } finally {
       setBulkBusy(false);
     }
@@ -843,16 +874,18 @@ export default function AquecerChipsPage() {
           ...globalSettings,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success("Ajustes gerais atualizados.");
         setSavedGlobalSettings(globalSettings);
         setApplyGlobalToAll(false);
         setGlobalModalOpen(false);
         await loadData(true);
       } else {
-        toast.error(`Falha ao salvar: ${data.error}`);
+        toast.error(`Falha ao salvar: ${data?.error || "erro desconhecido"}`);
       }
+    } catch {
+      toast.error("Erro de rede ao salvar ajustes gerais.");
     } finally {
       setSavingGlobal(false);
     }
@@ -875,6 +908,8 @@ export default function AquecerChipsPage() {
       }
       toast.success(json.message || "Grupos atualizados.");
       await loadGroups();
+    } catch {
+      toast.error("Erro de rede na ação de grupos.");
     } finally {
       setGroupBulkActionBusy(false);
     }
@@ -897,14 +932,16 @@ export default function AquecerChipsPage() {
           autoSync: true,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(data.message || `${data.added} grupo(s) adicionados.`);
         setImportLinksInput("");
         await Promise.all([loadGroups(), loadData(true)]);
       } else {
-        toast.error(data.error || "Falha ao importar grupos.");
+        toast.error(data?.error || "Falha ao importar grupos.");
       }
+    } catch {
+      toast.error("Erro de rede ao importar grupos.");
     } finally {
       setImportingGroups(false);
     }
@@ -918,26 +955,36 @@ export default function AquecerChipsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "sync_members" }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(data.message || "Chips sincronizados nos grupos.");
         await loadGroups();
       } else {
-        toast.error(data.error || "Falha na sincronização.");
+        toast.error(data?.error || "Falha na sincronização.");
       }
+    } catch {
+      toast.error("Erro de rede ao sincronizar grupos.");
     } finally {
       setSyncingGroups(false);
     }
   };
 
   const handleDeleteGroup = async (groupId: string) => {
-    const res = await fetch(`/api/warmup/groups?id=${groupId}`, { method: "DELETE" });
-    const data = await res.json();
-    if (data.success) {
-      toast.success("Grupo removido.");
-      setGroups((prev) => prev.filter((g) => g.id !== groupId));
-    } else {
-      toast.error(data.error || "Falha ao remover grupo.");
+    if (deletingGroupId === groupId) return;
+    setDeletingGroupId(groupId);
+    try {
+      const res = await fetch(`/api/warmup/groups?id=${encodeURIComponent(groupId)}`, { method: "DELETE" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        toast.success("Grupo removido.");
+        setGroups((prev) => prev.filter((g) => g.id !== groupId));
+      } else {
+        toast.error(data?.error || "Falha ao remover grupo.");
+      }
+    } catch {
+      toast.error("Erro de rede ao remover grupo.");
+    } finally {
+      setDeletingGroupId(null);
     }
   };
 
@@ -993,16 +1040,29 @@ export default function AquecerChipsPage() {
           new_instance_name: hotswapNewChip,
         }),
       });
-      const json = await res.json().catch(() => null);
-      if (!res.ok || !json?.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+        migrated_agent_ids?: Array<number | string>;
+        migrated_campaigns?: number;
+        migrated_followups?: number;
+        migrated_automations?: number;
+      } | null;
+      if (!res.ok || !json?.success) {
         toast.error(json?.error || "Falha ao executar Hotswap.");
         return;
       }
+      const agentsCount = Array.isArray(json.migrated_agent_ids) ? json.migrated_agent_ids.length : 0;
+      const campaignsCount = Number(json.migrated_campaigns || 0);
+      const followupsCount = Number(json.migrated_followups || 0);
+      const automationsCount = Number(json.migrated_automations || 0);
       toast.success(
-        `Hotswap concluído: ${json.movedCampaigns || 0} campanha(s), ${json.movedFollowups || 0} follow-up(s) e ${json.movedLeads || 0} lead(s) migrados para ${hotswapNewChip}.`
+        `Hotswap concluído para ${hotswapNewChip}: ${agentsCount} agente(s), ${campaignsCount} campanha(s), ${followupsCount} follow-up(s) e ${automationsCount} automação(ões) migrados.`
       );
       setHotswapModalOpen(false);
       await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao executar Hotswap.");
     } finally {
       setHotswapBusy(false);
     }
@@ -1024,14 +1084,16 @@ export default function AquecerChipsPage() {
           testStatusPost,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(data.message || "Troca executada.");
         setTestModalOpen(false);
         await loadData(true);
       } else {
-        toast.error(data.error || "Falha ao executar teste.");
+        toast.error(data?.error || "Falha ao executar teste.");
       }
+    } catch {
+      toast.error("Erro de rede ao executar teste.");
     } finally {
       setTestLoading(false);
     }
@@ -1051,13 +1113,15 @@ export default function AquecerChipsPage() {
           testStatusPost: mutualStatusPost,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(data.message || "Troca mútua executada.");
         await loadData(true);
       } else {
-        toast.error(data.error || "Falha ao aquecer par.");
+        toast.error(data?.error || "Falha ao aquecer par.");
       }
+    } catch {
+      toast.error("Erro de rede ao aquecer par.");
     } finally {
       setMutualLoading(false);
     }
@@ -1076,14 +1140,16 @@ export default function AquecerChipsPage() {
           autopilot: true,
         }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         toast.success(data.message || "Piloto automático ativado para o par.");
         setMutualModalOpen(false);
         await loadData(true);
       } else {
-        toast.error(data.error || "Falha ao ativar piloto.");
+        toast.error(data?.error || "Falha ao ativar piloto.");
       }
+    } catch {
+      toast.error("Erro de rede ao ativar piloto automático.");
     } finally {
       setAutopilotLoading(false);
     }
@@ -2033,8 +2099,9 @@ export default function AquecerChipsPage() {
                               <td className="text-right">
                                 <button
                                   type="button"
+                                  disabled={deletingGroupId === g.id}
                                   onClick={() => void handleDeleteGroup(g.id)}
-                                  className="text-[#a5b1a8] hover:text-red-300 p-1.5 rounded"
+                                  className="text-[#a5b1a8] hover:text-red-300 disabled:opacity-50 p-1.5 rounded"
                                   aria-label={`Remover grupo ${g.name || g.invite_code}`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />

@@ -132,6 +132,10 @@ export default function AgentePage() {
   const [defaultAiModel, setDefaultAiModel] = useState<string | null>(null);
   const [appUrl, setAppUrl] = useState("");
   const [savingConfig, setSavingConfig] = useState(false);
+  const [togglingActive, setTogglingActive] = useState(false);
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
+  const [stageBusy, setStageBusy] = useState(false);
+  const [syncingWebhook, setSyncingWebhook] = useState(false);
   const [, setLoadingConfig] = useState(true);
 
   // ============= INSTÂNCIA VINCULADA =============
@@ -905,11 +909,20 @@ export default function AgentePage() {
     setLoadingConfig(true);
     try {
       const res = await fetch(`/api/agent/settings?agent_id=${id}`, { cache: "no-store" });
-      if (!res.ok || seq !== loadAgentSeqRef.current) return;
+      if (!res.ok || seq !== loadAgentSeqRef.current) {
+        if (!res.ok && seq === loadAgentSeqRef.current) {
+          toast.error("Não foi possível carregar os dados do agente.");
+        }
+        return;
+      }
       const payload = await res.json();
       if (seq !== loadAgentSeqRef.current) return;
       setConfirmedSandboxScope({ clientId: targetClientId, agentId: id });
       applyAgentBundle(payload);
+    } catch {
+      if (seq === loadAgentSeqRef.current) {
+        toast.error("Erro de rede ao carregar agente.");
+      }
     } finally {
       if (seq === loadAgentSeqRef.current) {
         setLoadingConfig(false);
@@ -1073,7 +1086,7 @@ export default function AgentePage() {
 
     fetch("/api/ai-models").then((r) => r.json()).then((data) => {
       if (!bootCancelled && data.success && data.models) setModelOptions(data.models);
-    });
+    }).catch(() => {});
 
     let unsubscribeStream = () => {};
     try {
@@ -1216,7 +1229,7 @@ export default function AgentePage() {
      SAVE handlers — todos chamam PATCH /api/agent/settings (BFF seguro).
   ==================================================================== */
   const saveIdentity = async (silent = false) => {
-    if (!activeAgentId) return;
+    if (!activeAgentId) return false;
     if (channelSaveTimerRef.current) {
       clearTimeout(channelSaveTimerRef.current);
       channelSaveTimerRef.current = null;
@@ -1290,13 +1303,16 @@ export default function AgentePage() {
       }
       if (!silent) alert("Identidade salva!");
       return true;
+    } catch {
+      if (!silent) alert("Erro de rede ao salvar identidade.");
+      return false;
     } finally {
       setSavingConfig(false);
     }
   };
 
   const savePrompt = async (silent = false) => {
-    if (!activeAgentId) return;
+    if (!activeAgentId) return false;
     setSavingConfig(true);
     try {
       const res = await fetch("/api/agent/settings", {
@@ -1315,13 +1331,16 @@ export default function AgentePage() {
       }
       if (!silent) alert("Prompt salvo!");
       return true;
+    } catch {
+      if (!silent) alert("Erro de rede ao salvar prompt.");
+      return false;
     } finally {
       setSavingConfig(false);
     }
   };
 
   const saveSchedules = async () => {
-    if (!activeAgentId) return;
+    if (!activeAgentId) return false;
     setSavingConfig(true);
     try {
       const [res, fupRes, closerSaved] = await Promise.all([
@@ -1353,10 +1372,20 @@ export default function AgentePage() {
       ]);
       const json = await res.json().catch(() => null);
       const fupJson = await fupRes.json().catch(() => null);
-      if (!res.ok) alert("Erro: " + (json?.error || "falha ao salvar"));
-      else if (!fupRes.ok) alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
-      else if (closerSaved === false) return;
-      else alert("Configurações salvas!");
+      if (!res.ok) {
+        alert("Erro: " + (json?.error || "falha ao salvar"));
+        return false;
+      }
+      if (!fupRes.ok) {
+        alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
+        return false;
+      }
+      if (closerSaved === false) return false;
+      alert("Configurações salvas!");
+      return true;
+    } catch {
+      alert("Erro de rede ao salvar configurações.");
+      return false;
     } finally {
       setSavingConfig(false);
     }
@@ -1524,13 +1553,15 @@ export default function AgentePage() {
         return;
       }
       toast.success("Setup operacional completo da Sarah (Prompt + Closer + Prévia + Agenda 15m + Follow-up) aplicado e salvo!");
+    } catch {
+      toast.error("Erro de rede ao aplicar Setup Sarah.");
     } finally {
       setSavingConfig(false);
     }
   };
 
   const saveCalendarConfig = async (silent = false) => {
-    if (!activeAgentId) return;
+    if (!activeAgentId) return false;
     setSavingConfig(true);
     try {
       const res = await fetch("/api/agent/settings", {
@@ -1573,6 +1604,9 @@ export default function AgentePage() {
       }
       if (!silent) toast.success("Agenda salva!");
       return true;
+    } catch {
+      if (!silent) toast.error("Erro de rede ao salvar agenda.");
+      return false;
     } finally {
       setSavingConfig(false);
     }
@@ -1598,6 +1632,8 @@ export default function AgentePage() {
       if (out.mode === "popup") {
         toast.info("Conclua a autorização na janela do Google para ativar agenda e MCP.");
       }
+    } catch {
+      toast.error("Erro de rede ao iniciar conexão com o Google Calendar.");
     } finally {
       setTestingGoogle(false);
     }
@@ -1665,33 +1701,46 @@ export default function AgentePage() {
   }, [activeAgentId, clientId, loadAgent]);
 
   const toggleAgentActive = async () => {
-    const nv = !isActiveAgente;
+    if (!activeAgentId || togglingActive) return;
+    const prev = isActiveAgente;
+    const nv = !prev;
     setIsActiveAgente(nv);
-    const res = await fetch("/api/agent/settings", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        agent_id: activeAgentId,
-        section: "toggle_active",
-        is_active: nv,
-      }),
-    });
-    if (!res.ok) {
-      setIsActiveAgente(!nv);
+    setTogglingActive(true);
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_id: activeAgentId,
+          section: "toggle_active",
+          is_active: nv,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        setIsActiveAgente(prev);
+        toast.error(json?.error || "Não foi possível alterar o status do agente.");
+      }
+    } catch {
+      setIsActiveAgente(prev);
+      toast.error("Erro de rede ao alterar status do agente.");
+    } finally {
+      setTogglingActive(false);
     }
   };
 
   /* ====================================================================
      KNOWLEDGE BASE CRUD
   ==================================================================== */
-  const salvarNovoKnowledge = async () => {
+  const salvarNovoKnowledge = async (): Promise<boolean> => {
     if (!activeAgentId || !novoKContent.trim()) {
       alert("Por favor, preencha o conteúdo da base de conhecimento.");
-      return;
+      return false;
     }
+    if (knowledgeBusy) return false;
     const titleToUse = novoKTitle.trim() || "Catálogo de Produtos";
     const numAgentId = Number(activeAgentId) || 1;
-
+    setKnowledgeBusy(true);
     try {
       const res = await fetch("/api/agent/knowledge/save", {
         method: "POST",
@@ -1711,16 +1760,23 @@ export default function AgentePage() {
         setShowNovoK(false);
         await loadAgent(activeAgentId);
         toast.success("Base de conhecimento salva com sucesso!");
+        return true;
       } else {
         alert("Erro ao salvar base de conhecimento: " + (data.error || "Falha na requisição"));
+        return false;
       }
     } catch (err) {
       alert("Erro de conexão ao salvar: " + (err as Error).message);
+      return false;
+    } finally {
+      setKnowledgeBusy(false);
     }
   };
 
   const deletarKnowledge = async (kid: string) => {
+    if (knowledgeBusy) return;
     if (!confirm("Excluir base de conhecimento?")) return;
+    setKnowledgeBusy(true);
     try {
       const res = await fetch("/api/agent/knowledge/save", {
         method: "POST",
@@ -1739,6 +1795,8 @@ export default function AgentePage() {
       }
     } catch (err) {
       alert("Erro ao excluir: " + (err as Error).message);
+    } finally {
+      setKnowledgeBusy(false);
     }
   };
 
@@ -1752,11 +1810,12 @@ export default function AgentePage() {
     setEditKId(null); setEditKTitle(""); setEditKContent("");
   };
 
-  const salvarEdicaoKnowledge = async () => {
-    if (!editKId || !editKContent.trim()) return;
+  const salvarEdicaoKnowledge = async (): Promise<boolean> => {
+    if (!editKId || !editKContent.trim()) return false;
+    if (knowledgeBusy) return false;
     const titleToUse = editKTitle.trim() || "Catálogo de Produtos";
     const numAgentId = Number(activeAgentId) || 1;
-
+    setKnowledgeBusy(true);
     try {
       const res = await fetch("/api/agent/knowledge/save", {
         method: "POST",
@@ -1775,67 +1834,116 @@ export default function AgentePage() {
         cancelarEdicaoKnowledge();
         await loadAgent(activeAgentId);
         toast.success("Base de conhecimento atualizada!");
+        return true;
       } else {
         alert("Erro ao atualizar: " + (data.error || "Falha"));
+        return false;
       }
     } catch (err) {
       alert("Erro ao atualizar: " + (err as Error).message);
+      return false;
+    } finally {
+      setKnowledgeBusy(false);
     }
   };
 
   /* ====================================================================
      STAGES (ETAPAS DO FUNIL)
   ==================================================================== */
-  const salvarNovoStage = async () => {
-    if (!activeAgentId || !novoStageTitle) return;
-    const res = await fetch("/api/agent/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "create_stage",
-        agent_id: activeAgentId,
-        title: novoStageTitle,
-        goal_prompt: novoStagePrompt,
-        order_index: stages.length,
-      }),
-    });
-    if (res.ok) {
-      setNovoStageTitle(""); setNovoStagePrompt(""); setShowNovoStage(false);
-      loadAgent(activeAgentId);
+  const salvarNovoStage = async (): Promise<boolean> => {
+    if (!activeAgentId || !novoStageTitle.trim()) {
+      toast.error("Informe o nome da etapa.");
+      return false;
+    }
+    if (stageBusy) return false;
+    setStageBusy(true);
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "create_stage",
+          agent_id: activeAgentId,
+          title: novoStageTitle.trim(),
+          goal_prompt: novoStagePrompt,
+          order_index: stages.length,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        toast.error("Erro ao criar etapa: " + (json?.error || "erro desconhecido"));
+        return false;
+      }
+      setNovoStageTitle("");
+      setNovoStagePrompt("");
+      setShowNovoStage(false);
+      await loadAgent(activeAgentId);
+      toast.success("Etapa criada!");
+      return true;
+    } catch {
+      toast.error("Erro de rede ao criar etapa.");
+      return false;
+    } finally {
+      setStageBusy(false);
     }
   };
 
   const deletarStage = async (sid: string) => {
+    if (stageBusy) return;
     if (!confirm("Excluir esta etapa?")) return;
-    const res = await fetch("/api/agent/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "delete_stage", stage_id: sid }),
-    });
-    if (res.ok) loadAgent(activeAgentId);
+    setStageBusy(true);
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_stage", stage_id: sid }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        toast.error("Erro ao excluir etapa: " + (json?.error || "erro desconhecido"));
+        return;
+      }
+      await loadAgent(activeAgentId);
+      toast.success("Etapa excluída!");
+    } catch {
+      toast.error("Erro de rede ao excluir etapa.");
+    } finally {
+      setStageBusy(false);
+    }
   };
 
   const reorderStages = async (newStages: Stage[]) => {
-    await fetch("/api/agent/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "reorder_stages",
-        agent_id: activeAgentId,
-        stage_ids: newStages.map((s) => s.id),
-      }),
-    });
+    const previousStages = stages;
+    try {
+      const res = await fetch("/api/agent/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reorder_stages",
+          agent_id: activeAgentId,
+          stage_ids: newStages.map((s) => s.id),
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        setStages(previousStages);
+        toast.error("Erro ao reordenar etapas: " + (json?.error || "erro desconhecido"));
+      }
+    } catch {
+      setStages(previousStages);
+      toast.error("Erro de rede ao reordenar etapas.");
+    }
   };
 
   const markStageDirty = useCallback((stageId: string) => {
     setDirtyStageIds((prev) => (prev.includes(stageId) ? prev : [...prev, stageId]));
   }, []);
 
-  const saveStage = async (stage: Stage) => {
+  const persistSingleStage = async (stage: Stage): Promise<boolean> => {
     const validationErr = validateStageForSave(stage);
     if (validationErr) {
       toast.error(validationErr);
-      return;
+      return false;
     }
     const res = await fetch("/api/agent/settings", {
       method: "POST",
@@ -1854,16 +1962,38 @@ export default function AgentePage() {
     const json = await res.json().catch(() => null);
     if (!res.ok) {
       toast.error("Erro ao salvar etapa: " + (json?.error || "erro desconhecido"));
-      return;
+      return false;
     }
     setDirtyStageIds((prev) => prev.filter((id) => id !== stage.id));
     toast.success("Alterações da etapa salvas!");
+    return true;
+  };
+
+  const saveStage = async (stage: Stage) => {
+    if (stageBusy) return;
+    setStageBusy(true);
+    try {
+      await persistSingleStage(stage);
+    } catch {
+      toast.error("Erro de rede ao salvar etapa.");
+    } finally {
+      setStageBusy(false);
+    }
   };
 
   const saveAllDirtyStages = async () => {
+    if (stageBusy) return;
     const toSave = stages.filter((s) => dirtyStageIds.includes(s.id));
-    for (const st of toSave) {
-      await saveStage(st);
+    if (toSave.length === 0) return;
+    setStageBusy(true);
+    try {
+      for (const st of toSave) {
+        await persistSingleStage(st);
+      }
+    } catch {
+      toast.error("Erro de rede ao salvar etapas.");
+    } finally {
+      setStageBusy(false);
     }
   };
 
@@ -1900,6 +2030,8 @@ export default function AgentePage() {
       if (!res.ok) return;
       const data = await res.json().catch(() => null);
       setPreviewLeads((data?.leads || []) as PreviewLead[]);
+    } catch {
+      toast.error("Erro de rede ao carregar leads de prévia.");
     } finally {
       setPreviewLeadsLoading(false);
     }
@@ -1916,6 +2048,8 @@ export default function AgentePage() {
   ==================================================================== */
   const onSyncWebhook = async () => {
     if (!vinculoInstance) return alert("Vincule uma instância primeiro!");
+    if (syncingWebhook) return;
+    setSyncingWebhook(true);
     try {
       const detectedUrl = (typeof window !== "undefined" ? window.location.origin : "") || appUrl;
       const res = await fetch("/api/webhooks/register", {
@@ -1923,8 +2057,8 @@ export default function AgentePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ instanceName: vinculoInstance, appUrl: detectedUrl, agentId: activeAgentId }),
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
         const base: string = data.appUrl || (data.webhookUrl ? data.webhookUrl.split("/api/webhooks/")[0] : "");
         if (base) {
           setAppUrl(base);
@@ -1932,10 +2066,12 @@ export default function AgentePage() {
         }
         alert("Sincronizado e salvo!\nWebhook: " + (data.webhookUrl || "") + "\nApp URL: " + base);
       } else {
-        alert("Erro: " + data.error);
+        alert("Erro: " + (data?.error || `HTTP ${res.status}`));
       }
     } catch (e) {
       alert("Erro ao sincronizar: " + (e as Error).message);
+    } finally {
+      setSyncingWebhook(false);
     }
   };
 
@@ -2398,6 +2534,7 @@ export default function AgentePage() {
                 saveIdentity={saveIdentity}
                 savingConfig={savingConfig}
                 toggleAgentActive={toggleAgentActive}
+                togglingActive={togglingActive}
 
                 calendarEnabled={calendarEnabled} setCalendarEnabled={setCalendarEnabled}
                 googleJson={googleJson} setGoogleJson={setGoogleJson}
@@ -2430,6 +2567,7 @@ export default function AgentePage() {
 
                 webhookUrl={webhookUrl}
                 onSyncWebhook={onSyncWebhook}
+                syncingWebhook={syncingWebhook}
 
                 prompt={prompt} setPrompt={setPrompt}
                 promptRef={promptRef}

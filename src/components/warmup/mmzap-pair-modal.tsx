@@ -121,6 +121,10 @@ export function MmzapPairModal({
       setQrCodeBase64(json.data?.qrCodeBase64 || null);
       setProxyIp(json.data?.proxyIp || null);
       applyTelemetry(json.data);
+    } catch {
+      const msg = "Erro de rede ao abrir o navegador do worker.";
+      setErrorMsg(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -150,6 +154,10 @@ export function MmzapPairModal({
       setScreenshotBase64(json.data?.screenshotBase64 || null);
       setProxyIp(json.data?.proxyIp || null);
       applyTelemetry(json.data);
+    } catch {
+      const msg = "Erro de rede ao abrir janela da extensão no worker.";
+      setErrorMsg(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -286,12 +294,19 @@ export function MmzapPairModal({
       });
       const json = (await res.json().catch(() => null)) as {
         success?: boolean;
+        error?: string;
         data?: MmzapModalApiPayload;
       } | null;
-      if (json?.success && json.data) {
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao enviar comando para o navegador MMZap.");
+        return;
+      }
+      if (json.data) {
         if (json.data.screenshotBase64) setScreenshotBase64(json.data.screenshotBase64);
         applyTelemetry(json.data);
       }
+    } catch {
+      toast.error("Erro de rede ao enviar comando para o navegador MMZap.");
     } finally {
       setBusy(false);
     }
@@ -315,12 +330,19 @@ export function MmzapPairModal({
       );
       const json = (await res.json().catch(() => null)) as {
         success?: boolean;
+        error?: string;
         data?: MmzapModalApiPayload;
       } | null;
-      if (json?.success && json.data) {
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao atualizar tela do MMZap.");
+        return;
+      }
+      if (json.data) {
         if (json.data.screenshotBase64) setScreenshotBase64(json.data.screenshotBase64);
         applyTelemetry(json.data);
       }
+    } catch {
+      toast.error("Erro de rede ao atualizar tela do MMZap.");
     } finally {
       setBusy(false);
     }
@@ -367,6 +389,10 @@ export function MmzapPairModal({
       setMode("pair");
       toast.success(`Sessão MMZap de ${instanceName} desconectada e perfil apagado.`);
       await onCompleted();
+    } catch {
+      const msg = "Erro de rede ao desconectar sessão MMZap.";
+      setErrorMsg(msg);
+      toast.error(msg);
     } finally {
       setLoggingOut(false);
     }
@@ -404,6 +430,8 @@ export function MmzapPairModal({
       toast.success(`Extensão MMZap liberada para turnos em ${instanceName}.`);
       await onCompleted();
       onOpenChange(false);
+    } catch {
+      toast.error("Erro de rede ao concluir configuração MMZap.");
     } finally {
       setBusy(false);
     }

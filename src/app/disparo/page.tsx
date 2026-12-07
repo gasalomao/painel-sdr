@@ -180,6 +180,7 @@ export default function DisparoPage() {
   const [mediaMimetype, setMediaMimetype] = useState<string | null>(null);
   const [mediaCaption, setMediaCaption] = useState<string>("");
   const [creating, setCreating] = useState(false);
+  const [busyCampaignId, setBusyCampaignId] = useState<string | null>(null);
   const templateRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Edit mode: quando preenchido, o formulário salva em vez de criar.
@@ -259,13 +260,31 @@ export default function DisparoPage() {
     finally { setLoadingTargets(false); }
   }
 
+  const runningCampaignIdsKey = useMemo(
+    () =>
+      campaigns
+        .filter((c) => c.status === "running")
+        .map((c) => c.id)
+        .sort()
+        .join(","),
+    [campaigns],
+  );
+  const hasRunningCampaigns = Boolean(runningCampaignIdsKey);
+  const activeTargetsRunning = useMemo(
+    () =>
+      Boolean(
+        activeTargetsCampaignId &&
+          campaigns.some((c) => c.id === activeTargetsCampaignId && c.status === "running"),
+      ),
+    [activeTargetsCampaignId, campaigns],
+  );
+
   // Recarrega os targets em tempo real quando o painel está aberto numa
   // campanha rodando (a cada 5s). Se terminar, só fica o snapshot final.
   useEffect(() => {
     if (!activeTargetsCampaignId) return;
     loadTargets(activeTargetsCampaignId);
-    const camp = campaigns.find(c => c.id === activeTargetsCampaignId);
-    if (camp?.status !== "running") return;
+    if (!activeTargetsRunning) return;
 
     let t: ReturnType<typeof setInterval> | null = null;
     const start = () => {
@@ -296,7 +315,7 @@ export default function DisparoPage() {
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [activeTargetsCampaignId, campaigns]);
+  }, [activeTargetsCampaignId, activeTargetsRunning]);
 
   // initial = true só no primeiro carregamento pra mostrar skeleton.
   // Polls subsequentes NÃO viram loading=true (evita flicker da lista toda).
@@ -592,8 +611,7 @@ export default function DisparoPage() {
 
   // Polling mais rápido se houver campanha rodando (também sem loading=true)
   useEffect(() => {
-    const anyRunning = campaigns.some(c => c.status === "running");
-    if (!anyRunning) return;
+    if (!hasRunningCampaigns) return;
 
     let t: ReturnType<typeof setInterval> | null = null;
     const start = () => {
@@ -624,20 +642,25 @@ export default function DisparoPage() {
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [campaigns, loadCampaigns]);
+  }, [hasRunningCampaigns, loadCampaigns]);
 
   // Puxa o ÚLTIMO log de cada campanha visível (pra mostrar atividade em tempo
   // real direto no card). Refresca a cada 4s quando há campanha rodando.
   useEffect(() => {
-    const runningIds = campaigns.filter(c => c.status === "running").map(c => c.id);
+    if (!runningCampaignIdsKey) return;
+    const runningIds = runningCampaignIdsKey.split(",").filter(Boolean);
     if (runningIds.length === 0) return;
 
     let cancelled = false;
     async function fetchLatest() {
-      const r = await fetch(`/api/campaigns/logs?latest_ids=${encodeURIComponent(runningIds.join(","))}`, { cache: "no-store" });
-      const d = await r.json().catch(() => null);
-      if (cancelled || !r.ok || !d?.latestById) return;
-      setLatestLogByCampaign(prev => ({ ...prev, ...d.latestById }));
+      try {
+        const r = await fetch(`/api/campaigns/logs?latest_ids=${encodeURIComponent(runningCampaignIdsKey)}`, { cache: "no-store" });
+        const d = await r.json().catch(() => null);
+        if (cancelled || !r.ok || !d?.latestById) return;
+        setLatestLogByCampaign(prev => ({ ...prev, ...d.latestById }));
+      } catch {
+        /* erro transitório de polling */
+      }
     }
     fetchLatest();
 
@@ -700,7 +723,7 @@ export default function DisparoPage() {
       document.removeEventListener("visibilitychange", onVisibility);
       unsubscribe();
     };
-  }, [campaigns, clientId]);
+  }, [runningCampaignIdsKey, clientId]);
 
   const filteredLeads = useMemo(() => {
     return leads.filter(l => {
@@ -914,24 +937,50 @@ export default function DisparoPage() {
   }
 
   async function controlCampaign(id: string, action: "start" | "pause" | "cancel") {
-    const r = await fetch(`/api/campaigns/${id}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action }),
-    });
-    const d = await r.json();
-    if (!d.success) {
-      // Abre o painel de logs pra esse id pra o usuário ver o contexto
-      setActiveLogCampaignId(id);
-      alert("Não foi possível iniciar:\n\n" + (d.error || "erro desconhecido") + "\n\n(o motivo fica salvo no card da campanha também)");
+    if (busyCampaignId === id) return;
+    setBusyCampaignId(id);
+    try {
+      const r = await fetch(`/api/campaigns/${id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d?.success) {
+        if (action === "start") setActiveLogCampaignId(id);
+        const actionLabel =
+          action === "start" ? "iniciar" : action === "pause" ? "pausar" : "cancelar";
+        alert(
+          `Não foi possível ${actionLabel}:\n\n` +
+            (d?.error || `Erro HTTP ${r.status}`) +
+            "\n\n(o motivo fica salvo no card da campanha também)",
+        );
+      }
+      await loadCampaigns();
+    } catch (e: unknown) {
+      alert("Erro de rede ao controlar campanha: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusyCampaignId(null);
     }
-    loadCampaigns();
   }
 
   async function deleteCampaign(id: string) {
+    if (busyCampaignId === id) return;
     if (!confirm("Apagar esta campanha (e todos os targets)?")) return;
-    await fetch(`/api/campaigns/${id}`, { method: "DELETE" });
-    loadCampaigns();
+    setBusyCampaignId(id);
+    try {
+      const r = await fetch(`/api/campaigns/${id}`, { method: "DELETE" });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || d?.success === false) {
+        alert("Erro ao apagar campanha: " + (d?.error || `Erro HTTP ${r.status}`));
+        return;
+      }
+      await loadCampaigns();
+    } catch (e: unknown) {
+      alert("Erro de rede ao apagar campanha: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusyCampaignId(null);
+    }
   }
 
   async function clearLogs(campaignId: string) {
@@ -1141,17 +1190,17 @@ export default function DisparoPage() {
                           Fila DM 1-Clique
                         </Link>
                       )}
-                      {c.status === "running" ? <Button size="sm" className={styles.pauseAction} onClick={() => controlCampaign(c.id, "pause")}><Pause className="w-3.5 h-3.5" />Pausar</Button>
-                        : c.status === "paused" || c.status === "draft" ? <Button size="sm" className={styles.startAction} onClick={() => controlCampaign(c.id, "start")}>
+                      {c.status === "running" ? <Button size="sm" className={styles.pauseAction} disabled={busyCampaignId === c.id} onClick={() => controlCampaign(c.id, "pause")}><Pause className="w-3.5 h-3.5" />Pausar</Button>
+                        : c.status === "paused" || c.status === "draft" ? <Button size="sm" className={styles.startAction} disabled={busyCampaignId === c.id} onClick={() => controlCampaign(c.id, "start")}>
                           <Play className="w-3.5 h-3.5" />
                           {c.status === "draft" ? "Iniciar" : "Retomar"}
                         </Button> : null}
-                      {c.status !== "done" && c.status !== "cancelled" && <Button size="sm" variant="ghost" className={styles.dangerAction} onClick={() => controlCampaign(c.id, "cancel")}><Square className="w-3.5 h-3.5" />Cancelar</Button>}
+                      {c.status !== "done" && c.status !== "cancelled" && <Button size="sm" variant="ghost" className={styles.dangerAction} disabled={busyCampaignId === c.id} onClick={() => controlCampaign(c.id, "cancel")}><Square className="w-3.5 h-3.5" />Cancelar</Button>}
                       <div className={styles.iconActions}>
-                        <Button size="sm" variant="ghost" className={styles.iconAction} onClick={() => openEdit(c)} title="Editar campanha" aria-label={`Editar ${c.name}`}>
+                        <Button size="sm" variant="ghost" className={styles.iconAction} disabled={busyCampaignId === c.id} onClick={() => openEdit(c)} title="Editar campanha" aria-label={`Editar ${c.name}`}>
                           <Pencil />
                         </Button>
-                        <Button size="sm" variant="ghost" className={styles.iconAction} onClick={() => deleteCampaign(c.id)} title="Excluir campanha" aria-label={`Excluir ${c.name}`}>
+                        <Button size="sm" variant="ghost" className={styles.iconAction} disabled={busyCampaignId === c.id} onClick={() => deleteCampaign(c.id)} title="Excluir campanha" aria-label={`Excluir ${c.name}`}>
                           <Trash2 />
                         </Button>
                       </div>

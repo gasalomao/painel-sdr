@@ -110,6 +110,10 @@ export function AnchorContactsManager({
       );
       resetForm();
       await onChanged();
+    } catch {
+      const msg = "Erro de rede ao salvar contato âncora.";
+      setFormError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -142,6 +146,8 @@ export function AnchorContactsManager({
         return;
       }
       await onChanged();
+    } catch {
+      toast.error("Erro de rede ao atualizar âncora.");
     } finally {
       setBusyId(null);
     }
@@ -165,6 +171,8 @@ export function AnchorContactsManager({
       if (editingId === anchor.id) resetForm();
       setConfirmDeleteId(null);
       await onChanged();
+    } catch {
+      toast.error("Erro de rede ao remover âncora.");
     } finally {
       setBusyId(null);
     }

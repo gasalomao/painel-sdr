@@ -164,6 +164,7 @@ export type InfoTabProps = {
   saveIdentity: (silent?: boolean) => Promise<boolean | void>;
   savingConfig: boolean;
   toggleAgentActive: () => void;
+  togglingActive?: boolean;
 
   // Calendar
   calendarEnabled: boolean; setCalendarEnabled: (v: boolean) => void;
@@ -205,6 +206,7 @@ export type InfoTabProps = {
   // Webhook
   webhookUrl: string;
   onSyncWebhook: () => void;
+  syncingWebhook?: boolean;
 
   // Prompt
   prompt: string; setPrompt: (v: string) => void;
@@ -705,12 +707,21 @@ export function InfoTab(p: InfoTabProps) {
     setActivePreset(preset.id);
   };
 
-  const saveAll = async () => {
-    const ok1 = await p.saveIdentity(true);
-    const ok2 = await p.saveCalendarConfig(true);
-    const ok3 = await p.savePrompt(true);
-    if (ok1 && ok2 && ok3) alert("Tudo salvo com sucesso!");
-    else alert("Erro ao salvar — verifique os campos e tente novamente.");
+  const saveAll = async (): Promise<boolean> => {
+    try {
+      const ok1 = await p.saveIdentity(true);
+      const ok2 = await p.saveCalendarConfig(true);
+      const ok3 = await p.savePrompt(true);
+      if (ok1 && ok2 && ok3) {
+        alert("Tudo salvo com sucesso!");
+        return true;
+      }
+      alert("Erro ao salvar — verifique os campos e tente novamente.");
+      return false;
+    } catch {
+      alert("Erro de rede ao salvar — tente novamente.");
+      return false;
+    }
   };
 
   return (
@@ -747,6 +758,7 @@ export function InfoTab(p: InfoTabProps) {
             <Toggle
               checked={p.isActiveAgente}
               onCheckedChange={p.toggleAgentActive}
+              disabled={p.togglingActive}
               color="green"
               size="lg"
               aria-label="Ativar agente"
@@ -1219,9 +1231,10 @@ export function InfoTab(p: InfoTabProps) {
               <div className="flex gap-2">
                 <Button
                   onClick={p.onSyncWebhook}
+                  disabled={p.syncingWebhook}
                   className="h-9 px-3 bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20 text-[10px] font-semibold uppercase tracking-wider"
                 >
-                  Sincronizar Agora
+                  {p.syncingWebhook ? "Sincronizando..." : "Sincronizar Agora"}
                 </Button>
                 <CopyButton text={p.webhookUrl} label="Copiar" />
               </div>

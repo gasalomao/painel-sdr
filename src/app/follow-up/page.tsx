@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, type ReactElement } from "react";
+import { useEffect, useMemo, useState, useCallback, type ReactElement } from "react";
 import styles from "./followup.module.css";
 import { Header } from "@/components/layout/header";
 import { Button } from "@/components/ui/button";
@@ -152,6 +152,7 @@ export default function FollowUpPage(): ReactElement {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [actioning, setActioning] = useState(false);
+  const [busyCampaignId, setBusyCampaignId] = useState<string | null>(null);
   const [agentWorkerStatus, setAgentWorkerStatus] = useState<"unknown" | "enabled" | "disabled">("unknown");
 
   // Preview de variáveis: lead "amostra" (real ou mock)
@@ -361,15 +362,29 @@ export default function FollowUpPage(): ReactElement {
   }, [activeLogCampaignId, clientId]);
 
   // Último log por campanha ativa (card "Agora…")
+  const runningCampaignIdsKey = useMemo(
+    () =>
+      campaigns
+        .filter((c) => c.status === "active")
+        .map((c) => c.id)
+        .sort()
+        .join(","),
+    [campaigns],
+  );
   useEffect(() => {
-    const activeIds = campaigns.filter(c => c.status === "active").map(c => c.id);
+    if (!runningCampaignIdsKey) return;
+    const activeIds = runningCampaignIdsKey.split(",").filter(Boolean);
     if (activeIds.length === 0) return;
     let cancelled = false;
     async function fetchLatest() {
-      const res = await fetch(`/api/followup/logs?latest_ids=${encodeURIComponent(activeIds.join(","))}`, { cache: "no-store" });
-      const json = await res.json().catch(() => null);
-      if (cancelled || !res.ok || !json?.latestById) return;
-      setLatestLogByCampaign(prev => ({ ...prev, ...json.latestById }));
+      try {
+        const res = await fetch(`/api/followup/logs?latest_ids=${encodeURIComponent(runningCampaignIdsKey)}`, { cache: "no-store" });
+        const json = await res.json().catch(() => null);
+        if (cancelled || !res.ok || !json?.latestById) return;
+        setLatestLogByCampaign(prev => ({ ...prev, ...json.latestById }));
+      } catch {
+        /* erro transitório de polling */
+      }
     }
     fetchLatest();
     const t = setInterval(fetchLatest, 5000);
@@ -400,22 +415,33 @@ export default function FollowUpPage(): ReactElement {
       }
     }
     return () => { cancelled = true; clearInterval(t); unsubscribe(); };
-  }, [campaigns, clientId]);
+  }, [runningCampaignIdsKey, clientId]);
 
   // Histórico de envios (targets) do card ativo
   async function loadHistTargets(campaignId: string) {
-    const r = await fetch(`/api/followup/${campaignId}`, { cache: "no-store" });
-    const d = await r.json();
-    if (d.success) setHistTargets(d.targets || []);
+    try {
+      const r = await fetch(`/api/followup/${campaignId}`, { cache: "no-store" });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d?.success) setHistTargets(d.targets || []);
+    } catch {
+      /* erro transitório de polling */
+    }
   }
+  const activeHistCampaignRunning = useMemo(
+    () =>
+      Boolean(
+        activeHistCampaignId &&
+          campaigns.some((c) => c.id === activeHistCampaignId && c.status === "active"),
+      ),
+    [activeHistCampaignId, campaigns],
+  );
   useEffect(() => {
     if (!activeHistCampaignId) return;
     void Promise.resolve().then(() => loadHistTargets(activeHistCampaignId));
-    const camp = campaigns.find(c => c.id === activeHistCampaignId);
-    if (camp?.status !== "active") return;
+    if (!activeHistCampaignRunning) return;
     const t = setInterval(() => loadHistTargets(activeHistCampaignId), 5000);
     return () => clearInterval(t);
-  }, [activeHistCampaignId, campaigns]);
+  }, [activeHistCampaignId, activeHistCampaignRunning]);
 
   // ============================================================
   // Reset e edição do formulário
@@ -638,48 +664,83 @@ export default function FollowUpPage(): ReactElement {
   };
 
   const setStatus = async (id: string, status: "active" | "paused") => {
+    if (busyCampaignId === id) return;
+    setBusyCampaignId(id);
     setActioning(true);
+    setMsg(null);
     try {
-      await fetch(`/api/followup/${id}`, {
+      const r = await fetch(`/api/followup/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
       });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || d?.success === false) {
+        setMsg({ type: "err", text: d?.error || `Erro ao atualizar campanha (HTTP ${r.status}).` });
+        return;
+      }
       await loadCampaigns();
       if (selected?.id === id) await loadDetail(id);
+    } catch (err: unknown) {
+      setMsg({ type: "err", text: err instanceof Error ? err.message : "Erro de rede ao atualizar campanha." });
     } finally {
       setActioning(false);
+      setBusyCampaignId(null);
     }
   };
 
   const toggleAuto = async (id: string, auto_execute: boolean) => {
+    if (busyCampaignId === id) return;
+    setBusyCampaignId(id);
     setActioning(true);
+    setMsg(null);
     try {
-      await fetch(`/api/followup/${id}`, {
+      const r = await fetch(`/api/followup/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ auto_execute }),
       });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || d?.success === false) {
+        setMsg({ type: "err", text: d?.error || `Erro ao alterar execução automática (HTTP ${r.status}).` });
+        return;
+      }
       await loadCampaigns();
       if (selected?.id === id) await loadDetail(id);
+    } catch (err: unknown) {
+      setMsg({ type: "err", text: err instanceof Error ? err.message : "Erro de rede ao alterar execução automática." });
     } finally {
       setActioning(false);
+      setBusyCampaignId(null);
     }
   };
 
   const deleteCampaign = async (id: string) => {
+    if (busyCampaignId === id) return;
     if (!confirm("Excluir esta campanha de follow-up? Targets e histórico local serão removidos.")) return;
+    setBusyCampaignId(id);
     setActioning(true);
+    setMsg(null);
     try {
-      await fetch(`/api/followup/${id}`, { method: "DELETE" });
+      const r = await fetch(`/api/followup/${id}`, { method: "DELETE" });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || d?.success === false) {
+        setMsg({ type: "err", text: d?.error || `Erro ao excluir campanha (HTTP ${r.status}).` });
+        return;
+      }
       if (selected?.id === id) setSelected(null);
       await loadCampaigns();
+    } catch (err: unknown) {
+      setMsg({ type: "err", text: err instanceof Error ? err.message : "Erro de rede ao excluir campanha." });
     } finally {
       setActioning(false);
+      setBusyCampaignId(null);
     }
   };
 
   const enrollAllFollowUp = async (id: string) => {
+    if (busyCampaignId === id) return;
+    setBusyCampaignId(id);
     setActioning(true);
     setMsg(null);
     try {
@@ -688,32 +749,36 @@ export default function FollowUpPage(): ReactElement {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ all_in_followup: true }),
       });
-      const d = await r.json();
-      if (!d.success) throw new Error(d.error);
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d?.success) throw new Error(d?.error || `Erro HTTP ${r.status}`);
       setMsg({ type: "ok", text: `${d.enrolled} lead(s) adicionados.` });
       await loadCampaigns();
       if (selected?.id === id) await loadDetail(id);
-    } catch (err: any) {
-      setMsg({ type: "err", text: err.message });
+    } catch (err: unknown) {
+      setMsg({ type: "err", text: err instanceof Error ? err.message : "Erro ao adicionar leads." });
     } finally {
       setActioning(false);
+      setBusyCampaignId(null);
     }
   };
 
   const tickNow = async (id: string) => {
+    if (busyCampaignId === id) return;
+    setBusyCampaignId(id);
     setActioning(true);
     setMsg(null);
     try {
       const r = await fetch(`/api/followup/${id}/tick`, { method: "POST" });
-      const d = await r.json();
-      if (!d.success) throw new Error(d.error);
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d?.success) throw new Error(d?.error || `Erro HTTP ${r.status}`);
       setMsg({ type: "ok", text: `${d.processed} target(s) processados.` });
       await loadCampaigns();
       if (selected?.id === id) await loadDetail(id);
-    } catch (err: any) {
-      setMsg({ type: "err", text: err.message });
+    } catch (err: unknown) {
+      setMsg({ type: "err", text: err instanceof Error ? err.message : "Erro ao processar campanha." });
     } finally {
       setActioning(false);
+      setBusyCampaignId(null);
     }
   };
 
@@ -846,18 +911,18 @@ export default function FollowUpPage(): ReactElement {
                         className={styles.iconActions}
                       >
                         {c.status === "active" ? (
-                          <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => setStatus(c.id, "paused")} disabled={actioning} aria-label={`Pausar ${c.name}`} title="Pausar campanha">
+                          <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => setStatus(c.id, "paused")} disabled={actioning || busyCampaignId === c.id} aria-label={`Pausar ${c.name}`} title="Pausar campanha">
                             <Pause className="w-3.5 h-3.5" />
                           </Button>
                         ) : (
-                          <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => setStatus(c.id, "active")} disabled={actioning} aria-label={`Ativar ${c.name}`} title="Ativar campanha">
+                          <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => setStatus(c.id, "active")} disabled={actioning || busyCampaignId === c.id} aria-label={`Ativar ${c.name}`} title="Ativar campanha">
                             <Play className="w-3.5 h-3.5 text-green-400" />
                           </Button>
                         )}
-                        <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => { setMsg(null); openEdit(c); }} disabled={actioning} aria-label={`Editar ${c.name}`} title="Editar campanha">
+                        <Button size="icon" variant="ghost" className={styles.iconAction} onClick={() => { setMsg(null); openEdit(c); }} disabled={actioning || busyCampaignId === c.id} aria-label={`Editar ${c.name}`} title="Editar campanha">
                           <Pencil className="w-3.5 h-3.5 text-blue-400" />
                         </Button>
-                        <Button size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} onClick={() => deleteCampaign(c.id)} disabled={actioning} aria-label={`Excluir ${c.name}`} title="Excluir campanha">
+                        <Button size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} onClick={() => deleteCampaign(c.id)} disabled={actioning || busyCampaignId === c.id} aria-label={`Excluir ${c.name}`} title="Excluir campanha">
                           <Trash2 className="w-3.5 h-3.5 text-red-400" />
                         </Button>
                       </div>

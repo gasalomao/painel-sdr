@@ -341,6 +341,16 @@ export default function AutomacaoPage() {
         antiban_mixer: true,
         cold_shield: true,
         reviews_ai: { enabled: false, model: null, prompt: null },
+        typing_delay_mode: "random",
+        typing_delay_seconds: 10,
+        typing_delay_min_seconds: 5,
+        typing_delay_max_seconds: 25,
+        typing_delay: {
+          mode: "random",
+          seconds: 10,
+          min_seconds: 5,
+          max_seconds: 25,
+        },
       },
       scrape_max_leads: 100,
       dispatch_template: "{{saudacao}}! Tudo bem? {{nome_empresa}}?",
@@ -772,19 +782,40 @@ export default function AutomacaoPage() {
   }
 
   async function pauseAutomation(id: string) {
+    if (busyId === id) return;
     setBusyId(id);
     try {
-      await fetch(`/api/automations/${id}/pause`, { method: "POST" });
+      const r = await fetch(`/api/automations/${id}/pause`, { method: "POST" });
+      const d = await r.json().catch(() => null);
+      if (!r.ok || d?.success === false) {
+        alert("Erro ao pausar automação: " + (d?.error || `HTTP ${r.status}`));
+        return;
+      }
       setAutomations(prev => prev.map(a => a.id === id ? { ...a, status: "paused", phase: "paused" } : a));
+    } catch (e: unknown) {
+      alert("Erro de rede ao pausar automação: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyId(null);
     }
   }
 
   async function deleteAutomation(id: string) {
+    if (busyId === id) return;
     if (!confirm("Apagar esta automação? Campanhas vinculadas vão parar.")) return;
-    const d = await safeJson(`/api/automations/${id}`, { method: "DELETE" });
-    if (!d.success) alert("Erro: " + d.error);
+    setBusyId(id);
+    try {
+      const d = await safeJson(`/api/automations/${id}`, { method: "DELETE" });
+      if (!d.success) {
+        alert("Erro: " + (d.error || "falha ao apagar automação"));
+        return;
+      }
+      setAutomations(prev => prev.filter(a => a.id !== id));
+      if (expanded === id) setExpanded(null);
+    } catch (e: unknown) {
+      alert("Erro de rede ao apagar automação: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusyId(null);
+    }
   }
 
   return (
@@ -2202,7 +2233,7 @@ export default function AutomacaoPage() {
                         <Button onClick={() => openEditForm(a)} size="icon" variant="ghost" className={styles.iconAction} title="Editar automação" aria-label={`Editar automação ${a.name}`}>
                           <Pencil className="w-3.5 h-3.5" />
                         </Button>
-                        <Button onClick={() => deleteAutomation(a.id)} size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} title="Apagar automação" aria-label={`Apagar automação ${a.name}`}>
+                        <Button onClick={() => deleteAutomation(a.id)} disabled={busyId === a.id} size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} title="Apagar automação" aria-label={`Apagar automação ${a.name}`}>
                           <Trash2 className="w-3.5 h-3.5" />
                         </Button>
                       </div>
