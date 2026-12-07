@@ -276,13 +276,13 @@ RUN if [ "$INSTALL_OPENCODE" = "true" ]; then \
       chown -R nextjs:nodejs /home/nextjs/.config/opencode /app/.opencode; \
     fi
 
-COPY --link --from=builder --chown=nextjs:nodejs /app/public           ./public
-COPY --link --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --link --from=builder --chown=nextjs:nodejs /app/.next/static     ./.next/static
-COPY --link --from=builder --chown=nextjs:nodejs /app/sandbox          ./sandbox
+COPY --link --from=builder --chown=1001:1001 /app/public           ./public
+COPY --link --from=builder --chown=1001:1001 /app/.next/standalone ./
+COPY --link --from=builder --chown=1001:1001 /app/.next/static     ./.next/static
+COPY --link --from=builder --chown=1001:1001 /app/sandbox          ./sandbox
 # Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
-COPY --link --from=builder --chown=nextjs:nodejs /app/node_modules/typescript ./node_modules/typescript
-COPY --link --from=builder --chown=nextjs:nodejs /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/typescript ./node_modules/typescript
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
 
 USER nextjs
 EXPOSE 3000
