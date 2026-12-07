@@ -9,8 +9,6 @@ import {
 
 export const INSTAGRAM_RECENT_MAX_POSTS = 10 as const;
 export const INSTAGRAM_RECENT_MAX_AGE_DAYS = 180 as const;
-export const INSTAGRAM_RECENT_MAX_AGE_MS =
-  INSTAGRAM_RECENT_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 export const INSTAGRAM_CIRCUIT_BREAKER_MS = 15 * 60 * 1000; // 15 min
 export const INSTAGRAM_RECENT_CACHE_TTL_MS = 15 * 60 * 1000; // 15 min
 

@@ -1,4 +1,4 @@
-import { addAiUsage, aiUsageFromError, AiEmptyResponseError, gatewayChatWithFailover, openRouterChatWithFailover, openRouterResponseUsage, ProviderHttpError, resolveGatewayCreds, type AiUsage, type OpenRouterResponse } from "@/lib/ai-provider";
+import { aiUsageFromError, AiEmptyResponseError, gatewayChatWithFailover, openRouterChatWithFailover, openRouterResponseUsage, ProviderHttpError, resolveGatewayCreds, type AiUsage, type OpenRouterResponse } from "@/lib/ai-provider";
 import { listAvailableOpenRouterModels, type OpenRouterModel } from "@/lib/openrouter-model-discovery";
 import { listAvailableGeminiModels, type GeminiModel } from "@/lib/gemini-model-discovery";
 import { listAvailableGatewayModels, type GatewayModel } from "@/lib/gateway-model-discovery";
@@ -245,23 +245,8 @@ async function directWebsiteChat(provider: "gemini" | "nvidia", body: Record<str
   return json;
 }
 
-/**
- * Função auxiliar para retry com backoff exponencial
- */
-async function attemptWithRetry(
-  model: WebsiteModel,
-  body: Record<string, unknown>,
-  signal: AbortSignal,
-  maxAttempts: number,
-  onRetry: (attempt: number, waitSeconds: number) => void
-): Promise<WebsiteChatResult> {
-  return websiteChatAttempt(model, body, signal, (_modelId: string, attempt: number, _max: number, waitSeconds: number) => {
-    onRetry(attempt, waitSeconds);
-  });
-}
-
 /** Uma chamada física no máximo. Reserva, fallback e retry pertencem ao caller. */
-export async function websiteChatAttempt(model: WebsiteModel, body: Record<string, unknown>, signal: AbortSignal, onRetry?: (modelId: string, attempt: number, maxAttempts: number, waitSeconds: number) => void): Promise<WebsiteChatResult> {
+export async function websiteChatAttempt(model: WebsiteModel, body: Record<string, unknown>, signal: AbortSignal, _onRetry?: (modelId: string, attempt: number, maxAttempts: number, waitSeconds: number) => void): Promise<WebsiteChatResult> {
   signal.throwIfAborted();
   if (!model || typeof model.id !== "string" || !cleanModelId(model.id).trim() || !body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.messages) || !body.messages.length) throw new Error("Modelo ou mensagens inválidos.");
   const prefix = model.id.match(/^(openrouter|gemini|gateway|nvidia):/)?.[1];
@@ -298,58 +283,6 @@ export async function websiteChatAttempt(model: WebsiteModel, body: Record<strin
     const measured = { ...usage, ...(uncertain ? { estimated: true, usageUnknown: true } : {}) };
     throw Object.assign(failure, { usage: measured.attempts?.length ? measured : { ...measured, attempts: [{ ...measured, provider: provider as "openrouter" | "gemini" | "gateway" | "nvidia", model: cleanModelId(model.id) }] } });
   }
-}
-
-
-/** Wrapper legado com fallback explícito, limitado a três chamadas físicas. */
-export async function websiteChat(
-  models: WebsiteModel[],
-  body: Record<string, unknown>,
-  signal: AbortSignal,
-  onRetry?: (modelId: string, attempt: number, maxAttempts: number, waitSeconds: number) => void
-): Promise<WebsiteChatResult> {
-  let usage: AiUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-  let lastError: Error = new Error("Nenhum modelo compatível disponível.");
-
-  // Primeiro: tenta até 3x no modelo primário com retry
-  const primaryModel = models[0];
-  if (primaryModel) {
-    signal.throwIfAborted();
-    try {
-      const result = await attemptWithRetry(
-        primaryModel,
-        body,
-        signal,
-        3,
-        (attempt, waitSeconds) => {
-          onRetry?.(primaryModel.id, attempt, 3, waitSeconds);
-        }
-      );
-      return { ...result, usage: addAiUsage(usage, result.usage) };
-    } catch (error) {
-      const failedUsage = aiUsageFromError(error);
-      if (failedUsage) usage = addAiUsage(usage, failedUsage);
-      lastError = error instanceof Error ? error : new Error("Provedor indisponível.");
-      if (signal.aborted || (error instanceof ProviderHttpError && error.status === 400)) {
-        throw Object.assign(lastError, { usage });
-      }
-    }
-  }
-
-  // Segundo: fallback para outros modelos (1 tentativa cada)
-  for (const model of models.slice(1, 3)) {
-    signal.throwIfAborted();
-    try {
-      const result = await websiteChatAttempt(model, body, signal);
-      return { ...result, usage: addAiUsage(usage, result.usage) };
-    } catch (error) {
-      const failedUsage = aiUsageFromError(error);
-      if (failedUsage) usage = addAiUsage(usage, failedUsage);
-      lastError = error instanceof Error ? error : new Error("Provedor indisponível.");
-      if (signal.aborted || (error instanceof ProviderHttpError && error.status === 400)) throw Object.assign(lastError, { usage });
-    }
-  }
-  throw Object.assign(lastError, { usage });
 }
 
 export interface ImageGenerationProvider {

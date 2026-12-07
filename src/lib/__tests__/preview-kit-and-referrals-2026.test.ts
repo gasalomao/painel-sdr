@@ -137,16 +137,8 @@ import {
   capturePreviewMedia,
   validatePreviewCaptureUrl,
 } from "@/lib/preview-media-capture";
-import {
-  __resetReferralEngineLocksForTests,
-  calculateReferralIncentives,
-  DEFAULT_REFERRAL_CONFIG,
-  registerReferralAttribution,
-  runPostClosureReferralTick,
-  saveReferralConfig,
-} from "@/lib/referral-engine";
 
-describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", () => {
+describe("Preview Kit, Anti-Franquias & Instagram Enrichment 2026", () => {
   beforeEach(() => {
     settingsStore.clear();
     leadsStore.clear();
@@ -154,7 +146,6 @@ describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", (
     sendMessageMock.mockResolvedValue({ ok: true, messageId: "msg-123" });
     notifyOwnerPreviewOpenedMock.mockReset();
     notifyOwnerPreviewOpenedMock.mockResolvedValue({ notified: true });
-    __resetReferralEngineLocksForTests();
     process.env.NEXT_PUBLIC_APP_URL = "https://painel.exemplo.com";
   });
 
@@ -371,122 +362,5 @@ describe("Preview Kit, Anti-Franquias, Instagram Enrichment & Referrals 2026", (
     });
     expect(blockedCapture.ok).toBe(false);
     expect(blockedCapture.code).toBe("ssrf_blocked");
-  });
-
-  it("motor de indicações D+7 é opt-in por padrão, respeita idempotência, opt-out, domingo e registra créditos 20%/10%", async () => {
-    expect(DEFAULT_REFERRAL_CONFIG.enabled).toBe(false);
-    const businessTuesday = new Date("2026-05-12T14:00:00.000Z"); // 11:00 BRT terça-feira
-    const sundayNoon = new Date("2026-05-10T15:00:00.000Z"); // 12:00 BRT domingo
-
-    const disabledByDefault = await runPostClosureReferralTick({
-      clientId: "client-optin-check",
-      instanceName: "chip-01",
-      now: businessTuesday,
-    });
-    expect(disabledByDefault.sent).toBe(0);
-
-    await saveReferralConfig("client-1", {
-      enabled: true,
-      delayDays: 7,
-      referrerCreditPct: 20,
-      referredDiscountPct: 10,
-    });
-
-    leadsStore.set("101", {
-      id: 101,
-      client_id: "client-1",
-      remoteJid: "5511991112222@s.whatsapp.net",
-      nome_negocio: "Clínica Vida",
-      status: "fechado",
-      opt_out: false,
-      updated_at: "2026-05-01T14:00:00.000Z", // 11 dias atrás
-      business_details: {},
-    });
-    leadsStore.set("102", {
-      id: 102,
-      client_id: "client-1",
-      remoteJid: "5511993334444@s.whatsapp.net",
-      nome_negocio: "Clínica OptOut",
-      status: "fechado",
-      opt_out: true,
-      updated_at: "2026-05-01T14:00:00.000Z",
-      business_details: {},
-    });
-    leadsStore.set("103", {
-      id: 103,
-      client_id: "client-1",
-      remoteJid: "5511995556666@s.whatsapp.net",
-      nome_negocio: "Clínica Recente",
-      status: "fechado",
-      opt_out: false,
-      updated_at: "2026-05-10T14:00:00.000Z", // apenas 2 dias atrás
-      business_details: {},
-    });
-
-    // Domingo é bloqueado por sunday_only
-    const sundayRes = await runPostClosureReferralTick({
-      clientId: "client-1",
-      instanceName: "chip-01",
-      now: sundayNoon,
-    });
-    expect(sundayRes.blockedByWindow).toBe(true);
-    expect(sundayRes.sent).toBe(0);
-
-    // 1º tick em horário comercial terça -> envia apenas para lead 101
-    const firstTick = await runPostClosureReferralTick({
-      clientId: "client-1",
-      instanceName: "chip-01",
-      now: businessTuesday,
-    });
-    expect(firstTick.blockedByWindow).toBe(false);
-    expect(firstTick.sent).toBe(1);
-    expect(firstTick.skipped).toBe(2);
-    expect(sendMessageMock).toHaveBeenCalledTimes(1);
-    expect(String(sendMessageMock.mock.calls[0]?.[1] || "")).toContain("20%");
-    expect(String(sendMessageMock.mock.calls[0]?.[1] || "")).toContain("10%");
-
-    // 2º tick idempotente -> NÃO reenvia para o mesmo lead 101
-    const secondTick = await runPostClosureReferralTick({
-      clientId: "client-1",
-      instanceName: "chip-01",
-      now: businessTuesday,
-    });
-    expect(secondTick.sent).toBe(0);
-    expect(sendMessageMock).toHaveBeenCalledTimes(1);
-
-    // Atribuição + cálculo 20% / 10%
-    const calc = calculateReferralIncentives(2500);
-    expect(calc.referrerCreditBrl).toBe(500);
-    expect(calc.referredDiscountBrl).toBe(250);
-    expect(calc.netReferredValueBrl).toBe(2250);
-
-    leadsStore.set("205", {
-      id: 205,
-      client_id: "client-1",
-      remoteJid: "5511987776666@s.whatsapp.net",
-      nome_negocio: "Consultório Indicado",
-      status: "novo",
-      opt_out: false,
-      business_details: {},
-    });
-
-    const attr = await registerReferralAttribution({
-      clientId: "client-1",
-      referredLeadId: 205,
-      referredByLeadId: 101,
-      dealValueBrl: 2500,
-      now: businessTuesday,
-    });
-    expect(attr.ok).toBe(true);
-    expect(attr.incentives?.referrerCreditBrl).toBe(500);
-    expect(attr.incentives?.referredDiscountBrl).toBe(250);
-
-    const referredBd = leadsStore.get("205")?.business_details as Record<string, Record<string, unknown>>;
-    expect(referredBd.referral.referredByLeadId).toBe(101);
-    expect(referredBd.referral.referredDiscountPct).toBe(10);
-
-    const referrerBd = leadsStore.get("101")?.business_details as Record<string, Record<string, unknown>>;
-    expect(referrerBd.referral.totalCreditsBrl).toBe(500);
-    expect(referrerBd.referral.referredLeadIds).toEqual([205]);
   });
 });

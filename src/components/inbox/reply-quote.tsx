@@ -2,7 +2,6 @@
 
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { Message } from "@/types";
 
 export interface ReplyDraft {
   id: string;
@@ -61,25 +60,4 @@ export function ReplyQuote({
       )}
     </div>
   );
-}
-
-/** Constrói o texto do rascunho de resposta (quote) */
-export function buildReplyPreview(message: Message): string {
-  if (message.content_text) return message.content_text;
-  switch (message.content_type) {
-    case "image":
-      return "📷 Foto";
-    case "video":
-      return "🎥 Vídeo";
-    case "audio":
-      return "🎤 Áudio";
-    case "document":
-      return "📄 Documento";
-    case "location":
-      return "📍 Localização";
-    case "template":
-      return "Template";
-    default:
-      return "Mensagem";
-  }
 }

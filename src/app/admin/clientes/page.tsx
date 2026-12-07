@@ -43,9 +43,8 @@ type Client = {
   created_at: string;
 };
 
-// Derivado diretamente de `src/lib/saas-policy.ts`, excluindo features admin-only
-// e `historico` (rota interna em deprecação no Lote 5).
-const FEATURE_LIST = SAAS_CLIENT_CONFIGURABLE_FEATURES.filter((f) => f.key !== "historico");
+// Derivado diretamente de `src/lib/saas-policy.ts`, excluindo features admin-only.
+const FEATURE_LIST = SAAS_CLIENT_CONFIGURABLE_FEATURES;
 
 // Modelos vêm 100% em tempo real de /api/ai-models. Sem default hardcoded —
 // quando o admin cria um cliente novo, o modelo arranca vazio e o componente

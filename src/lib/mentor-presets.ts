@@ -5,12 +5,6 @@
 export const MENTOR_2STEP_TEMPLATE =
   "{Oi|Olá}, tudo bem? Falo com {a equipe da|o pessoal da|o responsável pela} {{nome_empresa}}?";
 
-export const MENTOR_2STEP_VARIANTS = [
-  "{Oi|Olá}, tudo bem? Falo com {a equipe da|o pessoal da|o responsável pela} {{nome_empresa}}?",
-  "{{saudacao}}! Tudo bem? Aí é da {{nome_empresa}}?",
-  "Oi, {{saudacao_lower}}, tudo certo? É o WhatsApp da {{nome_empresa}}?",
-];
-
 export const MENTOR_VIDEO_PRAISE_TEMPLATE =
   "{{saudacao}}! Tudo bem? Vi vocês no Google com nota {{avaliacao}} ({{reviews}} avaliações), parabéns pelo trabalho da {{empresa_curta}}! Hoje os clientes chegam mais pelo WhatsApp ou Instagram?";
 
@@ -258,52 +252,9 @@ export const MENTOR_KANBAN_PRESET: MentorKanbanColumnSpec[] = [
   { status_key: "perdido", label: "Perdido / Recusa", color: "#ef4444", order_index: 7, is_terminal: true },
 ];
 
-export const SARAH_INSTAGRAM_FOLLOWUP_24H_TEMPLATE =
-  "Oi {{empresa_curta}}! Só passando rapidinho antes de encerrar por aqui — faz sentido eu montar aquela prévia gratuita do site pra você conferir pelo WhatsApp?";
-
-export const SARAH_INSTAGRAM_CHANNEL_INSTRUCTIONS = `REGRAS DE ATENDIMENTO NO INSTAGRAM DIRECT (SARAH AUTÔNOMA):
-1. A conversa começou no Instagram DM (o cliente já aceitou e respondeu — a janela oficial de 24h está aberta).
-2. Escreva respostas curtas e naturais de DM (2–3 linhas, limite rígido de 950 caracteres, sem asteriscos).
-3. TRANSCRIPTION-ONLY: se o cliente mandar áudio, você recebe a transcrição completa e deve responder SEMPRE em texto (nunca envie áudio no Instagram).
-4. CONDUÇÃO FASE 1 SEM DUPLA FRICÇÃO: valide o trabalho no Instagram usando a lógica vitrine vs. balcão e oferte diretamente a prévia gratuita sem compromisso para ele comparar no celular.
-5. PONTE INSTAGRAM -> WHATSAPP: quando o cliente aceitar ver a prévia, convide-o com naturalidade para o WhatsApp (usando o link wa.me do nosso chip ou confirmando o número dele); se ele preferir ficar pelo Instagram, conduza normalmente por aqui sem insistir.
-6. FASE 2 (PÓS-PRÉVIA): nunca negocie valores antes da prévia; após entregar o link, consulte \`consultar_cardapio_proposta\` (3 Caminhos) e agende a call rápida de 15 minutos.`;
-
 export interface SarahInstagramChannelPresetOptions {
   bridgeToWhatsapp?: boolean;
   bridgeWhatsappPhone?: string | null;
   leadPhone?: string | null;
   maxChars?: number;
-}
-
-export function buildSarahInstagramChannelInstructions(
-  opts?: SarahInstagramChannelPresetOptions,
-): string {
-  const maxChars = Math.max(200, Math.min(950, Number(opts?.maxChars) || 950));
-  const lines: string[] = [
-    `Atendimento via Instagram DM (limite máximo: ${maxChars} caracteres por mensagem, resposta sempre em texto).`,
-    "Valide em 1 frase a presença atual no Instagram (vitrine vs. balcão) e oferte direto a prévia gratuita sem compromisso.",
-    "Antes da prévia não fale valores; após entregar o link, use consultar_cardapio_proposta (3 Caminhos) e conduza para a call de 15 min.",
-  ];
-
-  if (opts?.bridgeToWhatsapp !== false) {
-    const cleanWa = String(opts?.bridgeWhatsappPhone || "").replace(/\D/g, "");
-    const cleanLead = String(opts?.leadPhone || "").replace(/\D/g, "");
-    if (cleanWa.length >= 10) {
-      const fullWa = cleanWa.startsWith("55") || cleanWa.length > 11 ? cleanWa : `55${cleanWa}`;
-      lines.push(
-        `Ao confirmar interesse na prévia, ofereça continuar pelo WhatsApp enviando https://wa.me/${fullWa}?text=${encodeURIComponent("Oi! Vim do Instagram sobre a prévia do site")} (ou peça o WhatsApp do lead se preferir).`,
-      );
-    } else if (cleanLead.length >= 10) {
-      lines.push(
-        `Ao confirmar interesse na prévia, pergunte se pode enviar a prévia interativa no WhatsApp ${cleanLead} ou em outro número direto.`,
-      );
-    } else {
-      lines.push(
-        "Ao confirmar interesse na prévia, peça o WhatsApp do lead para enviar a prévia interativa com vídeo (e se preferir ficar no Instagram, atenda normalmente).",
-      );
-    }
-  }
-
-  return lines.join("\n");
 }

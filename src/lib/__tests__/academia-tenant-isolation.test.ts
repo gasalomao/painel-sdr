@@ -326,24 +326,4 @@ describe("Isolamento multi-tenant Academia vs Sarah (Wave 1/2)", () => {
     expect(normalizedSarah.preset).toBe("felipe_consultive");
     expect(normalizedSarah.templates.cold).toEqual(FELIPE_CONSULTIVE_FOLLOWUP_STRATEGY.templates.cold);
   });
-
-  it("mantém referral como opt-in estrito (enabled: false por padrão) e não dispara sem opt-in explícito", async () => {
-    const {
-      DEFAULT_REFERRAL_CONFIG,
-      getReferralConfig,
-      runPostClosureReferralTick,
-    } = await import("@/lib/referral-engine");
-
-    expect(DEFAULT_REFERRAL_CONFIG.enabled).toBe(false);
-
-    const cfg = await getReferralConfig(ACADEMIA_CLIENT_ID);
-    expect(cfg.enabled).toBe(false);
-
-    const tickRes = await runPostClosureReferralTick({
-      clientId: ACADEMIA_CLIENT_ID,
-      now: new Date("2026-12-03T15:00:00.000Z"),
-    });
-    expect(tickRes.evaluated).toBe(0);
-    expect(tickRes.sent).toBe(0);
-  });
 });

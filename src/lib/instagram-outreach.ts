@@ -253,47 +253,6 @@ export function buildInstagramDmOpenUrl(
   return `https://www.instagram.com/${clean}/`;
 }
 
-function formatBrazilPhoneDisplay(rawPhone: string): string | null {
-  const digits = String(rawPhone || "").replace(/\D/g, "");
-  if (digits.length < 10) return null;
-  const local = digits.startsWith("55") && digits.length >= 12 ? digits.slice(2) : digits;
-  if (local.length === 11) {
-    return `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`;
-  }
-  if (local.length === 10) {
-    return `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
-  }
-  return rawPhone.trim();
-}
-
-/**
- * Monta a mensagem de ponte estratégica Instagram -> WhatsApp (somente pós-resposta, dentro da janela 24h).
- * Quando há número do chip WA saudável, gera link `wa.me` para atrair INBOUND orgânico (aquece o chip de graça!).
- */
-export function buildSarahInstagramBridgeMessage(params: {
-  companyName: string;
-  whatsappNumber?: string | null;
-  leadPhone?: string | null;
-}): string {
-  const shortName =
-    cleanShortCompanyName(params.companyName) || String(params.companyName || "").trim() || "vocês";
-
-  const chipDigits = String(params.whatsappNumber || "").replace(/\D/g, "");
-  if (chipDigits.length >= 10) {
-    const fullChip = chipDigits.startsWith("55") || chipDigits.length > 11 ? chipDigits : `55${chipDigits}`;
-    const prefilledText = `Oi! Vim do Instagram sobre a prévia gratuita da ${shortName}`;
-    const waLink = `https://wa.me/${fullChip}?text=${encodeURIComponent(prefilledText)}`;
-    return `Perfeito! Já vou pedir pro time montar a prévia da ${shortName} usando as fotos do Google e daqui do perfil. Como a prévia interativa com vídeo abre bem melhor no WhatsApp, me dá um "oi" lá que já te envio assim que ficar pronta: ${waLink} (ou se preferir, me passa seu WhatsApp aqui que eu te chamo!).`;
-  }
-
-  const formattedLeadPhone = params.leadPhone ? formatBrazilPhoneDisplay(params.leadPhone) : null;
-  if (formattedLeadPhone) {
-    return `Perfeito! Já vou preparar a prévia gratuita da ${shortName}. Como ela tem versão interativa e vídeo no celular, posso te enviar no WhatsApp ${formattedLeadPhone} assim que ficar pronta, ou prefere outro número direto seu?`;
-  }
-
-  return `Perfeito! Já vou preparar a prévia gratuita da ${shortName}. Como a prévia interativa com vídeo abre muito melhor no celular pelo WhatsApp, qual número com DDD eu te envio assim que ficar pronta?`;
-}
-
 /**
  * Avalia os limites do Instagram Reputation Governor Anti-Ban (Rota 2 / controle de ritmo seguro).
  *  - Conta nova (< 30d): 0 DMs automatizadas (bloqueado)

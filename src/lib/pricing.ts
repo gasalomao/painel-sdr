@@ -366,11 +366,6 @@ export async function ensureFxRate(force = false): Promise<FxState> {
   return fxInflight;
 }
 
-/** Sync — assume cache já carregado. Use depois de await ensureFxRate(). */
-export function getFxRateSync(): number {
-  return fxMemCache?.rate ?? FX_FALLBACK;
-}
-
 /** Converte custo USD pra BRL usando cotação atual. */
 /** Estado do câmbio pra UI mostrar (origem, idade, cotação). */
 export async function getFxState(): Promise<{ rate: number; fetchedAt: number; source: string; ageMinutes: number }> {

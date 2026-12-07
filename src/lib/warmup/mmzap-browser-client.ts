@@ -214,10 +214,6 @@ export function isMmzapWorkerConfigured(): boolean {
   return configured;
 }
 
-export async function isMmzapWorkerConfiguredAsync(force = false): Promise<boolean> {
-  return ensureMmzapWorkerConfigured(force);
-}
-
 async function callMmzapWorker<T>(
   path: string,
   method: "GET" | "POST" | "DELETE",

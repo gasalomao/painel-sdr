@@ -72,12 +72,6 @@ const ORGANIC_IMAGE_DIMENSIONS: ReadonlyArray<{ width: number; height: number }>
 ];
 
 /**
- * Flag explícita: geração de PNG geométrico sintético está DESABILITADA no motor
- * Meta-Aware para não emitir mídia sem EXIF/câmera em conversas 1x1 de aquecimento.
- */
-export const WARMUP_SYNTHETIC_IMAGES_DISABLED = true;
-
-/**
  * @deprecated Desabilitado no aquecedor Meta-Aware (PNG geométrico sintético sem EXIF
  * cria assinatura artificial no WhatsApp). Mantido apenas para retrocompatibilidade
  * de contratos legados; o motor de aquecimento não envia mais imagens sintéticas.

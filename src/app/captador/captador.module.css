@@ -338,16 +338,6 @@
   cursor: not-allowed;
 }
 
-.consoleFeed {
-  background: #111813;
-  border: 1px solid #28332b;
-  border-radius: 8px;
-  padding: 12px;
-  font-family: var(--font-mono), monospace;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
 @media (max-width: 639px) {
   .presetGrid {
     grid-template-columns: minmax(0, 1fr);

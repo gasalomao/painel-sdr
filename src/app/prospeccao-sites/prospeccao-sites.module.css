@@ -113,9 +113,8 @@
 .filterSection { padding: 20px 0; margin: 22px 0; border-block: 1px solid var(--color-border); }
 .filterSection > * + * { margin-top: 14px; }
 .filterSection > div:first-child label { margin-bottom: 0; }
-.filterSection :is(.checkboxRow, label:has(> input[type="checkbox"])) { display: flex; min-height: 42px; justify-content: space-between; align-items: center; gap: 14px; width: 100%; padding: 8px 10px; margin-bottom: 0; border-radius: 6px; color: #d9e2dc; font-size: 13px; font-weight: 400; cursor: pointer; }
-.filterSection :is(.checkboxRow, label:has(> input[type="checkbox"])):hover { background: #25312a; }
-.filterSection .checkboxRow + .checkboxRow { margin-top: 3px; }
+.filterSection label:has(> input[type="checkbox"]) { display: flex; min-height: 42px; justify-content: space-between; align-items: center; gap: 14px; width: 100%; padding: 8px 10px; margin-bottom: 0; border-radius: 6px; color: #d9e2dc; font-size: 13px; font-weight: 400; cursor: pointer; }
+.filterSection label:has(> input[type="checkbox"]):hover { background: #25312a; }
 .advancedOptions { padding: 12px 0; border-block: 1px solid var(--color-border); }
 .advancedOptions > summary { display: flex; align-items: center; gap: 8px; padding: 7px 0; color: #b8cebf; font-size: 13px; font-weight: 500; cursor: pointer; list-style: none; }
 .advancedOptions > summary::-webkit-details-marker { display: none; }

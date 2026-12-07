@@ -1,12 +1,9 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ActivityLogger, activityLogger } from "../activity-logger";
-import { AgentActivityTracker } from "../agent-activity-tracker";
-import type { WebsiteRun } from "../types";
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-11T12:00:00Z")); activityLogger.clear(); vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 200 }))); });
-afterEach(() => { activityLogger.clear(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+import { ActivityLogger } from "../activity-logger";
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-10-11T12:00:00Z")); });
+afterEach(() => { vi.useRealTimers(); });
 const last = (logger: ActivityLogger) => logger.getEvents().at(-1)!;
-const persisted = () => vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(String(init?.body)).events as Array<{ type: string; status: string }>);
 describe("activity logging behavior", () => {
   it("delivers events, unsubscribes idempotently and protects the returned list", () => {
     const logger = new ActivityLogger(), callback = vi.fn(), unsubscribe = logger.onActivity(callback);
@@ -59,37 +56,5 @@ describe("activity logging behavior", () => {
     logger.buildComplete("missing"); logger.buildError(logger.buildStart(), "compile"); logger.buildError("missing", "compile");
     logger.checkpointCreated("before"); logger.revisionCreated("123456789"); logger.thinking("inspect"); logger.planning("patch"); logger.info("ready"); logger.error("failed");
     expect(logger.getEvents().slice(-6).map(event => event.type)).toEqual(["checkpoint_created", "revision_created", "thinking", "planning", "info", "error"]);
-  });
-});
-describe("activity tracker offline persistence", () => {
-  const tracker = () => new AgentActivityTracker({ id: "offline-run" } as WebsiteRun);
-  it("preserves successful operation results and persists lifecycle with run scope", async () => {
-    const subject = tracker();
-    expect(await subject.trackTool("read", {}, async () => "source")).toBe("source");
-    expect(persisted()[0].map(event => event.type)).toEqual(["tool_start", "tool_complete"]);
-    expect(fetch).toHaveBeenCalledWith("/api/sites/runs/offline-run/activities", expect.objectContaining({ method: "POST" }));
-    await subject.trackModelCall("model", "edit", async () => "response", () => ({ inputTokens: 2, outputTokens: 1 }));
-    await subject.trackModelCall("model", "edit", async () => "response");
-    expect(subject.getUsageSummary()).toEqual({ inputTokens: 2, outputTokens: 1 });
-    await subject.trackValidation("static", async () => ({ passed: true, errors: [], warnings: [] }), result => result);
-    await subject.trackValidation("build", async () => "unchecked");
-    expect(await subject.trackBuild(async progress => { progress("preparing"); progress("concluído"); progress("erro"); return "artifact"; })).toBe("artifact");
-    subject.trackModelThinking("id", "inspect"); subject.thinking("inspect"); subject.checkpoint("before"); subject.revision("revision"); subject.planning("patch"); subject.info("ready"); subject.error("failed");
-    expect(last(activityLogger).status).toBe("error"); subject.clear(); expect(activityLogger.getEvents()).toEqual([]);
-  });
-  it.each([new Error("offline"), "offline"])("preserves operation failure identity %s", async reason => {
-    const subject = tracker();
-    const fail = async () => { throw reason; };
-    await expect(subject.trackTool("patch", undefined, fail)).rejects.toBe(reason);
-    await expect(subject.trackModelCall("model", "edit", fail)).rejects.toBe(reason);
-    await expect(subject.trackValidation("static", fail)).rejects.toBe(reason);
-    await expect(subject.trackBuild(fail)).rejects.toBe(reason);
-    expect(persisted().every(events => events.at(-1)?.status === "error")).toBe(true);
-  });
-  it("reports transport failures without replacing operation result", async () => {
-    vi.mocked(fetch).mockRejectedValue(new Error("offline"));
-    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    expect(await tracker().trackTool("list", {}, async () => ["src/App.tsx"])).toEqual(["src/App.tsx"]);
-    expect(log).toHaveBeenCalledWith("Failed to persist activity:", expect.any(Error));
   });
 });

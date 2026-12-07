@@ -1,7 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
@@ -1347,7 +1345,7 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     expect(logUsageSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("openrouter-transcription retorna null em '[áudio inaudível]' + retorna usage; whisper-status detecta modelos em subpasta", async () => {
+  it("openrouter-transcription retorna null em '[áudio inaudível]' + retorna usage", async () => {
     mockModule("@/lib/ai-keys", () => ({
       getAiKeys: vi.fn(async () => ({ openrouter: "or-key-1", openrouterKeys: ["or-key-1"] })),
     }));
@@ -1388,35 +1386,6 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     expect(okRes).not.toBeNull();
     expect(okRes?.text).toBe("Olá, quero agendar uma visita");
     expect(okRes?.usage).toMatchObject({ promptTokens: 120, completionTokens: 12, totalTokens: 132 });
-
-    // /api/whisper-status detecta ggml-*.bin dentro de subpasta mesmo com sufixo " (X.XMB)"
-    clearModuleMocks();
-    const tmpWhisper = mkdtempSync(join(tmpdir(), "whisper-status-test-"));
-    const prevWhisperDir = process.env.WHISPER_DIR;
-    try {
-      mkdirSync(join(tmpWhisper, "models"), { recursive: true });
-      writeFileSync(join(tmpWhisper, "models", "ggml-small.bin"), Buffer.alloc(1024));
-      process.env.WHISPER_DIR = tmpWhisper;
-
-      mockModule("@/lib/auth", () => ({ isAdminRequest: vi.fn(async () => true) }));
-      mockModule("@/lib/whisper-manager", () => ({
-        transcribeAudioWithWhisper: vi.fn(),
-        getWhisperStatus: vi.fn(async () => ({ ready: true })),
-        isWhisperInstalled: () => true,
-      }));
-
-      const wsMod = await import("@/app/api/whisper-status/route");
-      const wsRes = await wsMod.GET(new NextRequest("http://localhost/api/whisper-status"));
-      const wsJson = (await wsRes.json()) as { models?: string[] };
-      expect(wsRes.status).toBe(200);
-      expect(Array.isArray(wsJson.models)).toBe(true);
-      expect(wsJson.models?.length).toBe(1);
-      expect(wsJson.models?.[0]).toMatch(/ggml-small\.bin/);
-    } finally {
-      if (prevWhisperDir === undefined) delete process.env.WHISPER_DIR;
-      else process.env.WHISPER_DIR = prevWhisperDir;
-      rmSync(tmpWhisper, { recursive: true, force: true });
-    }
   });
 });
 

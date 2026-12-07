@@ -402,40 +402,6 @@ export async function checkHttpHealth(url: string): Promise<{ status: number; re
 }
 
 /**
- * Compatibilidade: inspeção DOM no viewport mobile (375x812).
- */
-export async function inspectDomMobile(url: string): Promise<{
-  totalImages: number;
-  brokenImages: string[];
-  whatsappLinks: string[];
-  hasHorizontalOverflow: boolean;
-  title: string;
-  hasH1: boolean;
-  screenshotBase64?: string;
-}> {
-  const [audit] = await auditViewports(url, ["mobile"], "mobile");
-  if (!audit) {
-    return {
-      totalImages: 0,
-      brokenImages: [],
-      whatsappLinks: [],
-      hasHorizontalOverflow: false,
-      title: "",
-      hasH1: false,
-    };
-  }
-  return {
-    totalImages: audit.totalImages,
-    brokenImages: audit.brokenImages,
-    whatsappLinks: audit.whatsappLinks,
-    hasHorizontalOverflow: audit.hasHorizontalOverflow,
-    title: audit.title,
-    hasH1: audit.hasH1,
-    screenshotBase64: audit.screenshotBase64,
-  };
-}
-
-/**
  * Camada 3: Crítica Estética e Funcional via LLM Vision (Checklist Impeccable).
  * Fail-closed: retorna score 0 se screenshot estiver ausente ou se todos os provedores falharem.
  */

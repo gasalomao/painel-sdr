@@ -225,26 +225,6 @@ export function isPreflightCompleteForCohort(
   return true;
 }
 
-export function mapMetaFsmToLegacyStage(state: MetaFsmState): WarmupStage {
-  switch (state) {
-    case "S0_PREFLIGHT":
-    case "S1_QR_QUARANTINE":
-    case "S2_SEEDING":
-    case "D3_QUARANTINED":
-    case "D4_RETIRED_BANNED":
-      return 1;
-    case "S3_EXPANSION":
-    case "D2_REHAB":
-      return 2;
-    case "S4_INBOUND_ACTIVE":
-    case "S5_OUTBOUND_RAMP":
-    case "D1_THROTTLED":
-      return 3;
-    case "S6_VETERAN_STEADY":
-      return 4;
-  }
-}
-
 export function getMetaStagePolicy(state: MetaFsmState): MetaStagePolicy {
   switch (state) {
     case "S0_PREFLIGHT":

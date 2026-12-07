@@ -229,11 +229,3 @@ export async function isSitePreviewAllowedForLead(
   const map = await resolveSitePreviewPolicyForLeads(clientId, [remoteJid], nowMs);
   return map.get(String(remoteJid || "").trim()) === true;
 }
-
-/**
- * Legado: mantém a leitura da coluna `automations.site_generation_enabled`
- * coerente com a política derivada (usado nas rotas de criação).
- */
-export function automationSourceBlocksPreview(source?: string | null): boolean {
-  return source === "prospeccao-sites";
-}

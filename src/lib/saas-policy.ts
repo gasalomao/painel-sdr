@@ -39,7 +39,6 @@ export const SAAS_RESTRICTED_FEATURES = [
   "organizador",
   "tokens",
   "configuracoes",
-  "historico",
 ] as const;
 
 export const ALL_SAAS_FEATURES = [
@@ -87,7 +86,6 @@ export const SAAS_FEATURE_LABELS: Record<SaasFeatureKey, string> = {
   organizador: "Organizador IA",
   tokens: "Tokens IA",
   configuracoes: "Configurações",
-  historico: "Histórico IA",
 };
 
 /**
@@ -123,7 +121,6 @@ export const PATH_TO_FEATURE: Record<string, string> = {
   "/tokens": "tokens",
   "/organizador": "organizador",
   "/configuracoes": "configuracoes",
-  "/historico-ia": "historico",
 };
 
 export function isRestrictedFeature(feature: string): boolean {

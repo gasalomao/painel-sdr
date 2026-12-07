@@ -204,7 +204,7 @@ describe("saas-policy: flags restritas e presets de plano", () => {
     expect(DEFAULT_SAAS_CLIENT_FEATURES.organizador).toBe(false);
     expect(DEFAULT_SAAS_CLIENT_FEATURES.tokens).toBe(false);
     expect(DEFAULT_SAAS_CLIENT_FEATURES.configuracoes).toBe(false);
-    expect(DEFAULT_SAAS_CLIENT_FEATURES.historico).toBe(false);
+    expect(DEFAULT_SAAS_CLIENT_FEATURES.historico).toBeUndefined();
     expect(DEFAULT_SAAS_CLIENT_FEATURES.chat).toBe(true);
     expect(DEFAULT_SAAS_CLIENT_FEATURES.agente).toBe(true);
     expect(DEFAULT_SAAS_CLIENT_FEATURES.whatsapp).toBe(true);
@@ -215,7 +215,7 @@ describe("saas-policy: flags restritas e presets de plano", () => {
     expect(PATH_TO_FEATURE["/prospeccao-sites"]).toBe("prospeccao_sites");
     expect(PATH_TO_FEATURE["/calendario"]).toBe("calendario");
     expect(PATH_TO_FEATURE["/follow-up-control"]).toBe("followup");
-    expect(PATH_TO_FEATURE["/historico-ia"]).toBe("historico");
+    expect(PATH_TO_FEATURE["/historico-ia"]).toBeUndefined();
   });
 
   it("isFeatureEnabledForSession falha fechado em módulos restritos, liberado apenas para admin real ou flag explícita", () => {

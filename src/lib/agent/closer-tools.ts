@@ -12,7 +12,6 @@ import {
   type ProposalStudioTemplate,
 } from "@/lib/proposals";
 import { formatBrl } from "@/lib/proposals-shared";
-import { maskJid } from "@/lib/pii";
 import { buildLeadJidCandidates } from "@/lib/jid-utils";
 import type { CallLogEntry } from "@/lib/agent/rag-tool";
 
@@ -880,54 +879,4 @@ export function shouldTriggerPartnerObjectionPtt(
   }
 
   return { shouldTrigger: true, reason: detection.reason || "partner_objection_matched" };
-}
-
-/**
- * Fallback leve de briefing quando `calendar-tools.ts` ainda estiver em merge paralelo.
- */
-export function buildFallbackClosingMeetingBriefing(params: {
-  horario: string;
-  resumo: string;
-  remoteJid: string;
-  isInstagramChannel: boolean;
-  leadRow: Record<string, unknown> | null;
-  contactRow: Record<string, unknown> | null;
-}): Record<string, unknown> {
-  const { horario, resumo, remoteJid, isInstagramChannel, leadRow, contactRow } = params;
-  const rawPhone = String(leadRow?.telefone || remoteJid.replace(/@.*$/, "") || "");
-  const maskedPhone = isInstagramChannel ? maskJid(remoteJid) : maskJid(rawPhone);
-  const bd =
-    leadRow?.business_details && typeof leadRow.business_details === "object"
-      ? (leadRow.business_details as Record<string, unknown>)
-      : {};
-
-  return {
-    lead: {
-      decisor: String(leadRow?.owner_name || contactRow?.push_name || "Decisor"),
-      empresa: String(leadRow?.nome_negocio || contactRow?.push_name || "Empresa"),
-      ramo: String(leadRow?.ramo_negocio || leadRow?.categoria || ""),
-      canal: isInstagramChannel ? "instagram" : "whatsapp",
-      contatoMascarado: maskedPhone,
-    },
-    dorDiagnostico: {
-      resumo: resumo || "Alinhamento final e fechamento da proposta.",
-      websiteAtual: String(leadRow?.website || ""),
-    },
-    previaEngajamento: {
-      linkPrevia: leadRow?.link_previa || null,
-      previaStatus: leadRow?.previa_status || null,
-    },
-    objecoesTratadas: {
-      partnerPttSent: Boolean(bd.partner_ptt_sent_at),
-    },
-    interesseComercial: {
-      servicosInteresse: Array.isArray(bd.servicos_interesse) ? bd.servicos_interesse : [],
-      indicacao: bd.referral || null,
-    },
-    acessoRapido: {
-      horarioCombinado: horario,
-      duracaoMinutos: 15,
-      chatDeepLink: `/chat?jid=${encodeURIComponent(remoteJid)}`,
-    },
-  };
 }

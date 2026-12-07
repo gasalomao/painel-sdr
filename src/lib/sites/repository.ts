@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { getCleanStarterFiles, getStarterFiles, WEBSITE_FIXED_FILES } from "./starter";
+import { getCleanStarterFiles, WEBSITE_FIXED_FILES } from "./starter";
 import { normalizeWebsitePath, validateFiles } from "./validation";
 import { assertUuid, getSitesDb, objectBody, onlyFields, requireSitesProject, SitesError, textField } from "./server";
 import type { WebsiteClientContext, WebsiteFiles, WebsiteMessage, WebsiteProject, WebsiteRevision, WebsiteRun } from "./types";
@@ -254,13 +254,4 @@ export async function listMessages(clientId: string, projectId: string): Promise
     .eq("client_id", clientId).eq("project_id", projectId).not("content", "like", "[site-checkpoint:%").order("created_at", { ascending: false }).limit(200);
   databaseError(error);
   return (data ?? []).reverse() as WebsiteMessage[];
-}
-
-export async function claimRun(clientId: string, projectId: string, runId: string, workerId: string, leaseSeconds = 120): Promise<WebsiteRun | null> {
-  [clientId, projectId, runId, workerId].forEach(assertUuid);
-  const { data, error } = await getSitesDb().rpc("website_claim_run", {
-    p_client_id: clientId, p_project_id: projectId, p_run_id: runId, p_worker_id: workerId, p_lease_seconds: leaseSeconds,
-  });
-  databaseError(error);
-  return data as WebsiteRun | null;
 }

@@ -106,35 +106,3 @@ function compactUserMessage(msg: Message): Message {
 
   return msg;
 }
-
-/**
- * Compacta especificamente histórico de tool calls para economizar tokens.
- */
-export function compactToolHistory(messages: Message[]): Message[] {
-  const seenTools = new Map<string, number>(); // tool_name -> count
-
-  return messages.map(msg => {
-    if (msg.role === "tool") {
-      try {
-        const parsed = typeof msg.content === "string" ? JSON.parse(msg.content) : msg.content;
-        const toolName = parsed.tool || "unknown";
-
-        const count = (seenTools.get(toolName) ?? 0) + 1;
-        seenTools.set(toolName, count);
-
-        // Se já vimos essa tool 3+ vezes, compacta agressivamente
-        if (count >= 3) {
-          return {
-            ...msg,
-            content: JSON.stringify({
-              tool: toolName,
-              result: "[resultado omitido - tool repetida]"
-            })
-          };
-        }
-      } catch {}
-    }
-
-    return msg;
-  });
-}

@@ -338,13 +338,6 @@ export interface WarmupVoiceSampleResult {
   sha256: string;
 }
 
-export function getWarmupVoiceSampleCount(): number {
-  if (_cachedSamples.length === 0) {
-    getRandomWarmupVoice();
-  }
-  return _cachedSamples.length;
-}
-
 /**
  * Retorna nota de voz Opus real com duração real medida do granule position Ogg (48kHz),
  * hash SHA-256 único por mutação limpa de metadados/serial (sem eco/duplicação de páginas)

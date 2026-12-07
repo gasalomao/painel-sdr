@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
-  LayoutDashboard, Users, MessageSquare, MapPin, Smartphone, History,
+  LayoutDashboard, Users, MessageSquare, MapPin, Smartphone,
   Bot, Zap, Cpu, LogOut, ArrowLeftRight, Loader2, Shield, ChevronDown,
   CalendarDays, Globe, Coins, Flame, UserCircle, Settings2, Repeat, LayoutTemplate, HardDrive,
 } from "lucide-react";
@@ -25,7 +25,6 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
   "/captador": { title: "Captador Maps", description: "Extração Google Maps", icon: MapPin },
   "/whatsapp": { title: "WhatsApp", description: "Conexão e gerenciamento", icon: Smartphone },
   "/aquecer-chips": { title: "Aquecer Chips", description: "Maturação automática de WhatsApp", icon: Flame },
-  "/historico-ia": { title: "Histórico IA", description: "Logs e decisões da Inteligência Artificial", icon: History },
   "/disparo": { title: "Disparo em Massa", description: "Primeira mensagem automática com intervalo aleatório", icon: Zap },
   "/automacao": { title: "Automação", description: "Captação → disparo → follow-up no piloto automático", icon: Cpu },
   "/calendario": { title: "Calendário", description: "Agendamentos dos leads — sincronizado com Google Calendar", icon: CalendarDays },

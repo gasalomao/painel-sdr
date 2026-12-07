@@ -12,8 +12,6 @@ export const BRAZIL_UFS = [
   "RS", "RO", "RR", "SC", "SP", "SE", "TO"
 ] as const;
 
-export const UF_REGEX = new RegExp(`\\b(${BRAZIL_UFS.join("|")})\\b`, "i");
-
 export const LOGRADOURO_PREFIX = /^(?:·\s*|[-–—]\s*)?(?:r\.|rua\b|av\.?\b|avenida\b|al\.|alameda\b|tr\.|travessa\b|pra[çc]a\b|pc\.|rod\.?\b|rodovia\b|estrada\b|est\.?\b|largo\b|quadra\b|qd\.|bloco\b|conjunto\b|lote\b|via\b|trav\.|beco\b|estradinha\b|passagem\b)/i;
 
 function normalizeKey(str: string): string {

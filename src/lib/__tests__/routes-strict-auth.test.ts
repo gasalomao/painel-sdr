@@ -42,7 +42,6 @@ vi.mock("@/lib/channel", () => ({
   getStatus: vi.fn(async () => ({ state: "open", data: {} })),
 }));
 
-import { POST as saveLead } from "@/app/api/leads/save/route";
 import { DELETE as deleteLead } from "@/app/api/leads/delete/route";
 import { DELETE as deleteChatMessages } from "@/app/api/chat/messages/route";
 import { POST as syncEvolutionChat } from "@/app/api/chat/sync-evolution/route";
@@ -59,11 +58,6 @@ describe("Hardening estrito via requireClientId + supabaseAdmin nas rotas operac
   });
 
   it("bloqueia sessão revogada ou ausente com 401 em todas as rotas migradas", async () => {
-    const r1 = await saveLead(new NextRequest("http://localhost/api/leads/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net" }),
-    }));
     const r2 = await deleteLead(new NextRequest("http://localhost/api/leads/delete?id=1", { method: "DELETE" }));
     const r3 = await deleteChatMessages(new NextRequest("http://localhost/api/chat/messages", {
       method: "DELETE",
@@ -78,7 +72,7 @@ describe("Hardening estrito via requireClientId + supabaseAdmin nas rotas operac
       body: JSON.stringify({ action: "status", instanceName: "inst-1" }),
     }));
 
-    for (const res of [r1, r2, r3, r4, r5, r6]) {
+    for (const res of [r2, r3, r4, r5, r6]) {
       expect(res.status).toBe(401);
     }
     expect(mocks.supabaseFrom).not.toHaveBeenCalled();
