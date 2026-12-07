@@ -87,7 +87,10 @@ vi.mock("@/lib/saas-limits", async (importOriginal) => {
   };
 });
 
-import { buildAgentPromptBundle } from "@/lib/agent/prompt-builder";
+import {
+  buildAgentPromptBundle,
+  CLOSER_PLAYBOOK_BLOCK,
+} from "@/lib/agent/prompt-builder";
 import {
   buildCloserFunctionDeclarations,
   executeConsultarCardapioProposta,
@@ -95,6 +98,8 @@ import {
   executeRegistrarIndicacao,
   shouldTriggerPartnerObjectionPtt,
 } from "@/lib/agent/closer-tools";
+import { SARAH_AUTONOMOUS_CLOSER_PROMPT } from "@/lib/mentor-presets";
+import { SITES_CLOSER_AULA_FOLLOWUP_STRATEGY } from "@/lib/followup-presets";
 import { sanitizeHallucinatedImages } from "@/lib/agent/image-whitelist";
 import { proposalTemplateKey } from "@/lib/proposals-shared";
 
@@ -478,5 +483,100 @@ describe("Wave 4 — <closer_playbook> Estático, Tools Constantes & Áudio PTT 
     );
     expect(routeSrc).toContain("scheduleClosingMeetingWithBriefing");
     expect(calendarSrc).toContain("meeting_briefing");
+  });
+
+  it("itens 2–7 e trava anti-50/50: valida blacklist, defesa anti-leilão, Gov.br em 3 passos, prévia mobile editável pós-aprovação, recepção/sócio, esteira e indicação sem dinheiro", async () => {
+    const bundle = buildAgentPromptBundle({
+      ...basePromptParams(),
+      sdrDossierEnabled: true,
+      sitePreviewEnabled: true,
+      isSiteSeller: true,
+      autonomousCloserMode: "sites_method",
+    });
+
+    // Item 2: Blacklist explícita e zero 'simples/improvisada' ou 'pergunta simples'
+    for (const word of ["simples", "barato", "promoção", "descontinho", "só um site", "a partir de"]) {
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT.toLowerCase()).toContain(word);
+      expect(CLOSER_PLAYBOOK_BLOCK.toLowerCase()).toContain(word);
+    }
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT.toLowerCase()).not.toContain("pergunta simples");
+    expect(bundle.promptMaster.toLowerCase()).not.toContain("simples/improvisada");
+    expect(bundle.promptMaster).toContain("reconheça primeiro um ponto forte real");
+
+    // Item 3 & 4: Defesa anti-leilão + processo claro em 3 passos + Gov.br em 2 min
+    expect(CLOSER_PLAYBOOK_BLOCK).toContain("Trava Anti-Leilão");
+    expect(CLOSER_PLAYBOOK_BLOCK).toContain("Gov.br");
+    expect(CLOSER_PLAYBOOK_BLOCK).toContain("2 min");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("Gov.br");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("2 minutos");
+
+    // Item 5: Entrega mobile + 100% personalizável pós-aprovação
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("abrir pelo celular");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("100% personalizáveis após a aprovação");
+    expect(bundle.promptMaster).toContain("abrir pelo celular");
+    expect(bundle.promptMaster).toContain("100% personalizáveis após aprovação");
+
+    // Item 6: Recepção/secretária e sócio/cônjuge
+    expect(bundle.promptMaster).toContain("nem peça celular pessoal do decisor");
+    expect(bundle.promptMaster).toContain("call rápida de 15 min com os dois");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("NUNCA peça celular pessoal");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("conversa rápida de 15 minutos com os dois");
+
+    // Item 7: Esteira ("Instagram parado") + disciplina de indicação sem dinheiro/Pix/cashback
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("Instagram parado");
+    expect(CLOSER_PLAYBOOK_BLOCK).toContain("Instagram parado");
+    expect(CLOSER_PLAYBOOK_BLOCK).toContain("Disciplina de Indicação");
+
+    // Ausência TOTAL de 50%, 50/50 e split_50_50
+    for (const surface of [
+      SARAH_AUTONOMOUS_CLOSER_PROMPT,
+      CLOSER_PLAYBOOK_BLOCK,
+      JSON.stringify(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY),
+    ]) {
+      expect(surface).not.toMatch(/50%|50\/50|split_50_50/i);
+    }
+
+    // Tool declarations sem split_50_50 e fallback padrão para installments
+    const contractDecl = buildCloserFunctionDeclarations({
+      isSiteSeller: true,
+      autonomousCloserMode: "sites_method",
+      allowDirectContractInChat: true,
+    }).find((d) => d.name === "gerar_proposta_contrato");
+    expect(JSON.stringify(contractDecl)).not.toMatch(/50%|50\/50|split_50_50/i);
+
+    const simContract = await executeGerarPropostaContrato({
+      allowDirectContractInChat: true,
+      clientId: "tenant-sarah-2",
+      remoteJid: "5511999990001@s.whatsapp.net",
+      leadRow: null,
+      contactRow: null,
+      isTestMode: true,
+      callArgs: { caminho_escolhido: "profissional" },
+    });
+    expect(simContract.payment_mode).toBe("installments");
+
+    // consultar_cardapio_proposta com forbidden_phrases expandidas e rules_summary sem 50/50
+    settingsStore.set(
+      proposalTemplateKey("tenant-sarah-menu"),
+      JSON.stringify({ studioName: "Studio", siteBasePrice: 1800 }),
+    );
+    const menuRes = await executeConsultarCardapioProposta({ clientId: "tenant-sarah-menu" });
+    expect(menuRes.forbidden_phrases).toEqual(
+      expect.arrayContaining(["a partir de", "a partir de R$", "simples", "barato", "promoção", "descontinho", "só um site"]),
+    );
+    expect(String(menuRes.rules_summary || "")).not.toMatch(/50%|50\/50|split_50_50/i);
+    expect(String(menuRes.rules_summary || "")).toContain("Gov.br");
+
+    // registrar_indicacao bloqueia recompensa via Pix em observacoes
+    const blockedPixObs = await executeRegistrarIndicacao({
+      clientId: "tenant-sarah-2",
+      remoteJid: "5511999990001@s.whatsapp.net",
+      callArgs: {
+        nome_indicado: "Clínica Pix",
+        observacoes: "cliente quer receber via pix pela indicação",
+      },
+    });
+    expect(blockedPixObs.success).toBe(false);
+    expect(blockedPixObs.blocked).toBe(true);
   });
 });

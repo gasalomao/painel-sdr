@@ -40,7 +40,7 @@ export interface BuildCloserToolDeclarationsParams {
 const STARTING_FROM_REGEX = /\ba\s+partir\s+de\b/gi;
 
 const CASH_REWARD_FORBIDDEN_REGEX =
-  /\b(dinheiro|cashback|cash|money|esp[eé]cie|reais\s+em\s+conta|transfer[eê]ncia\s+banc[aá]ria|dep[oó]sito|saque|comiss[aã]o\s+em\s+dinheiro|valor\s+em\s+dinheiro)\b/i;
+  /\b(dinheiro|cashback|cash|money|esp[eé]cie|reais\s+em\s+conta|transfer[eê]ncia\s+banc[aá]ria|dep[oó]sito|saque|comiss[aã]o\s+em\s+dinheiro|valor\s+em\s+dinheiro)\b|(?:recompensa|comiss[aã]o|pr[eê]mio|b[oô]nus|receber|pagar)\s+(?:via|no|em|por)\s+pix/i;
 
 const PIX_REWARD_FORBIDDEN_REGEX = /\bpix\b/i;
 
@@ -92,7 +92,7 @@ export function buildCloserFunctionDeclarations(
     {
       name: "consultar_cardapio_proposta",
       description:
-        "Consulta o cardápio comercial oficial do tenant com os 3 Caminhos (valores cheios consolidados, PROIBIDO dizer 'a partir de'), desconto Pix (-10%), parcelamento (2x-3x sem juros, até 12x), prazo de 7 dias úteis e URL da imagem oficial do cardápio quando configurada. Chame SEMPRE antes de falar valores.",
+        "Consulta o cardápio comercial oficial do tenant com os 3 Caminhos (valores cheios consolidados; PROIBIDO usar 'a partir de', 'simples', 'barato', 'promoção', 'descontinho', 'só um site' ou dar descontos aleatórios fora do cardápio), desconto Pix (-10%), parcelamento (2x-3x sem juros, até 12x), prazo de 7 dias úteis, contrato Gov.br e URL da imagem oficial do cardápio quando configurada. Chame SEMPRE antes de falar valores.",
       parameters: {
         type: SchemaType.OBJECT,
         properties: {
@@ -106,7 +106,7 @@ export function buildCloserFunctionDeclarations(
     {
       name: "registrar_indicacao",
       description:
-        "Registra indicação opt-in feita pelo lead no programa de indicação. A recompensa é EXCLUSIVAMENTE em crédito ou desconto acumulável (NUNCA dinheiro/cashback).",
+        "Registra indicação opt-in feita pelo lead no programa de indicação (só cite indicação se o cliente perguntar ou no fechamento/pós-venda). A recompensa é EXCLUSIVAMENTE em crédito ou desconto acumulável (NUNCA dinheiro, Pix ou cashback).",
       parameters: {
         type: SchemaType.OBJECT,
         properties: {
@@ -151,7 +151,7 @@ export function buildCloserFunctionDeclarations(
           },
           modo_pagamento: {
             type: SchemaType.STRING,
-            description: "Forma de pagamento: 'pix', 'split_50_50' ou 'installments'.",
+            description: "Forma de pagamento oficial: 'pix' (-10%) ou 'installments' (cartão 2x–3x sem juros / até 12x).",
           },
           observacoes: {
             type: SchemaType.STRING,
@@ -461,7 +461,15 @@ export async function executeConsultarCardapioProposta(
     configured: true,
     studioName: template.studioName,
     pricing_mode: "consolidated_full_price_only",
-    forbidden_phrases: ["a partir de", "a partir de R$"],
+    forbidden_phrases: [
+      "a partir de",
+      "a partir de R$",
+      "simples",
+      "barato",
+      "promoção",
+      "descontinho",
+      "só um site",
+    ],
     delivery_business_days: deliveryBusinessDays,
     delivery_rule: `${deliveryBusinessDays} dias úteis após pagamento/aprovação`,
     pix_discount_percent: pixDiscountPercent,
@@ -473,7 +481,8 @@ export async function executeConsultarCardapioProposta(
     visual_menu_image_tag: resolvedMenuUrl ? `[IMAGEM: ${resolvedMenuUrl}]` : null,
     rules_summary:
       `Apresente os 3 Caminhos com valor cheio consolidado (destacando o do meio como Recomendado). ` +
-      `PROIBIDO dizer "a partir de". Prazo oficial: ${deliveryBusinessDays} dias úteis após pagamento/aprovação. ` +
+      `PROIBIDO dizer "a partir de", "simples", "barato", "promoção", "descontinho", "só um site" ou dar descontos aleatórios baixando o preço do mesmo escopo (único desconto oficial é -${pixDiscountPercent}% no Pix à vista; diante de objeção de preço, compare os 3 Caminhos para adequar o escopo sem baixar o preço do mesmo escopo). ` +
+      `Processo em 3 passos: 1) aprovação + contrato Gov.br já enviado assinado pela equipe para o cliente assinar pelo celular em 2 min; 2) personalização em até ${deliveryBusinessDays} dias úteis após pagamento/aprovação; 3) publicação no domínio próprio no Registro.br sem mensalidade obrigatória. ` +
       `Pix com -${pixDiscountPercent}% e parcelamento em 2x–${interestFreeInstallments}x sem juros (até ${maxInstallments}x).` +
       (resolvedMenuUrl ? ` Inclua a tag exata [IMAGEM: ${resolvedMenuUrl}] ao final para enviar o cardápio visual.` : ""),
   };
@@ -717,7 +726,7 @@ export async function executeGerarPropostaContrato(
 
   const rawPayment = String(callArgs.modo_pagamento || "").trim().toLowerCase();
   const paymentMode: ProposalPaymentMode =
-    rawPayment === "pix" || rawPayment === "installments" ? rawPayment : "split_50_50";
+    rawPayment === "pix" || rawPayment === "installments" ? rawPayment : "installments";
 
   if (isTestMode) {
     const selection = resolveCloserTierSelection(callArgs.caminho_escolhido, []);

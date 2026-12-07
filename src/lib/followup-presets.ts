@@ -131,7 +131,7 @@ export const SITES_CLOSER_AULA_FOLLOWUP_STRATEGY: IntelligentFollowupStrategyCon
   breakup_on_last_step: true,
   ai_contextual_enabled: true,
   tone_instructions:
-    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo, humano e direto. Sem asteriscos, sem emojis excessivos, sem pressão. NUNCA ofereça ajustes grátis nem prometa áudios de 30s. Após entrega da prévia, conduza para ver o material e marcar a conversa rápida de 15 minutos.",
+    "Escreva em português natural do Brasil, máximo de 2 linhas curtas de WhatsApp, tom consultivo, humano e direto. Sem asteriscos, sem emojis excessivos, sem pressão. Blacklist: NUNCA use 'simples', 'barato', 'promoção', 'descontinho', 'só um site' ou 'a partir de'. PROIBIDO dar descontos fora do cardápio oficial (único desconto oficial é -10% no Pix à vista). NUNCA ofereça ajustes grátis nem prometa áudios de 30s — a prévia é demonstrativa e fotos/textos/cores são editáveis apenas pós-aprovação. Com secretária/recepção, NUNCA peça celular pessoal do decisor. Após entrega da prévia, conduza para abrir pelo celular, ver o material e marcar a conversa rápida de 15 minutos.",
   templates: {
     cold: [
       "{{saudacao}}! {{gancho_inicial}} Faz sentido te mostrar uma prévia personalizada para a {{empresa_curta}} sem compromisso?",

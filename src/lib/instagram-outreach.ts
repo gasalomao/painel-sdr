@@ -156,28 +156,28 @@ export function generateSarahInstagramInviteCopy(params: {
     const variants = [
       `${greeting}! Vi a ${shortName} no Google ${praiseTag}, parabéns pelo trabalho! Hoje os clientes novos chegam mais pelo Insta ou vocês já têm site próprio?`,
       `${greeting} pessoal da ${shortName}! Encontrei vocês no Google ${praiseTag}, baita trabalho! Hoje o pessoal chega mais aqui pelo Insta ou vocês já usam site próprio?`,
-      `${greeting}! Achei a ${shortName} no Google ${praiseTag} e vim conhecer o perfil — hoje os novos clientes vêm mais por aqui ou vocês já têm site próprio?`,
+      `${greeting}! Achei a ${shortName} no Google ${praiseTag}, curti muito o perfil! Hoje os novos clientes vêm mais por aqui ou vocês já têm site próprio?`,
     ];
     text = pickVariant(variants, seed);
   } else if (archetype === "missing_google") {
     const variants = [
       `${greeting} pessoal da ${shortName}! Vi vocês no Google ${praiseTag}, mas não achei site próprio lá — hoje vocês atendem mais por aqui e WhatsApp?`,
       `${greeting}! Encontrei a ${shortName} no Google ${praiseTag} e notei que ainda não aparece site lá — hoje o atendimento de vocês fica mais aqui no Insta mesmo?`,
-      `${greeting}! Pesquisei a ${shortName} no Google e vi que vocês ainda não têm site por lá — os clientes novos chegam mais pelo Insta ou indicação?`,
+      `${greeting}! Vi a ${shortName} no Google ${praiseTag}, ótimo trabalho! Notei que falta um site lá — hoje os novos chegam mais pelo Insta ou indicação?`,
     ];
     text = pickVariant(variants, seed);
   } else if (archetype === "linktree_upgrade") {
     const variants = [
       `${greeting}! Vi a ${shortName} no Google ${praiseTag} e o link aqui da bio — hoje vocês já têm site próprio no Google ou o pessoal agenda mais pelo Insta?`,
       `${greeting} pessoal da ${shortName}! Curti o perfil e o link da bio de vocês — hoje vocês já têm um site próprio aparecendo no Google ou ficam mais pelo Insta?`,
-      `${greeting}! Vi a ${shortName} no Google e aqui no Insta com link na bio — vocês já pensaram em ter um site próprio pra captar quem pesquisa no Google?`,
+      `${greeting}! Curti o trabalho da ${shortName} no Google ${praiseTag} e aqui no Insta — já pensaram em um site próprio pra captar quem pesquisa no Google?`,
     ];
     text = pickVariant(variants, seed);
   } else {
     // site_modernize
     const variants = [
-      `${greeting}! Vi a ${shortName} no Google ${praiseTag} e dei uma olhada no site atual — hoje o grosso dos clientes novos chega pelo Insta ou pelo site mesmo?`,
-      `${greeting} pessoal da ${shortName}! Encontrei vocês no Google ${praiseTag} — hoje vocês sentem que o site atual traz clientes ou a maioria ainda vem pelo Insta?`,
+      `${greeting}! Vi a ${shortName} no Google ${praiseTag}, parabéns pelo trabalho! Dei uma olhada no site atual — hoje os clientes chegam mais pelo Insta ou pelo site?`,
+      `${greeting} pessoal da ${shortName}! Curti a reputação de vocês no Google ${praiseTag} — hoje o site atual traz clientes ou a maioria ainda vem pelo Insta?`,
       `${greeting}! Vi a ${shortName} no Google ${praiseTag}, parabéns pelo trabalho! Hoje vocês estão renovando o site ou focando mais no atendimento aqui pelo Insta?`,
     ];
     text = pickVariant(variants, seed);

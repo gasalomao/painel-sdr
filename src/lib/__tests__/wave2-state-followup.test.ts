@@ -1039,6 +1039,41 @@ describe("Wave 2 — Estado Unificado, Delivery Timing, Follow-up Aula & Locks R
       expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("consultar_cardapio_proposta");
       expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("solicitar_previa_site");
       expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("check_google_calendar_availability");
+
+      // Itens 2-7 + ausência total de 50% / 50/50 / split_50_50 em follow-up, mentor-presets e site-preview-context
+      for (const word of ["simples", "barato", "promoção", "descontinho", "só um site", "a partir de"]) {
+        expect(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.tone_instructions?.toLowerCase()).toContain(word);
+        expect(SARAH_AUTONOMOUS_CLOSER_PROMPT.toLowerCase()).toContain(word);
+      }
+      expect(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.tone_instructions).toContain("-10% no Pix à vista");
+      expect(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.tone_instructions).toContain("NUNCA peça celular pessoal");
+      expect(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.tone_instructions).toContain("abrir pelo celular");
+
+      const allFollowupTemplates = [
+        ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.cold,
+        ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.post_preview_not_opened,
+        ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.post_preview_opened,
+        ...SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.proposal_sent,
+        SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.templates.scheduled_callback,
+      ].join("\n");
+      expect(allFollowupTemplates).not.toMatch(/50%|50\/50|split_50_50/i);
+      expect(SITES_CLOSER_AULA_FOLLOWUP_STRATEGY.tone_instructions || "").not.toMatch(/50%|50\/50|split_50_50/i);
+      expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).not.toMatch(/50%|50\/50|split_50_50/i);
+
+      const fullPreviewLines: string[] = [];
+      appendSitePreviewContextLines(
+        fullPreviewLines,
+        {
+          nome_negocio: "Clínica Modelo",
+          previa_status: "PREVIA_PRONTA",
+          link_previa: "https://preview.exemplo.com/clinica-modelo",
+        },
+        { options: { site_preview_confirm_before_link: false } },
+        true,
+      );
+      const fullPreviewText = fullPreviewLines.join("\n");
+      expect(fullPreviewText).toContain("abrir pelo celular");
+      expect(fullPreviewText).toContain("100% personalizáveis após a aprovação");
     });
   });
 });

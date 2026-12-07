@@ -210,7 +210,7 @@ export function appendSitePreviewContextLines(
       );
     } else if (linkPrevia) {
       lines.push(
-        `- Envio do link liberado: compartilhe exatamente ${linkPrevia} usando o tom, a estrutura e as regras da Fase 2 definidas em <core_instructions>.`,
+        `- Envio do link liberado: compartilhe exatamente ${linkPrevia} pedindo explicitamente para abrir pelo celular e antecipando em 1 frase que a prévia é demonstrativa com fotos, textos e cores 100% personalizáveis após a aprovação, usando o tom, a estrutura e as regras da Fase 2 definidas em <core_instructions>.`,
       );
     } else {
       lines.push(
