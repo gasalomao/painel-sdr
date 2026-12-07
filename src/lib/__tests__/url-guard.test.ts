@@ -87,10 +87,15 @@ describe("isUrlSafeForProd", () => {
     vi.unstubAllEnvs();
   });
 
-  it("em dev, qualquer URL passa (mesmo localhost)", () => {
+  it("em dev, bloqueia privados/localhost por padrão e permite URL pública ou opt-in explícito", () => {
     vi.stubEnv("NODE_ENV", "development");
-    expect(isUrlSafeForProd("http://localhost:3000")).toBe(true);
+    expect(isUrlSafeForProd("http://localhost:3000")).toBe(false);
+    expect(isUrlSafeForProd("http://127.0.0.1:3000")).toBe(false);
+    expect(isUrlSafeForProd("http://169.254.169.254/latest/meta-data")).toBe(false);
+    expect(isUrlSafeForProd("http://192.168.1.10")).toBe(false);
+    expect(isUrlSafeForProd("http://example.com")).toBe(true);
     expect(isUrlSafeForProd("https://example.com")).toBe(true);
+    expect(isUrlSafeForProd("http://localhost:3000", { allowPrivate: true })).toBe(true);
   });
 
   it("em prod exige HTTPS + host público (inclui defesa IPv6/mapeado)", () => {

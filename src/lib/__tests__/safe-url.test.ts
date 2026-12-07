@@ -78,11 +78,15 @@ describe("assertPublicHttpUrl (guard SSRF)", () => {
     expect(assertPublicHttpUrl("").ok).toBe(false);
   });
 
-  it("aceita IP privado com escape hatch env", () => {
+  it("bloqueia IP privado mesmo com ALLOW_PRIVATE_WEBHOOK_URLS=1 e aceita apenas com allowPrivate explícito", () => {
     process.env.ALLOW_PRIVATE_WEBHOOK_URLS = "1";
     try {
-      expect(assertPublicHttpUrl("http://192.168.0.20:5678/webhook/x")).toEqual({ ok: true });
-      expect(assertPublicHttpUrl("http://localhost:5678/hook")).toEqual({ ok: true });
+      expect(assertPublicHttpUrl("http://192.168.0.20:5678/webhook/x").ok).toBe(false);
+      expect(assertPublicHttpUrl("http://127.0.0.1/").ok).toBe(false);
+      expect(assertPublicHttpUrl("http://169.254.169.254/latest/meta-data").ok).toBe(false);
+      expect(assertPublicHttpUrl("http://localhost:5678/hook").ok).toBe(false);
+      expect(assertPublicHttpUrl("http://192.168.0.20:5678/webhook/x", { allowPrivate: true })).toEqual({ ok: true });
+      expect(assertPublicHttpUrl("http://localhost:5678/hook", { allowPrivate: true })).toEqual({ ok: true });
     } finally {
       delete process.env.ALLOW_PRIVATE_WEBHOOK_URLS;
     }

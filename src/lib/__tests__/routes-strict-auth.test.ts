@@ -116,16 +116,9 @@ describe("Hardening estrito via requireClientId + supabaseAdmin nas rotas operac
     expect(inMock).toHaveBeenCalledWith("id", ["m1", "m2"]);
   });
 
-  it("escopa a checagem de duplicidade de sync-evolution ao client_id autenticado", async () => {
+  it("escopa a checagem de duplicidade de sync-evolution ao client_id autenticado e bloqueia sem instância válida", async () => {
     const eqMock = vi.fn();
-    const chain = {
-      select: vi.fn(() => chain),
-      eq: (...args: unknown[]) => {
-        eqMock(...args);
-        return chain;
-      },
-      in: vi.fn(async () => ({ data: [{ message_id: "msg-1" }], error: null })),
-    };
+    let hasTenantConn = false;
     mocks.requireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-evo",
@@ -133,8 +126,31 @@ describe("Hardening estrito via requireClientId + supabaseAdmin nas rotas operac
       impersonating: false,
       claims: {} as never,
     });
-    mocks.supabaseFrom.mockReturnValue(chain);
+    mocks.supabaseFrom.mockImplementation((table: string) => {
+      const chain: Record<string, unknown> = {
+        select: vi.fn(() => chain),
+        eq: (...args: unknown[]) => {
+          eqMock(...args);
+          return chain;
+        },
+        limit: vi.fn(() => chain),
+        maybeSingle: vi.fn(async () => ({
+          data: table === "channel_connections" && hasTenantConn ? { instance_name: "inst-evo" } : null,
+          error: null,
+        })),
+        in: vi.fn(async () => ({ data: [{ message_id: "msg-1" }], error: null })),
+      };
+      return chain;
+    });
 
+    const denied = await syncEvolutionChat(new NextRequest("http://localhost/api/chat/sync-evolution", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net" }),
+    }));
+    expect(denied.status).toBe(404);
+
+    hasTenantConn = true;
     const res = await syncEvolutionChat(new NextRequest("http://localhost/api/chat/sync-evolution", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

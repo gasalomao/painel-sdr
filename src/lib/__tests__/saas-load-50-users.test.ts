@@ -204,7 +204,7 @@ vi.mock("@/lib/tenant", () => ({
       },
     };
   }),
-  clientIdFromInstance: vi.fn(async () => null),
+  clientIdFromInstance: vi.fn(async (inst?: string) => (inst === "inst-04" ? "tenant-04" : null)),
   isInstanceOwnedByClient: vi.fn(async () => true),
 }));
 
@@ -509,13 +509,22 @@ describe("Stress & Escalabilidade SaaS — 50 usuários simultâneos", () => {
     );
     expect(burstSend.status).toBe(429);
 
-    // 4) Sync Evolution bloqueia após 10 chamadas/min por tenant
+    // 4) Sync Evolution bloqueia sem instância válida (404) e após 10 chamadas/min por tenant (429)
+    const syncNoInst = await postSync(
+      new NextRequest("http://localhost/api/chat/sync-evolution", {
+        method: "POST",
+        headers: { "x-sim-client": "tenant-06", "content-type": "application/json" },
+        body: JSON.stringify({ remoteJid: "5511999990001@s.whatsapp.net" }),
+      }),
+    );
+    expect(syncNoInst.status).toBe(404);
+
     for (let i = 0; i < 10; i++) {
       const syncOk = await postSync(
         new NextRequest("http://localhost/api/chat/sync-evolution", {
           method: "POST",
           headers: { "x-sim-client": "tenant-04", "content-type": "application/json" },
-          body: JSON.stringify({ remoteJid: "5511999990001@s.whatsapp.net" }),
+          body: JSON.stringify({ remoteJid: "5511999990001@s.whatsapp.net", instanceName: "inst-04" }),
         }),
       );
       expect(syncOk.status).toBe(200);
@@ -524,7 +533,7 @@ describe("Stress & Escalabilidade SaaS — 50 usuários simultâneos", () => {
       new NextRequest("http://localhost/api/chat/sync-evolution", {
         method: "POST",
         headers: { "x-sim-client": "tenant-04", "content-type": "application/json" },
-        body: JSON.stringify({ remoteJid: "5511999990001@s.whatsapp.net" }),
+        body: JSON.stringify({ remoteJid: "5511999990001@s.whatsapp.net", instanceName: "inst-04" }),
       }),
     );
     expect(syncBlocked.status).toBe(429);

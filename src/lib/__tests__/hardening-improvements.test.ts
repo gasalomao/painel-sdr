@@ -106,7 +106,7 @@ describe("Hardening helpers e correções operacionais", () => {
     ]);
   });
 
-  it("sync-evolution aplica clamp máximo de 200 mensagens e mínimo 1", async () => {
+  it("sync-evolution aplica clamp máximo de 200 mensagens e mínimo 1 e bloqueia sem instância válida", async () => {
     mocks.requireClientId.mockResolvedValue({
       ok: true,
       clientId: "tenant-sync",
@@ -116,23 +116,42 @@ describe("Hardening helpers e correções operacionais", () => {
     });
     const { POST } = await import("@/app/api/chat/sync-evolution/route");
 
-    await POST(
+    mocks.supabaseFrom.mockImplementationOnce(() => ({
+      select: () => ({
+        eq: () => ({
+          limit: () => ({
+            maybeSingle: async () => ({ data: null, error: null }),
+          }),
+        }),
+      }),
+    }));
+    const noInstanceRes = await POST(
       new NextRequest("http://localhost/api/chat/sync-evolution", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net", count: 999999 }),
+        body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net", count: 20 }),
       })
     );
-    expect(mocks.findMessages).toHaveBeenCalledWith("5511999990000@s.whatsapp.net", 200);
+    expect(noInstanceRes.status).toBe(404);
+    expect(mocks.findMessages).not.toHaveBeenCalled();
 
     await POST(
       new NextRequest("http://localhost/api/chat/sync-evolution", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net", count: -5 }),
+        body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net", count: 999999, instanceName: "inst-clamp" }),
       })
     );
-    expect(mocks.findMessages).toHaveBeenCalledWith("5511999990000@s.whatsapp.net", 1);
+    expect(mocks.findMessages).toHaveBeenCalledWith("5511999990000@s.whatsapp.net", 200, "inst-clamp");
+
+    await POST(
+      new NextRequest("http://localhost/api/chat/sync-evolution", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ remoteJid: "5511999990000@s.whatsapp.net", count: -5, instanceName: "inst-clamp" }),
+      })
+    );
+    expect(mocks.findMessages).toHaveBeenCalledWith("5511999990000@s.whatsapp.net", 1, "inst-clamp");
   });
 
   it("POST /api/auth/login reinicia windowStart após expirar a janela de 15 minutos", async () => {
