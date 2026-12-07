@@ -44,21 +44,28 @@ describe("Gestão de clientes", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("edita preservando modelo salvo e envia flags e notas ao endpoint original", async () => {
+  it("edita preservando modelo salvo, oculta flags admin-only e envia flags e notas ao endpoint original", async () => {
     render(<AdminClientesPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Editar Ana Silva" }));
     const dialog = await screen.findByRole("dialog", { name: "Editar cliente" });
     await within(dialog).findByText("1 modelo(s) disponíveis");
     expect(within(dialog).getByLabelText("Modelo de IA padrão")).toHaveValue("modelo-salvo");
+    expect(within(dialog).queryByRole("checkbox", { name: "Sites IA" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: "Prospecção Sites IA" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: "Closer Sites IA" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: "Aquecer Chips" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: "Configurações" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: "Indicações" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: "Enriquecimento B2B" })).toBeInTheDocument();
     fireEvent.change(within(dialog).getByLabelText("Nome"), { target: { value: "Ana atualizada" } });
-    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Sites IA" }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Propostas Comerciais" }));
     fireEvent.change(within(dialog).getByLabelText("Notas internas"), { target: { value: "Nota preservada" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Salvar alterações" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/admin/clients/cliente-1", expect.objectContaining({
       method: "PATCH", body: expect.any(String),
     })));
     const request = fetchMock.mock.calls.find(([url, options]) => url === "/api/admin/clients/cliente-1" && options?.method === "PATCH");
-    expect(JSON.parse(request![1].body)).toMatchObject({ name: "Ana atualizada", default_ai_model: "modelo-salvo", features: { chat: true, sites: true }, notes: "Nota preservada" });
+    expect(JSON.parse(request![1].body)).toMatchObject({ name: "Ana atualizada", default_ai_model: "modelo-salvo", features: { chat: true, sites: false, proposals: true }, notes: "Nota preservada" });
     expect(JSON.parse(request![1].body)).not.toHaveProperty("password");
   });
 

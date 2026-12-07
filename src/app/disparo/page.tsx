@@ -300,7 +300,7 @@ export default function DisparoPage() {
 
   // initial = true só no primeiro carregamento pra mostrar skeleton.
   // Polls subsequentes NÃO viram loading=true (evita flicker da lista toda).
-  async function loadCampaigns(initial = false) {
+  const loadCampaigns = useCallback(async (initial = false) => {
     if (initial) setLoadingCampaigns(true);
     try {
       const r = await fetch("/api/campaigns", { cache: "no-store" });
@@ -339,7 +339,7 @@ export default function DisparoPage() {
     } finally {
       if (initial) setLoadingCampaigns(false);
     }
-  }
+  }, [isRealAdmin]);
 
   const loadInstances = useCallback(async () => {
     if (!clientId) return;
@@ -472,7 +472,7 @@ export default function DisparoPage() {
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [clientId, loadInstances]);
+  }, [clientId, loadInstances, loadCampaigns]);
 
   // Ao ligar "personalizar com IA" sem prompt preenchido, sugere o default
   // e carrega a lista de modelos Gemini.
@@ -624,7 +624,7 @@ export default function DisparoPage() {
       stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [campaigns]);
+  }, [campaigns, loadCampaigns]);
 
   // Puxa o ÚLTIMO log de cada campanha visível (pra mostrar atividade em tempo
   // real direto no card). Refresca a cada 4s quando há campanha rodando.

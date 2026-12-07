@@ -1,9 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { formatBRL } from "@/lib/token-format";
+import type { ClientSession } from "@/lib/use-session";
+
+const sessionState = vi.hoisted(() => ({
+  session: { authenticated: true, clientId: "admin-1", isAdmin: true, impersonating: false } as ClientSession | null,
+  loading: false,
+  clientId: "admin-1" as string | null,
+}));
 
 vi.mock("@/components/layout/header", () => ({ Header: () => <h1>Salomão AI</h1> }));
 vi.mock("next/dynamic", () => ({ default: () => () => <span>Gráfico de consumo</span> }));
+vi.mock("@/lib/use-session", () => ({
+  useClientSession: () => sessionState,
+}));
 
 import TokensPage from "./page";
 
@@ -22,6 +32,9 @@ const fixture = {
 };
 
 beforeEach(() => {
+  sessionState.session = { authenticated: true, clientId: "admin-1", isAdmin: true, impersonating: false };
+  sessionState.loading = false;
+  sessionState.clientId = "admin-1";
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockImplementation(async (url) => {
@@ -89,12 +102,21 @@ describe("Tokens IA: contratos e estados da interface", () => {
     expect(screen.queryByText("Atualize os preços.")).not.toBeInTheDocument();
   });
 
-  it("oculta o detalhamento por cliente quando isAdminView é falso mesmo se byClient estiver presente", async () => {
+  it("oculta o detalhamento por cliente e botão Diagnosticar para não-admin ou admin impersonando", async () => {
+    sessionState.session = { authenticated: true, clientId: "client-test", isAdmin: false, impersonating: false };
+    sessionState.clientId = "client-test";
     fetchMock.mockResolvedValue(Response.json({ ...fixture, isAdminView: false }));
     render(<TokensPage />);
     await ready();
     expect(screen.queryByRole("heading", { name: "Custos por cliente" })).not.toBeInTheDocument();
     expect(screen.queryByText("Cliente de teste")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Diagnosticar", exact: true })).not.toBeInTheDocument();
+
+    cleanup();
+    sessionState.session = { authenticated: true, clientId: "client-test", isAdmin: true, impersonating: true };
+    render(<TokensPage />);
+    await ready();
+    expect(screen.queryByRole("button", { name: "Diagnosticar", exact: true })).not.toBeInTheDocument();
   });
 
   it("distingue erro inicial de consumo zero e libera nova tentativa sem apagar dados após falha", async () => {
