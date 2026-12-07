@@ -52,8 +52,17 @@ function isPrivateOrReservedIp(address: string): boolean {
   return true;
 }
 
-export function assertPublicHttpUrl(raw: string): UrlGuardResult {
-  const allowPrivate = process.env.ALLOW_PRIVATE_WEBHOOK_URLS === "1";
+export interface PublicUrlGuardOptions {
+  allowPrivate?: boolean;
+}
+
+export function assertPublicHttpUrl(
+  raw: string,
+  opts: PublicUrlGuardOptions = {},
+): UrlGuardResult {
+  // Segurança: allowPrivate é estritamente false por padrão para qualquer entrada de tenant,
+  // independentemente de ALLOW_PRIVATE_WEBHOOK_URLS ou NODE_ENV.
+  const allowPrivate = opts.allowPrivate === true;
   let u: URL;
   try {
     u = new URL(String(raw || "").trim());
@@ -68,9 +77,21 @@ export function assertPublicHttpUrl(raw: string): UrlGuardResult {
   }
   if (allowPrivate) return { ok: true };
 
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (
+    host === "localhost" ||
+    host === "localhost." ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
     return { ok: false, reason: `host interno não permitido: ${host}` };
+  }
+  if (isIP(host) !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, reason: `IP privado ou reservado bloqueado: ${host}` };
+    }
+    return { ok: true };
   }
   if (host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) {
     return { ok: false, reason: `host IPv6 interno não permitido: ${host}` };
@@ -83,7 +104,7 @@ export function assertPublicHttpUrl(raw: string): UrlGuardResult {
   }
   // Decimal/octal/hex IP encodings (ex: http://2130706433/) — new URL mantém
   // hostname numérico; Node só aceita dotted-quad, mas blinda por garantia.
-  if (/^\d{8,}$/.test(host)) {
+  if (/^\d{8,}$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
     return { ok: false, reason: "IP em formato numérico bloqueado" };
   }
   return { ok: true };
@@ -95,8 +116,12 @@ type SafeResolution =
   | { ok: true; url: URL; addresses: ResolvedAddress[] }
   | { ok: false; reason: string };
 
-async function resolvePublicHttpUrl(raw: string): Promise<SafeResolution> {
-  const basic = assertPublicHttpUrl(raw);
+async function resolvePublicHttpUrl(
+  raw: string,
+  opts: PublicUrlGuardOptions = {},
+): Promise<SafeResolution> {
+  const allowPrivate = opts.allowPrivate === true;
+  const basic = assertPublicHttpUrl(raw, { allowPrivate });
   if (!basic.ok) return basic;
 
   try {
@@ -110,7 +135,7 @@ async function resolvePublicHttpUrl(raw: string): Promise<SafeResolution> {
       return { ok: false, reason: "host não pôde ser resolvido com segurança" };
     }
     if (
-      process.env.ALLOW_PRIVATE_WEBHOOK_URLS !== "1" &&
+      !allowPrivate &&
       addresses.some(({ address }) => isPrivateOrReservedIp(address))
     ) {
       return { ok: false, reason: "DNS resolveu para IP privado ou reservado" };
@@ -121,8 +146,11 @@ async function resolvePublicHttpUrl(raw: string): Promise<SafeResolution> {
   }
 }
 
-export async function assertPublicHttpUrlResolved(raw: string): Promise<UrlGuardResult> {
-  const resolved = await resolvePublicHttpUrl(raw);
+export async function assertPublicHttpUrlResolved(
+  raw: string,
+  opts: PublicUrlGuardOptions = {},
+): Promise<UrlGuardResult> {
+  const resolved = await resolvePublicHttpUrl(raw, opts);
   return resolved.ok ? { ok: true } : resolved;
 }
 

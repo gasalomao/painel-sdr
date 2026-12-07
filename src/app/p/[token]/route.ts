@@ -321,6 +321,21 @@ export async function GET(
     );
   }
 
+  // Rate limit secundário por recurso (token), imune à rotação de headers de IP.
+  const tokenLimit = checkTenantRateLimit(`preview-open:token:${cleanToken}`, 30, 60_000);
+  if (!tokenLimit.allowed) {
+    return NextResponse.json(
+      { error: "Muitas requisições em sequência para este link. Aguarde alguns segundos." },
+      {
+        status: 429,
+        headers: {
+          "X-Robots-Tag": "noindex, nofollow",
+          ...(tokenLimit.retryAfterSec ? { "Retry-After": String(tokenLimit.retryAfterSec) } : {}),
+        },
+      },
+    );
+  }
+
   // Isolamento Same-Origin rigoroso: se o acesso chegou no host administrativo
   // e o tenant possui um domínio isolado verificado, redireciona para a origem
   // isolada antes de contabilizar a abertura (evita contagem dupla e cookies SaaS).

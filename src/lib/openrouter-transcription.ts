@@ -83,13 +83,18 @@ export function buildAudioAttemptChain(
   models: Array<Pick<OpenRouterModel, "id" | "pricing">>,
   max = MAX_MODELS,
   customOrder?: string[],
+  opts?: { freeOnlyCustomOrder?: boolean },
 ): string[] {
-  const known = new Set(models.map((m) => m.id));
+  const modelById = new Map(models.map((m) => [m.id, m]));
   if (customOrder?.length) {
     const seenCustom = new Set<string>();
     const ordered: string[] = [];
     for (const id of customOrder) {
-      if (!known.has(id) || seenCustom.has(id)) continue;
+      const matched = modelById.get(id);
+      if (!matched || seenCustom.has(id)) continue;
+      if (opts?.freeOnlyCustomOrder && !isCompletelyFreePricing(matched.pricing, matched.id)) {
+        continue;
+      }
       seenCustom.add(id);
       ordered.push(id);
       if (ordered.length >= max) break;
@@ -224,7 +229,7 @@ async function callOnce(
 export async function transcribeAudioWithOpenRouter(
   base64: string,
   mimetype: string,
-  opts?: { models?: string[] },
+  opts?: { models?: string[]; allowPaidCustomOrder?: boolean },
 ): Promise<OpenRouterTranscription | null> {
   // Circuit breaker aberto → nem consulta catálogo; caller cai pro fallback.
   if (Date.now() < orUnavailableUntil) return null;
@@ -236,8 +241,9 @@ export async function transcribeAudioWithOpenRouter(
     ]);
     const keys = keysInfo.openrouterKeys.filter(Boolean);
     pruneBlockedModels();
-    const chain = buildAudioAttemptChain(audioModels, MAX_MODELS, opts?.models)
-      .filter((id) => !blockedModels.has(id));
+    const chain = buildAudioAttemptChain(audioModels, MAX_MODELS, opts?.models, {
+      freeOnlyCustomOrder: opts?.allowPaidCustomOrder === false,
+    }).filter((id) => !blockedModels.has(id));
     if (!keys.length || !chain.length) return null;
 
     const cleanBase64 = base64.replace(/^data:.*?;base64,/, "");

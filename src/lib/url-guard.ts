@@ -48,6 +48,7 @@ export function isPrivateOrLocalHost(hostname: string): boolean {
 
   const ipv4 = parseIpv4Quad(h);
   if (ipv4) return isPrivateIpv4(ipv4);
+  if (/^\d{8,}$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
 
   // IPv6 loopback / unspecified (forma curta e expandida)
   if (h === "::1" || h === "::" || /^0+:0+:0+:0+:0+:0+:0+:[01]$/.test(h)) return true;
@@ -81,13 +82,21 @@ export function isPrivateOrLocalUrl(url: string): boolean {
   }
 }
 
-/** Em produção exige HTTPS pública sem IP privado. Em dev/local tudo é permitido. */
-export function isUrlSafeForProd(url: string): boolean {
-  if (process.env.NODE_ENV !== "production") return true;
+/**
+ * Bloqueia URLs com host privado/localhost/metadata em qualquer ambiente.
+ * Em produção exige HTTPS; em dev permite HTTP apenas para hosts públicos.
+ */
+export function isUrlSafeForProd(
+  url: string,
+  opts: { allowPrivate?: boolean } = {},
+): boolean {
+  const allowPrivate = opts.allowPrivate === true;
   try {
     const u = new URL(url);
-    if (u.protocol !== "https:") return false;
-    return !isPrivateOrLocalHost(u.hostname);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (process.env.NODE_ENV === "production" && u.protocol !== "https:") return false;
+    if (!allowPrivate && isPrivateOrLocalHost(u.hostname)) return false;
+    return true;
   } catch {
     return false;
   }

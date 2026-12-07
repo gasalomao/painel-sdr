@@ -47,6 +47,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return NextResponse.json({ ok: false, error: "dwellMs inválido." }, { status: 400 });
     }
 
+    // Rate limit secundário por recurso (token), imune à rotação de headers de IP.
+    const tokenLimit = checkTenantRateLimit(`preview-track:token:${token}`, 30, 60_000);
+    if (!tokenLimit.allowed) {
+      return NextResponse.json(
+        { ok: false, error: "Muitas requisições de rastreamento para este link. Tente novamente em instantes." },
+        { status: 429, headers: tokenLimit.retryAfterSec ? { "Retry-After": String(tokenLimit.retryAfterSec) } : undefined },
+      );
+    }
+
     const res = await recordPreviewDwell(token, dwellMs);
     if (!res.ok) {
       const status = res.reason === "not_found" ? 404 : 400;

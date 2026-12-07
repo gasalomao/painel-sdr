@@ -63,25 +63,68 @@ export async function POST(req: NextRequest) {
   }
 
   const ip =
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    req.headers.get("cf-connecting-ip")?.trim() ||
     req.headers.get("x-real-ip")?.trim() ||
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
     "unknown";
-  const rl = await checkTenantRateLimit(`ds_import:${ip}`, 15, 60_000);
+  const rl = checkTenantRateLimit(`ds_import:${ip}`, 15, 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { success: false, error: "Muitas tentativas. Aguarde um minuto." },
-      { status: 429, headers: cors.headers }
+      {
+        status: 429,
+        headers: {
+          ...cors.headers,
+          ...(rl.retryAfterSec ? { "Retry-After": String(rl.retryAfterSec) } : {}),
+        },
+      }
     );
   }
 
   try {
     // Aceita text/plain (sem preflight) OU application/json (alguns clientes).
-    let body: any;
-    try { body = await req.json(); }
-    catch { body = JSON.parse((await req.text()).trim()); }
-    const code = String(body?.code || "");
-    const subscription = String(body?.subscription || "");
-    const token = String(body?.token || "");
+    let parsedBody: unknown;
+    try { parsedBody = await req.json(); }
+    catch { parsedBody = JSON.parse((await req.text()).trim()); }
+    const body =
+      parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)
+        ? (parsedBody as Record<string, unknown>)
+        : {};
+    const code = String(body.code || "").trim();
+    const subscription = String(body.subscription || "").trim();
+    const token = String(body.token || "").trim();
+
+    // Rate limit secundário por recurso (code/subscription), imune à rotação de headers de IP.
+    if (subscription) {
+      const subLimit = checkTenantRateLimit(`ds_import:sub:${subscription.slice(0, 128)}`, 10, 60_000);
+      if (!subLimit.allowed) {
+        return NextResponse.json(
+          { success: false, error: "Muitas tentativas para esta assinatura. Aguarde um minuto." },
+          {
+            status: 429,
+            headers: {
+              ...cors.headers,
+              ...(subLimit.retryAfterSec ? { "Retry-After": String(subLimit.retryAfterSec) } : {}),
+            },
+          },
+        );
+      }
+    } else if (code) {
+      const codeLimit = checkTenantRateLimit(`ds_import:code:${code.toUpperCase().slice(0, 64)}`, 10, 60_000);
+      if (!codeLimit.allowed) {
+        return NextResponse.json(
+          { success: false, error: "Muitas tentativas para este código. Aguarde um minuto." },
+          {
+            status: 429,
+            headers: {
+              ...cors.headers,
+              ...(codeLimit.retryAfterSec ? { "Retry-After": String(codeLimit.retryAfterSec) } : {}),
+            },
+          },
+        );
+      }
+    }
+
     if (!token) {
       return NextResponse.json({ success: false, error: "token obrigatório." }, {
         status: 400, headers: cors.headers,
@@ -100,9 +143,10 @@ export async function POST(req: NextRequest) {
     }
     const t = consumeImportCode(code, token);
     return NextResponse.json({ success: true, added: true, token: t }, { headers: cors.headers });
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
     return NextResponse.json(
-      { success: false, error: String(err?.message || err) },
+      { success: false, error: message },
       { status: 400, headers: cors.headers },
     );
   }

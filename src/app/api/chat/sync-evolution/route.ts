@@ -32,32 +32,38 @@ export async function POST(req: NextRequest) {
 
     let targetInstance = typeof instanceName === "string" ? instanceName.trim() : "";
 
-    // Se a instância foi informada, valida ownership; senão, tenta resolver uma instância do próprio tenant
-    // antes de acionar a Evolution API, preservando fallback caso não haja conexão cadastrada.
+    // Exige instância válida pertencente ao tenant autenticado (sem fallback para instância global).
     if (targetInstance) {
       const owner = await clientIdFromInstance(targetInstance);
       if (owner !== auth.clientId) {
         return NextResponse.json({ error: "Instância não pertence a este cliente" }, { status: 403 });
       }
     } else {
-      try {
-        const { data: conn } = await supabase
-          .from("channel_connections")
-          .select("instance_name")
-          .eq("client_id", auth.clientId)
-          .limit(1)
-          .maybeSingle();
-        if ((conn as { instance_name?: string } | null)?.instance_name) {
-          targetInstance = String((conn as { instance_name: string }).instance_name);
-        }
-      } catch {
-        // Segue sem targetInstance em mocks legados sem channel_connections.limit()
+      const { data: conn, error: connErr } = await supabase
+        .from("channel_connections")
+        .select("instance_name")
+        .eq("client_id", auth.clientId)
+        .limit(1)
+        .maybeSingle();
+      if (connErr) {
+        return NextResponse.json(
+          { error: "Erro ao localizar instância WhatsApp do cliente." },
+          { status: 500 },
+        );
+      }
+      if ((conn as { instance_name?: string } | null)?.instance_name) {
+        targetInstance = String((conn as { instance_name: string }).instance_name).trim();
       }
     }
 
-    const evoData = targetInstance
-      ? await evolution.findMessages(remoteJid, safeCount, targetInstance)
-      : await evolution.findMessages(remoteJid, safeCount);
+    if (!targetInstance) {
+      return NextResponse.json(
+        { error: "Nenhuma instância WhatsApp vinculada a este cliente." },
+        { status: 404 },
+      );
+    }
+
+    const evoData = await evolution.findMessages(remoteJid, safeCount, targetInstance);
     
     // A Evolution pode retornar em vários formatos
     const messages = evoData?.records || evoData?.messages || (Array.isArray(evoData) ? evoData : []);

@@ -92,6 +92,8 @@ export const SECRET_OPTION_KEYS = [
 type JsonObject = Record<string, unknown>;
 
 const AUTONOMOUS_CLOSER_MODES = ["off", "proposal_generic", "sites_method"] as const;
+const LEGACY_SITE_AGENT_MODES = new Set(["sarah_sites_closer", "sites", "agency"]);
+const VALID_TRANSCRIPTION_METHODS = new Set(["auto", "whisper", "gemini", "openrouter", "disabled"]);
 const SITE_PREVIEW_DELIVERY_TIMINGS = [
   "immediate",
   "same_day_afternoon",
@@ -138,6 +140,17 @@ function sanitizeNonAdminSiteOptions(opts: JsonObject, allowProposals: boolean):
     }
   }
   clean.site_preview_auto_detect = false;
+  delete clean.site_preview_enabled;
+  delete clean.sarah_sites_closer;
+  if (typeof clean.mode === "string" && LEGACY_SITE_AGENT_MODES.has(clean.mode.trim().toLowerCase())) {
+    delete clean.mode;
+  }
+  if (
+    typeof clean.agent_mode === "string" &&
+    LEGACY_SITE_AGENT_MODES.has(clean.agent_mode.trim().toLowerCase())
+  ) {
+    delete clean.agent_mode;
+  }
   clean.sdr_enrichment_dossier_enabled = false;
   delete clean.sdr_enrichment_dossier_mode;
   if (clean.autonomous_closer_mode === "sites_method") {
@@ -598,7 +611,7 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     const section = String(body.section || "");
     const { data: existing, error: findErr } = await supabaseAdmin
       .from("agent_settings")
-      .select("id, client_id, target_model, disable_groups, options, scheduler_config")
+      .select("id, client_id, target_model, disable_groups, transcription_method, options, scheduler_config")
       .eq("id", agentId)
       .eq("client_id", auth.clientId)
       .maybeSingle();
@@ -878,6 +891,19 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         main_prompt: promptText,
       };
     } else if (section === "schedules") {
+      const rawMethod = String(body.transcription_method || "auto").trim();
+      const requestedMethod = VALID_TRANSCRIPTION_METHODS.has(rawMethod) ? rawMethod : "auto";
+      const existingMethod =
+        typeof existing.transcription_method === "string" &&
+        VALID_TRANSCRIPTION_METHODS.has(existing.transcription_method)
+          ? existing.transcription_method
+          : "auto";
+      if (!canEditModels && requestedMethod === "openrouter" && existingMethod !== "openrouter") {
+        return NextResponse.json(
+          { error: "Apenas administradores podem ativar o método de transcrição OpenRouter." },
+          { status: 403 },
+        );
+      }
       updatePayload = {
         schedules: Array.isArray(body.schedules) ? body.schedules : [],
         is_24h: Boolean(body.is_24h),
@@ -888,7 +914,8 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             : typeof existing.disable_groups === "boolean"
               ? existing.disable_groups
               : true,
-        transcription_method: String(body.transcription_method || "auto"),
+        transcription_method:
+          !canEditModels && requestedMethod === "openrouter" ? existingMethod : requestedMethod,
       };
     } else if (section === "calendar") {
       const incomingOpts = ((body.options as JsonObject | undefined) || {}) as JsonObject;
@@ -950,8 +977,12 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
         pause_after_schedule_minutes: Number(incomingSched.pause_after_schedule_minutes) || 0,
       };
 
+      const finalOpts: JsonObject = canConfigureSiteFeatures
+        ? mergedOpts
+        : sanitizeNonAdminSiteOptions(mergedOpts, hasProposalsFeature);
+
       updatePayload = {
-        options: mergedOpts,
+        options: finalOpts,
         is_scheduler: Boolean(body.is_scheduler),
         scheduler_config: nextSched,
       };
@@ -1038,13 +1069,16 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
           : body.options && typeof body.options === "object"
             ? (body.options as JsonObject).channel_settings
             : {};
-      const mergedOpts: JsonObject = preserveSecretOptions(existingOpts, {
+      const rawChannelOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         channel_settings: normalizeChannelSettings(
           existingOpts.channel_settings,
           incomingChannelSettings,
         ),
       });
+      const mergedOpts: JsonObject = canConfigureSiteFeatures
+        ? rawChannelOpts
+        : sanitizeNonAdminSiteOptions(rawChannelOpts, hasProposalsFeature);
       updatePayload = {
         options: mergedOpts,
       };
@@ -1101,6 +1135,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       if (!name) {
         return NextResponse.json({ error: "Nome do agente é obrigatório" }, { status: 400 });
       }
+      const canEditModels = await isRealAdminActor(auth);
+      const rawMethod = String(body.transcription_method || "auto").trim();
+      const requestedMethod = VALID_TRANSCRIPTION_METHODS.has(rawMethod) ? rawMethod : "auto";
+      if (!canEditModels && requestedMethod === "openrouter") {
+        return NextResponse.json(
+          { error: "Apenas administradores podem criar agente com método de transcrição OpenRouter." },
+          { status: 403 },
+        );
+      }
       const insertPayload: JsonObject = {
         name,
         role: String(body.role || "Assistente Virtual"),
@@ -1112,11 +1155,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         is_active: body.is_active !== undefined ? Boolean(body.is_active) : true,
         is_24h: body.is_24h !== undefined ? Boolean(body.is_24h) : false,
         disable_groups: body.disable_groups !== undefined ? Boolean(body.disable_groups) : true,
-        transcription_method: String(body.transcription_method || "auto"),
+        transcription_method: requestedMethod,
         client_id: auth.clientId,
         schedules: Array.isArray(body.schedules) ? body.schedules : [],
       };
-      const canEditModels = await isRealAdminActor(auth);
       if (canEditModels && typeof body.target_model === "string" && body.target_model.trim()) {
         insertPayload.target_model = body.target_model.trim();
       }

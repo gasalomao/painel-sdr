@@ -617,7 +617,7 @@ export async function POST(req: NextRequest) {
     }
 
     const agentOpts = (agentConfig?.options || {}) as Record<string, unknown>;
-    const autonomousCloserMode =
+    const rawAutonomousCloserMode =
       typeof agentOpts.autonomous_closer_mode === "string"
         ? agentOpts.autonomous_closer_mode.trim().toLowerCase()
         : null;
@@ -627,18 +627,16 @@ export async function POST(req: NextRequest) {
     const hasSiteAgentMode = agentModeRaw === "sarah_sites_closer" || agentOpts.sarah_sites_closer === true;
     const sitePreviewConfigured = Boolean(agentConfig?.options?.site_preview_auto_detect);
     const explicitAcceptanceDetect = agentConfig?.options?.site_preview_acceptance_detect;
-    const hasSiteAgentFlag = Boolean(
-      sitePreviewConfigured ||
-      agentOpts.site_preview_enabled === true ||
-      explicitAcceptanceDetect === true ||
-      hasSiteAgentMode,
-    );
     const hasSiteTenantFeature = Boolean(
       isAdminTenant ||
       clientFeatures.sarah_sites_closer === true ||
       clientFeatures.prospeccao_sites === true ||
       clientFeatures.sites === true,
     );
+    const autonomousCloserMode =
+      rawAutonomousCloserMode === "sites_method" && !hasSiteTenantFeature
+        ? "off"
+        : rawAutonomousCloserMode;
     const agentExplicitlyDisabledSites =
       agentOpts.site_preview_auto_detect === false &&
       agentOpts.site_preview_enabled !== true &&
@@ -649,7 +647,7 @@ export async function POST(req: NextRequest) {
       agentModeRaw === "sarah_sites_closer" ||
       agentModeRaw === "sites" ||
       agentModeRaw === "agency";
-    const isSiteSeller = !agentExplicitlyDisabledSites && compatibleSiteMode && (hasSiteAgentFlag || hasSiteTenantFeature);
+    const isSiteSeller = hasSiteTenantFeature && !agentExplicitlyDisabledSites && compatibleSiteMode;
 
     const sitePreviewAutoGenerateAllowed =
       isSiteSeller && sitePreviewConfigured
@@ -1753,7 +1751,7 @@ export async function POST(req: NextRequest) {
     );
     const followupCallbackEnabled = Boolean(
       followUpEnabled ||
-      sitePreviewConfigured ||
+      (isSiteSeller && sitePreviewConfigured) ||
       effectiveSitePreviewAutoGenerate ||
       hasPreviaOrLink ||
       hasFunnelStages ||

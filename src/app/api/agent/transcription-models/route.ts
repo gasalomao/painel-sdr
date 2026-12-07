@@ -9,6 +9,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
+import { isRealAdminActor } from "@/lib/admin-actor";
 import { getTranscriptionModels, invalidateTranscriptionModelsCache } from "@/lib/bot-status";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 
@@ -35,6 +36,10 @@ function sanitizeModels(raw: unknown): string[] {
     .slice(0, 10);
 }
 
+function isFreeTranscriptionModelId(modelId: string): boolean {
+  return modelId.trim().toLowerCase().endsWith(":free");
+}
+
 export async function GET(req: NextRequest) {
   const auth = await requireClientId(req);
   if (!auth.ok) return auth.response;
@@ -52,8 +57,14 @@ export async function POST(req: NextRequest) {
   if (!auth.ok) return auth.response;
   if (!adminClient) return NextResponse.json({ success: false, error: "DB indisponível" }, { status: 500 });
 
-  let body: any;
-  try { body = await req.json(); } catch {
+  let body: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ success: false, error: "JSON inválido" }, { status: 400 });
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
     return NextResponse.json({ success: false, error: "JSON inválido" }, { status: 400 });
   }
   const agentId = Number(body?.agent_id);
@@ -61,6 +72,13 @@ export async function POST(req: NextRequest) {
   if (!agentId) return NextResponse.json({ success: false, error: "agent_id obrigatório" }, { status: 400 });
   if (!(await agentOwned(agentId, auth.clientId!, auth.isAdmin))) {
     return NextResponse.json({ success: false, error: "Agente não encontrado" }, { status: 404 });
+  }
+  const canCustomizePaidModels = await isRealAdminActor(auth);
+  if (!canCustomizePaidModels && models.some((id) => !isFreeTranscriptionModelId(id))) {
+    return NextResponse.json(
+      { success: false, error: "Apenas administradores podem configurar modelos pagos de transcrição." },
+      { status: 403 },
+    );
   }
 
   // Read-modify-write do jsonb options — preserva as outras chaves
