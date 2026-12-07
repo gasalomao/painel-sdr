@@ -17,6 +17,7 @@ vi.mock("@/lib/supabase_admin", () => ({
       const chain: Record<string, unknown> = {
         select: () => chain,
         eq: () => chain,
+        gte: () => chain,
         in: (_col: string, values: string[]) => {
           if (table === "channel_connections") {
             return Promise.resolve({

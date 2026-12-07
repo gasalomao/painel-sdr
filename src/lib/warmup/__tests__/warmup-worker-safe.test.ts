@@ -117,8 +117,8 @@ function config(overrides: Partial<WarmupConfig> = {}): WarmupConfig {
 let activeAllRows: Array<Record<string, string>> = [];
 let dueRows: Array<Record<string, unknown>> = [];
 
-function conversationBuilder() {
-  const builder: any = {
+function conversationBuilder(table?: string) {
+  const builder: Record<string, unknown> & { __columns: string } = {
     __columns: "",
     select: (columns?: string) => {
       builder.__columns = columns || "";
@@ -128,7 +128,13 @@ function conversationBuilder() {
     lte: () => builder,
     order: () => builder,
     limit: async () => ({ data: dueRows, error: null }),
-    then: (resolve: any, reject: any) => {
+    maybeSingle: async () => {
+      if (table === "clients") {
+        return { data: { is_active: true, is_admin: false }, error: null };
+      }
+      return { data: null, error: null };
+    },
+    then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
       const rows =
         builder.__columns === "id, instance_a, instance_b" ? activeAllRows : [];
       return Promise.resolve({ data: rows, error: null }).then(resolve, reject);
@@ -166,7 +172,7 @@ beforeEach(() => {
   mocks.writeDaily.mockReset().mockResolvedValue(undefined);
   mocks.executeTurn.mockReset().mockResolvedValue({ success: true, messageText: "oi" });
   mocks.logAction.mockReset().mockResolvedValue(undefined);
-  mocks.from.mockReset().mockImplementation(() => conversationBuilder());
+  mocks.from.mockReset().mockImplementation((table?: string) => conversationBuilder(table));
   mocks.syncGroups.mockReset().mockResolvedValue({ joinedCount: 0, errors: [] });
   mocks.hydrate.mockReset().mockResolvedValue({ success: true });
   mocks.insertConv.mockReset();

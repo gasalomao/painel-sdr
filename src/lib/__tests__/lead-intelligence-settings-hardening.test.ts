@@ -77,6 +77,7 @@ function makeChain(table: string) {
       return chain;
     },
     neq: () => chain,
+    gte: () => chain,
     ilike: () => chain,
     or: () => chain,
     order: () => chain,

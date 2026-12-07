@@ -56,12 +56,20 @@ describe.each([
       data: automations.find(row => row.id === filters.id && row.client_id === filters.client_id) ?? null,
       error: null,
     }));
-    mocks.from.mockImplementation(() => {
+    mocks.from.mockImplementation((table: string) => {
       const filters: Record<string, string> = {};
       return {
         select() { return this; },
         eq(column: string, value: string) { filters[column] = value; return this; },
-        maybeSingle() { return mocks.lookup(filters); },
+        maybeSingle() {
+          if (table === "clients") {
+            return Promise.resolve({
+              data: { id: filters.id || "tenant-A", is_active: true, is_admin: false },
+              error: null,
+            });
+          }
+          return mocks.lookup(filters);
+        },
       };
     });
   });
