@@ -1,11 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
+const hoisted = vi.hoisted(() => ({
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastWarning: vi.fn(),
+  toastInfo: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  Toaster: () => null,
+  toast: {
+    error: hoisted.toastError,
+    success: hoisted.toastSuccess,
+    warning: hoisted.toastWarning,
+    info: hoisted.toastInfo,
+  },
+}));
 vi.mock("@/components/layout/header", () => ({ Header: () => null }));
 vi.mock("@/lib/supabase", () => ({ supabase: {} }));
 vi.mock("@/app/automacao/AutomationLogs", () => ({ AutomationLogs: () => null }));
 vi.mock("@/components/ai-module-shared", () => ({ ModelOptions: () => null }));
 
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import ProspeccaoSitesPage from "@/app/prospeccao-sites/page";
 
 const fixture = {
@@ -36,7 +53,12 @@ function actionCalls() {
 }
 
 async function openAutomations() {
-  render(<ProspeccaoSitesPage />);
+  render(
+    <>
+      <ProspeccaoSitesPage />
+      <ConfirmDialogHost />
+    </>,
+  );
   fireEvent.click(screen.getByRole("button", { name: "Automação", exact: true }));
   await screen.findByText(fixture.name, { exact: true });
 }
@@ -58,8 +80,10 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     vi.stubGlobal("EventSource", class {
       close() {}
     });
-    vi.spyOn(window, "alert").mockImplementation(() => {});
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    hoisted.toastError.mockReset();
+    hoisted.toastSuccess.mockReset();
+    hoisted.toastWarning.mockReset();
+    hoisted.toastInfo.mockReset();
     Element.prototype.scrollIntoView = vi.fn();
   });
 
@@ -125,7 +149,7 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     expect(actionCalls()[0]).toEqual(["/api/automations/auto-1/start", { method: "POST" }]);
     await waitFor(() => expect(screen.getByRole("button", { name: "Retomar", exact: true })).toBeEnabled());
     expect(screen.getByText("13/20 leads", { exact: true })).toBeInTheDocument();
-    expect(window.alert).not.toHaveBeenCalled();
+    expect(hoisted.toastError).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -140,8 +164,12 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     }));
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: label, exact: true }));
+    if (method === "DELETE") {
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Excluir" }));
+    }
 
-    await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Erro: Captura ocupada; tente novamente."));
+    await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith("Erro: Captura ocupada; tente novamente."));
     expect(actionCalls()[0]).toEqual([`/api/automations/auto-1${suffix}`, { method }]);
     expect(screen.getByText("13/20 leads", { exact: true })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: label, exact: true })).toBeEnabled();
@@ -156,8 +184,12 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     actionResponse.mockImplementation(async () => Response.json(body));
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: label, exact: true }));
+    if (label.startsWith("Deletar")) {
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Excluir" }));
+    }
 
-    await waitFor(() => expect(window.alert).toHaveBeenCalledWith(`Erro: ${error}`));
+    await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith(`Erro: ${error}`));
     expect(screen.getByRole("button", { name: label, exact: true })).toBeEnabled();
   });
 
@@ -166,7 +198,7 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: "Retomar", exact: true }));
 
-    await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Erro: Serviço indisponível."));
+    await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith("Erro: Serviço indisponível."));
     expect(screen.getByRole("button", { name: "Retomar", exact: true })).toBeEnabled();
   });
 
@@ -175,7 +207,7 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: "Retomar", exact: true }));
 
-    await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Erro: Não foi possível atualizar a automação."));
+    await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith("Erro: Não foi possível atualizar a automação."));
     fireEvent.click(screen.getByRole("button", { name: "Retomar", exact: true }));
     await waitFor(() => expect(actionCalls()).toHaveLength(2));
     await waitFor(() => expect(screen.getByRole("button", { name: "Retomar", exact: true })).toBeEnabled());
@@ -186,7 +218,7 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: "Retomar", exact: true }));
 
-    await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Erro: Sem conexão."));
+    await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith("Erro: Sem conexão."));
     expect(screen.getByRole("button", { name: "Retomar", exact: true })).toBeEnabled();
   });
 
@@ -212,7 +244,7 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
 
     await act(async () => finishAction(Response.json({ ok: true })));
     expect(resume).toBeEnabled();
-    expect(window.alert).not.toHaveBeenCalled();
+    expect(hoisted.toastError).not.toHaveBeenCalled();
   });
 
   it("atualiza o cartão após pausar sem perder os 13/20 capturados", async () => {
@@ -236,6 +268,8 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
     });
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: "Deletar automação Padarias", exact: true }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Excluir" }));
 
     expect(await screen.findByText("Nenhuma automação criada ainda.")).toBeInTheDocument();
     expect(screen.queryByText(fixture.name, { exact: true })).not.toBeInTheDocument();
@@ -243,9 +277,11 @@ describe("progresso e ações das automações na Prospecção Sites", () => {
   });
 
   it("não deleta quando a confirmação é cancelada", async () => {
-    vi.mocked(window.confirm).mockReturnValue(false);
     await openAutomations();
     fireEvent.click(screen.getByRole("button", { name: "Deletar automação Padarias", exact: true }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
     expect(actionCalls()).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Retomar", exact: true })).toBeEnabled();

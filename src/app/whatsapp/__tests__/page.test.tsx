@@ -1,11 +1,24 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import WhatsAppPage from "../page";
 
 const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   from: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
+  toastInfo: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  Toaster: () => null,
+  toast: {
+    success: mocks.toastSuccess,
+    error: mocks.toastError,
+    info: mocks.toastInfo,
+  },
 }));
 
 vi.mock("next/navigation", () => ({
@@ -47,8 +60,9 @@ beforeEach(() => {
                   : { success: true, state: "close" };
     return new Response(JSON.stringify(data));
   });
-  vi.spyOn(window, "alert").mockImplementation(() => {});
-  vi.spyOn(window, "confirm").mockReturnValue(false);
+  mocks.toastSuccess.mockReset();
+  mocks.toastError.mockReset();
+  mocks.toastInfo.mockReset();
 });
 
 afterEach(() => {
@@ -79,7 +93,12 @@ describe("WhatsApp — apresentação preserva os fluxos existentes", () => {
   });
 
   it("mantém manutenção e as duas confirmações de exclusão com histórico preservado por padrão", async () => {
-    render(<WhatsAppPage />);
+    render(
+      <>
+        <WhatsAppPage />
+        <ConfirmDialogHost />
+      </>,
+    );
     await screen.findByLabelText("Agente responsável");
     const summary = screen.getByText("Gerenciar conexão");
     const disclosure = summary.closest("details");
@@ -89,9 +108,16 @@ describe("WhatsApp — apresentação preserva os fluxos existentes", () => {
       expect(screen.getByRole("button", { name })).toBeTruthy();
     }
     fireEvent.click(screen.getByRole("button", { name: "Excluir conexão" }));
+    const cancelDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(cancelDialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("/instance/delete"))).toBe(false);
-    vi.mocked(window.confirm).mockReturnValueOnce(true).mockReturnValueOnce(false);
+
     fireEvent.click(screen.getByRole("button", { name: "Excluir conexão" }));
+    const step1Dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(step1Dialog).getByRole("button", { name: "Continuar" }));
+    const step2Dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(step2Dialog).getByRole("button", { name: "Manter histórico" }));
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledWith("/api/whatsapp/instance/delete", expect.objectContaining({
       method: "POST", body: JSON.stringify({ instanceName: "demo1_suporte", force: true, purgeMessages: false }),
     })));
