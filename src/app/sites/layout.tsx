@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { LayoutTemplate, ShieldAlert } from "lucide-react";
-import { Toaster } from "sonner";
 import { useClientSession } from "@/lib/use-session";
 import styles from "./sites.module.css";
 
@@ -38,6 +37,5 @@ export default function SitesLayout({ children }: { children: React.ReactNode })
         </div>
       ) : children}
     </div>
-    <Toaster richColors position="top-center" theme="dark" closeButton toastOptions={{ closeButtonAriaLabel: "Fechar aviso" }} />
   </div>;
 }

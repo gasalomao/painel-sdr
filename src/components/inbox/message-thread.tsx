@@ -182,6 +182,8 @@ export function MessageThread({
   impersonating = false,
 }: MessageThreadProps) {
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ReplyDraft | null>(null);
   const [composerDraft, setComposerDraft] = useState<{ text: string; seq: number } | null>(null);
@@ -222,11 +224,15 @@ export function MessageThread({
 
   // Carrega mensagens do chats_dashboard com busca flexível de JIDs
   useEffect(() => {
-    if (!conversationId || !clientId) return;
+    if (!conversationId || !clientId) {
+      setLoadError(null);
+      return;
+    }
     let cancelled = false;
 
     (async () => {
       setLoading(true);
+      setLoadError(null);
       try {
         const posiblesJids = getAllConversationJids(convRef.current, contactRef.current);
         const params = new URLSearchParams({
@@ -241,7 +247,9 @@ export function MessageThread({
         if (cancelled) return;
 
         if (!res.ok || !payload?.ok) {
-          console.error("Erro ao carregar mensagens do chat:", payload?.error || `HTTP ${res.status}`);
+          const message = payload?.error || "Não foi possível carregar as mensagens.";
+          console.error("Erro ao carregar mensagens do chat:", message);
+          setLoadError(message);
           setLoading(false);
           return;
         }
@@ -249,10 +257,12 @@ export function MessageThread({
         const data = Array.isArray(payload.rows) ? payload.rows : [];
         const normalized = [...data].reverse().map(normalizeDbMessage);
         onMessagesLoadedRef.current(normalized);
+        setLoadError(null);
         setLoading(false);
       } catch (err) {
         if (!cancelled) {
           console.error("Erro ao carregar mensagens do chat:", err);
+          setLoadError(err instanceof Error && err.message ? err.message : "Erro de conexão ao carregar mensagens.");
           setLoading(false);
         }
       }
@@ -261,7 +271,7 @@ export function MessageThread({
     return () => {
       cancelled = true;
     };
-  }, [conversationId, clientId, resyncToken, conversationSessionId]);
+  }, [conversationId, clientId, resyncToken, retryToken, conversationSessionId]);
 
   // Polling ultra-leve em background (2.5s) para a conversa ativa.
   // Garante atualização em tempo real mesmo se o WebSocket Realtime reconectar ou atrasar.
@@ -475,8 +485,8 @@ export function MessageThread({
 
   // Envio de mensagens com mídia (Imagem, Áudio, Vídeo, Documentos)
   const handleSendMedia = useCallback(
-    async (payload: SendMediaPayload) => {
-      if (!conversationId || !clientId) return;
+    async (payload: SendMediaPayload): Promise<boolean> => {
+      if (!conversationId || !clientId) return false;
 
       const instName = getSendInstanceName();
       setSending(true);
@@ -500,9 +510,9 @@ export function MessageThread({
         });
 
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
+        if (!res.ok || data?.ok === false || data?.success === false) {
           toast.error(data.error || "Falha ao enviar arquivo via WhatsApp.");
-          return;
+          return false;
         }
 
         const isAudio = payload.kind === "audio";
@@ -530,8 +540,11 @@ export function MessageThread({
         onNewMessage(optimisticMsg);
         toast.success(isAudio ? "Áudio enviado como mensagem de voz gravada!" : "Arquivo enviado!");
         scrollToBottom("smooth");
-      } catch (err: any) {
-        toast.error("Erro ao processar mídia: " + err.message);
+        return true;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "erro desconhecido";
+        toast.error("Erro ao processar mídia: " + message);
+        return false;
       } finally {
         setSending(false);
       }
@@ -875,6 +888,19 @@ export function MessageThread({
             <div className="flex items-center justify-center py-12">
               <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
             </div>
+          ) : loadError && messages.length === 0 ? (
+            <div role="alert" className="flex flex-col items-center justify-center gap-3 py-16 px-4 text-center">
+              <p className="text-sm font-medium text-foreground">Não foi possível carregar as mensagens.</p>
+              <p className="text-xs text-muted-foreground max-w-sm">{loadError}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setRetryToken((t) => t + 1)}
+              >
+                Tentar novamente
+              </Button>
+            </div>
           ) : messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <p className="text-xs text-muted-foreground">Nenhuma mensagem neste chat.</p>
@@ -882,6 +908,19 @@ export function MessageThread({
             </div>
           ) : (
             <div className="flex flex-col space-y-3 max-w-4xl mx-auto w-full">
+              {loadError && (
+                <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground">
+                  <span>{loadError}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setRetryToken((t) => t + 1)}
+                  >
+                    Tentar novamente
+                  </Button>
+                </div>
+              )}
               {messages.map((msg) => (
                 <MessageBubble
                   onDelete={onDeleteMessage ? () => onDeleteMessage(msg.id) : undefined}

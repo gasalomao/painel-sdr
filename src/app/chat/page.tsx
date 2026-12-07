@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { Header } from "@/components/layout/header";
 import { useClientSession } from "@/lib/use-session";
-import { useRealtime } from "@/hooks/use-realtime";
+import { useRealtime, type RealtimeEvent, type MappedRealtimeMessage } from "@/hooks/use-realtime";
 import { normalizeConversation, sortConversationsByLastMessage, isSameJid, formatLastMessagePreview } from "@/lib/inbox/conversations";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
@@ -90,10 +90,14 @@ function ChatPageContent() {
 
   const autoSelectedForDeepLinkRef = useRef<string | null>(null);
   const activeConvRef = useRef<OmnichannelConversation | null>(null);
+  const conversationsRef = useRef<OmnichannelConversation[]>([]);
   const visibilityDebounceRef = useRef<NodeJS.Timeout | null>(null);
   useEffect(() => {
     activeConvRef.current = activeConversation;
   }, [activeConversation]);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   // 1. Carrega as instâncias (channel_connections) e Agentes de IA (agent_settings) do SDR
   // Roda uma ÚNICA vez por clientId — agentes/instâncias raramente mudam durante
@@ -136,7 +140,7 @@ function ChatPageContent() {
   // Observação: o hook use-realtime.ts já normaliza o sender_type pra
   // "bot" | "customer" | "agent". Não duplicar a lógica aqui.
   const handleMessageEvent = useCallback(
-    (event: any) => {
+    (event: RealtimeEvent<MappedRealtimeMessage>) => {
       const msg = event.new;
       if (!msg) return;
 
@@ -146,14 +150,26 @@ function ChatPageContent() {
       const senderType: "bot" | "customer" | "agent" =
         msg.sender_type === "bot" ? "bot"
           : msg.sender_type === "agent" ? "agent"
-            : msg.sender_type === "human" ? "agent"
+            : String(msg.sender_type) === "human" ? "agent"
               : "customer";
 
       // FIX multi-tenant: RLS desligada → realtime pode entregar INSERT/UPDATEs de outros tenants.
-      if ((msg as any).client_id && clientId && (msg as any).client_id !== clientId) return;
+      if (msg.client_id && clientId && msg.client_id !== clientId) return;
+
+      const msgRemoteJid = typeof msg.remote_jid === "string" ? msg.remote_jid : String(msg.remote_jid ?? "");
+      const incomingText = msg.content_text || (typeof msg.content === "string" ? msg.content : "") || "";
+      const incomingContentType =
+        (msg.content_type ||
+          (typeof msg.media_type === "string" ? msg.media_type : "") ||
+          (typeof msg.message_type === "string" ? msg.message_type : "") ||
+          "text") as Message["content_type"];
+      const incomingStatus =
+        (msg.status ||
+          (typeof msg.status_envio === "string" ? msg.status_envio : "") ||
+          "sent") as Message["status"];
 
       if (event.eventType === "INSERT") {
-        if (currentActive && isSameJid(msg.remote_jid, currentActive.id)) {
+        if (currentActive && isSameJid(msgRemoteJid, currentActive.id)) {
           setMessages((prev) => {
             // Deduplicação: otimista + webhook podem chegar na mesma msg.
             // Se já existe (otimista), mas o evento do banco trouxe transcrição ou media_url/mimetype, enriquece a mensagem existente.
@@ -162,34 +178,33 @@ function ChatPageContent() {
               (m.message_id && msg.message_id && m.message_id === msg.message_id)
             );
             if (existingIdx !== -1) {
-              const incomingText = msg.content || msg.content_text || "";
               const existingMsg = prev[existingIdx];
               const shouldUpdateText = incomingText.startsWith("🎤") && !String(existingMsg.content_text || "").startsWith("🎤");
-              if (!shouldUpdateText && !msg.media_url && !(msg as any).mimetype) return prev;
+              if (!shouldUpdateText && !msg.media_url && !msg.mimetype) return prev;
               return prev.map((m, idx) =>
                 idx === existingIdx
                   ? ({
                     ...m,
                     content_text: shouldUpdateText ? incomingText : (m.content_text || incomingText),
                     media_url: msg.media_url || m.media_url,
-                    mimetype: (msg as any).mimetype || (m as any).mimetype,
-                  } as any)
+                    mimetype: msg.mimetype || (m as Message & { mimetype?: string }).mimetype,
+                  } as Message)
                   : m
               );
             }
             return [...prev, {
               id: String(msg.id),
-              message_id: msg.message_id,
-              conversation_id: msg.remote_jid,
+              message_id: typeof msg.message_id === "string" ? msg.message_id : undefined,
+              conversation_id: msgRemoteJid,
               sender_type: senderType,
-              content_type: msg.media_type || msg.message_type || "text",
-              content_text: msg.content || msg.content_text || "",
+              content_type: incomingContentType,
+              content_text: incomingText,
               media_url: msg.media_url,
-              mimetype: (msg as any).mimetype,
-              status: msg.status_envio || msg.status || "sent",
-              created_at: msg.created_at,
+              mimetype: msg.mimetype,
+              status: incomingStatus,
+              created_at: typeof msg.created_at === "string" ? msg.created_at : new Date().toISOString(),
               is_ai: senderType === "bot"
-            } as any];
+            } as Message];
           });
         }
 
@@ -198,16 +213,16 @@ function ChatPageContent() {
         setConversations((prev) =>
           sortConversationsByLastMessage(
             prev.map((c) => {
-              if (!isSameJid(c.id, msg.remote_jid)) return c;
-              const isCurrent = currentActive && isSameJid(currentActive.id, msg.remote_jid);
+              if (!isSameJid(c.id, msgRemoteJid)) return c;
+              const isCurrent = currentActive && isSameJid(currentActive.id, msgRemoteJid);
               const preview = formatLastMessagePreview(
-                msg.content || msg.content_text,
-                msg.media_type || msg.message_type || (msg.media_url ? "image" : undefined)
+                incomingText,
+                incomingContentType !== "text" ? incomingContentType : (msg.media_url ? "image" : undefined)
               ) || c.last_message_text;
               return {
                 ...c,
                 last_message_text: preview,
-                last_message_at: msg.created_at || c.last_message_at,
+                last_message_at: typeof msg.created_at === "string" ? msg.created_at : c.last_message_at,
                 unread_count: isCurrent ? 0 : c.unread_count + (senderType === "customer" ? 1 : 0),
                 is_synthetic: false,
               };
@@ -215,19 +230,24 @@ function ChatPageContent() {
           )
         );
       } else if (event.eventType === "UPDATE") {
-        // Update de status (sent → delivered → read) ou enriquecimento de mídia.
-        if (currentActive && isSameJid(msg.remote_jid, currentActive.id)) {
+        // Update de status (sent → delivered → read) ou enriquecimento de mídia usando payload normalizado de use-realtime.ts.
+        if (currentActive && isSameJid(msgRemoteJid, currentActive.id)) {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== String(msg.id) && (!m.message_id || !msg.message_id || m.message_id !== msg.message_id)) return m;
+              const nextContentType =
+                msg.content_type && msg.content_type !== "text"
+                  ? msg.content_type
+                  : m.content_type || msg.content_type || "text";
               return {
                 ...m,
-                status: msg.status_envio || msg.status || m.status,
-                content_text: msg.content || m.content_text,
+                status: (msg.status as Message["status"]) || m.status,
+                content_text: msg.content_text || m.content_text,
                 media_url: msg.media_url || m.media_url,
-                mimetype: (msg as any).mimetype || (m as any).mimetype,
-                content_type: msg.media_type || msg.message_type || m.content_type,
-              } as any;
+                mimetype: msg.mimetype || (m as Message & { mimetype?: string }).mimetype,
+                file_name: msg.file_name || (m as Message & { file_name?: string }).file_name,
+                content_type: nextContentType as Message["content_type"],
+              } as Message;
             })
           );
         }
@@ -601,7 +621,11 @@ function ChatPageContent() {
     }
   }, [activeConversation]);
 
-  const handleDeleteConversation = useCallback(async (conversationId: string) => {
+  const handleDeleteConversation = useCallback(async (conversationId: string): Promise<boolean> => {
+    const prevConversations = conversationsRef.current;
+    const prevActive = activeConversation;
+    const prevContact = activeContact;
+
     // 1. Remove da lista de conversas da barra lateral imediatamente
     setConversations((prev) =>
       prev.filter(
@@ -635,18 +659,28 @@ function ChatPageContent() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ conversationId, clientId }),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `HTTP ${res.status}`);
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; success?: boolean; error?: string } | null;
+      if (!res.ok || data?.ok === false || data?.success === false) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
       }
       toast.success("Conversa excluída com sucesso!");
-    } catch (err: any) {
+      return true;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "erro desconhecido";
       console.error("[chat] delete conversation error:", err);
-      toast.error("Falha ao apagar conversa: " + err.message);
+      setConversations(prevConversations);
+      if (isCurrentActive && prevActive) {
+        setActiveConversation(prevActive);
+        setActiveContact(prevContact);
+      }
+      toast.error("Falha ao apagar conversa: " + message);
       // Reverte apenas se houve erro real no servidor
       setResyncToken((t) => t + 1);
+      const handledErr = new Error(message) as Error & { handled?: boolean };
+      handledErr.handled = true;
+      throw handledErr;
     }
-  }, [activeConversation, clientId, router]);
+  }, [activeConversation, activeContact, clientId, router]);
 
   const handleStatusChange = useCallback(
     (conversationId: string, status: ConversationStatus, extra?: { bot_status?: string; resume_at?: string | null }) => {
@@ -999,7 +1033,7 @@ function ChatPageContent() {
             onNewMessage={handleNewMessage}
             onUpdateMessage={handleUpdateMessage}
             onDeleteMessage={handleDeleteMessage}
-            onDeleteConversation={() => activeConversation && handleDeleteConversation(activeConversation.id)}
+            onDeleteConversation={() => activeConversation && void handleDeleteConversation(activeConversation.id).catch(() => {})}
             onStatusChange={handleStatusChange}
             onBack={handleCloseConversation}
             onOpenProposal={canUseProposals ? () => setProposalDrawerOpen(true) : undefined}

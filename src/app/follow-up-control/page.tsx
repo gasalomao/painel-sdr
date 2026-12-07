@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Toaster, toast as notify } from "sonner";
+import { toast as notify } from "sonner";
 import { Loader2, Save, RotateCcw, Bot, AlertCircle, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useClientSession } from "@/lib/use-session";
@@ -311,7 +311,6 @@ export default function FollowUpControlPage() {
 
   return (
     <div className="container mx-auto h-full overflow-y-auto py-8 px-4 max-w-5xl">
-      <Toaster richColors />
       <div className="mb-6">
         <h1 className="text-3xl font-bold flex items-center gap-3">
           <Bot className="h-8 w-8 text-primary" />

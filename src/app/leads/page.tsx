@@ -411,6 +411,7 @@ export default function LeadsPage() {
   // Modal Confirm Delete
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [leadToDelete, setLeadToDelete] = useState<Lead | null>(null);
+  const [deletingLead, setDeletingLead] = useState(false);
 
   // Seleção em massa
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -658,24 +659,38 @@ export default function LeadsPage() {
   }
 
   const handleDeleteLead = async (mode: "lead_only" | "all") => {
-      if (!leadToDelete) return;
+      if (!leadToDelete || deletingLead) return;
+      setDeletingLead(true);
       try {
-          await fetch(`/api/leads/delete?id=${leadToDelete.id}&mode=${mode}&remoteJid=${leadToDelete.remoteJid}`, { method: "DELETE" });
+          const res = await fetch(
+            `/api/leads/delete?id=${leadToDelete.id}&mode=${mode}&remoteJid=${encodeURIComponent(leadToDelete.remoteJid || "")}`,
+            { method: "DELETE" },
+          );
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; success?: boolean; error?: string } | null;
+          if (!res.ok || data?.ok === false || data?.success === false) {
+            throw new Error(data?.error || "Não foi possível excluir o cliente.");
+          }
           setLeads(prev => prev.filter(l => l.id !== leadToDelete.id));
+          setTotal(prev => Math.max(0, prev - 1));
           setSelectedIds(prev => {
             const next = new Set(prev);
             next.delete(leadToDelete.id);
             return next;
           });
           setShowConfirmDelete(false);
+          setLeadToDelete(null);
           setSelectedLead(null);
-      } catch(err) {
+          toast.success("Cliente excluído com sucesso!");
+      } catch (err: unknown) {
           console.error("Erro ao deletar", err);
+          toast.error(err instanceof Error ? err.message : "Erro ao excluir cliente.");
+      } finally {
+          setDeletingLead(false);
       }
   };
 
   const handleBulkDelete = async (mode: "lead_only" | "all") => {
-      if (!selectAllAcrossPages && selectedIds.size === 0) return;
+      if ((!selectAllAcrossPages && selectedIds.size === 0) || bulkDeleting) return;
       setBulkDeleting(true);
       try {
           const params = new URLSearchParams();
@@ -699,15 +714,20 @@ export default function LeadsPage() {
           }
 
           const res = await fetch(`/api/leads/delete?${params.toString()}`, { method: "DELETE" });
-          if (!res.ok) throw new Error(await res.text());
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; success?: boolean; error?: string } | null;
+          if (!res.ok || data?.ok === false || data?.success === false) {
+            throw new Error(data?.error || "Não foi possível excluir os clientes selecionados.");
+          }
 
           setSelectedIds(new Set());
           setSelectAllAcrossPages(false);
           setShowConfirmBulkDelete(false);
           setPage(0);
           fetchLeads();
-      } catch (err) {
+          toast.success("Clientes excluídos com sucesso!");
+      } catch (err: unknown) {
           console.error("Erro ao deletar em massa", err);
+          toast.error(err instanceof Error ? err.message : "Erro ao excluir clientes selecionados.");
       } finally {
           setBulkDeleting(false);
       }
@@ -1325,7 +1345,7 @@ export default function LeadsPage() {
       </Dialog>
 
       {/* Modal Confirm Delete */}
-      <Dialog open={showConfirmDelete} onOpenChange={setShowConfirmDelete}>
+      <Dialog open={showConfirmDelete} onOpenChange={(open) => !deletingLead && setShowConfirmDelete(open)}>
           <DialogContent className="glass-card max-w-md w-[95vw] p-4 sm:p-6 border-red-500/30 bg-red-950/10">
               <div className="flex flex-col items-center text-center space-y-4">
                   <div className="w-16 h-16 rounded-full bg-red-500/20 flex items-center justify-center">
@@ -1338,12 +1358,12 @@ export default function LeadsPage() {
                   </p>
                   
                   <div className="w-full flex flex-col sm:flex-row justify-between gap-2 sm:gap-3 mt-4 pt-4 border-t border-white/10">
-                      <Button variant="ghost" className="flex-1" onClick={() => setShowConfirmDelete(false)}>Cancelar</Button>
-                      <Button variant="outline" className="flex-1 border-white/20 hover:bg-red-500/20 text-red-400 hover:text-red-300" onClick={() => handleDeleteLead("lead_only")}>
-                          Apenas Lead
+                      <Button variant="ghost" className="flex-1" onClick={() => setShowConfirmDelete(false)} disabled={deletingLead}>Cancelar</Button>
+                      <Button variant="outline" className="flex-1 border-white/20 hover:bg-red-500/20 text-red-400 hover:text-red-300" onClick={() => handleDeleteLead("lead_only")} disabled={deletingLead}>
+                          {deletingLead ? "Excluindo..." : "Apenas Lead"}
                       </Button>
-                      <Button variant="destructive" className="flex-1 bg-red-600 hover:bg-red-700" onClick={() => handleDeleteLead("all")}>
-                          Lead + Chats
+                      <Button variant="destructive" className="flex-1 bg-red-600 hover:bg-red-700" onClick={() => handleDeleteLead("all")} disabled={deletingLead}>
+                          {deletingLead ? "Excluindo..." : "Lead + Chats"}
                       </Button>
                   </div>
               </div>

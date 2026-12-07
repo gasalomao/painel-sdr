@@ -91,8 +91,8 @@ interface MessageComposerProps {
   leadPhone?: string | null;
   onContinueWhatsapp?: () => void;
   prefillDraft?: { text: string; seq: number } | null;
-  onSend: (text: string, replyToId?: string) => void;
-  onSendMedia?: (payload: SendMediaPayload) => void;
+  onSend: (text: string, replyToId?: string) => Promise<void> | void;
+  onSendMedia?: (payload: SendMediaPayload) => Promise<boolean | void> | boolean | void;
   onOpenProposal?: () => void;
   sending?: boolean;
   replyTo?: ReplyDraft | null;
@@ -419,19 +419,30 @@ export function MessageComposer({
 
   // ---- Envio e Descarte do Rascunho ----
 
-  const sendDraft = useCallback(() => {
-    if (!draft || busy) return;
-    onSendMedia?.({
-      kind: draft.kind,
-      base64: draft.base64,
-      mimetype: draft.mimetype,
-      filename: draft.filename,
-      caption: draft.kind === "audio" ? undefined : draft.caption.trim() || undefined,
-      replyToId: replyTo?.id,
-    });
-    setDraft(null);
-    onClearReply?.();
-    onCancelReply?.();
+  const sendDraft = useCallback(async () => {
+    if (!draft || busy || !onSendMedia) return;
+    setBusy(true);
+    try {
+      const result = await onSendMedia({
+        kind: draft.kind,
+        base64: draft.base64,
+        mimetype: draft.mimetype,
+        filename: draft.filename,
+        caption: draft.kind === "audio" ? undefined : draft.caption.trim() || undefined,
+        replyToId: replyTo?.id,
+      });
+      if (result === false) {
+        return;
+      }
+      setDraft(null);
+      onClearReply?.();
+      onCancelReply?.();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Falha ao enviar arquivo.";
+      toast.error(message);
+    } finally {
+      setBusy(false);
+    }
   }, [draft, busy, onSendMedia, replyTo?.id, onClearReply, onCancelReply]);
 
   const discardDraft = useCallback(() => {
@@ -557,7 +568,7 @@ export function MessageComposer({
           </Button>
           <Button
             size="sm"
-            onClick={sendDraft}
+            onClick={() => void sendDraft()}
             disabled={busy}
             className={cn(
               "gap-1.5 cursor-pointer font-medium",

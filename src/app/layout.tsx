@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
+import { Toaster } from "sonner";
 import "./globals.css";
 import { Sidebar } from "@/components/layout/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -41,6 +42,7 @@ export default function RootLayout({
             </div>
           </div>
         </TooltipProvider>
+        <Toaster richColors position="top-right" theme="dark" />
       </body>
     </html>
   );

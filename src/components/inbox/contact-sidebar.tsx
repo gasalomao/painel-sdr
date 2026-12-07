@@ -323,7 +323,10 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
   const availableTags = tagCatalog.filter((name) => !contact?.tags?.some((tag) => tag.name.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR")));
 
   useEffect(() => {
-    if (!clientId) return;
+    if (!clientId) {
+      setTagCatalogLoading(false);
+      return;
+    }
     const controller = new AbortController();
     let active = true;
     setTagCatalogLoading(true);
@@ -543,30 +546,32 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
   useEffect(() => {
     const request = ++crmRequest.current;
     const controller = new AbortController();
-    setCrmLoading(true);
     setCrmError(null);
     setUpdatingLead(false);
     leadMutation.current = false;
-    if (clientId && (contactId || contactPhone || contactJid)) {
-      const params = new URLSearchParams();
-      if (persistedContactId) params.set("contactId", persistedContactId);
-      else {
-        params.set("phone", contactPhone || "");
-        params.set("remote_jid", contactJid || "");
-      }
-      void (async () => {
-        try {
-          const response = await fetch(`/api/contacts/crm?${params}`, { cache: "no-store", signal: controller.signal });
-          if (!response.ok) throw new Error("Consulta indisponível");
-          const data: ContactCrmData = await response.json();
-          if (request === crmRequest.current) setCrm({ ...data, selection: crmSelection });
-        } catch {
-          if (request === crmRequest.current) setCrmError("Não foi possível consultar o CRM. Tente novamente.");
-        } finally {
-          if (request === crmRequest.current) setCrmLoading(false);
-        }
-      })();
+    if (!clientId || (!persistedContactId && !contactPhone && !contactJid)) {
+      setCrmLoading(false);
+      return () => { controller.abort(); crmRequest.current = request + 1; };
     }
+    setCrmLoading(true);
+    const params = new URLSearchParams();
+    if (persistedContactId) params.set("contactId", persistedContactId);
+    else {
+      params.set("phone", contactPhone || "");
+      params.set("remote_jid", contactJid || "");
+    }
+    void (async () => {
+      try {
+        const response = await fetch(`/api/contacts/crm?${params}`, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error("Consulta indisponível");
+        const data: ContactCrmData = await response.json();
+        if (request === crmRequest.current) setCrm({ ...data, selection: crmSelection });
+      } catch {
+        if (request === crmRequest.current) setCrmError("Não foi possível consultar o CRM. Tente novamente.");
+      } finally {
+        if (request === crmRequest.current) setCrmLoading(false);
+      }
+    })();
     return () => { controller.abort(); crmRequest.current = request + 1; };
   }, [contactId, persistedContactId, contactPhone, contactJid, clientId, crmSelection, crmRetry]);
 

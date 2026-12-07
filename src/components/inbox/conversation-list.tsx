@@ -50,7 +50,7 @@ interface ConversationListProps {
   onSelect: (conversation: OmnichannelConversation) => void;
   conversations: OmnichannelConversation[];
   onConversationsLoaded: (conversations: OmnichannelConversation[]) => void;
-  onDeleteConversation?: (conversationId: string) => void;
+  onDeleteConversation?: (conversationId: string) => Promise<boolean | void> | void;
   resyncToken?: number;
   clientId: string | null;
   activeInstance?: string;
@@ -242,6 +242,8 @@ export function ConversationList({
   const [filter, setFilter] = useState<InboxFilter>(initialFilter);
   const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now());
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
   const [deletingConversation, setDeletingConversation] = useState<Conversation | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -262,10 +264,11 @@ export function ConversationList({
     const targetId = deletingConversation.id;
     const targetIsIg = isInstagramJid(targetId);
     const targetPhone = targetIsIg ? "" : deletingConversation.contact?.phone?.replace(/\D/g, "");
-    
+    const snapshot = conversations;
+
     // Otimista: remove da lista imediatamente
     onConversationsLoadedRef.current(
-      conversations.filter(
+      snapshot.filter(
         (c) =>
           !isSameJid(c.id, targetId) &&
           c.id !== targetId &&
@@ -278,9 +281,19 @@ export function ConversationList({
     setDeletingConversation(null);
     setIsDeleting(true);
     try {
-      await onDeleteConversation(targetId);
-    } catch (err: any) {
+      const result = await onDeleteConversation(targetId);
+      if (result === false) {
+        onConversationsLoadedRef.current(snapshot);
+        toast.error("Não foi possível apagar a conversa.");
+      }
+    } catch (err: unknown) {
       console.error("Erro ao apagar conversa:", err);
+      onConversationsLoadedRef.current(snapshot);
+      const handled = typeof err === "object" && err !== null && (err as { handled?: boolean }).handled;
+      if (!handled) {
+        const message = err instanceof Error ? err.message : "erro desconhecido";
+        toast.error("Falha ao apagar conversa: " + message);
+      }
     } finally {
       setIsDeleting(false);
     }
@@ -393,12 +406,16 @@ export function ConversationList({
     lastPollSinceRef.current = new Date(Date.now() - 2_000).toISOString();
 
     (async () => {
+      setLoading(true);
+      setLoadError(null);
       try {
         const res = await fetch("/api/inbox/conversations?mode=full", { cache: "no-store" });
         const payload = await res.json().catch(() => null);
         if (cancelled) return;
         if (!res.ok || !payload?.ok) {
-          console.error("Falha ao buscar sessões do chat:", payload?.error || `HTTP ${res.status}`);
+          const message = payload?.error || "Não foi possível carregar as conversas.";
+          console.error("Falha ao buscar sessões do chat:", message);
+          setLoadError(message);
           setLoading(false);
           return;
         }
@@ -463,6 +480,7 @@ export function ConversationList({
         });
 
         onConversationsLoadedRef.current(normalized);
+        setLoadError(null);
         setLoading(false);
 
         const availableWaInstances = instancesRef.current.filter((i) => !isInstagramProviderClient(i?.provider));
@@ -478,6 +496,7 @@ export function ConversationList({
       } catch (err) {
         if (!cancelled) {
           console.error("Falha ao buscar sessões do chat:", err);
+          setLoadError(err instanceof Error && err.message ? err.message : "Erro de conexão ao carregar conversas.");
           setLoading(false);
         }
       }
@@ -486,7 +505,7 @@ export function ConversationList({
     return () => {
       cancelled = true;
     };
-  }, [resyncToken, clientId, hydrateAvatars]);
+  }, [resyncToken, retryToken, clientId, hydrateAvatars]);
 
   // Caso instances carregue após o mount inicial das conversas, hidrata os avatares WA uma vez.
   useEffect(() => {
@@ -1326,6 +1345,19 @@ export function ConversationList({
           <div className="flex items-center justify-center py-12" role="status" aria-label="Carregando conversas">
             <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
+        ) : loadError && conversations.length === 0 ? (
+          <div role="alert" className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+            <p className="text-sm font-medium text-foreground">Erro ao carregar conversas</p>
+            <p className="text-xs leading-relaxed text-muted-foreground">{loadError}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setRetryToken((t) => t + 1)}
+            >
+              Tentar novamente
+            </Button>
+          </div>
         ) : filtered.length === 0 ? (
           <div className="px-6 py-12 text-center">
             <MessageSquare className="mx-auto mb-3 h-6 w-6 text-muted-foreground" aria-hidden="true" />
@@ -1334,6 +1366,19 @@ export function ConversationList({
           </div>
         ) : (
           <div className="flex flex-col">
+            {loadError && (
+              <div role="alert" className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground">
+                <span className="truncate">{loadError}</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setRetryToken((t) => t + 1)}
+                >
+                  Tentar novamente
+                </Button>
+              </div>
+            )}
             {filtered.map((conv, idx) => (
               <ConversationItem
                 key={`${conv.id}-${idx}`}
