@@ -31,8 +31,16 @@ export async function GET(req: NextRequest) {
   if (!supabaseAdmin) return NextResponse.json({ ok: false, error: "DB indisponível" }, { status: 500 });
 
   const url = req.nextUrl;
-  const limit = Math.min(Number(url.searchParams.get("limit") ?? "50"), 200);
-  const offset = Math.max(Number(url.searchParams.get("offset") ?? "0"), 0);
+  const rawLimitParam = url.searchParams.get("limit");
+  const parsedLimit = rawLimitParam !== null && rawLimitParam.trim() !== "" ? Number(rawLimitParam) : 50;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.max(1, Math.min(Math.trunc(parsedLimit), 200))
+    : 50;
+  const rawOffsetParam = url.searchParams.get("offset");
+  const parsedOffset = rawOffsetParam !== null && rawOffsetParam.trim() !== "" ? Number(rawOffsetParam) : 0;
+  const offset = Number.isFinite(parsedOffset)
+    ? Math.max(0, Math.trunc(parsedOffset))
+    : 0;
   const sort = url.searchParams.get("sort") || "created_at";
   const order = url.searchParams.get("order") === "asc" ? "asc" : "desc";
   const ramo = (url.searchParams.get("ramo") || "").trim();
@@ -182,9 +190,10 @@ export async function DELETE(req: NextRequest) {
     .from("leads_extraidos")
     .delete()
     .in("id", ids)
-    .eq("client_id", ctx.clientId);
+    .eq("client_id", ctx.clientId)
+    .select("id");
 
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
-  return NextResponse.json({ ok: true, deleted: ids.length });
+  return NextResponse.json({ ok: true, deleted: data?.length ?? 0 });
 }

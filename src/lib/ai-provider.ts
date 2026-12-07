@@ -655,31 +655,69 @@ export interface ControlledNvidiaOptions {
   allowEmptyContent?: boolean;
 }
 
+const MAX_REASONING_RESCUE_TOKENS = 16384;
+
 /** Calcula novo `max_tokens` quando reasoning/limite trunca a resposta antes de gerar texto ou tools. */
 function resolveEmptyReasoningRescueTokens(
   body: Record<string, unknown>,
   json: any,
   allowEmpty: boolean,
 ): number | null {
+  if (allowEmpty) return null;
   const msg0 = json?.choices?.[0]?.message || {};
   const emptyOut =
     !String(msg0.content || "").trim() &&
     !(Array.isArray(msg0.tool_calls) && msg0.tool_calls.length > 0);
-  const requestedMax = Number(body?.max_tokens);
-  if (
-    !emptyOut ||
-    allowEmpty ||
-    !(requestedMax > 0 && requestedMax < 2048) ||
-    !(
-      Number(json?.usage?.completion_tokens_details?.reasoning_tokens) > 0 ||
-      json?.choices?.[0]?.finish_reason === "length"
-    )
-  ) {
+  if (!emptyOut) return null;
+
+  const reasoningTokens = Number(json?.usage?.completion_tokens_details?.reasoning_tokens);
+  const finishReason = String(json?.choices?.[0]?.finish_reason || "").toLowerCase();
+  const hasReasoning = Number.isFinite(reasoningTokens) && reasoningTokens > 0;
+  const truncatedByLength = finishReason === "length";
+  if (!hasReasoning && !truncatedByLength) {
     return null;
   }
+
+  const rawMax = Number(body?.max_tokens);
+  const requestedMax = Number.isFinite(rawMax) && rawMax > 0 ? Math.trunc(rawMax) : 0;
+
+  if (requestedMax === 0) {
+    const base = hasReasoning ? Math.max(4096, Math.trunc(reasoningTokens) * 2 + 1024) : 4096;
+    return Math.min(MAX_REASONING_RESCUE_TOKENS, base);
+  }
   // Chamadas ultra-curtas (<= 64 tokens, ex.: avaliadores binários) preservam 384;
-  // chats com teto baixo/médio (ex.: 320–1500) sobem para >= 1024 para não cortar no thinking.
-  return requestedMax <= 64 ? 384 : Math.max(requestedMax * 2, 1024);
+  // chats padrão (incluindo 4096 em startOpenAICompatibleChat) sobem com segurança até 16384.
+  if (requestedMax <= 64) {
+    return 384;
+  }
+  if (requestedMax < MAX_REASONING_RESCUE_TOKENS) {
+    return Math.min(MAX_REASONING_RESCUE_TOKENS, Math.max(requestedMax * 2, 1024));
+  }
+  const currentEffort = (body?.reasoning as { effort?: string } | undefined)?.effort;
+  if (hasReasoning && (currentEffort !== "minimal" || body?.thinking != null)) {
+    return requestedMax;
+  }
+  return null;
+}
+
+/** Monta payload de resgate com teto ampliado e esforço mínimo de reasoning para destravar saída útil. */
+function buildEmptyReasoningRescueBody(
+  body: Record<string, unknown>,
+  rescueMaxTokens: number,
+  provider: AiProvider,
+  model: string,
+): Record<string, unknown> {
+  const rescueBody: Record<string, unknown> = {
+    ...body,
+    max_tokens: rescueMaxTokens,
+  };
+  delete rescueBody.thinking;
+  delete rescueBody.reasoning;
+  applyReasoning(rescueBody, 0, provider, model);
+  if (!rescueBody.reasoning && !rescueBody.thinking && !/claude|anthropic/i.test(model || "")) {
+    rescueBody.reasoning = { effort: "minimal" };
+  }
+  return rescueBody;
 }
 
 /**
@@ -799,9 +837,9 @@ export async function nvidiaChatWithFailover(
         opts.signal
       );
 
-      // Resgate contra truncamento de thinking antes de gerar texto/tools
+      // Resgate contra truncamento/consumo de thinking antes de gerar texto/tools
       const rescueMaxTokens =
-        attempts < maxAttempts
+        attempts < maxAttempts && (!opts.attemptBudget || opts.attemptBudget.remaining > 0)
           ? resolveEmptyReasoningRescueTokens(body, json, Boolean(opts.allowEmptyContent))
           : null;
       if (rescueMaxTokens !== null) {
@@ -810,7 +848,7 @@ export async function nvidiaChatWithFailover(
         if (opts.attemptBudget) opts.attemptBudget.remaining--;
         json = await openAICompatibleChat(
           NVIDIA_BASE,
-          { ...body, max_tokens: rescueMaxTokens, reasoning: { effort: "minimal" } },
+          buildEmptyReasoningRescueBody(body, rescueMaxTokens, "nvidia", model),
           { Authorization: `Bearer ${c.apiKey}`, "Content-Type": "application/json" },
           "NVIDIA NIM",
           coolId,
@@ -1002,9 +1040,9 @@ export async function openRouterChatWithFailover(
       const hasImages = opts.allowImages && Array.isArray(json?.choices?.[0]?.message?.images) && json.choices[0].message.images.length > 0;
       const allowEmpty = Boolean(opts.allowEmptyContent) || hasImages;
 
-      // Resgate contra truncamento de thinking antes de gerar texto/tools
+      // Resgate contra truncamento/consumo de thinking antes de gerar texto/tools
       const rescueMaxTokens =
-        attempts < maxAttempts
+        attempts < maxAttempts && (!opts.attemptBudget || opts.attemptBudget.remaining > 0)
           ? resolveEmptyReasoningRescueTokens(body, json, Boolean(allowEmpty))
           : null;
       if (rescueMaxTokens !== null) {
@@ -1013,7 +1051,7 @@ export async function openRouterChatWithFailover(
         if (opts.attemptBudget) opts.attemptBudget.remaining--;
         json = await openRouterChat(
           c.key,
-          { ...body, max_tokens: rescueMaxTokens, reasoning: { effort: "minimal" } },
+          buildEmptyReasoningRescueBody(body, rescueMaxTokens, "openrouter", model),
           coolId,
           opts.signal,
         );
@@ -1272,8 +1310,28 @@ export async function gatewayChatWithFailover(
     if (c.endpointId && isEndpointUnavailable(c.endpointId)) continue;
     try {
       attempts++;
-      const json = await gatewayChat(c.baseUrl, c.apiKey, body, c.endpointId, opts?.signal, maxAttempts === 1);
+      let json = await gatewayChat(c.baseUrl, c.apiKey, body, c.endpointId, opts?.signal, maxAttempts === 1);
       if (opts?.signal?.aborted) throw attachAiUsage(opts.signal.reason, openRouterUsage(json, "gateway", model));
+
+      // Resgate contra truncamento/consumo de thinking antes de falhar ou rotacionar conta
+      const rescueMaxTokens =
+        attempts < maxAttempts
+          ? resolveEmptyReasoningRescueTokens(body, json, Boolean(opts?.allowEmptyContent))
+          : null;
+      if (rescueMaxTokens !== null) {
+        accumulatedUsage = addAiUsage(accumulatedUsage, openRouterUsage(json, "gateway", model));
+        attempts++;
+        json = await gatewayChat(
+          c.baseUrl,
+          c.apiKey,
+          buildEmptyReasoningRescueBody(body, rescueMaxTokens, "gateway", model),
+          c.endpointId,
+          opts?.signal,
+          maxAttempts === 1,
+        );
+        if (opts?.signal?.aborted) throw attachAiUsage(opts.signal.reason, openRouterUsage(json, "gateway", model));
+      }
+
       return withAccumulatedUsage(opts?.allowEmptyContent ? json : requireUsableOpenAIResponse(json, "gateway", model), accumulatedUsage, "gateway", model);
     } catch (err) {
       if (opts?.signal?.aborted) throw attachAiUsage(err, accumulatedUsage);
@@ -2743,16 +2801,12 @@ function startOpenAICompatibleChat(opts: StartAiChatOpts, model: string, deps: O
     let finishReason = String(json?.choices?.[0]?.finish_reason || "").toLowerCase();
     let totalUsage = openRouterUsage(json, deps.provider, model);
     let rawText = String(msg.content || "").trim();
-    const hasInitialToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
 
-    // Resgate 1: se thinking consumiu todo o max_tokens sem gerar texto/tools, retenta com orçamento maior e reasoning minimal
-    if (finishReason === "length" && !rawText && !hasInitialToolCalls) {
+    // Resgate 1: unificado — cobre finish_reason === "length" e reasoning_tokens > 0 com qualquer finish_reason
+    const rescueMaxTokens = resolveEmptyReasoningRescueTokens(body, json, false);
+    if (rescueMaxTokens !== null) {
       try {
-        const rescueBody: Record<string, any> = {
-          ...body,
-          max_tokens: Math.max(Number(body.max_tokens || 0) * 2, 1024),
-        };
-        applyReasoning(rescueBody, 0, deps.provider, model);
+        const rescueBody = buildEmptyReasoningRescueBody(body, rescueMaxTokens, deps.provider, model);
         const rescueJson = await withShortTransientRetry(() => deps.post(rescueBody));
         totalUsage = addAiUsage(totalUsage, openRouterUsage(rescueJson, deps.provider, model));
         msg = rescueJson?.choices?.[0]?.message || msg;

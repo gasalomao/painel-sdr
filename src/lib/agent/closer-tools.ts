@@ -13,6 +13,7 @@ import {
 } from "@/lib/proposals";
 import { formatBrl } from "@/lib/proposals-shared";
 import { maskJid } from "@/lib/pii";
+import { buildLeadJidCandidates } from "@/lib/jid-utils";
 import type { CallLogEntry } from "@/lib/agent/rag-tool";
 
 export interface CloserProposalTier {
@@ -146,7 +147,8 @@ export function buildCloserFunctionDeclarations(
         properties: {
           caminho_escolhido: {
             type: SchemaType.STRING,
-            description: "Caminho escolhido pelo cliente (ex: 'essencial', 'profissional', 'completo').",
+            enum: ["essencial", "profissional", "completo"],
+            description: "Caminho escolhido pelo cliente: 'essencial', 'profissional' ou 'completo'.",
           },
           modo_pagamento: {
             type: SchemaType.STRING,
@@ -291,6 +293,98 @@ export interface ConsultarCardapioContext {
   callLogs?: CallLogEntry[];
 }
 
+async function loadCloserTemplateWithTiers(
+  clientId: string,
+  loadTemplate?: (clientId: string) => Promise<CloserProposalTemplate | null>,
+): Promise<CloserProposalTemplate | null> {
+  if (loadTemplate) {
+    return loadTemplate(clientId);
+  }
+  const [rawDbObj, baseTemplate] = await Promise.all([
+    readRawTenantTemplateFromDb(clientId),
+    getProposalTemplateForClient(clientId, { isGenericTenant: false }),
+  ]);
+  const rawTiers = rawDbObj ? normalizeRawTiers(rawDbObj.tiers) : [];
+  const rawVisualUrl =
+    rawDbObj && typeof rawDbObj.visualMenuImageUrl === "string"
+      ? rawDbObj.visualMenuImageUrl
+      : (baseTemplate as CloserProposalTemplate).visualMenuImageUrl ?? null;
+
+  return {
+    ...baseTemplate,
+    ...(rawTiers.length > 0 ? { tiers: rawTiers } : {}),
+    visualMenuImageUrl: rawVisualUrl,
+  };
+}
+
+export type CloserTierChoice = "essencial" | "profissional" | "completo";
+
+export interface ResolvedCloserTierSelection {
+  tierId: CloserTierChoice;
+  tierIndex: number;
+  matchedTier: CloserProposalTier | null;
+  selectedPlan: ProposalPlanChoice;
+}
+
+export function resolveCloserTierSelection(
+  rawPath: unknown,
+  tiers: CloserProposalTier[],
+): ResolvedCloserTierSelection {
+  const normalized = String(rawPath || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  let tierIndex = 0;
+  let tierId: CloserTierChoice = "essencial";
+
+  if (
+    normalized === "completo" ||
+    normalized.includes("comp") ||
+    normalized.includes("autoridade") ||
+    normalized.includes("aceleracao") ||
+    normalized === "caminho_3" ||
+    normalized === "caminho 3" ||
+    normalized === "3" ||
+    normalized === "option_b"
+  ) {
+    tierIndex = 2;
+    tierId = "completo";
+  } else if (
+    normalized === "profissional" ||
+    normalized.includes("prof") ||
+    normalized.includes("recomend") ||
+    normalized.includes("presenca") ||
+    normalized === "caminho_2" ||
+    normalized === "caminho 2" ||
+    normalized === "2"
+  ) {
+    tierIndex = 1;
+    tierId = "profissional";
+  } else if (normalized) {
+    const byIdOrName = tiers.findIndex((t) => {
+      const tid = String(t.id || "").toLowerCase();
+      const tname = String(t.name || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+      return tid === normalized || (tname && (tname === normalized || tname.includes(normalized)));
+    });
+    if (byIdOrName === 1) {
+      tierIndex = 1;
+      tierId = "profissional";
+    } else if (byIdOrName >= 2) {
+      tierIndex = 2;
+      tierId = "completo";
+    }
+  }
+
+  const matchedTier = tiers[tierIndex] ?? null;
+  const selectedPlan: ProposalPlanChoice = tierId === "completo" ? "option_b" : "option_a";
+  return { tierId, tierIndex, matchedTier, selectedPlan };
+}
+
 export async function executeConsultarCardapioProposta(
   ctx: ConsultarCardapioContext,
 ): Promise<Record<string, unknown>> {
@@ -303,25 +397,7 @@ export async function executeConsultarCardapioProposta(
     };
   }
 
-  let template: CloserProposalTemplate | null = null;
-  const rawDbObj = loadTemplate ? null : await readRawTenantTemplateFromDb(clientId);
-
-  if (loadTemplate) {
-    template = await loadTemplate(clientId);
-  } else {
-    const baseTemplate = await getProposalTemplateForClient(clientId, { isGenericTenant: false });
-    const rawTiers = rawDbObj ? normalizeRawTiers(rawDbObj.tiers) : [];
-    const rawVisualUrl =
-      rawDbObj && typeof rawDbObj.visualMenuImageUrl === "string"
-        ? rawDbObj.visualMenuImageUrl
-        : (baseTemplate as CloserProposalTemplate).visualMenuImageUrl ?? null;
-
-    template = {
-      ...baseTemplate,
-      ...(rawTiers.length > 0 ? { tiers: rawTiers } : {}),
-      visualMenuImageUrl: rawVisualUrl,
-    };
-  }
+  const template = await loadCloserTemplateWithTiers(clientId, loadTemplate);
 
   if (!template) {
     return {
@@ -407,6 +483,7 @@ export async function executeConsultarCardapioProposta(
 export interface RegistrarIndicacaoContext {
   clientId: string;
   remoteJid: string;
+  alternateJid?: string | null;
   leadId?: number | string | null;
   existingBusinessDetails?: Record<string, unknown> | null;
   isTestMode?: boolean;
@@ -438,7 +515,7 @@ export function isCashRewardAttempt(callArgs: Record<string, unknown>): boolean 
 export async function executeRegistrarIndicacao(
   ctx: RegistrarIndicacaoContext,
 ): Promise<Record<string, unknown>> {
-  const { clientId, remoteJid, leadId, existingBusinessDetails, isTestMode, callArgs, callLogs } = ctx;
+  const { clientId, remoteJid, alternateJid, leadId, existingBusinessDetails, isTestMode, callArgs, callLogs } = ctx;
 
   if (isCashRewardAttempt(callArgs)) {
     callLogs?.push({
@@ -510,11 +587,16 @@ export async function executeRegistrarIndicacao(
 
   if (supabaseAdmin && clientId) {
     if (!resolvedLeadId && remoteJid) {
-      const { data: foundLead } = await supabaseAdmin
+      const jidCandidates = buildLeadJidCandidates(remoteJid, alternateJid);
+      const baseLeadQuery = supabaseAdmin
         .from("leads_extraidos")
         .select("id, business_details")
-        .eq("client_id", clientId)
-        .eq("remoteJid", remoteJid)
+        .eq("client_id", clientId);
+      const { data: foundLead } = await (
+        jidCandidates.length > 1
+          ? baseLeadQuery.in("remoteJid", jidCandidates)
+          : baseLeadQuery.eq("remoteJid", jidCandidates[0] || remoteJid)
+      )
         .limit(1)
         .maybeSingle();
       if (foundLead?.id) {
@@ -577,11 +659,47 @@ export interface GerarPropostaContratoContext {
   allowDirectContractInChat: boolean;
   clientId: string;
   remoteJid: string;
+  alternateJid?: string | null;
   leadRow: Record<string, unknown> | null;
   contactRow: Record<string, unknown> | null;
   isTestMode?: boolean;
   callArgs: Record<string, unknown>;
   callLogs?: CallLogEntry[];
+}
+
+function buildTemplateForCloserTier(
+  template: CloserProposalTemplate,
+  selection: ResolvedCloserTierSelection,
+): ProposalStudioTemplate {
+  const { tierId, matchedTier } = selection;
+  if (!matchedTier) return template;
+
+  // Isola o valor cheio consolidado do caminho escolhido sem somar addons/manutenção duplicados.
+  const sanitizedAddons = (template.addons || []).map((addon) =>
+    addon.billingCycle === "credit" ? addon : { ...addon, selected: false },
+  );
+  const tierIncludes =
+    matchedTier.highlights.length > 0 ? matchedTier.highlights : template.optionAIncludes;
+
+  if (tierId === "completo") {
+    return {
+      ...template,
+      siteBasePrice: matchedTier.fullPriceBrl,
+      optionBTitle: matchedTier.name,
+      optionBDescription: matchedTier.summary || template.optionBDescription,
+      optionAIncludes: tierIncludes,
+      addons: sanitizedAddons,
+    };
+  }
+
+  return {
+    ...template,
+    siteBasePrice: matchedTier.fullPriceBrl,
+    optionATitle: matchedTier.name,
+    optionADescription: matchedTier.summary || template.optionADescription,
+    optionAIncludes: tierIncludes,
+    addons: sanitizedAddons,
+  };
 }
 
 export async function executeGerarPropostaContrato(
@@ -601,29 +719,38 @@ export async function executeGerarPropostaContrato(
   const rawPayment = String(callArgs.modo_pagamento || "").trim().toLowerCase();
   const paymentMode: ProposalPaymentMode =
     rawPayment === "pix" || rawPayment === "installments" ? rawPayment : "split_50_50";
-  const rawPath = String(callArgs.caminho_escolhido || "").trim().toLowerCase();
-  const selectedPlan: ProposalPlanChoice =
-    rawPath.includes("prof") || rawPath.includes("comp") || rawPath === "option_b" ? "option_b" : "option_a";
 
   if (isTestMode) {
-    callLogs?.push({ role: "system", content: "[Proposta Contrato] Simulada no modo teste" });
+    const selection = resolveCloserTierSelection(callArgs.caminho_escolhido, []);
+    callLogs?.push({
+      role: "system",
+      content: `[Proposta Contrato] Simulada no modo teste (${selection.tierId})`,
+    });
     return {
       success: true,
       simulated: true,
-      selected_plan: selectedPlan,
+      selected_tier: selection.tierId,
+      selected_plan: selection.selectedPlan,
+      tier_name: selection.tierId,
       payment_mode: paymentMode,
       message: "Modo teste: geração de proposta/contrato simulada com sucesso.",
     };
   }
 
-  const template = await getProposalTemplateForClient(clientId, { isGenericTenant: false });
+  const templateWithTiers =
+    (await loadCloserTemplateWithTiers(clientId)) ??
+    (await getProposalTemplateForClient(clientId, { isGenericTenant: false }));
+  const tiers = deriveTiersFromTemplate(templateWithTiers);
+  const selection = resolveCloserTierSelection(callArgs.caminho_escolhido, tiers);
+  const effectiveTemplate = buildTemplateForCloserTier(templateWithTiers, selection);
+
   const baseUrl = resolvePublicAppBaseUrl();
   const doc = buildProposalDocument({
     clientId,
     leadId: (leadRow?.id as string | number | undefined) ?? null,
     remoteJid,
     status: "sent",
-    selectedPlan,
+    selectedPlan: selection.selectedPlan,
     paymentMode,
     clientInfo: {
       leadId: (leadRow?.id as string | number | undefined) ?? null,
@@ -636,20 +763,28 @@ export async function executeGerarPropostaContrato(
       address: String(leadRow?.endereco || ""),
       niche: String(leadRow?.ramo_negocio || leadRow?.categoria || ""),
     },
-    template,
+    template: effectiveTemplate,
     isGenericTenant: false,
   });
 
   await saveProposalDocument(doc);
   const proposalUrl = baseUrl ? `${baseUrl}/proposta/${doc.token}` : `/proposta/${doc.token}`;
-  callLogs?.push({ role: "system", content: `[Proposta Contrato] Gerada (${doc.token})` });
+  callLogs?.push({
+    role: "system",
+    content: `[Proposta Contrato] Gerada (${doc.token}, caminho=${selection.tierId})`,
+  });
 
   return {
     success: true,
     token: doc.token,
     proposal_url: proposalUrl,
     status: doc.status,
-    message: `Proposta e contrato Gov.br gerados: ${proposalUrl}`,
+    selected_tier: selection.tierId,
+    selected_plan: doc.selectedPlan,
+    tier_name: selection.matchedTier?.name ?? selection.tierId,
+    full_price_brl: doc.pricing.oneTimeTotal,
+    payment_mode: paymentMode,
+    message: `Proposta e contrato Gov.br gerados (${selection.tierId}): ${proposalUrl}`,
   };
 }
 

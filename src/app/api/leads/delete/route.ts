@@ -95,17 +95,20 @@ export async function DELETE(req: NextRequest) {
 
     // Delete em chunks para evitar URLs/queries gigantes.
     const chunkSize = 500;
+    let deletedCount = 0;
     for (let i = 0; i < ids.length; i += chunkSize) {
       const chunk = ids.slice(i, i + chunkSize);
-      const { error: err1 } = await supabase
+      const { data: deletedRows, error: err1 } = await supabase
         .from("leads_extraidos")
         .delete()
         .eq("client_id", session.clientId)
-        .in("id", chunk);
+        .in("id", chunk)
+        .select("id");
       if (err1) throw err1;
+      deletedCount += deletedRows?.length ?? 0;
     }
 
-    if (mode === "all" && jids.length > 0) {
+    if (mode === "all" && deletedCount > 0 && jids.length > 0) {
       for (let i = 0; i < jids.length; i += chunkSize) {
         const chunk = jids.slice(i, i + chunkSize);
         await supabase.from("chats_dashboard").delete().eq("client_id", session.clientId).in("remote_jid", chunk);
@@ -117,7 +120,7 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({ success: true, deleted: ids.length });
+    return NextResponse.json({ success: true, deleted: deletedCount });
   } catch (err: any) {
     console.error("Erro deletando lead:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });

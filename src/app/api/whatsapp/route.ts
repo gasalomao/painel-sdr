@@ -59,6 +59,54 @@ function normalizeFetchInstances(raw: any) {
     .filter((i: any) => i !== null);
 }
 
+type LocalChannelConnectionRow = {
+  instance_name: string;
+  provider?: string | null;
+  provider_config?: Record<string, unknown> | null;
+};
+
+function buildLocalFallbackInstances(conns: LocalChannelConnectionRow[]) {
+  return conns.map((c) => {
+    const cfg = c.provider_config && typeof c.provider_config === "object" ? c.provider_config : {};
+    const isCloud = c.provider === "whatsapp_cloud";
+    const cloudOpen = Boolean(cfg.access_token && cfg.phone_number_id);
+    const owner =
+      (typeof cfg.owner_jid === "string" && cfg.owner_jid) ||
+      (typeof cfg.owner_phone === "string" && cfg.owner_phone) ||
+      null;
+    return {
+      instanceName: c.instance_name,
+      status: isCloud ? (cloudOpen ? "open" : "close") : "unknown",
+      owner,
+      profileName: c.instance_name,
+      provider: c.provider || "evolution",
+    };
+  });
+}
+
+async function fetchEvolutionInstancesOrFallback(
+  myConns: LocalChannelConnectionRow[],
+  myInstanceNames: Set<string>,
+  onLoaded?: (filtered: ReturnType<typeof normalizeFetchInstances>) => void,
+) {
+  try {
+    const rawInstances = await evolution.fetchInstances();
+    const normalized = normalizeFetchInstances(rawInstances || []);
+    const filtered = normalized.filter((i: { instanceName: string }) => myInstanceNames.has(i.instanceName));
+    onLoaded?.(filtered);
+    return { instances: filtered, evolutionOffline: false as const };
+  } catch (err) {
+    console.warn(
+      "[WhatsApp/GET] Evolution API indisponível — retornando instâncias locais:",
+      err instanceof Error ? err.message : err,
+    );
+    return {
+      instances: buildLocalFallbackInstances(myConns),
+      evolutionOffline: true as const,
+    };
+  }
+}
+
 export async function GET(req: NextRequest) {
   const session = await requireClientId(req);
   if (!session.ok) {
@@ -72,73 +120,74 @@ export async function GET(req: NextRequest) {
     // 1) Pega SOMENTE instâncias WhatsApp que pertencem a este cliente no banco local (Trap #27: nunca misturar Instagram)
     const { data: rawMyConns } = await supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, provider")
+      .select("instance_name, provider, provider_config")
       .eq("client_id", session.clientId)
       .or(`provider.is.null,provider.in.(${WHATSAPP_PROVIDERS.join(",")})`);
 
-    const myConns = (rawMyConns || []).filter((c) => !isInstagramProvider(c.provider));
+    const myConns = (rawMyConns || []).filter((c) => !isInstagramProvider(c.provider)) as LocalChannelConnectionRow[];
     const myInstanceNames = new Set(myConns.map((c) => c.instance_name));
 
     const listAll = req.nextUrl.searchParams.get("instances");
     if (listAll === "true") {
-      const rawInstances = await evolution.fetchInstances();
-      const normalized = normalizeFetchInstances(rawInstances || []);
-      // Filtra apenas as que pertencem ao cliente
-      const filtered = normalized.filter((i: { instanceName: string }) => myInstanceNames.has(i.instanceName));
+      const result = await fetchEvolutionInstancesOrFallback(myConns, myInstanceNames, (filtered) => {
+        // PERSISTE o owner (telefone real) em channel_connections.provider_config.
+        // Crítico pra agrupamento por número FUNCIONAR mesmo quando Evolution
+        // estiver offline depois. Sem isso, dropdown enche de instâncias órfãs.
+        // Best-effort, não bloqueia a resposta.
+        Promise.all(
+          filtered
+            .filter((i: any) => i.owner)
+            .map(async (i: any) => {
+              const phone = String(i.owner).replace(/\D/g, "");
+              if (!phone) return;
+              // Lê config atual, mescla owner_phone, faz upsert.
+              const { data: cur } = await supabaseAdmin!
+                .from("channel_connections")
+                .select("provider_config")
+                .eq("instance_name", i.instanceName)
+                .eq("client_id", session.clientId)
+                .maybeSingle();
+              const merged = { ...(cur?.provider_config || {}), owner_phone: phone, owner_jid: i.owner };
+              await supabaseAdmin!
+                .from("channel_connections")
+                .update({ provider_config: merged })
+                .eq("instance_name", i.instanceName)
+                .eq("client_id", session.clientId);
 
-      // PERSISTE o owner (telefone real) em channel_connections.provider_config.
-      // Crítico pra agrupamento por número FUNCIONAR mesmo quando Evolution
-      // estiver offline depois. Sem isso, dropdown enche de instâncias órfãs.
-      // Best-effort, não bloqueia a resposta.
-      Promise.all(
-        filtered
-          .filter((i: any) => i.owner)
-          .map(async (i: any) => {
-            const phone = String(i.owner).replace(/\D/g, "");
-            if (!phone) return;
-            // Lê config atual, mescla owner_phone, faz upsert.
-            const { data: cur } = await supabaseAdmin
-              .from("channel_connections")
-              .select("provider_config")
-              .eq("instance_name", i.instanceName)
-              .eq("client_id", session.clientId)
-              .maybeSingle();
-            const merged = { ...(cur?.provider_config || {}), owner_phone: phone, owner_jid: i.owner };
-            await supabaseAdmin
-              .from("channel_connections")
-              .update({ provider_config: merged })
-              .eq("instance_name", i.instanceName)
-              .eq("client_id", session.clientId);
+              // Migra qualquer histórico órfão associado a esse telefone de volta para esta instância ativa.
+              // Isso garante que reconectar o mesmo número (mesmo com nome de instância diferente) resgate o histórico.
+              const phoneInstanceName = `phone:${phone}`;
+              await Promise.all([
+                supabaseAdmin!
+                  .from("chats_dashboard")
+                  .update({ instance_name: i.instanceName })
+                  .eq("instance_name", phoneInstanceName)
+                  .eq("client_id", session.clientId),
+                supabaseAdmin!
+                  .from("sessions")
+                  .update({ instance_name: i.instanceName })
+                  .eq("instance_name", phoneInstanceName)
+                  .eq("client_id", session.clientId),
+                supabaseAdmin!
+                  .from("messages")
+                  .update({ instance_name: i.instanceName })
+                  .eq("instance_name", phoneInstanceName)
+                  .eq("client_id", session.clientId),
+                reconcileWarmupIdentityByPhone({
+                  clientId: session.clientId,
+                  instanceName: i.instanceName,
+                  phone,
+                }).catch(() => { }),
+              ]);
+            })
+        ).catch(() => { });
+      });
 
-            // Migra qualquer histórico órfão associado a esse telefone de volta para esta instância ativa.
-            // Isso garante que reconectar o mesmo número (mesmo com nome de instância diferente) resgate o histórico.
-            const phoneInstanceName = `phone:${phone}`;
-            await Promise.all([
-              supabaseAdmin
-                .from("chats_dashboard")
-                .update({ instance_name: i.instanceName })
-                .eq("instance_name", phoneInstanceName)
-                .eq("client_id", session.clientId),
-              supabaseAdmin
-                .from("sessions")
-                .update({ instance_name: i.instanceName })
-                .eq("instance_name", phoneInstanceName)
-                .eq("client_id", session.clientId),
-              supabaseAdmin
-                .from("messages")
-                .update({ instance_name: i.instanceName })
-                .eq("instance_name", phoneInstanceName)
-                .eq("client_id", session.clientId),
-              reconcileWarmupIdentityByPhone({
-                clientId: session.clientId,
-                instanceName: i.instanceName,
-                phone,
-              }).catch(() => { }),
-            ]);
-          })
-      ).catch(() => { });
-
-      return NextResponse.json({ success: true, instances: filtered });
+      return NextResponse.json({
+        success: true,
+        instances: result.instances,
+        ...(result.evolutionOffline ? { evolutionOffline: true } : {}),
+      });
     }
 
     const instanceName = req.nextUrl.searchParams.get("instance");
@@ -154,25 +203,39 @@ export async function GET(req: NextRequest) {
         const goUrl = cfgMap.evolution_go_url?.replace(/\/+$/, "") || "";
         const goKey = cfgMap.evolution_go_key || "";
         if (goUrl) {
-          const goRes = await fetch(`${goUrl}/instance/all`, {
-            headers: { "Content-Type": "application/json", apikey: goKey, token: goKey },
-            signal: AbortSignal.timeout(10000),
-          });
-          const goJson = await goRes.json().catch(() => ({}));
-          const goList = (goJson?.data || []).map((i: any) => ({
-            instanceName: i.name || "",
-            status: i.connected ? "open" : "close",
-            owner: i.jid || null,
-            profileName: i.name || "",
-          })).filter((i: any) => i.instanceName && myInstanceNames.has(i.instanceName));
-          return NextResponse.json({ success: true, instances: goList });
+          try {
+            const goRes = await fetch(`${goUrl}/instance/all`, {
+              headers: { "Content-Type": "application/json", apikey: goKey, token: goKey },
+              signal: AbortSignal.timeout(10000),
+            });
+            const goJson = await goRes.json().catch(() => ({}));
+            const goList = (goJson?.data || []).map((i: any) => ({
+              instanceName: i.name || "",
+              status: i.connected ? "open" : "close",
+              owner: i.jid || null,
+              profileName: i.name || "",
+            })).filter((i: any) => i.instanceName && myInstanceNames.has(i.instanceName));
+            return NextResponse.json({ success: true, instances: goList });
+          } catch (goErr) {
+            console.warn(
+              "[WhatsApp/GET] Evolution GO indisponível — retornando instâncias locais:",
+              goErr instanceof Error ? goErr.message : goErr,
+            );
+            return NextResponse.json({
+              success: true,
+              instances: buildLocalFallbackInstances(myConns),
+              evolutionOffline: true,
+            });
+          }
         }
       }
-      // Fallback: busca do Evolution API legado.
-      const rawInstances = await evolution.fetchInstances();
-      const normalized = normalizeFetchInstances(rawInstances || []);
-      const filtered = normalized.filter((i: { instanceName: string }) => myInstanceNames.has(i.instanceName));
-      return NextResponse.json({ success: true, instances: filtered });
+      // Fallback: busca do Evolution API legado (degrada graciosamente se Evolution estiver offline/não configurada).
+      const result = await fetchEvolutionInstancesOrFallback(myConns, myInstanceNames);
+      return NextResponse.json({
+        success: true,
+        instances: result.instances,
+        ...(result.evolutionOffline ? { evolutionOffline: true } : {}),
+      });
     }
 
     // Verifica se a instância solicitada pertence ao cliente

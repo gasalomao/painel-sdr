@@ -2093,6 +2093,7 @@ export async function POST(req: NextRequest) {
             functionResultRes = await executeRegistrarIndicacao({
               clientId,
               remoteJid,
+              alternateJid: typeof alternateJid === "string" ? alternateJid : null,
               leadId: (leadRow?.id as number | string | undefined) ?? null,
               existingBusinessDetails:
                 leadRow?.business_details && typeof leadRow.business_details === "object"
@@ -2114,6 +2115,7 @@ export async function POST(req: NextRequest) {
               allowDirectContractInChat: closerAllowDirectContractInChat,
               clientId,
               remoteJid,
+              alternateJid: typeof alternateJid === "string" ? alternateJid : null,
               leadRow: (leadRow as Record<string, unknown> | null) ?? null,
               contactRow: (contactRow as Record<string, unknown> | null) ?? null,
               isTestMode,
