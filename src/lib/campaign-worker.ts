@@ -23,7 +23,8 @@ import { logTokenUsage } from "@/lib/token-usage";
 import { registerAiSend, registerPendingAutomatedMedia, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import { splitMessage } from "@/lib/agent-format";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
-import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import {
   evaluateWeekendB2BGuard,
   isAutoPoolInstance,
@@ -3197,7 +3198,7 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
     const adminTenant = await isClientAdminCached(clientId);
     const quota: { allowed: boolean; reason?: string } = adminTenant
       ? { allowed: true }
-      : await checkTenantAiQuota(clientId, false);
+      : await guardTenantAiQuota(clientId, false);
     if (!quota.allowed) {
       await addCampaignLog(
         campaignId,
@@ -4860,7 +4861,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
   const adminTenant = await isClientAdminCached(c.client_id);
   const initialQuota: { allowed: boolean; reason?: string } = adminTenant
     ? { allowed: true }
-    : await checkTenantAiQuota(c.client_id, false);
+    : await guardTenantAiQuota(c.client_id, false);
   if (!initialQuota.allowed) {
     await addCampaignLog(
       campaignId,
@@ -4908,7 +4909,7 @@ export async function preGenerateCampaignMessages(campaignId: string): Promise<{
         break;
       }
       if (!adminTenant) {
-        const qCheck = await checkTenantAiQuota(c.client_id, false);
+        const qCheck = await guardTenantAiQuota(c.client_id, false);
         if (!qCheck.allowed) {
           await addCampaignLog(campaignId, `Cota mensal de IA atingida durante pré-geração (${qCheck.reason || "plano"}).`, "warning");
           break;

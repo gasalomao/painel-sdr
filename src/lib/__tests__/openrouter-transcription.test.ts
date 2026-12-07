@@ -10,8 +10,15 @@ vi.mock("@/lib/whisper-manager", () => ({
 
 vi.mock("@/lib/supabase_admin", () => ({
   supabaseAdmin: {
-    from: vi.fn(() => ({
-      select: vi.fn(() => ({ eq: vi.fn(() => ({ maybeSingle: vi.fn(async () => ({ data: null })) })) })),
+    from: vi.fn((table: string) => ({
+      select: vi.fn(() => ({
+        eq: vi.fn((_col: string, val: unknown) => ({
+          maybeSingle: vi.fn(async () => ({
+            data: table === "clients" && val === "admin-test" ? { is_admin: true, is_active: true } : null,
+            error: null,
+          })),
+        })),
+      })),
     })),
     storage: { getBucket: vi.fn(), createBucket: vi.fn(), from: vi.fn() },
   },
@@ -426,6 +433,7 @@ describe("shared-helpers transcribeAudio — ordem de fallback com OpenRouter", 
     const { transcribeAudioDetailed } = await import("@/app/api/webhooks/shared-helpers");
     const r = await transcribeAudioDetailed("dGVzdA==", "audio/ogg", "m5", "auto", {
       models: ["paid/audio-a", "free/audio-b"],
+      clientId: "admin-test",
     });
 
     expect(r).toEqual({ text: "via custom", provider: "openrouter:paid/audio-a" });

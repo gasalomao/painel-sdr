@@ -316,10 +316,32 @@ async function assertTenantResourceCap(params: {
   const maxAllowed = params.limitSelector(limits);
   if (maxAllowed === null) return null;
 
-  const res = (await supabaseAdmin
-    .from(params.table)
-    .select(params.countColumn, { count: "exact", head: true })
-    .eq("client_id", params.clientId)) as { count?: number | null; data?: unknown[] | null };
+  let res: { count?: number | null; data?: unknown[] | null; error?: unknown } | null = null;
+  let queryFailed = false;
+  try {
+    res = (await supabaseAdmin
+      .from(params.table)
+      .select(params.countColumn, { count: "exact", head: true })
+      .eq("client_id", params.clientId)) as {
+      count?: number | null;
+      data?: unknown[] | null;
+      error?: unknown;
+    } | null;
+    if (res?.error) queryFailed = true;
+  } catch {
+    queryFailed = true;
+  }
+
+  if (queryFailed) {
+    return NextResponse.json(
+      {
+        ok: false,
+        success: false,
+        error: "Não foi possível verificar o limite do plano no momento. Operação bloqueada por segurança.",
+      },
+      { status: 503 },
+    );
+  }
 
   const currentCount =
     typeof res?.count === "number"
@@ -529,8 +551,7 @@ export async function isClientActiveCached(clientId: string): Promise<boolean> {
       .select("is_active, is_admin")
       .eq("id", cleanId)
       .maybeSingle();
-    if (error) return false;
-    if (!data) return true;
+    if (error || !data) return false;
     const row = data as { is_active?: boolean | null; is_admin?: boolean | null };
     const isActive = row.is_active !== false;
     setBounded(activeFlagCache, cleanId, { isActive, at: now });

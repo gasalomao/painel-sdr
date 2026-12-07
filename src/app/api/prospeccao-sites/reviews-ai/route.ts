@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { requireFeatureAccess, checkTenantAiQuota, checkTenantRateLimit } from "@/lib/saas-limits";
+import { requireFeatureAccess, checkTenantRateLimit } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { resolveModelForClient } from "@/lib/ai-default-model";
 import { summarizeReviewsForLead } from "@/lib/reviews-ai";
 
@@ -44,7 +45,7 @@ export async function POST(req: NextRequest) {
           { status: 429, headers: rl.retryAfterSec ? { "Retry-After": String(rl.retryAfterSec) } : undefined },
         );
       }
-      const quota = await checkTenantAiQuota(ctx.clientId, false);
+      const quota = await guardTenantAiQuota(ctx.clientId, false);
       if (!quota.allowed) {
         return NextResponse.json(
           { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },

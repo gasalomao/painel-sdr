@@ -12,7 +12,8 @@ import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
 import { isSitePreviewAllowedForLead, resolveSitePreviewPolicyForLeads } from "./preview-policy";
 import { isInstagramJid } from "@/lib/jid-utils";
 import { isInstagramProvider } from "@/lib/providers/types";
-import { checkTenantAiQuota, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { registerAiSend, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import {
   createTrackedPreviewUrl,
@@ -1064,10 +1065,7 @@ export async function processSingleLeadPreview(
 
   // P0 #2: Verifica cota mensal de IA do tenant antes de gerar site no OpenCode
   const isAdminTenant = await isClientAdminCached(policyClientId).catch(() => false);
-  const quota = await checkTenantAiQuota(policyClientId, isAdminTenant).catch(() => ({
-    allowed: true,
-    reason: undefined,
-  }));
+  const quota = await guardTenantAiQuota(policyClientId, isAdminTenant);
   if (!quota.allowed) {
     const quotaReason = quota.reason || "Limite mensal de IA do plano atingido.";
     console.warn(`[autonomous-worker] Lead #${leadId} bloqueado por cota mensal de IA (${policyClientId}): ${quotaReason}`);

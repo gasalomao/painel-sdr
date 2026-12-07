@@ -231,12 +231,17 @@ vi.mock("@/lib/tenant", () => ({
 
 vi.mock("@/lib/saas-limits", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/saas-limits")>();
+  const mockQuota = async () => ({
+    allowed: state.getAiQuotaAllowed(),
+    reason: state.getAiQuotaAllowed() ? undefined : "Cota mensal de IA esgotada.",
+    usage: { tokens: 0, usd: 0 },
+    limits: actual.DEFAULT_LEGACY_TENANT_LIMITS ?? {},
+    backend: "db_mutex" as const,
+  });
   return {
     ...actual,
-    checkTenantAiQuota: vi.fn(async () => ({
-      allowed: state.getAiQuotaAllowed(),
-      reason: state.getAiQuotaAllowed() ? undefined : "Cota mensal de IA esgotada.",
-    })),
+    checkTenantAiQuota: vi.fn(mockQuota),
+    reserveTenantAiQuota: vi.fn(mockQuota),
     isClientAdminCached: vi.fn(async () => state.auth.isAdmin),
     isClientActiveCached: vi.fn(async () => true),
   };

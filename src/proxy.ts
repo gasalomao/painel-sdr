@@ -88,7 +88,7 @@ export async function proxy(req: NextRequest) {
   const verifiedClaims = token ? await verifySession(token) : null;
   const sessionStatus =
     verifiedClaims && token
-      ? await isSessionLiveEdge(verifiedClaims.sessionId, token)
+      ? await isSessionLiveEdge(verifiedClaims.sessionId, token, verifiedClaims)
       : { checked: false, live: false };
   const claims = verifiedClaims && sessionStatus.live ? verifiedClaims : null;
 

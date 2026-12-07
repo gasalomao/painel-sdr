@@ -6,11 +6,11 @@ import { AUTO_FREE_FAST_MODEL_REF } from "@/lib/ai-smart-free-router";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { getBrazilPhoneVariants } from "@/lib/jid-utils";
 import {
-  checkTenantAiQuota,
   checkTenantRateLimit,
   isSiteSellerTenant,
   requireFeatureAccess,
 } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import {
   buildLegacyFollowUpConfigFromStrategy,
   evaluateIntelligentFollowupFull,
@@ -201,7 +201,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       );
     }
     if (strategy.ai_contextual_enabled && body.run_ai !== false) {
-      const quota = await checkTenantAiQuota(auth.clientId, auth.isAdmin);
+      const quota = await guardTenantAiQuota(auth.clientId, auth.isAdmin);
       if (!quota.allowed) {
         return NextResponse.json(
           { error: quota.reason || "Cota mensal de IA atingida para esta conta." },

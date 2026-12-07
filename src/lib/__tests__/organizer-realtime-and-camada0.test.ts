@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
   leads: [] as Row[],
   chats: [] as Row[],
   columns: [] as Row[],
-  clientRow: { organizer_enabled: true, organizer_prompt: "REGRAS CUSTOM" } as Row | null,
+  clientRow: { id: "00000000-0000-0000-0000-00000000a001", is_active: true, is_admin: false, organizer_enabled: true, organizer_prompt: "REGRAS CUSTOM" } as Row | null,
   channelConnections: [] as Row[],
   warmupConfigs: [] as Row[],
   historyInserts: [] as Row[][],
@@ -176,7 +176,7 @@ describe("CRM, Realtime & Camada 0 Hardening", () => {
     state.leads = [];
     state.chats = [];
     state.columns = [...SARAH_COLUMNS];
-    state.clientRow = { organizer_enabled: true, organizer_prompt: "REGRAS CUSTOM DA SARAH" };
+    state.clientRow = { id: CLIENT_ID, is_active: true, is_admin: false, organizer_enabled: true, organizer_prompt: "REGRAS CUSTOM DA SARAH" };
     state.channelConnections = [];
     state.warmupConfigs = [];
     state.historyInserts = [];

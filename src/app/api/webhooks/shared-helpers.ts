@@ -277,10 +277,20 @@ export async function transcribeAudioDetailed(
   } | null> => {
     try {
       const { transcribeAudioWithOpenRouter } = await import("@/lib/openrouter-transcription");
+      let isAdmin = false;
+      if (extra?.clientId) {
+        const saasLimits = await import("@/lib/saas-limits");
+        if (
+          Object.keys(saasLimits).includes("isClientAdminCached") &&
+          typeof saasLimits.isClientAdminCached === "function"
+        ) {
+          isAdmin = await saasLimits.isClientAdminCached(extra.clientId).catch(() => false);
+        }
+      }
       return await transcribeAudioWithOpenRouter(
         base64.replace(/^data:.*?;base64,/, ""),
         mimetype,
-        { models: extra?.models },
+        { models: extra?.models, allowPaidCustomOrder: Boolean(isAdmin) },
       );
     } catch {
       return null;

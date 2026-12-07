@@ -187,6 +187,7 @@ describe("Auditoria IA — history-summary, owner-summary e appointment-worker",
 
   it("appointment-worker: cacheia agent_settings no tick, registra registerAiSend e grava historico_ia_leads válido", async () => {
     const startSoon = new Date(Date.now() + 20 * 60_000).toISOString();
+    state.rows.clients = { id: "tenant-w", is_active: true, is_admin: false };
     state.rows.appointments = [
       {
         id: "a1",
@@ -238,6 +239,7 @@ describe("Auditoria IA — history-summary, owner-summary e appointment-worker",
     state.queries = [];
     state.writes = [];
     const endedAgo = new Date(Date.now() - 90 * 60_000).toISOString();
+    state.rows.clients = { id: "tenant-w", is_active: true, is_admin: false };
     state.rows.appointments = [
       {
         id: "a3",

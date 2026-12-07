@@ -44,7 +44,8 @@ import {
 import { isAiSend, isManualSend, isPendingAutomatedSend } from "@/lib/manual-send-registry";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import * as webhookSecurity from "@/lib/webhook-security";
-import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { maskJid } from "@/lib/pii";
 import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 import { encodeTranscriptionMime } from "@/lib/transcription-label";
@@ -833,7 +834,7 @@ async function handleIncomingDmEvent(
     ? { allowed: false, reason: "Conta desativada" }
     : adminTenant
       ? { allowed: true }
-      : await checkTenantAiQuota(clientId, false);
+      : await guardTenantAiQuota(clientId, false);
   const aiQuotaAllowed = aiQuotaResult.allowed;
 
   // 6. Conteúdo, Story Reply / Story Mention e Mídias (Áudio Anti-SSRF + Whisper R$ 0)
@@ -1196,7 +1197,7 @@ async function handleCommentEvent(
   if (!clientActive) return;
 
   const adminTenant = await isClientAdminCached(clientId);
-  const aiQuota = adminTenant ? { allowed: true } : await checkTenantAiQuota(clientId, false);
+  const aiQuota = adminTenant ? { allowed: true } : await guardTenantAiQuota(clientId, false);
   if (!aiQuota.allowed) return;
 
   const agentRow = await loadAgentForConnection(conn.agentId, clientId);

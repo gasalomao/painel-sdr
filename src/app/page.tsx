@@ -25,6 +25,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { DashboardCalendarWidget } from "@/components/dashboard-calendar-widget";
 import { DashboardRemindersWidget } from "@/components/dashboard-reminders-widget";
 import { isFeatureEnabledForSession, SAAS_FEATURE_LABELS, type SaasFeatureKey, type SaasTenantLimits } from "@/lib/saas-policy";
+import { useClientSession } from "@/lib/use-session";
 import { cn } from "@/lib/utils";
 import styles from "./dashboard.module.css";
 
@@ -123,20 +124,27 @@ export default function DashboardPage(): React.JSX.Element {
     leadsFilaX1Pendentes: 0,
     chipsComAvisoDatacenter: 0,
   });
+  const { session, loading: sessionLoading } = useClientSession();
   const [recentLeads, setRecentLeads] = useState<RecentLead[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [userName, setUserName] = useState("");
-  const [features, setFeatures] = useState<Record<string, boolean>>({});
-  const [isAdminView, setIsAdminView] = useState(false);
+  const [metricsLoading, setMetricsLoading] = useState(true);
   const [accountUsage, setAccountUsage] = useState<AccountUsage | null>(null);
 
+  const userName =
+    session?.authenticated && session.name
+      ? String(session.name).split(" ")[0] || ""
+      : "";
+  const features = session?.features || {};
+  const isAdminView = Boolean(session?.isAdmin && !session?.impersonating);
+  const clientId = session?.clientId || null;
+  const canPollMetrics = Boolean(session?.authenticated && (isAdminView || clientId));
+  const loading = sessionLoading || (canPollMetrics && metricsLoading);
+
   useEffect(() => {
+    if (sessionLoading || !canPollMetrics) return;
     let cancelled = false;
     let intervalId: number | null = null;
-    let canPollMetrics = false;
 
     async function loadMetrics() {
-      if (!canPollMetrics) return;
       try {
         const [summaryRes, usageRes] = await Promise.all([
           fetch("/api/dashboard/summary", { cache: "no-store" }),
@@ -161,12 +169,12 @@ export default function DashboardPage(): React.JSX.Element {
       } catch (error) {
         console.error("Erro ao carregar dashboard:", error);
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) setMetricsLoading(false);
       }
     }
 
     const startPolling = () => {
-      if (intervalId === null && canPollMetrics) {
+      if (intervalId === null) {
         intervalId = window.setInterval(() => {
           if (!document.hidden) {
             void loadMetrics();
@@ -183,45 +191,16 @@ export default function DashboardPage(): React.JSX.Element {
     const handleVisibility = () => {
       if (document.hidden) {
         stopPolling();
-      } else if (canPollMetrics) {
+      } else {
         void loadMetrics();
         startPolling();
       }
     };
 
-    async function initDashboard() {
-      try {
-        const sessionResponse = await fetch("/api/auth/session");
-        const session = await sessionResponse.json();
-        if (cancelled) return;
-        if (!session?.authenticated) {
-          setLoading(false);
-          return;
-        }
-
-        setUserName(session.name ? String(session.name).split(" ")[0] || "" : "");
-        setFeatures(session.features || {});
-        const isAdmin = !!session.isAdmin && !session.impersonating;
-        setIsAdminView(isAdmin);
-
-        const clientId = session.clientId;
-        if (!isAdmin && !clientId) {
-          setLoading(false);
-          return;
-        }
-
-        canPollMetrics = true;
-        await loadMetrics();
-        if (!cancelled && !document.hidden) {
-          startPolling();
-        }
-      } catch (error) {
-        console.error("Erro ao carregar sessão do dashboard:", error);
-        if (!cancelled) setLoading(false);
-      }
+    void loadMetrics();
+    if (!document.hidden) {
+      startPolling();
     }
-
-    void initDashboard();
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
@@ -229,7 +208,7 @@ export default function DashboardPage(): React.JSX.Element {
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, []);
+  }, [sessionLoading, canPollMetrics]);
 
   const hasFeature = (key: string) =>
     isFeatureEnabledForSession(key, { isAdmin: isAdminView, impersonating: false, features });

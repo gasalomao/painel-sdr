@@ -19,6 +19,9 @@ function reminderQuery(table: string) {
     lt() { return chain; },
     not() { return chain; },
     async maybeSingle() {
+      if (table === "clients") {
+        return { data: { is_active: true, is_admin: false }, error: null };
+      }
       if (table === "agent_settings") {
         return { data: { scheduler_config: { reminders: reminderState.reminders } }, error: null };
       }

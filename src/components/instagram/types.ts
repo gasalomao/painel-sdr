@@ -323,6 +323,32 @@ export function generateSarahInviteFallbackClient(params: {
   }
 }
 
+function formatBrazilLeadPhoneClient(rawPhone?: string | null): string | null {
+  const leadDigits = String(rawPhone || "").replace(/\D/g, "");
+  if (leadDigits.length < 10) return null;
+  const local = leadDigits.startsWith("55") && leadDigits.length >= 12 ? leadDigits.slice(2) : leadDigits;
+  if (local.length === 11) {
+    return `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`;
+  }
+  if (local.length === 10) {
+    return `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
+  }
+  return leadDigits;
+}
+
+export function buildGenericWhatsappBridgeDraftClient(params: {
+  companyName?: string | null;
+  leadPhone?: string | null;
+}): string {
+  const name = String(params.companyName || "").trim();
+  const greeting = name ? `Perfeito, ${name}!` : "Perfeito!";
+  const formatted = formatBrazilLeadPhoneClient(params.leadPhone);
+  if (formatted) {
+    return `${greeting} Para continuarmos o atendimento com mais agilidade, posso te chamar no WhatsApp ${formatted} ou prefere outro número direto seu?`;
+  }
+  return `${greeting} Para continuarmos nosso atendimento com mais agilidade pelo WhatsApp, qual número com DDD você prefere que eu te chame?`;
+}
+
 export function buildSarahBridgeDraftClient(params: {
   companyName?: string | null;
   leadPhone?: string | null;
@@ -336,15 +362,8 @@ export function buildSarahBridgeDraftClient(params: {
     return `Perfeito! Já vou pedir pro time montar a prévia da ${name}. Como a versão interativa com vídeo abre melhor no WhatsApp, me dá um "oi" lá que já te envio assim que ficar pronta: https://wa.me/${full}?text=${encodeURIComponent(text)} (ou se preferir, me passa seu número aqui que eu te chamo!).`;
   }
 
-  const leadDigits = String(params.leadPhone || "").replace(/\D/g, "");
-  if (leadDigits.length >= 10) {
-    const local = leadDigits.startsWith("55") && leadDigits.length >= 12 ? leadDigits.slice(2) : leadDigits;
-    const formatted =
-      local.length === 11
-        ? `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`
-        : local.length === 10
-          ? `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`
-          : leadDigits;
+  const formatted = formatBrazilLeadPhoneClient(params.leadPhone);
+  if (formatted) {
     return `Perfeito! Já vou preparar a prévia gratuita da ${name}. Como ela tem versão interativa no celular, posso te enviar no WhatsApp ${formatted} assim que ficar pronta, ou prefere outro número direto seu?`;
   }
 

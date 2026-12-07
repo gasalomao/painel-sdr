@@ -36,7 +36,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { extractProviderFromMime } from "@/lib/transcription-label";
+import { useClientSession } from "@/lib/use-session";
 import {
+  buildGenericWhatsappBridgeDraftClient,
   buildInstagramOpenUrlClient,
   buildSarahBridgeDraftClient,
   cleanInstagramHandleClient,
@@ -182,6 +184,7 @@ export function MessageThread({
   canConfigureAiModels = false,
   impersonating = false,
 }: MessageThreadProps) {
+  const { session } = useClientSession();
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState(0);
@@ -630,11 +633,22 @@ export function MessageThread({
     "Desconhecido";
   const initials = displayName.replace(/^@/, "").charAt(0).toUpperCase() || "?";
 
+  const isRealAdmin = Boolean(session?.isAdmin && !session?.impersonating);
+  const canUseSitesBridge =
+    isRealAdmin ||
+    (!session?.impersonating &&
+      (session?.features?.sites === true ||
+        session?.features?.prospeccao_sites === true ||
+        session?.features?.sarah_sites_closer === true));
+
   const handlePrefillWhatsappBridge = () => {
-    const draft = buildSarahBridgeDraftClient({
+    const bridgeParams = {
       companyName: lead?.nome_negocio || contact?.company || displayName,
       leadPhone: resolvedLeadPhone || null,
-    });
+    };
+    const draft = canUseSitesBridge
+      ? buildSarahBridgeDraftClient(bridgeParams)
+      : buildGenericWhatsappBridgeDraftClient(bridgeParams);
     setComposerDraft((prev) => ({ text: draft, seq: (prev?.seq ?? 0) + 1 }));
     toast.success("Convite de ponte IG → WhatsApp pronto no compositor!");
   };

@@ -95,6 +95,10 @@ describe("POST /api/send-message — isolamento multi-tenant", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     sendState.tables = {
+      clients: [
+        { id: "tenant-a", is_active: true, is_admin: false },
+        { id: "tenant-b", is_active: true, is_admin: false },
+      ],
       chats_dashboard: [],
       contacts: [
         { id: "contact-a", client_id: "tenant-a", remote_jid: sharedJid },

@@ -5,7 +5,8 @@ import { isInstagramProvider } from "@/lib/providers/types";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { registerManualSend } from "@/lib/manual-send-registry";
 import { isInstanceOwnedByClient, requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit, getTenantSaasLimits, isClientActiveCached } from "@/lib/saas-limits";
+import { checkTenantRateLimit, getTenantSaasLimits, isClientActiveCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { isInstagramJid, isInstagramPendingJid, normalizeJid } from "@/lib/jid-utils";
 import { isInstagramWindowOpen } from "@/lib/instagram-official";
 
@@ -340,7 +341,7 @@ export async function POST(req: NextRequest) {
         if (!skipGroup) {
           const { method, models } = await resolveTranscriptionConfig(sessionAgentId, ctx.clientId);
           if (method !== "disabled") {
-            const quota = await checkTenantAiQuota(ctx.clientId, ctx.isAdmin);
+            const quota = await guardTenantAiQuota(ctx.clientId, ctx.isAdmin);
             if (quota.allowed) {
               const { transcribeAudioDetailed } = await import("@/app/api/webhooks/shared-helpers");
               const det = await transcribeAudioDetailed(

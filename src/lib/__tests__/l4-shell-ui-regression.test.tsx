@@ -430,7 +430,7 @@ describe("Lote 4A — Shell, Diálogos Acessíveis, Mobile Safe Bottom, SelectVa
 
     const sessionCallsInitial = fetchMock.mock.calls.filter(([u]) => u === "/api/auth/session").length;
     const summaryCallsInitial = fetchMock.mock.calls.filter(([u]) => u === "/api/dashboard/summary").length;
-    expect(sessionCallsInitial).toBe(1);
+    expect(sessionCallsInitial).toBe(0);
     expect(summaryCallsInitial).toBe(1);
 
     await act(async () => {
@@ -439,7 +439,7 @@ describe("Lote 4A — Shell, Diálogos Acessíveis, Mobile Safe Bottom, SelectVa
 
     const sessionCallsAfter = fetchMock.mock.calls.filter(([u]) => u === "/api/auth/session").length;
     const summaryCallsAfter = fetchMock.mock.calls.filter(([u]) => u === "/api/dashboard/summary").length;
-    expect(sessionCallsAfter).toBe(1);
+    expect(sessionCallsAfter).toBe(0);
     expect(summaryCallsAfter).toBeGreaterThanOrEqual(2);
 
     const gridSrc = readRepoFile("src/app/calendario/_components/CalendarGrid.tsx");

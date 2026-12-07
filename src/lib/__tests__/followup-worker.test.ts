@@ -29,6 +29,7 @@ const mockTableState: Record<string, any[]> = {
   historico_ia_leads: [],
   ai_organizer_config: [{ api_key: "fake-key" }],
   ai_token_usage: [],
+  clients: [],
 };
 
 function getTable(name: string): any[] {
@@ -165,7 +166,14 @@ function createMockQuery(table: string) {
         return;
       }
 
-      if (this._maybeSingle) { resolve({ data: result[0] || null, error: null }); return; }
+      if (this._maybeSingle) {
+        if (table === "clients" && !result[0]) {
+          resolve({ data: { is_active: true, is_admin: false }, error: null });
+          return;
+        }
+        resolve({ data: result[0] || null, error: null });
+        return;
+      }
       if (this._single) { resolve({ data: result[0] || null, error: result[0] ? null : { message: "No rows" } }); return; }
 
       resolve({ data: result, error: null });

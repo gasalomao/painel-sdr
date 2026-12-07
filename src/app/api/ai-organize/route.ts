@@ -13,12 +13,12 @@ import { requireClientId } from "@/lib/tenant";
 import { hasInternalSecret } from "@/lib/internal-auth";
 import { isFeatureEnabledForSession } from "@/lib/saas-policy";
 import {
-  checkTenantAiQuota,
   checkTenantRateLimit,
   isClientActiveCached,
   isClientAdminCached,
   requireFeatureAccess,
 } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 
 const adminClient = supabaseAdmin;
 
@@ -233,7 +233,7 @@ export async function POST(req: NextRequest) {
         } catch {}
       }
 
-      const quota = await checkTenantAiQuota(clientIdScope, false);
+      const quota = await guardTenantAiQuota(clientIdScope, false);
       if (!quota.allowed) {
         return NextResponse.json(
           {

@@ -26,7 +26,8 @@ import {
 import { logTokenUsage } from "@/lib/token-usage";
 import { registerPendingAutomatedMedia, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
-import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import {
   evaluateWeekendB2BGuard,
   isAutoPoolInstance,
@@ -1750,7 +1751,7 @@ async function processTarget(
           const adminTenant = await isClientAdminCached(camp.client_id);
           const quota: { allowed: boolean; reason?: string } = adminTenant
             ? { allowed: true }
-            : await checkTenantAiQuota(camp.client_id, false);
+            : await guardTenantAiQuota(camp.client_id, false);
           if (!quota.allowed) {
             strategyAiEnabled = false;
             await addFollowupLog(
@@ -2042,7 +2043,7 @@ async function processTarget(
     const adminTenant = await isClientAdminCached(camp.client_id);
     const quota: { allowed: boolean; reason?: string } = adminTenant
       ? { allowed: true }
-      : await checkTenantAiQuota(camp.client_id, false);
+      : await guardTenantAiQuota(camp.client_id, false);
     if (!quota.allowed) {
       await addFollowupLog(
         camp.id,

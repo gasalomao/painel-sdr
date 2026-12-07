@@ -1354,6 +1354,8 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     }));
     mockModule("@/lib/saas-limits", () => ({
       checkTenantAiQuota: quotaSpy,
+      reserveTenantAiQuota: (cid: string, opts?: { isAdmin?: boolean }) =>
+        quotaSpy(cid, Boolean(opts?.isAdmin)),
       isClientActiveCached: vi.fn(async () => true),
       isClientAdminCached: vi.fn(async () => false),
     }));

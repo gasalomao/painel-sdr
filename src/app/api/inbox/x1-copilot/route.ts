@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { checkTenantAiQuota } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { generateText } from "@/lib/ai-provider";
 import { getBrazilPhoneVariants, isInstagramJid, normalizeJid } from "@/lib/jid-utils";
 import { resolveContactLead } from "@/lib/inbox/contact-crm";
@@ -269,7 +269,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const auth = await requireClientId(req);
     if (!auth.ok) return auth.response;
 
-    const quota = await checkTenantAiQuota(auth.clientId, auth.isAdmin);
+    const quota = await guardTenantAiQuota(auth.clientId, auth.isAdmin);
     if (!quota.allowed) {
       return NextResponse.json(
         { ok: false, error: quota.reason || "Cota mensal de IA atingida para esta conta." },

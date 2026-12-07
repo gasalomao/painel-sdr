@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { tickCampaign } from "@/lib/followup-worker";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
+import { checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 
 export const dynamic = "force-dynamic";
 // Tick pode demorar (vários envios com jitter) — Next route padrão aceita até ~60s
@@ -20,7 +21,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         { status: 429 },
       );
     }
-    const quota = await checkTenantAiQuota(ctx.clientId, false);
+    const quota = await guardTenantAiQuota(ctx.clientId, false);
     if (!quota.allowed) {
       return NextResponse.json(
         { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },

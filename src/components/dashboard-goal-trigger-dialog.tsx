@@ -255,7 +255,7 @@ export function DashboardGoalTriggerDialog({ disabled }: DashboardGoalTriggerDia
                     </span>
                   </div>
                   <p className="text-xs leading-relaxed text-zinc-300">
-                    Gera e agenda uma tarefa executiva na Dashboard sempre que o Agente atingir o objetivo (ex: Sarah conseguir o aceite da prévia do site).
+                    Gera e agenda uma tarefa executiva na Dashboard sempre que o Agente atingir o objetivo (ex: agendar uma reunião qualificada).
                   </p>
                 </div>
                 <Switch

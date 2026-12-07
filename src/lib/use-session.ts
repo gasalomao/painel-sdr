@@ -24,9 +24,11 @@ export type SessionInfo = ClientSession;
  * promessa (1 round-trip). "session-changed" invalida pra re-buscar.
  */
 let sessionPromise: Promise<SessionInfo> | null = null;
+let sessionFetchRef: typeof fetch | null = null;
 
 function fetchSession(): Promise<SessionInfo> {
-  if (!sessionPromise) {
+  if (!sessionPromise || sessionFetchRef !== globalThis.fetch) {
+    sessionFetchRef = globalThis.fetch;
     sessionPromise = fetch("/api/auth/session", { cache: "no-store" })
       .then((r) => r.json())
       .catch((e) => {

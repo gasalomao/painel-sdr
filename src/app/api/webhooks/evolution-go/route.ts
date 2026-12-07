@@ -33,7 +33,8 @@ import {
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { isAiSend, isManualSend, isPendingAutomatedSend, isPendingAutomatedMedia } from "@/lib/manual-send-registry";
 import * as webhookSecurity from "@/lib/webhook-security";
-import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { shouldSkipGroupActions, resolveTranscriptionConfig } from "@/lib/bot-status";
 import { evolutionGo } from "@/lib/providers/evolution-go";
 import { handleIncomingOptOutIfDetected } from "@/lib/opt-out";
@@ -573,7 +574,7 @@ export async function POST(req: NextRequest) {
       ? { allowed: false, reason: "Conta desativada" }
       : adminTenant
         ? { allowed: true }
-        : await checkTenantAiQuota(clientId, false);
+        : await guardTenantAiQuota(clientId, false);
     const aiQuotaAllowed = aiQuotaResult.allowed;
 
     if (sender !== "ai" && base64Media) {

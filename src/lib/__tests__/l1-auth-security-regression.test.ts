@@ -551,12 +551,19 @@ describe("L1 Security Regression — BUG-004, BUG-005, BUG-006, BUG-011 & BUG-06
     process.env.SUPABASE_SERVICE_ROLE_KEY = "srv-key-real-mock-value";
 
     // 1) Sessão ativa -> 200 (next)
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify([{ id: "sess-proxy-1", revoked_at: null, expires_at: "2027-01-01T00:00:00Z" }]), {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/rest/v1/clients")) {
+        return new Response(JSON.stringify([{ is_active: true }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([{ id: "sess-proxy-1", revoked_at: null, expires_at: "2027-01-01T00:00:00Z" }]), {
         status: 200,
         headers: { "Content-Type": "application/json" },
-      }),
-    );
+      });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const activeRes = await proxy(
@@ -564,7 +571,7 @@ describe("L1 Security Regression — BUG-004, BUG-005, BUG-006, BUG-011 & BUG-06
     );
     expect(activeRes.status).toBe(200);
     expect(activeRes.headers.get("x-middleware-next")).toBe("1");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     // 2) Sessão revogada -> 307 redirect /login em página SSR e 401 em API
     fetchMock.mockResolvedValueOnce(

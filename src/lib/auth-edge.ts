@@ -116,14 +116,45 @@ export async function hashTokenEdge(token: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function fetchSupabaseRestRows<T>(
+  queryUrl: string,
+  serviceRoleKey: string,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; rows: T[] }> {
+  const res = await fetch(queryUrl, {
+    method: "GET",
+    headers: {
+      apikey: serviceRoleKey,
+      Authorization: `Bearer ${serviceRoleKey}`,
+      Accept: "application/json",
+    },
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    return { ok: false, rows: [] };
+  }
+  const rows = (await res.json()) as unknown;
+  if (!Array.isArray(rows)) {
+    return { ok: false, rows: [] };
+  }
+  return { ok: true, rows: rows as T[] };
+}
+
 /**
- * Edge-safe check against Supabase REST (`auth_sessions`) to verify that the
- * session has not been revoked or expired when a non-placeholder DB is configured.
- * Fails closed (`live: false`) on revoked, expired, missing row, HTTP error or timeout.
+ * Edge-safe check against Supabase REST (`auth_sessions` e `clients.is_active`) to verify that
+ * the session has not been revoked/expired and the tenant (plus impersonating actor) is active
+ * when a non-placeholder DB is configured.
+ * Fails closed (`live: false`) on revoked, expired, deactivated, missing row, HTTP error or timeout.
  */
 export async function isSessionLiveEdge(
   sessionId: string | undefined,
   token: string,
+  claims?: {
+    clientId?: string | null;
+    actorId?: string | null;
+    impersonating?: boolean;
+  } | null,
 ): Promise<{ checked: boolean; live: boolean }> {
   const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
@@ -147,43 +178,51 @@ export async function isSessionLiveEdge(
   try {
     const tokenHash = await hashTokenEdge(token);
     const baseUrl = supabaseUrl.replace(/\/+$/, "");
-    const queryUrl =
+    const sessionQueryUrl =
       `${baseUrl}/rest/v1/auth_sessions?select=id,revoked_at,expires_at` +
       `&id=eq.${encodeURIComponent(cleanSessionId)}` +
       `&token_hash=eq.${encodeURIComponent(tokenHash)}` +
       `&limit=1`;
 
-    const res = await fetch(queryUrl, {
-      method: "GET",
-      headers: {
-        apikey: serviceRoleKey,
-        Authorization: `Bearer ${serviceRoleKey}`,
-        Accept: "application/json",
-      },
-      cache: "no-store",
-      signal: controller.signal,
-    });
+    const cleanClientId = typeof claims?.clientId === "string" ? claims.clientId.trim() : "";
+    const cleanActorId =
+      claims?.impersonating && typeof claims?.actorId === "string" ? claims.actorId.trim() : "";
+    const clientIdsToCheck = Array.from(new Set([cleanClientId, cleanActorId].filter(Boolean)));
 
-    if (!res.ok) {
+    const [sessionRes, ...clientResults] = await Promise.all([
+      fetchSupabaseRestRows<{ id?: string; revoked_at?: string | null; expires_at?: string | null }>(
+        sessionQueryUrl,
+        serviceRoleKey,
+        controller.signal,
+      ),
+      ...clientIdsToCheck.map((id) =>
+        fetchSupabaseRestRows<{ is_active?: boolean | null }>(
+          `${baseUrl}/rest/v1/clients?id=eq.${encodeURIComponent(id)}&select=is_active`,
+          serviceRoleKey,
+          controller.signal,
+        ),
+      ),
+    ]);
+
+    if (!sessionRes.ok || sessionRes.rows.length === 0) {
       return { checked: true, live: false };
     }
 
-    const rows = (await res.json()) as Array<{
-      id?: string;
-      revoked_at?: string | null;
-      expires_at?: string | null;
-    }>;
-
-    if (!Array.isArray(rows) || rows.length === 0) {
-      return { checked: true, live: false };
-    }
-
-    const row = rows[0];
+    const row = sessionRes.rows[0];
     if (row.revoked_at) {
       return { checked: true, live: false };
     }
     if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
       return { checked: true, live: false };
+    }
+
+    for (const clientRes of clientResults) {
+      if (!clientRes.ok || clientRes.rows.length === 0) {
+        return { checked: true, live: false };
+      }
+      if (clientRes.rows[0]?.is_active === false) {
+        return { checked: true, live: false };
+      }
     }
 
     return { checked: true, live: true };

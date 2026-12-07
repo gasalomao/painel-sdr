@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { webSearch, formatResultsForAI } from "@/lib/web-search";
 import { logTokenUsage } from "@/lib/token-usage";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit } from "@/lib/saas-limits";
+import { checkTenantRateLimit } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { getAiKeys } from "@/lib/ai-keys";
 import { startAiChat, providerOf, providerDisplayName, aiUsageFromError, addAiUsage, type AiProvider, type AiUsage } from "@/lib/ai-provider";
 
@@ -18,7 +19,7 @@ export async function POST(req: NextRequest) {
         { status: 429 },
       );
     }
-    const quota = await checkTenantAiQuota(ctx.clientId, false);
+    const quota = await guardTenantAiQuota(ctx.clientId, false);
     if (!quota.allowed) {
       return NextResponse.json(
         { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },

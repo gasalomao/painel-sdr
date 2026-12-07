@@ -6,7 +6,8 @@ import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
 import { logTokenUsage } from "@/lib/token-usage";
 import { getEvolutionConfig } from "@/lib/evolution";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit, isClientAdminCached } from "@/lib/saas-limits";
+import { checkTenantRateLimit, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { hasInternalSecret } from "@/lib/internal-auth";
 import { shouldLogOnce } from "@/lib/webhook-security";
 import { maskJid } from "@/lib/pii";
@@ -354,7 +355,7 @@ export async function POST(req: NextRequest) {
           { status: 429 }
         );
       }
-      const quota = await checkTenantAiQuota(tenantCtx.clientId, false);
+      const quota = await guardTenantAiQuota(tenantCtx.clientId, false);
       if (!quota.allowed) {
         return NextResponse.json(
           { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },
@@ -1896,7 +1897,7 @@ export async function POST(req: NextRequest) {
     if (!isUiSandbox) {
       const adminTenant = await isClientAdminCached(clientId);
       if (!adminTenant) {
-        const quota = await checkTenantAiQuota(clientId, false);
+        const quota = await guardTenantAiQuota(clientId, false);
         if (!quota.allowed) {
           console.warn(`[AGENT/QUOTA] Limite mensal excedido para tenant ${clientId}: ${quota.reason}`);
           if (shouldLogOnce("agent_quota", clientId)) {

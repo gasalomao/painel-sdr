@@ -40,6 +40,9 @@ vi.mock("@/lib/supabase_admin", () => ({
         },
         limit: () => chain,
         maybeSingle: async () => {
+          if (table === "clients") {
+            return { data: { is_active: true, is_admin: false }, error: null };
+          }
           if (table === "sessions") {
             return {
               data: { id: "sess-1", bot_status: state.botActive ? "bot_active" : "human_takeover", agent_id: 1, unread_count: 0 },

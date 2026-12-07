@@ -5,7 +5,7 @@ import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { generateText } from "@/lib/ai-provider";
 import { getAiKeys } from "@/lib/ai-keys";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
-import { checkTenantAiQuota } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { getRandomWarmupVoice, getRandomWarmupVoiceBase64 } from "./warmup-audio";
 import {
   blacklistInstanceProxy,
@@ -730,7 +730,7 @@ export async function generateWarmupMessage(opts: {
   try {
     // Respeita a cota mensal de IA do tenant antes de chamar qualquer provedor LLM
     if (clientId) {
-      const quota = await checkTenantAiQuota(clientId, false).catch(() => ({ allowed: true }));
+      const quota = await guardTenantAiQuota(clientId, false);
       if (quota && quota.allowed === false) {
         const text = pickVariedFallbackTurnText({
           theme,

@@ -15,7 +15,8 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { sanitizePromptSignal } from "@/lib/crm-lead-profile";
 import { logTokenUsage } from "@/lib/token-usage";
 import { isPrivateOrLocalUrl } from "@/lib/url-guard";
-import { checkTenantAiQuota, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 
 export interface LeadIntelligenceSources {
   /** Trecho do site oficial que foi usado como contexto (até 1500 chars). */
@@ -1461,7 +1462,7 @@ export async function analyzeLead(opts: {
   if (effectiveClientId) {
     const isAdmin = await isClientAdminCached(effectiveClientId);
     if (!isAdmin) {
-      const quota = await checkTenantAiQuota(effectiveClientId, false);
+      const quota = await guardTenantAiQuota(effectiveClientId, false);
       if (!quota.allowed) {
         return { error: quota.reason || "Limite mensal de IA do plano atingido." };
       }

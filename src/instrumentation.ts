@@ -138,7 +138,7 @@ export async function register() {
       }
 
       const { isFeatureEnabledForSession } = await import("@/lib/saas-policy");
-      const { checkTenantAiQuota } = await import("@/lib/saas-limits");
+      const { guardTenantAiQuota } = await import("@/lib/ai-quota-guard");
 
       const now = new Date();
       const fmtBrt = (d: Date) => ({
@@ -177,7 +177,7 @@ export async function register() {
           if (!isFeatureEnabledForSession("organizador", { isAdmin: false, features: clientRow.features || {} })) {
             continue;
           }
-          const quota = await checkTenantAiQuota(clientRow.id, false).catch(() => ({ allowed: true }));
+          const quota = await guardTenantAiQuota(clientRow.id, false);
           if (!quota.allowed) continue;
         } else if (clientRow.organizer_enabled === false) {
           continue;

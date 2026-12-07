@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { renderTemplate } from "@/lib/template-vars";
 import { requireClientId } from "@/lib/tenant";
-import { checkTenantAiQuota, checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
+import { checkTenantRateLimit, requireFeatureAccess } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import {
   getConversationHistory,
   personalizeFollowupWithAI,
@@ -38,7 +39,7 @@ export async function POST(
           { status: 429 },
         );
       }
-      const quota = await checkTenantAiQuota(auth.clientId, false);
+      const quota = await guardTenantAiQuota(auth.clientId, false);
       if (!quota.allowed) {
         return NextResponse.json(
           { success: false, error: quota.reason || "Limite mensal de IA do plano atingido." },

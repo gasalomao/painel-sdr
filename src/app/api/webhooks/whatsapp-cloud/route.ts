@@ -22,7 +22,8 @@ import * as manualSendRegistry from "@/lib/manual-send-registry";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as webhookSecurity from "@/lib/webhook-security";
-import { checkTenantAiQuota, isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 
 export const dynamic = "force-dynamic";
@@ -522,7 +523,7 @@ export async function POST(req: NextRequest) {
         ? { allowed: false, reason: "Conta desativada" }
         : adminTenant
           ? { allowed: true }
-          : await checkTenantAiQuota(clientId, false);
+          : await guardTenantAiQuota(clientId, false);
       const aiQuotaAllowed = aiQuotaResult.allowed;
 
       // ===== Mídia: baixar + transcrever/descrever ANTES de salvar (o chat só mostra

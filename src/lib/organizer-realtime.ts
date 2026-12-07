@@ -2,7 +2,8 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { inferStageRole, type KanbanColLite } from "@/lib/organizer-prompt";
 import { isFeatureEnabledForSession } from "@/lib/saas-policy";
-import { checkTenantAiQuota, isClientActiveCached } from "@/lib/saas-limits";
+import { isClientActiveCached } from "@/lib/saas-limits";
+import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 
 declare global {
   var organizerRealtimeTimers: Map<string, NodeJS.Timeout> | undefined;
@@ -200,7 +201,7 @@ async function executeRealtimeEvaluation(clientId: string, remoteJid: string): P
       if (!isFeatureEnabledForSession("organizador", { isAdmin: false, features: typedCli.features || {} })) {
         return;
       }
-      const quota = await checkTenantAiQuota(clientId, false).catch(() => ({ allowed: true }));
+      const quota = await guardTenantAiQuota(clientId, false);
       if (!quota.allowed) return;
     }
 
