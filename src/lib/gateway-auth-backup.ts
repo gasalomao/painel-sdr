@@ -114,7 +114,11 @@ export async function restoreGatewayAuthFiles(): Promise<number> {
   let count = 0;
   let data: any[] = [];
   try {
-    const res = await supabaseAdmin.from("provider_credentials").select("*").eq("provider", "gateway");
+    const res = await supabaseAdmin
+      .from("provider_credentials")
+      .select("id, content, label, paused, created_at")
+      .eq("provider", "gateway")
+      .limit(200);
     data = res.data || [];
   } catch { return 0; }
   if (!data.length) return 0;
@@ -187,7 +191,11 @@ export async function restoreDeepSeekData(): Promise<number> {
   let count = 0;
   let data: any[] = [];
   try {
-    const res = await supabaseAdmin.from("provider_credentials").select("*").eq("provider", "deepseek");
+    const res = await supabaseAdmin
+      .from("provider_credentials")
+      .select("id, content")
+      .eq("provider", "deepseek")
+      .limit(50);
     data = res.data || [];
   } catch { return 0; }
   if (!data.length) return 0;

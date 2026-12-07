@@ -21,19 +21,188 @@ type MockDbResolver = (
   op: MockDbOp,
 ) => { data: unknown; error: unknown; count?: number | null };
 
-const activeDoMocks = new Set<string>();
+const moduleOverrides = vi.hoisted(() => new Map<string, Record<string, unknown>>());
 
-function mockModule(moduleId: string, factory: Parameters<typeof vi.doMock>[1]): void {
-  activeDoMocks.add(moduleId);
-  vi.doMock(moduleId, factory);
+function createDelegatingModule(moduleId: string, actual: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(actual)) {
+    const val = actual[key];
+    if (typeof val === "function") {
+      out[key] = (...args: unknown[]) => {
+        const ov = moduleOverrides.get(moduleId);
+        const target = ov && key in ov ? ov[key] : val;
+        if (typeof target !== "function") return target;
+        return (target as (...a: unknown[]) => unknown)(...args);
+      };
+    } else if (val && typeof val === "object") {
+      out[key] = new Proxy(val as object, {
+        get(target, prop, receiver) {
+          const ov = moduleOverrides.get(moduleId);
+          const ovObj = ov && key in ov ? (ov[key] as object | undefined) : undefined;
+          const activeTarget = ovObj ?? target;
+          const propVal = Reflect.get(activeTarget, prop, ovObj ? activeTarget : receiver);
+          return typeof propVal === "function" ? propVal.bind(activeTarget) : propVal;
+        },
+        has(target, prop) {
+          const ov = moduleOverrides.get(moduleId);
+          const ovObj = ov && key in ov ? (ov[key] as object | undefined) : undefined;
+          return prop in (ovObj ?? target);
+        },
+      });
+    } else {
+      Object.defineProperty(out, key, {
+        enumerable: true,
+        get() {
+          const ov = moduleOverrides.get(moduleId);
+          return ov && key in ov ? ov[key] : val;
+        },
+      });
+    }
+  }
+  return out;
+}
+
+const MOCKED_MODULE_IDS = [
+  "@/lib/supabase_admin",
+  "@/lib/internal-auth",
+  "@/lib/tenant",
+  "@/lib/ai-keys",
+  "@/lib/saas-limits",
+  "@/lib/agent-config-cache",
+  "@/lib/ai-provider",
+  "@/lib/ai-default-model",
+  "@/lib/bot-status",
+  "@/lib/agent/delivery",
+  "@/lib/channel",
+  "@/lib/session-lock",
+  "@/lib/organizer-realtime",
+  "@/lib/token-usage",
+  "@/lib/history-summary",
+  "@/lib/realtime-hub",
+  "@/lib/manual-send-registry",
+  "@/lib/instagram-official",
+  "@/lib/opt-out",
+  "@/lib/campaign-worker",
+  "@/lib/campaign-pool",
+  "@/lib/intelligent-followup",
+  "@/lib/openrouter-model-discovery",
+  "@/lib/evolution",
+  "@/lib/google-calendar",
+  "@/lib/owner-summary",
+  "@/lib/rag",
+  "@/lib/pricing",
+  "@/lib/agent/agent-job-queue",
+  "googleapis",
+] as const;
+
+vi.mock("@/lib/supabase_admin", async (importOriginal) =>
+  createDelegatingModule("@/lib/supabase_admin", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/internal-auth", async (importOriginal) =>
+  createDelegatingModule("@/lib/internal-auth", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/tenant", async (importOriginal) =>
+  createDelegatingModule("@/lib/tenant", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/ai-keys", async (importOriginal) =>
+  createDelegatingModule("@/lib/ai-keys", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/saas-limits", async (importOriginal) =>
+  createDelegatingModule("@/lib/saas-limits", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/agent-config-cache", async (importOriginal) =>
+  createDelegatingModule("@/lib/agent-config-cache", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/ai-provider", async (importOriginal) =>
+  createDelegatingModule("@/lib/ai-provider", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/ai-default-model", async (importOriginal) =>
+  createDelegatingModule("@/lib/ai-default-model", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/bot-status", async (importOriginal) =>
+  createDelegatingModule("@/lib/bot-status", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/agent/delivery", async (importOriginal) =>
+  createDelegatingModule("@/lib/agent/delivery", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/channel", async (importOriginal) =>
+  createDelegatingModule("@/lib/channel", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/session-lock", async (importOriginal) =>
+  createDelegatingModule("@/lib/session-lock", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/organizer-realtime", async (importOriginal) =>
+  createDelegatingModule("@/lib/organizer-realtime", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/token-usage", async (importOriginal) =>
+  createDelegatingModule("@/lib/token-usage", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/history-summary", async (importOriginal) =>
+  createDelegatingModule("@/lib/history-summary", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/realtime-hub", async (importOriginal) =>
+  createDelegatingModule("@/lib/realtime-hub", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/manual-send-registry", async (importOriginal) =>
+  createDelegatingModule("@/lib/manual-send-registry", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/instagram-official", async (importOriginal) =>
+  createDelegatingModule("@/lib/instagram-official", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/opt-out", async (importOriginal) =>
+  createDelegatingModule("@/lib/opt-out", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/campaign-worker", async (importOriginal) =>
+  createDelegatingModule("@/lib/campaign-worker", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/campaign-pool", async (importOriginal) =>
+  createDelegatingModule("@/lib/campaign-pool", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/intelligent-followup", async (importOriginal) =>
+  createDelegatingModule("@/lib/intelligent-followup", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/openrouter-model-discovery", async (importOriginal) =>
+  createDelegatingModule("@/lib/openrouter-model-discovery", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/evolution", async (importOriginal) =>
+  createDelegatingModule("@/lib/evolution", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/google-calendar", async (importOriginal) =>
+  createDelegatingModule("@/lib/google-calendar", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/owner-summary", async (importOriginal) =>
+  createDelegatingModule("@/lib/owner-summary", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/rag", async (importOriginal) =>
+  createDelegatingModule("@/lib/rag", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/pricing", async (importOriginal) =>
+  createDelegatingModule("@/lib/pricing", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("@/lib/agent/agent-job-queue", async (importOriginal) =>
+  createDelegatingModule("@/lib/agent/agent-job-queue", await importOriginal<Record<string, unknown>>()),
+);
+vi.mock("googleapis", () => ({
+  google: new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        const ov = moduleOverrides.get("googleapis")?.google as Record<string, unknown> | undefined;
+        const val = ov?.[prop as string];
+        return typeof val === "function" ? val.bind(ov) : val;
+      },
+    },
+  ),
+}));
+
+void MOCKED_MODULE_IDS;
+
+function mockModule(moduleId: string, factory: () => Record<string, unknown>): void {
+  moduleOverrides.set(moduleId, factory());
 }
 
 function clearModuleMocks(): void {
-  for (const id of activeDoMocks) {
-    vi.doUnmock(id);
-  }
-  activeDoMocks.clear();
-  vi.resetModules();
+  moduleOverrides.clear();
 }
 
 function createMockSupabase(
@@ -409,14 +578,10 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
         hasCatalogOrPhotoKb: false,
       })),
     }));
-    mockModule("@/lib/ai-provider", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/ai-provider")>();
-      return {
-        ...actual,
-        startAiChat: mockStartAiChat,
-        aiUsageFromError: vi.fn(() => null),
-      };
-    });
+    mockModule("@/lib/ai-provider", () => ({
+      startAiChat: mockStartAiChat,
+      aiUsageFromError: vi.fn(() => null),
+    }));
     mockModule("@/lib/ai-default-model", () => ({
       resolveModel: vi.fn(async () => "gemini-2.5-flash"),
       resolveModelForClient: vi.fn(async () => "gemini-2.5-flash"),
@@ -434,13 +599,9 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
         eventsOrder.push("setSessionPauseReason");
       }),
     }));
-    mockModule("@/lib/agent/delivery", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/agent/delivery")>();
-      return {
-        ...actual,
-        loadRecentlySentMediaUrls: vi.fn(async () => new Set<string>()),
-      };
-    });
+    mockModule("@/lib/agent/delivery", () => ({
+      loadRecentlySentMediaUrls: vi.fn(async () => new Set<string>()),
+    }));
     mockModule("@/lib/channel", () => ({
       sendMessage: vi.fn(async () => {
         eventsOrder.push("deliverMessage");
@@ -628,14 +789,10 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
         hasCatalogOrPhotoKb: false,
       })),
     }));
-    mockModule("@/lib/ai-provider", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/ai-provider")>();
-      return {
-        ...actual,
-        startAiChat: mockStartAiChat,
-        aiUsageFromError: vi.fn(() => null),
-      };
-    });
+    mockModule("@/lib/ai-provider", () => ({
+      startAiChat: mockStartAiChat,
+      aiUsageFromError: vi.fn(() => null),
+    }));
     mockModule("@/lib/ai-default-model", () => ({
       resolveModel: vi.fn(async () => "gemini-2.5-flash"),
       resolveModelForClient: vi.fn(async () => "gemini-2.5-flash"),
@@ -647,13 +804,9 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
       snoozeSession: vi.fn(),
       setSessionPauseReason: vi.fn(),
     }));
-    mockModule("@/lib/agent/delivery", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/agent/delivery")>();
-      return {
-        ...actual,
-        loadRecentlySentMediaUrls: vi.fn(async () => new Set<string>()),
-      };
-    });
+    mockModule("@/lib/agent/delivery", () => ({
+      loadRecentlySentMediaUrls: vi.fn(async () => new Set<string>()),
+    }));
     mockModule("@/lib/channel", () => ({
       sendMessage: vi.fn(async () => ({ key: { id: "wamid-f1" } })),
       sendMedia: vi.fn(async () => ({ key: { id: "wamid-f1-media" } })),
@@ -843,14 +996,10 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     mockModule("@/lib/realtime-hub", () => ({
       publishTenantRealtimeEvent: vi.fn(),
     }));
-    mockModule("@/lib/instagram-official", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/instagram-official")>();
-      return {
-        ...actual,
-        verifyInstagramWebhookSignature: () => ({ ok: true }),
-        fetchInstagramUserProfile: vi.fn(async () => ({ ok: false, error: "skip" })),
-      };
-    });
+    mockModule("@/lib/instagram-official", () => ({
+      verifyInstagramWebhookSignature: () => ({ ok: true }),
+      fetchInstagramUserProfile: vi.fn(async () => ({ ok: false, error: "skip" })),
+    }));
 
     const igWebhookMod = await import("@/app/api/webhooks/instagram/route");
     const igEchoPayload = {
@@ -917,25 +1066,17 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     });
 
     mockModule("@/lib/supabase_admin", () => ({ supabaseAdmin: goDb.client }));
-    mockModule("@/lib/bot-status", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/bot-status")>();
-      return {
-        ...actual,
-        applyHumanAutoPause: vi.fn(async () => {}),
-        shouldSkipGroupActions: vi.fn(async () => false),
-        resolveTranscriptionConfig: vi.fn(async () => ({ method: "auto", models: [] })),
-      };
-    });
-    mockModule("@/lib/manual-send-registry", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/manual-send-registry")>();
-      return {
-        ...actual,
-        isAiSend: () => false,
-        isManualSend: () => false,
-        isWarmupSend: () => false,
-        isPendingAutomatedSend: () => false,
-      };
-    });
+    mockModule("@/lib/bot-status", () => ({
+      applyHumanAutoPause: vi.fn(async () => {}),
+      shouldSkipGroupActions: vi.fn(async () => false),
+      resolveTranscriptionConfig: vi.fn(async () => ({ method: "auto", models: [] })),
+    }));
+    mockModule("@/lib/manual-send-registry", () => ({
+      isAiSend: () => false,
+      isManualSend: () => false,
+      isWarmupSend: () => false,
+      isPendingAutomatedSend: () => false,
+    }));
     mockModule("@/lib/realtime-hub", () => ({
       publishTenantRealtimeEvent: vi.fn(),
     }));
@@ -1219,30 +1360,18 @@ describe("Sprint 1 — Vendas & Atendimento Hardening 360°", () => {
     mockModule("@/lib/tenant", () => ({
       isInstanceOwnedByClient: vi.fn(async () => true),
     }));
-    mockModule("@/lib/campaign-worker", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/campaign-worker")>();
-      return {
-        ...actual,
-        isWithinHourWindow: () => true,
-        jitterMs: () => 0,
-      };
-    });
-    mockModule("@/lib/campaign-pool", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/campaign-pool")>();
-      return {
-        ...actual,
-        evaluateWeekendB2BGuard: () => ({ allowed: true }),
-      };
-    });
-    mockModule("@/lib/intelligent-followup", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/intelligent-followup")>();
-      return {
-        ...actual,
-        evaluateIntelligentFollowupFull: vi.fn(async () => {
-          throw new Error("DB lock check timeout");
-        }),
-      };
-    });
+    mockModule("@/lib/campaign-worker", () => ({
+      isWithinHourWindow: () => true,
+      jitterMs: () => 0,
+    }));
+    mockModule("@/lib/campaign-pool", () => ({
+      evaluateWeekendB2BGuard: () => ({ allowed: true }),
+    }));
+    mockModule("@/lib/intelligent-followup", () => ({
+      evaluateIntelligentFollowupFull: vi.fn(async () => {
+        throw new Error("DB lock check timeout");
+      }),
+    }));
 
     const { tickCampaign } = await import("@/lib/followup-worker");
     const result = await tickCampaign("fc-1", TENANT_A);
@@ -2113,14 +2242,10 @@ describe("Sprint 3 — Tokens, Prompt Cache & Failover", () => {
         claims: {},
       })),
     }));
-    mockModule("@/lib/pricing", async (importOriginal) => {
-      const actual = await importOriginal<typeof import("@/lib/pricing")>();
-      return {
-        ...actual,
-        ensurePricing: vi.fn(async () => ({ map: sampleMap, fetchedAt: Date.now(), source: "fallback" as const })),
-        lookupPriceSync: (m: string) => actual.findPriceFor(sampleMap, m),
-      };
-    });
+    mockModule("@/lib/pricing", () => ({
+      ensurePricing: vi.fn(async () => ({ map: sampleMap, fetchedAt: Date.now(), source: "fallback" as const })),
+      lookupPriceSync: (m: string) => findPriceFor(sampleMap, m),
+    }));
 
     const recalcMod = await import("@/app/api/tokens/recalc/route");
     const recalcRes = await recalcMod.POST(new NextRequest("http://localhost/api/tokens/recalc", { method: "POST" }));

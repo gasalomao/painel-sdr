@@ -19,6 +19,25 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const AUTOMATION_LIST_COLUMNS_BASE =
+  "id, client_id, name, agent_id, instance_name, niches, regions, scrape_filters, scrape_max_leads, dispatch_template, dispatch_min_interval, dispatch_max_interval, dispatch_personalize, dispatch_humanize, dispatch_ai_model, dispatch_ai_prompt, dispatch_media_url, dispatch_media_type, dispatch_media_caption, dispatch_media_file_name, dispatch_media_mimetype, lead_intelligence_enabled, followup_enabled, followup_steps, followup_min_interval, followup_max_interval, followup_ai_enabled, followup_ai_model, followup_ai_prompt, allowed_start_hour, allowed_end_hour, phase, status, scraped_count, last_error, last_error_at, started_at, finished_at, scrape_finished_at, dispatch_finished_at, campaign_id, followup_campaign_id, created_at, updated_at";
+
+const AUTOMATION_LIST_COLUMNS_EXT =
+  `${AUTOMATION_LIST_COLUMNS_BASE}, channel, site_generation_enabled, site_generation_mode, site_generation_prompt`;
+
+const DEFAULT_AUTOMATIONS_LIMIT = 200;
+const MAX_AUTOMATIONS_LIMIT = 500;
+
+function applySafeRange<T>(query: T, offset: number, limit: number): T {
+  const q = query as unknown as {
+    range?: (from: number, to: number) => T;
+    limit?: (n: number) => T;
+  };
+  if (typeof q.range === "function") return q.range(offset, offset + limit - 1);
+  if (typeof q.limit === "function") return q.limit(offset + limit);
+  return query;
+}
+
 /**
  * GET  /api/automations             → lista do cliente atual (admin vê todas)
  * POST /api/automations             → cria nova (status='draft', phase='idle')
@@ -31,15 +50,40 @@ export async function GET(req: NextRequest) {
     if (denied) return denied;
 
     const source = req.nextUrl.searchParams.get("source");
-    const qBase = supabase
-      .from("automations")
-      .select("*")
-      .eq("client_id", ctx.clientId)
-      .order("created_at", { ascending: false });
-    const q = source ? qBase.filter("scrape_filters->>_source", "eq", source) : qBase;
-    const { data, error } = await q;
+    const rawLimit = Number(req.nextUrl.searchParams.get("limit"));
+    const rawOffset = Number(req.nextUrl.searchParams.get("offset"));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(MAX_AUTOMATIONS_LIMIT, Math.floor(rawLimit))
+      : DEFAULT_AUTOMATIONS_LIMIT;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const buildQuery = (columns: string) => {
+      const qBase = supabase
+        .from("automations")
+        .select(columns)
+        .eq("client_id", ctx.clientId)
+        .order("created_at", { ascending: false });
+      const filtered = source ? qBase.filter("scrape_filters->>_source", "eq", source) : qBase;
+      return applySafeRange(filtered, offset, limit);
+    };
+
+    let { data, error } = await buildQuery(AUTOMATION_LIST_COLUMNS_EXT);
+    if (error && ((error as { code?: string }).code === "PGRST204" || (error as { code?: string }).code === "42703")) {
+      const retry = await buildQuery(AUTOMATION_LIST_COLUMNS_BASE);
+      data = retry.data;
+      error = retry.error;
+    }
     if (error) throw error;
-    return NextResponse.json({ success: true, automations: data || [] });
+    return NextResponse.json({
+      success: true,
+      automations: data || [],
+      pagination: {
+        limit,
+        offset,
+        returned: Array.isArray(data) ? data.length : 0,
+        hasMore: Array.isArray(data) && data.length === limit,
+      },
+    });
   } catch (e: unknown) {
     console.error("[automations/GET] Erro:", e instanceof Error ? e.message : e);
     return NextResponse.json({ success: false, error: "Falha ao listar automações" }, { status: 500 });

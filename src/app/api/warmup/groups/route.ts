@@ -13,9 +13,29 @@ import {
   syncGroupMembershipForChips,
   type GroupJoinQueueSummary,
 } from "@/lib/warmup/warmup-groups";
-import type { WarmupGroupMember } from "@/lib/warmup/warmup-types";
+import type { WarmupGroup, WarmupGroupMember } from "@/lib/warmup/warmup-types";
 
 export const dynamic = "force-dynamic";
+
+const WARMUP_GROUP_LIST_COLUMNS_BASE =
+  "id, client_id, invite_url, invite_code, group_jid, name, description, member_count, status, last_error, total_messages_received, total_reactions_sent, last_activity_at, created_at, updated_at";
+const WARMUP_GROUP_LIST_COLUMNS_EXT = `${WARMUP_GROUP_LIST_COLUMNS_BASE}, origin`;
+const WARMUP_GROUP_MEMBER_COLUMNS =
+  "id, client_id, group_id, instance_name, status, joined_at, last_error, created_at";
+
+const DEFAULT_GROUPS_LIMIT = 200;
+const MAX_GROUPS_LIMIT = 500;
+const MAX_GROUP_MEMBERS_LIMIT = 2000;
+
+function applySafeRange<T>(query: T, offset: number, limit: number): T {
+  const q = query as unknown as {
+    range?: (from: number, to: number) => T;
+    limit?: (n: number) => T;
+  };
+  if (typeof q.range === "function") return q.range(offset, offset + limit - 1);
+  if (typeof q.limit === "function") return q.limit(offset + limit);
+  return query;
+}
 
 /**
  * GET /api/warmup/groups
@@ -29,29 +49,57 @@ export async function GET(req: NextRequest) {
   const clientId = auth.clientId;
 
   try {
-    const { data: groups, error: groupsErr } = await supabaseAdmin
-      .from("whatsapp_warmup_groups")
-      .select("*")
-      .eq("client_id", clientId)
-      .order("created_at", { ascending: false });
+    const rawLimit = Number(req.nextUrl.searchParams.get("limit"));
+    const rawOffset = Number(req.nextUrl.searchParams.get("offset"));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(MAX_GROUPS_LIMIT, Math.floor(rawLimit))
+      : DEFAULT_GROUPS_LIMIT;
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+    const queryGroups = (columns: string) =>
+      applySafeRange(
+        supabaseAdmin
+          .from("whatsapp_warmup_groups")
+          .select(columns)
+          .eq("client_id", clientId)
+          .order("created_at", { ascending: false }),
+        offset,
+        limit
+      );
+
+    let { data: groups, error: groupsErr } = await queryGroups(WARMUP_GROUP_LIST_COLUMNS_EXT);
+    if (groupsErr && ((groupsErr as { code?: string }).code === "PGRST204" || (groupsErr as { code?: string }).code === "42703")) {
+      const retry = await queryGroups(WARMUP_GROUP_LIST_COLUMNS_BASE);
+      groups = retry.data;
+      groupsErr = retry.error;
+    }
 
     if (groupsErr) {
       return NextResponse.json({ success: false, error: groupsErr.message }, { status: 500 });
     }
 
-    const { data: members } = await supabaseAdmin
-      .from("whatsapp_warmup_group_members")
-      .select("*")
-      .eq("client_id", clientId);
+    const groupRows = (groups || []) as unknown as WarmupGroup[];
+    const groupIds = groupRows.map((g) => g.id).filter(Boolean);
+
+    let members: WarmupGroupMember[] = [];
+    if (groupIds.length > 0) {
+      const { data: memberRows } = await supabaseAdmin
+        .from("whatsapp_warmup_group_members")
+        .select(WARMUP_GROUP_MEMBER_COLUMNS)
+        .eq("client_id", clientId)
+        .in("group_id", groupIds)
+        .limit(MAX_GROUP_MEMBERS_LIMIT);
+      members = (memberRows || []) as WarmupGroupMember[];
+    }
 
     const membersByGroup = new Map<string, WarmupGroupMember[]>();
-    for (const m of members || []) {
+    for (const m of members) {
       const list = membersByGroup.get(m.group_id) || [];
       list.push(m);
       membersByGroup.set(m.group_id, list);
     }
 
-    const enriched = (groups || []).map((g) => ({
+    const enriched = groupRows.map((g) => ({
       ...g,
       is_dead: isWarmupGroupDead(g),
       members: membersByGroup.get(g.id) || [],
@@ -64,7 +112,17 @@ export async function GET(req: NextRequest) {
       queue = null;
     }
 
-    return NextResponse.json({ success: true, groups: enriched, queue });
+    return NextResponse.json({
+      success: true,
+      groups: enriched,
+      queue,
+      pagination: {
+        limit,
+        offset,
+        returned: groupRows.length,
+        hasMore: groupRows.length === limit,
+      },
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return NextResponse.json({ success: false, error: msg }, { status: 500 });

@@ -1102,6 +1102,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
   let transientDetailError = false;
   try {
     if (!await checkpointCapture(run)) return;
+    if (!run.keepRunning || !isCurrentRun()) return;
     if (run.captureGoal > 0 && run.captureCount >= run.captureGoal) return;
     if (run.automationId) {
       heartbeat = setInterval(() => {
@@ -1113,7 +1114,9 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       }, 30_000);
       heartbeat.unref?.();
     }
+    if (!run.keepRunning || !isCurrentRun()) return;
     const puppeteerExtra = await getConfiguredPuppeteer();
+    if (!run.keepRunning || !isCurrentRun()) return;
 
     let executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
     if (!executablePath) {
@@ -1198,8 +1201,10 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       (effectiveSiteMode !== "any" && effectiveSiteMode !== "no_site")
     );
 
+    if (!run.keepRunning || !isCurrentRun()) return;
     browser = await puppeteerExtra.launch(launchOptions);
     run.activeBrowser = browser;
+    if (!run.keepRunning || !isCurrentRun()) return;
     const page = await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     await page.setExtraHTTPHeaders({ "Accept-Language": "pt-BR,pt;q=0.9" });
@@ -1246,10 +1251,12 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       ...(settings.minCapitalSocial && settings.minCapitalSocial > 0 ? { minCapitalSocial: settings.minCapitalSocial } : {}),
       ...(effectiveSiteMode !== "any" ? { siteFilterMode: effectiveSiteMode } : {}),
     };
+    if (!run.keepRunning || !isCurrentRun()) return;
     const crmDedupeCache =
       settings.turboMode && effectiveFilters.filterDuplicates
         ? await preloadCrmDedupeCache(run.clientId)
         : null;
+    if (!run.keepRunning || !isCurrentRun()) return;
     let validationInstance = "";
     if (settings.validateWhatsApp) {
       try {
@@ -1294,7 +1301,9 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       }
     }
     run.validationInstance = validationInstance || undefined;
+    if (!run.keepRunning || !isCurrentRun()) return;
     const exhaustedSearches = await loadExhaustedSearches(run.clientId, effectiveFilters);
+    if (!run.keepRunning || !isCurrentRun()) return;
     const queue: { niche: string; region: string; proximity?: boolean }[] = [];
     for (const region of regions) for (const niche of niches) queue.push({ niche: niche.trim(), region: region.trim() });
     // Nichos distintos mantêm cursores independentes, inclusive quando compartilham região.
@@ -1347,6 +1356,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       if (Date.now() >= attemptDeadline) throw new Error("Tempo máximo desta tentativa atingido; progresso preservado para retomar.");
       queriesExecuted++;
       if (!await checkpointCapture(run)) break;
+      if (!run.keepRunning || !isCurrentRun()) break;
       sendRunLog(run, `(${i + 1}/${queue.length}) Buscando: "${searchTerm}"...`, "info");
 
       const encodedSearch = encodeURIComponent(searchTerm).replace(/%20/g, "+");

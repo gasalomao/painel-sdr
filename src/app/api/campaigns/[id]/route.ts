@@ -34,25 +34,64 @@ async function ownsCampaign(req: NextRequest, id: string) {
   };
 }
 
+const CAMPAIGN_DETAIL_COLUMNS =
+  "id, client_id, name, instance_name, agent_id, message_template, min_interval_seconds, max_interval_seconds, allowed_start_hour, allowed_end_hour, status, total_targets, sent_count, failed_count, skipped_count, personalize_with_ai, use_web_search, ai_model, ai_prompt, last_error, last_error_at, started_at, finished_at, created_at, updated_at, automation_id, lead_intelligence_enabled, humanize_messages, media_url, media_type, media_caption, media_file_name, media_mimetype";
+
+const CAMPAIGN_TARGET_LIST_COLUMNS =
+  "id, campaign_id, client_id, remote_jid, nome_negocio, ramo_negocio, status, rendered_message, ai_input, error_message, attempts, sent_at, next_send_at, message_id, created_at";
+
+const DEFAULT_TARGETS_LIMIT = 500;
+const MAX_TARGETS_LIMIT = 1000;
+
+function applySafeRange<T>(query: T, offset: number, limit: number): T {
+  const q = query as unknown as {
+    range?: (from: number, to: number) => T;
+    limit?: (n: number) => T;
+  };
+  if (typeof q.range === "function") return q.range(offset, offset + limit - 1);
+  if (typeof q.limit === "function") return q.limit(offset + limit);
+  return query;
+}
+
 /** GET /api/campaigns/:id — detalhes + targets + progresso */
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const own = await ownsCampaign(req, id);
   if (!own.ok) return own.res;
+
+  const rawLimit = Number(req.nextUrl.searchParams.get("limit"));
+  const rawOffset = Number(req.nextUrl.searchParams.get("offset"));
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(MAX_TARGETS_LIMIT, Math.floor(rawLimit))
+    : DEFAULT_TARGETS_LIMIT;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
   const { data: campaign } = await supabase
     .from("campaigns")
-    .select("*")
+    .select(CAMPAIGN_DETAIL_COLUMNS)
     .eq("id", id)
     .eq("client_id", own.clientId)
     .single();
   if (!campaign) return NextResponse.json({ success: false, error: "Não encontrada" }, { status: 404 });
-  const { data: targets } = await supabase
+  const targetsQuery = supabase
     .from("campaign_targets")
-    .select("*")
+    .select(CAMPAIGN_TARGET_LIST_COLUMNS)
     .eq("campaign_id", id)
     .eq("client_id", own.clientId)
     .order("created_at");
-  return NextResponse.json({ success: true, campaign, targets, active_in_memory: isCampaignActive(id) });
+  const { data: targets } = await applySafeRange(targetsQuery, offset, limit);
+  return NextResponse.json({
+    success: true,
+    campaign,
+    targets,
+    active_in_memory: isCampaignActive(id),
+    pagination: {
+      limit,
+      offset,
+      returned: Array.isArray(targets) ? targets.length : 0,
+      hasMore: Array.isArray(targets) && targets.length === limit,
+    },
+  });
 }
 
 /** POST /api/campaigns/:id — ações: start | pause | cancel */

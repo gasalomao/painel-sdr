@@ -1,41 +1,27 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { LogOut } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { useClientSession } from "@/lib/use-session";
 
-interface ImpersonationSession {
-  authenticated?: boolean;
-  impersonating?: boolean;
-  email?: string;
+function isPublicBannerPath(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return (
+    pathname === "/login" ||
+    pathname.startsWith("/login/") ||
+    pathname === "/p" ||
+    pathname.startsWith("/p/") ||
+    pathname === "/proposta" ||
+    pathname.startsWith("/proposta/")
+  );
 }
 
-export function ImpersonationBanner() {
-  const [session, setSession] = useState<ImpersonationSession | null>(null);
+function ImpersonationBannerContent() {
+  const { session } = useClientSession();
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const r = await fetch("/api/auth/session", { cache: "no-store" });
-        const d = await r.json();
-        if (!cancelled && d.authenticated && d.impersonating) {
-          setSession(d);
-        } else if (!cancelled) {
-          setSession(null);
-        }
-      } catch {
-        if (!cancelled) setSession(null);
-      }
-    };
-    load();
-    const handler = () => load();
-    window.addEventListener("session-changed", handler);
-    return () => { cancelled = true; window.removeEventListener("session-changed", handler); };
-  }, []);
-
-  if (!session) return null;
+  if (!session?.authenticated || !session?.impersonating) return null;
 
   async function handleStop() {
     try {
@@ -58,9 +44,9 @@ export function ImpersonationBanner() {
   return (
     <div className="w-full bg-[#820ad1] text-white px-4 py-2 flex items-center justify-between text-sm shrink-0 z-50">
       <div className="flex items-center gap-4">
-        <Button 
-          variant="secondary" 
-          size="sm" 
+        <Button
+          variant="secondary"
+          size="sm"
           onClick={handleStop}
           className="bg-[#facc15] hover:bg-[#eab308] text-black font-bold h-8 border-none"
         >
@@ -69,12 +55,18 @@ export function ImpersonationBanner() {
         </Button>
         <span className="font-bold hidden sm:inline">Modo de apresentação</span>
       </div>
-      
+
       <div className="flex-1 text-center font-medium px-4 truncate">
         Você está gerenciando a conta de <strong className="font-black">{session.email}</strong>
       </div>
-      
+
       <div className="w-[100px] hidden sm:block" /> {/* Spacer to balance flex */}
     </div>
   );
+}
+
+export function ImpersonationBanner() {
+  const pathname = usePathname();
+  if (isPublicBannerPath(pathname)) return null;
+  return <ImpersonationBannerContent />;
 }

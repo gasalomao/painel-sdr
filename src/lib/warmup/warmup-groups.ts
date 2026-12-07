@@ -60,6 +60,64 @@ const BLOCKED_GROUP_META_STATES = new Set<MetaFsmState>([
   "D4_RETIRED_BANNED",
 ]);
 
+const WARMUP_GROUP_SYNC_CONFIG_COLUMNS =
+  "instance_name, enabled, is_quarantined, stage, group_auto_join, mmzap_browser_status, career_mode, meta_fsm_state, permanently_banned, allowed_start_hour, allowed_end_hour, days_active, max_groups_per_chip, health_score, error_count_today, quarantine_until";
+
+const WARMUP_GROUP_INTERNAL_CONFIG_COLUMNS =
+  "instance_name, phone_number, internal_groups_enabled, mmzap_browser_status, career_mode, permanently_banned, meta_fsm_state, allowed_start_hour, allowed_end_hour, stage, days_active";
+
+const WARMUP_GROUP_HYDRATE_CONFIG_COLUMNS =
+  "is_quarantined, career_mode, permanently_banned, meta_fsm_state, mmzap_browser_status, allowed_start_hour, allowed_end_hour, phone_number";
+
+const WARMUP_GROUP_SYNC_COLUMNS =
+  "id, client_id, invite_url, invite_code, group_jid, name, status, last_error, total_messages_received, total_reactions_sent, last_activity_at, created_at";
+
+const WARMUP_GROUP_SUMMARY_COLUMNS =
+  "id, client_id, invite_code, group_jid, name, status, last_error";
+
+const WARMUP_GROUP_DEAD_COLUMNS =
+  "id, group_jid, name, status, last_activity_at, created_at, total_messages_received";
+
+const WARMUP_GROUP_INTERNAL_COLUMNS =
+  "id, client_id, invite_url, invite_code, group_jid, name, member_count, status, last_activity_at, created_at, updated_at";
+
+const WARMUP_QUERY_SAFE_LIMIT = 500;
+const WARMUP_MEMBERS_QUERY_SAFE_LIMIT = 2000;
+
+function withSafeLimit<T>(query: T, maxRows: number): T {
+  const q = query as unknown as { limit?: (n: number) => T; range?: (from: number, to: number) => T };
+  if (typeof q.limit === "function") return q.limit(maxRows);
+  if (typeof q.range === "function") return q.range(0, maxRows - 1);
+  return query;
+}
+
+async function fetchWarmupGroupsForClient(
+  clientId: string,
+  baseColumns: string,
+  statusFilter?: string
+): Promise<{ data: WarmupGroup[] | null; error: { code?: string; message?: string } | null }> {
+  const runSelect = async (columns: string) => {
+    const baseQ = supabaseAdmin
+      .from("whatsapp_warmup_groups")
+      .select(columns)
+      .eq("client_id", clientId);
+    const filteredQ = statusFilter ? baseQ.eq("status", statusFilter) : baseQ;
+    return (await withSafeLimit(filteredQ, WARMUP_QUERY_SAFE_LIMIT)) as unknown as {
+      data: WarmupGroup[] | null;
+      error: { code?: string; message?: string } | null;
+    };
+  };
+
+  const res = await runSelect(`${baseColumns}, origin`);
+  if (
+    res.error &&
+    (res.error.code === "PGRST204" || res.error.code === "42703")
+  ) {
+    return await runSelect(baseColumns);
+  }
+  return res;
+}
+
 function isBlockedMetaStateForGroups(state?: MetaFsmState | string | null): boolean {
   if (!state) return false;
   return BLOCKED_GROUP_META_STATES.has(state as MetaFsmState);
@@ -1251,10 +1309,13 @@ export async function syncGroupMembershipForChips(
     const todayKey = getBrazilDayKey(now);
 
     const [{ data: allConfigs }, activeCampaigns, connInfoMap, metaMap] = await Promise.all([
-      supabaseAdmin
-        .from("whatsapp_warmup_configs")
-        .select("*")
-        .eq("client_id", clientId),
+      withSafeLimit(
+        supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .select(WARMUP_GROUP_SYNC_CONFIG_COLUMNS)
+          .eq("client_id", clientId),
+        WARMUP_QUERY_SAFE_LIMIT
+      ),
       loadActiveCampaignInstancesForGroups(clientId),
       loadConnectionInfoMapForGroups(clientId),
       loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
@@ -1268,14 +1329,14 @@ export async function syncGroupMembershipForChips(
     }
 
     const [{ data: allGroups }, { data: existingMembers }] = await Promise.all([
-      supabaseAdmin
-        .from("whatsapp_warmup_groups")
-        .select("*")
-        .eq("client_id", clientId),
-      supabaseAdmin
-        .from("whatsapp_warmup_group_members")
-        .select("group_id, instance_name, status, joined_at")
-        .eq("client_id", clientId),
+      fetchWarmupGroupsForClient(clientId, WARMUP_GROUP_SYNC_COLUMNS),
+      withSafeLimit(
+        supabaseAdmin
+          .from("whatsapp_warmup_group_members")
+          .select("group_id, instance_name, status, joined_at")
+          .eq("client_id", clientId),
+        WARMUP_MEMBERS_QUERY_SAFE_LIMIT
+      ),
     ]);
 
     const externalGroups = ((allGroups || []) as WarmupGroup[]).filter(
@@ -1487,15 +1548,24 @@ export async function buildGroupJoinQueueSummary(
 
   const [{ data: allConfigs }, activeCampaigns, connInfoMap, metaMap, { data: allGroups }, { data: existingMembers }] =
     await Promise.all([
-      supabaseAdmin.from("whatsapp_warmup_configs").select("*").eq("client_id", clientId),
+      withSafeLimit(
+        supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .select(WARMUP_GROUP_SYNC_CONFIG_COLUMNS)
+          .eq("client_id", clientId),
+        WARMUP_QUERY_SAFE_LIMIT
+      ),
       loadActiveCampaignInstancesForGroups(clientId),
       loadConnectionInfoMapForGroups(clientId),
       loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
-      supabaseAdmin.from("whatsapp_warmup_groups").select("*").eq("client_id", clientId),
-      supabaseAdmin
-        .from("whatsapp_warmup_group_members")
-        .select("group_id, instance_name, status, joined_at")
-        .eq("client_id", clientId),
+      fetchWarmupGroupsForClient(clientId, WARMUP_GROUP_SUMMARY_COLUMNS),
+      withSafeLimit(
+        supabaseAdmin
+          .from("whatsapp_warmup_group_members")
+          .select("group_id, instance_name, status, joined_at")
+          .eq("client_id", clientId),
+        WARMUP_MEMBERS_QUERY_SAFE_LIMIT
+      ),
     ]);
 
   const externalGroups = ((allGroups || []) as WarmupGroup[]).filter(isExternalWarmupGroup);
@@ -1571,7 +1641,7 @@ export async function hydrateChipProfile(
     const [{ data: chipCfgRaw }, activeCampaigns, metaMap] = await Promise.all([
       supabaseAdmin
         .from("whatsapp_warmup_configs")
-        .select("*")
+        .select(WARMUP_GROUP_HYDRATE_CONFIG_COLUMNS)
         .eq("client_id", clientId)
         .eq("instance_name", instanceName)
         .maybeSingle(),
@@ -2018,11 +2088,14 @@ export async function cleanupDeadWarmupGroups(
 ): Promise<{ leftGroups: number }> {
   let leftGroups = 0;
   try {
-    const { data: activeGroups } = await supabaseAdmin
-      .from("whatsapp_warmup_groups")
-      .select("*")
-      .eq("client_id", clientId)
-      .eq("status", "active");
+    const { data: activeGroups } = await withSafeLimit(
+      supabaseAdmin
+        .from("whatsapp_warmup_groups")
+        .select(WARMUP_GROUP_DEAD_COLUMNS)
+        .eq("client_id", clientId)
+        .eq("status", "active"),
+      WARMUP_QUERY_SAFE_LIMIT
+    );
 
     if (!Array.isArray(activeGroups) || activeGroups.length === 0) return { leftGroups: 0 };
 
@@ -2177,12 +2250,15 @@ export async function runInternalSwarmGroupCycle(
     const isTestEnv = process.env.VITEST === "true" || process.env.NODE_ENV === "test";
 
     const [{ data: rawConfigs }, activeCampaigns, connStatusMap, metaMap, anchors] = await Promise.all([
-      supabaseAdmin
-        .from("whatsapp_warmup_configs")
-        .select("*")
-        .eq("client_id", clientId)
-        .eq("enabled", true)
-        .eq("is_quarantined", false),
+      withSafeLimit(
+        supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .select(WARMUP_GROUP_INTERNAL_CONFIG_COLUMNS)
+          .eq("client_id", clientId)
+          .eq("enabled", true)
+          .eq("is_quarantined", false),
+        WARMUP_QUERY_SAFE_LIMIT
+      ),
       loadActiveCampaignInstancesForGroups(clientId),
       loadConnectionInfoMapForGroups(clientId),
       loadMetaChipStateMap(clientId).catch(() => ({} as Record<string, MetaChipState>)),
@@ -2218,11 +2294,11 @@ export async function runInternalSwarmGroupCycle(
       return { created: 0, posted: 0 };
     }
 
-    const { data: activeGroups } = await supabaseAdmin
-      .from("whatsapp_warmup_groups")
-      .select("*")
-      .eq("client_id", clientId)
-      .eq("status", "active");
+    const { data: activeGroups } = await fetchWarmupGroupsForClient(
+      clientId,
+      WARMUP_GROUP_INTERNAL_COLUMNS,
+      "active"
+    );
 
     const allActive = (activeGroups || []) as WarmupGroup[];
     const internalGroups = allActive.filter(
@@ -2272,20 +2348,22 @@ export async function runInternalSwarmGroupCycle(
             last_activity_at: nowIso,
             updated_at: nowIso,
           };
-          let { data: insertedGrp, error: insErr } = await supabaseAdmin
+          const firstRes = await supabaseAdmin
             .from("whatsapp_warmup_groups")
             .insert(insertPayload)
-            .select("*")
+            .select(`${WARMUP_GROUP_INTERNAL_COLUMNS}, origin`)
             .maybeSingle();
+          let insertedGrp = firstRes.data as Partial<WarmupGroup> | null;
+          let insErr = firstRes.error;
           if (insErr && (String(insErr.code || "") === "42703" || String(insErr.code || "") === "PGRST204")) {
             const { origin: _orig, ...legacyPayload } = insertPayload;
             void _orig;
             const retry = await supabaseAdmin
               .from("whatsapp_warmup_groups")
               .insert(legacyPayload)
-              .select("*")
+              .select(WARMUP_GROUP_INTERNAL_COLUMNS)
               .maybeSingle();
-            insertedGrp = retry.data;
+            insertedGrp = retry.data as Partial<WarmupGroup> | null;
             insErr = retry.error;
           }
 

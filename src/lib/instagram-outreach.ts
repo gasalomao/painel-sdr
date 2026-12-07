@@ -357,6 +357,9 @@ export function evaluateInstagramGovernor(params: {
    caso a migration 037 ainda não tenha sido aplicada no Postgres real.
    ============================================================================ */
 
+const INSTAGRAM_DM_QUEUE_COLUMNS =
+  "id, client_id, lead_id, campaign_id, instance_name, ig_username, company_name, city, category, rating, reviews_count, confidence, copy_text, archetype, status, skip_reason, sent_at, replied_at, created_at, updated_at";
+
 function fallbackSettingsKey(clientId: string): string {
   return `ig_dm_queue:${clientId}`;
 }
@@ -461,7 +464,7 @@ export async function listInstagramDmQueue(
 
   let query = supabaseAdmin
     .from("instagram_dm_queue")
-    .select("*")
+    .select(INSTAGRAM_DM_QUEUE_COLUMNS)
     .eq("client_id", tenantId)
     .order("created_at", { ascending: true })
     .limit(limit);
@@ -633,7 +636,7 @@ export async function enqueueInstagramDmLeads(
     const { data, error } = await supabaseAdmin
       .from("instagram_dm_queue")
       .insert(insertPayload)
-      .select("*");
+      .select(INSTAGRAM_DM_QUEUE_COLUMNS);
 
     if (!error) {
       return {
@@ -695,7 +698,7 @@ export async function markInstagramDmItemSent(
     .update(patch)
     .eq("id", itemId)
     .eq("client_id", tenantId)
-    .select("*")
+    .select(INSTAGRAM_DM_QUEUE_COLUMNS)
     .maybeSingle();
 
   if (!error) {
@@ -744,7 +747,7 @@ export async function markInstagramDmItemSkipped(
     })
     .eq("id", itemId)
     .eq("client_id", tenantId)
-    .select("*")
+    .select(INSTAGRAM_DM_QUEUE_COLUMNS)
     .maybeSingle();
 
   if (!error) {
@@ -806,7 +809,7 @@ export async function markInstagramDmItemReplied(
     query = query.eq("ig_username", cleanHandle).in("status", ["pending", "sent"]);
   }
 
-  const { data, error } = await query.select("*").limit(1).maybeSingle();
+  const { data, error } = await query.select(INSTAGRAM_DM_QUEUE_COLUMNS).limit(1).maybeSingle();
   if (!error) {
     return data ? normalizeQueueRow(data as Record<string, unknown>, tenantId) : null;
   }
