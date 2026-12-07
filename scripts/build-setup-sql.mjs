@@ -36,6 +36,7 @@ const APPENDED_MIGRATIONS = [
   "038_agent_enterprise_hardening_scale.sql",
   "039_saas_security_and_bugfixes.sql",
   "040_autonomous_closer_and_followup_hardening.sql",
+  "041_lockdown_remaining_rls_and_actor_sessions.sql",
 ];
 
 let sql = readFileSync(sqlPath, "utf8");

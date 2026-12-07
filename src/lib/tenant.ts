@@ -32,15 +32,28 @@ export type TenantContext =
   | { ok: true; clientId: string; isAdmin: boolean; impersonating: boolean; claims: SessionClaims }
   | { ok: false; response: NextResponse };
 
+async function isClientRowActiveStrict(clientId: string, requireAdmin = false): Promise<boolean> {
+  const cleanId = clientId.trim();
+  if (!cleanId || !supabaseAdmin) return false;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("clients")
+      .select("id, is_active, is_admin")
+      .eq("id", cleanId)
+      .maybeSingle();
+    if (error || !data) return false;
+    const row = data as { is_active?: boolean | null; is_admin?: boolean | null };
+    if (row.is_active !== true) return false;
+    if (requireAdmin && row.is_admin !== true) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Obtém o `client_id` da sessão. Retorna `{ ok: false, response }` com 401
- * se não autenticado — o caller só precisa `if (!ctx.ok) return ctx.response`.
- *
- * Importante sobre admin: o `clientId` retornado é sempre o do **escopo
- * atual** — em login normal admin, é o próprio id do admin (ele tem dados
- * tipo agente padrão também); durante impersonation, é o cliente personificado.
- * `isAdmin` indica se ele tem privilégios admin (pra rotas que precisam
- * checar isso).
+ * Obtém o `client_id` da sessão. Retorna `{ ok: false, response }` com 401/403
+ * se não autenticado, sessão revogada, ou conta/ator desativado (fail-closed).
  */
 export async function requireClientId(req: NextRequest): Promise<TenantContext> {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
@@ -48,14 +61,44 @@ export async function requireClientId(req: NextRequest): Promise<TenantContext> 
     return { ok: false, response: NextResponse.json({ error: "Não autenticado" }, { status: 401 }) };
   }
   const claims = await verifySession(token);
-  if (!claims || !(await isSessionLiveStrict(claims.sessionId, token))) {
+  const clientId = typeof claims?.clientId === "string" ? claims.clientId.trim() : "";
+  const sessionId = typeof claims?.sessionId === "string" ? claims.sessionId.trim() : "";
+  if (!claims || !clientId || !sessionId) {
     return { ok: false, response: NextResponse.json({ error: "Sessão inválida" }, { status: 401 }) };
   }
+
+  const impersonating = Boolean(claims.impersonating);
+  const actorId = typeof claims.actorId === "string" ? claims.actorId.trim() : "";
+
+  if (impersonating && !actorId) {
+    return { ok: false, response: NextResponse.json({ error: "Sessão de impersonação inválida" }, { status: 401 }) };
+  }
+
+  const [sessionLive, clientActive, actorActive] = await Promise.all([
+    isSessionLiveStrict(sessionId, token),
+    isClientRowActiveStrict(clientId, false),
+    impersonating
+      ? isClientRowActiveStrict(actorId, true)
+      : actorId && actorId !== clientId
+        ? isClientRowActiveStrict(actorId, false)
+        : Promise.resolve(true),
+  ]);
+
+  if (!sessionLive) {
+    return { ok: false, response: NextResponse.json({ error: "Sessão inválida" }, { status: 401 }) };
+  }
+  if (!actorActive) {
+    return { ok: false, response: NextResponse.json({ error: "Sessão revogada ou ator inválido" }, { status: 401 }) };
+  }
+  if (!clientActive) {
+    return { ok: false, response: NextResponse.json({ error: "Conta desativada" }, { status: 403 }) };
+  }
+
   return {
     ok: true,
-    clientId: claims.clientId,
-    isAdmin: !!claims.isAdmin && !claims.impersonating,
-    impersonating: !!claims.impersonating,
+    clientId,
+    isAdmin: !!claims.isAdmin && !impersonating,
+    impersonating,
     claims,
   };
 }
@@ -66,11 +109,8 @@ export async function requireClientId(req: NextRequest): Promise<TenantContext> 
  * autenticado (ex: dashboards públicos).
  */
 export async function getClientIdFromRequest(req: NextRequest): Promise<string | null> {
-  const token = req.cookies.get(SESSION_COOKIE)?.value;
-  if (!token) return null;
-  const claims = await verifySession(token);
-  if (!claims || !(await isSessionLiveStrict(claims.sessionId, token))) return null;
-  return claims.clientId || null;
+  const ctx = await requireClientId(req);
+  return ctx.ok ? ctx.clientId : null;
 }
 
 /**

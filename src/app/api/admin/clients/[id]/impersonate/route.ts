@@ -60,6 +60,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   await createAuthSession({
     id: newSessionId,
     clientId: target.id,
+    actorId: claims.actorId || claims.clientId,
     impersonatedAs: target.id,
     token: newToken,
     userAgent: req.headers.get("user-agent") || undefined,

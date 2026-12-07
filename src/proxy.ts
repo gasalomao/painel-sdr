@@ -1,5 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { verifySession, SESSION_COOKIE, timingSafeEqualEdge, getInternalSecretEdge } from "@/lib/auth-edge";
+import {
+  verifySession,
+  isSessionLiveEdge,
+  SESSION_COOKIE,
+  timingSafeEqualEdge,
+  getInternalSecretEdge,
+} from "@/lib/auth-edge";
 import { PATH_TO_FEATURE, isFeatureEnabledForSession } from "@/lib/saas-policy";
 
 // Mesma constante do lib/internal-auth.ts (não importamos diretamente porque
@@ -79,17 +85,26 @@ export async function proxy(req: NextRequest) {
   }
 
   const token = req.cookies.get(SESSION_COOKIE)?.value;
-  const claims = token ? await verifySession(token) : null;
+  const verifiedClaims = token ? await verifySession(token) : null;
+  const sessionStatus =
+    verifiedClaims && token
+      ? await isSessionLiveEdge(verifiedClaims.sessionId, token)
+      : { checked: false, live: false };
+  const claims = verifiedClaims && sessionStatus.live ? verifiedClaims : null;
 
-  // Sem sessão → redireciona pra /login ou retorna 401
+  // Sem sessão ou sessão revogada/expirada → redireciona pra /login ou retorna 401
   if (!claims) {
     if (pathname.startsWith("/api/")) {
-      return NextResponse.json({ ok: false, error: "Não autenticado" }, { status: 401 });
+      const res = NextResponse.json({ ok: false, error: "Não autenticado" }, { status: 401 });
+      if (token) res.cookies.delete(SESSION_COOKIE);
+      return res;
     }
     const url = req.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("from", pathname);
-    return NextResponse.redirect(url);
+    const res = NextResponse.redirect(url);
+    if (token) res.cookies.delete(SESSION_COOKIE);
+    return res;
   }
 
   // Rotas admin-only — não-admin (ou admin impersonando) é bloqueado (exceto stop-impersonate).

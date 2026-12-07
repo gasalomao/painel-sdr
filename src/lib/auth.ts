@@ -127,6 +127,7 @@ export async function findClientById(id: string): Promise<ClientRow | null> {
 export async function createAuthSession(opts: {
   id?: string;
   clientId: string;
+  actorId?: string | null;
   impersonatedAs?: string | null;
   token: string;
   userAgent?: string;
@@ -135,16 +136,17 @@ export async function createAuthSession(opts: {
   if (!supabase) throw new Error("Supabase admin não disponível");
   const tokenHash = hashToken(opts.token);
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  
-  const insertData: any = {
+
+  const insertData: Record<string, unknown> = {
     client_id: opts.clientId,
+    actor_id: opts.actorId || opts.clientId,
     impersonated_as: opts.impersonatedAs || null,
     token_hash: tokenHash,
     user_agent: opts.userAgent?.slice(0, 500),
     ip: opts.ip?.slice(0, 64),
     expires_at: expiresAt,
   };
-  
+
   if (opts.id) {
     insertData.id = opts.id;
   }
@@ -217,7 +219,21 @@ export async function isAdminRequest(req: NextRequest): Promise<boolean> {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return false;
   const claims = await verifySession(token);
-  return !!claims?.isAdmin && !claims?.impersonating && await isSessionLiveStrict(claims.sessionId, token);
+  if (!claims?.isAdmin || claims?.impersonating) return false;
+  if (!(await isSessionLiveStrict(claims.sessionId, token))) return false;
+  const actorId = (claims.actorId || claims.clientId || "").trim();
+  if (!actorId || !supabase) return false;
+  try {
+    const { data, error } = await supabase
+      .from("clients")
+      .select("id, is_admin, is_active")
+      .eq("id", actorId)
+      .maybeSingle();
+    if (error || !data) return false;
+    return data.is_admin === true && data.is_active === true;
+  } catch {
+    return false;
+  }
 }
 
 export async function revokeSession(sessionId: string): Promise<void> {
@@ -229,15 +245,28 @@ export async function revokeAllClientSessions(
   clientId: string,
   opts?: { exceptJti?: string; exceptSessionId?: string },
 ): Promise<void> {
-  if (!supabase) return;
-  let query = supabase
+  if (!supabase || !clientId) return;
+  const revokedAt = new Date().toISOString();
+  const excludeId = opts?.exceptJti || opts?.exceptSessionId;
+
+  let clientQuery = supabase
     .from("auth_sessions")
-    .update({ revoked_at: new Date().toISOString() })
+    .update({ revoked_at: revokedAt })
     .eq("client_id", clientId)
     .is("revoked_at", null);
-  const excludeId = opts?.exceptJti || opts?.exceptSessionId;
   if (excludeId) {
-    query = query.neq("id", excludeId);
+    clientQuery = clientQuery.neq("id", excludeId);
   }
-  await query;
+  await clientQuery;
+
+  // Revoga também sessões de impersonation iniciadas por este ator (actor_id = clientId)
+  let actorQuery = supabase
+    .from("auth_sessions")
+    .update({ revoked_at: revokedAt })
+    .eq("actor_id", clientId)
+    .is("revoked_at", null);
+  if (excludeId) {
+    actorQuery = actorQuery.neq("id", excludeId);
+  }
+  await actorQuery;
 }

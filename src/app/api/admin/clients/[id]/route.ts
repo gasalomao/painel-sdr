@@ -230,6 +230,8 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   // Auditoria gravada ANTES da exclusão para preservar a referência enquanto o registro existe
   await logAdminAudit({ actorId: actorId || id, targetClientId: id, action: "client_deleted" });
   await revokeAllClientSessions(id).catch(() => {});
+  invalidateClientStatusCache(id);
+  invalidateAdminActorCache(id);
 
   const { error } = await supabaseAdmin.from("clients").delete().eq("id", id);
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });

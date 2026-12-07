@@ -317,11 +317,12 @@ export async function isClientAdminCached(clientId: string): Promise<boolean> {
 
 /**
  * Verifica com cache se o tenant está ativo (`is_active !== false`).
- * Em falhas transitórias do banco, retorna true para não derrubar atendimento válido.
+ * Falha fechado (`false`) quando `clientId` é inválido, DB está ausente ou
+ * ocorre erro de consulta no banco sem cache válido.
  */
 export async function isClientActiveCached(clientId: string): Promise<boolean> {
   const cleanId = String(clientId || "").trim();
-  if (!cleanId) return true;
+  if (!cleanId) return false;
 
   const cached = activeFlagCache.get(cleanId);
   const now = Date.now();
@@ -330,20 +331,21 @@ export async function isClientActiveCached(clientId: string): Promise<boolean> {
   }
 
   try {
-    if (!hasDb()) return true;
+    if (!hasDb()) return false;
     const { data, error } = await supabaseAdmin
       .from("clients")
       .select("is_active, is_admin")
       .eq("id", cleanId)
       .maybeSingle();
-    if (error || !data) return true;
+    if (error) return false;
+    if (!data) return true;
     const row = data as { is_active?: boolean | null; is_admin?: boolean | null };
     const isActive = row.is_active !== false;
     setBounded(activeFlagCache, cleanId, { isActive, at: now });
     setBounded(adminFlagCache, cleanId, { isAdmin: Boolean(row.is_admin), at: now });
     return isActive;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -372,7 +374,11 @@ export async function getTenantSaasLimits(
       .eq("key", saasLimitsKey(cleanId))
       .maybeSingle();
 
-    if (error || !data?.value) {
+    if (error) {
+      return { ...DEFAULT_LEGACY_TENANT_LIMITS };
+    }
+
+    if (!data?.value) {
       setBounded(limitsCache, cleanId, { value: DEFAULT_LEGACY_TENANT_LIMITS, at: now });
       return { ...DEFAULT_LEGACY_TENANT_LIMITS };
     }
@@ -482,9 +488,9 @@ export function recordTenantUsageDelta(
 export async function getTenantMonthlyAiUsage(
   clientId: string,
   nowMs = Date.now(),
-): Promise<{ tokens: number; usd: number }> {
+): Promise<{ tokens: number; usd: number; error?: boolean }> {
   const cleanId = String(clientId || "").trim();
-  if (!cleanId || !hasDb()) return { tokens: 0, usd: 0 };
+  if (!cleanId || !hasDb()) return { tokens: 0, usd: 0, error: true };
 
   const monthKey = currentUtcMonthKey(nowMs);
   const cached = monthlyUsageCache.get(cleanId);
@@ -531,9 +537,7 @@ export async function getTenantMonthlyAiUsage(
     );
 
     if (error || !Array.isArray(data)) {
-      return cached && cached.monthKey === monthKey
-        ? { tokens: cached.tokens, usd: cached.usd }
-        : { tokens: 0, usd: 0 };
+      return { tokens: 0, usd: 0, error: true };
     }
 
     let tokens = 0;
@@ -548,7 +552,7 @@ export async function getTenantMonthlyAiUsage(
     setBounded(monthlyUsageCache, cleanId, { monthKey, tokens, usd, at: nowMs });
     return { tokens, usd };
   } catch {
-    return { tokens: 0, usd: 0 };
+    return { tokens: 0, usd: 0, error: true };
   }
 }
 
@@ -724,7 +728,17 @@ export async function checkTenantAiQuota(
     return { allowed: true, usage: { tokens: 0, usd: 0 }, limits };
   }
 
-  const usage = await getTenantMonthlyAiUsage(clientId, nowMs);
+  const usageResult = await getTenantMonthlyAiUsage(clientId, nowMs);
+  const usage = { tokens: usageResult.tokens, usd: usageResult.usd };
+
+  if (usageResult.error) {
+    return {
+      allowed: false,
+      reason: "Não foi possível verificar a cota mensal de IA no momento. Execução bloqueada por segurança.",
+      usage,
+      limits,
+    };
+  }
 
   if (limits.monthly_token_limit !== null && usage.tokens >= limits.monthly_token_limit) {
     return {

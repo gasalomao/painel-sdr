@@ -92,3 +92,104 @@ export async function verifySession(token: string): Promise<SessionClaims | null
     return null;
   }
 }
+
+function isPlaceholderSupabaseUrl(url: string): boolean {
+  if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) return true;
+  if (url === "url_aqui") return true;
+  const lower = url.toLowerCase();
+  return lower.includes("placeholder") || lower.includes("example.supabase");
+}
+
+function isPlaceholderServiceRoleKey(key: string): boolean {
+  if (!key) return true;
+  const lower = key.toLowerCase();
+  return (
+    lower.includes("placeholder") ||
+    lower === "test-service-role-secret" ||
+    lower === "service_role_key_aqui" ||
+    lower === "your-service-role-key"
+  );
+}
+
+export async function hashTokenEdge(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Edge-safe check against Supabase REST (`auth_sessions`) to verify that the
+ * session has not been revoked or expired when a non-placeholder DB is configured.
+ * Fails closed (`live: false`) on revoked, expired, missing row, HTTP error or timeout.
+ */
+export async function isSessionLiveEdge(
+  sessionId: string | undefined,
+  token: string,
+): Promise<{ checked: boolean; live: boolean }> {
+  const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+
+  if (
+    isPlaceholderSupabaseUrl(supabaseUrl) ||
+    isPlaceholderServiceRoleKey(serviceRoleKey) ||
+    typeof fetch !== "function"
+  ) {
+    return { checked: false, live: true };
+  }
+
+  const cleanSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!cleanSessionId || !token) {
+    return { checked: true, live: false };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2_500);
+
+  try {
+    const tokenHash = await hashTokenEdge(token);
+    const baseUrl = supabaseUrl.replace(/\/+$/, "");
+    const queryUrl =
+      `${baseUrl}/rest/v1/auth_sessions?select=id,revoked_at,expires_at` +
+      `&id=eq.${encodeURIComponent(cleanSessionId)}` +
+      `&token_hash=eq.${encodeURIComponent(tokenHash)}` +
+      `&limit=1`;
+
+    const res = await fetch(queryUrl, {
+      method: "GET",
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        Accept: "application/json",
+      },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      return { checked: true, live: false };
+    }
+
+    const rows = (await res.json()) as Array<{
+      id?: string;
+      revoked_at?: string | null;
+      expires_at?: string | null;
+    }>;
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { checked: true, live: false };
+    }
+
+    const row = rows[0];
+    if (row.revoked_at) {
+      return { checked: true, live: false };
+    }
+    if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+      return { checked: true, live: false };
+    }
+
+    return { checked: true, live: true };
+  } catch {
+    return { checked: true, live: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
