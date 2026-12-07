@@ -544,16 +544,30 @@ export function LeadDrawer({
     }
   };
 
-  const copyValue = (val: string | null | undefined, label: string) => {
+  const copyValue = async (val: string | null | undefined, label: string) => {
     if (!val) return;
-    navigator.clipboard?.writeText(val);
-    toast.success(`${label} copiado para a área de transferência`);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard indisponível");
+      }
+      await navigator.clipboard.writeText(val);
+      toast.success(`${label} copiado para a área de transferência`);
+    } catch {
+      toast.error("Não foi possível copiar para a área de transferência");
+    }
   };
 
-  const handleCopyPhone = () => {
+  const handleCopyPhone = async () => {
     if (!effectiveLead.telefone) return;
-    navigator.clipboard.writeText(effectiveLead.telefone);
-    toast.success("Telefone copiado para a área de transferência");
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard indisponível");
+      }
+      await navigator.clipboard.writeText(effectiveLead.telefone);
+      toast.success("Telefone copiado para a área de transferência");
+    } catch {
+      toast.error("Não foi possível copiar o telefone para a área de transferência");
+    }
   };
 
   const handleRefreshPhoto = async () => {
@@ -986,14 +1000,14 @@ export function LeadDrawer({
     lead.next_follow_up && new Date(lead.next_follow_up).getTime() < Date.now();
 
   const chatUrl = lead.remoteJid
-    ? `/chat?c=${lead.remoteJid}&n=${encodeURIComponent(lead.nome_negocio)}${
+    ? `/chat?c=${encodeURIComponent(lead.remoteJid)}&n=${encodeURIComponent(lead.nome_negocio)}${
         lead.instance_name ? `&i=${encodeURIComponent(lead.instance_name)}` : ""
       }`
     : null;
 
   const altPhone = activeDossier.telefonesAlternativos[0] ?? null;
   const altChatUrl = altPhone
-    ? `/chat?c=${altPhone.telefone}@s.whatsapp.net&n=${encodeURIComponent(lead.nome_negocio)}${
+    ? `/chat?c=${encodeURIComponent(`${altPhone.telefone}@s.whatsapp.net`)}&n=${encodeURIComponent(lead.nome_negocio)}${
         lead.instance_name ? `&i=${encodeURIComponent(lead.instance_name)}` : ""
       }`
     : null;

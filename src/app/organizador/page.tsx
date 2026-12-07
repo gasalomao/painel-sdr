@@ -1,10 +1,13 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
+import { toast } from "sonner";
 import { Header } from "@/components/layout/header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { cn } from "@/lib/utils";
 import {
   Bot, Sparkles, Save, Loader2, AlertCircle, Check, Plus, Trash2,
@@ -144,6 +147,9 @@ export default function OrganizadorPage() {
   const [newColLabel, setNewColLabel] = useState("");
   const [newColColor, setNewColColor] = useState(DEFAULT_COLOR);
   const [newColTerminal, setNewColTerminal] = useState(false);
+  const [addingColumn, setAddingColumn] = useState(false);
+  const [movingColumn, setMovingColumn] = useState(false);
+  const [colLabelDrafts, setColLabelDrafts] = useState<Record<string, string>>({});
 
   // IA Suggest
   const [suggestAgentId, setSuggestAgentId] = useState<number | null>(null);
@@ -156,6 +162,7 @@ export default function OrganizadorPage() {
   const [historyQuery, setHistoryQuery] = useState("");
   const [expandedHistoryId, setExpandedHistoryId] = useState<number | null>(null);
   const [clearingHistory, setClearingHistory] = useState(false);
+  const [deletingHistoryId, setDeletingHistoryId] = useState<number | null>(null);
 
   // Prompt EFETIVO completo (o que de fato vai pra IA)
   const [effective, setEffective] = useState<{
@@ -221,7 +228,10 @@ export default function OrganizadorPage() {
         // Default: 1º agente do cliente pra sugestão
         if (o.agents.length > 0 && suggestAgentId === null) setSuggestAgentId(o.agents[0].id);
       }
-      if (kbRes.ok) setColumns(kbRes.columns);
+      if (kbRes.ok) {
+        setColumns(kbRes.columns);
+        setColLabelDrafts({});
+      }
       if (histRes.ok) {
         setHistory(histRes.history || []);
         setRuns(histRes.runs || []);
@@ -259,9 +269,20 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
-      const d = await r.json();
-      if (!d.ok) setError(d.error || "Falha");
-      else { setInfo(enabled ? "Organizador ativado GLOBALMENTE" : "Organizador desativado globalmente"); setTimeout(() => setInfo(null), 3000); reload(); }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao atualizar controle global";
+        setError(msg);
+        toast.error(msg);
+      } else {
+        setInfo(enabled ? "Organizador ativado GLOBALMENTE" : "Organizador desativado globalmente");
+        setTimeout(() => setInfo(null), 3000);
+        reload();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao atualizar controle global";
+      setError(msg);
+      toast.error(msg);
     } finally { setSavingGlobal(false); }
   };
 
@@ -274,9 +295,20 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: newModel }),
       });
-      const d = await r.json();
-      if (!d.ok) setError(d.error);
-      else { setInfo("Modelo atualizado: " + newModel); setTimeout(() => setInfo(null), 3000); reload(); }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao atualizar modelo";
+        setError(msg);
+        toast.error(msg);
+      } else {
+        setInfo("Modelo atualizado: " + newModel);
+        setTimeout(() => setInfo(null), 3000);
+        reload();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao atualizar modelo";
+      setError(msg);
+      toast.error(msg);
     } finally { setSavingModel(false); }
   };
 
@@ -289,29 +321,68 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: enabledDraft, prompt: promptDraft, executionHour: hourDraft }),
       });
-      const d = await r.json();
-      if (!d.ok) setError(d.error);
-      else { setInfo("Configuração do cliente salva"); setTimeout(() => setInfo(null), 2500); reload(); }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao salvar configuração";
+        setError(msg);
+        toast.error(msg);
+      } else {
+        setInfo("Configuração do cliente salva");
+        setTimeout(() => setInfo(null), 2500);
+        reload();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao salvar configuração";
+      setError(msg);
+      toast.error(msg);
     } finally { setSavingOrg(false); }
   };
 
   // ============= HISTÓRICO: delete =============
   const deleteHistoryItem = async (id: number) => {
-    if (!confirm("Apagar essa movimentação do histórico? O lead em si NÃO é afetado.")) return;
-    const r = await fetch(`/api/organizer/history?id=${id}`, { method: "DELETE" });
-    const d = await r.json();
-    if (!d.ok) { alert("Erro: " + d.error); return; }
-    setHistory((prev) => prev.filter((h) => h.id !== id));
+    if (deletingHistoryId !== null) return;
+    const confirmed = await confirmAction({
+      title: "Apagar movimentação",
+      description: "Apagar essa movimentação do histórico? O lead em si NÃO é afetado.",
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
+    setDeletingHistoryId(id);
+    try {
+      const r = await fetch(`/api/organizer/history?id=${id}`, { method: "DELETE" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        toast.error("Erro: " + (d.error || "Falha ao apagar movimentação"));
+        return;
+      }
+      setHistory((prev) => prev.filter((h) => h.id !== id));
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Falha de rede ao apagar movimentação");
+    } finally {
+      setDeletingHistoryId(null);
+    }
   };
   const clearAllHistory = async () => {
-    if (!confirm("Limpar TODO o histórico do organizador? Os leads NÃO são afetados — só o log de movimentações.")) return;
+    const confirmed = await confirmAction({
+      title: "Limpar histórico",
+      description: "Limpar TODO o histórico do organizador? Os leads NÃO são afetados — só o log de movimentações.",
+      confirmLabel: "Limpar tudo",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setClearingHistory(true);
     try {
       const r = await fetch("/api/organizer/history", { method: "DELETE" });
-      const d = await r.json();
-      if (!d.ok) { alert("Erro: " + d.error); return; }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        toast.error("Erro: " + (d.error || "Falha ao limpar histórico"));
+        return;
+      }
       setHistory([]);
       setInfo("Histórico apagado"); setTimeout(() => setInfo(null), 2500);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Falha de rede ao limpar histórico");
     } finally { setClearingHistory(false); }
   };
 
@@ -336,24 +407,45 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agentId: suggestAgentId || undefined, model: suggestModel || undefined }),
       });
-      const d = await r.json();
-      if (!d.ok) { setError(d.error); return; }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao gerar sugestão de prompt";
+        setError(msg);
+        toast.error(msg);
+        return;
+      }
       setPromptSuggestion(d.suggestion || d);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao gerar sugestão de prompt";
+      setError(msg);
+      toast.error(msg);
     } finally { setPromptSuggesting(false); }
   };
   const runNow = async () => {
-    if (!confirm("Rodar o Organizador AGORA pra esta conta? Vai analisar as conversas de hoje e mover leads no kanban se preciso.")) return;
+    const confirmed = await confirmAction({
+      title: "Executar Organizador agora",
+      description: "Rodar o Organizador AGORA pra esta conta? Vai analisar as conversas de hoje e mover leads no kanban se preciso.",
+      confirmLabel: "Rodar agora",
+    });
+    if (!confirmed) return;
     setRunningNow(true);
     setError(null);
     try {
       const r = await fetch("/api/organizer/run-now", { method: "POST", credentials: "include" });
-      const d = await r.json();
-      if (!d.ok) { setError(d.error || "Falha"); return; }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao executar organizador";
+        setError(msg);
+        toast.error(msg);
+        return;
+      }
       setInfo(`✓ Execução concluída — ${d.updatedCount || 0} lead(s) movido(s). Atualizando histórico…`);
       setTimeout(() => setInfo(null), 5000);
       reload();
-    } catch (e: any) {
-      setError(e?.message || "Falha de rede");
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "Falha de rede";
+      setError(msg);
+      toast.error(msg);
     } finally { setRunningNow(false); }
   };
 
@@ -366,31 +458,50 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: enabledDraft, prompt: promptSuggestion.organizer_prompt, executionHour: hourDraft }),
       });
-      const d = await r.json();
-      if (!d.ok) { setError(d.error); return; }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao aplicar prompt sugerido";
+        setError(msg);
+        toast.error(msg);
+        return;
+      }
       setPromptDraft(promptSuggestion.organizer_prompt);
       setPromptSuggestion(null);
       setInfo("Prompt sugerido aplicado e salvo");
       setTimeout(() => setInfo(null), 3000);
       reload();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao aplicar prompt sugerido";
+      setError(msg);
+      toast.error(msg);
     } finally { setSavingOrg(false); }
   };
 
   // ============= KANBAN CRUD =============
   const addColumn = async () => {
     const label = newColLabel.trim();
-    if (!label) return;
+    if (!label || addingColumn) return;
     const status_key = label.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "")
       .replace(/[^a-z0-9]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
-    const r = await fetch("/api/kanban-columns", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status_key, label, color: newColColor, is_terminal: newColTerminal }),
-    });
-    const d = await r.json();
-    if (!d.ok) { alert("Erro: " + d.error); return; }
-    setNewColLabel(""); setNewColColor(DEFAULT_COLOR); setNewColTerminal(false);
-    reload();
+    setAddingColumn(true);
+    try {
+      const r = await fetch("/api/kanban-columns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status_key, label, color: newColColor, is_terminal: newColTerminal }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        toast.error("Erro: " + (d.error || "Falha ao adicionar coluna"));
+        return;
+      }
+      setNewColLabel(""); setNewColColor(DEFAULT_COLOR); setNewColTerminal(false);
+      reload();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Falha de rede ao adicionar coluna");
+    } finally {
+      setAddingColumn(false);
+    }
   };
 
   const updateColumn = async (id: string, patch: Partial<KanbanColumn>) => {
@@ -405,40 +516,77 @@ export default function OrganizadorPage() {
       const d = await r.json().catch(() => ({ ok: r.ok }));
       if (!r.ok || !d?.ok) {
         setColumns(previous);
-        setError(d?.error || "Falha ao atualizar coluna");
+        const msg = d?.error || "Falha ao atualizar coluna";
+        setError(msg);
+        toast.error(msg);
       }
     } catch {
       setColumns(previous);
-      setError("Falha de rede ao atualizar coluna");
+      const msg = "Falha de rede ao atualizar coluna";
+      setError(msg);
+      toast.error(msg);
     }
   };
 
   const deleteColumn = async (col: KanbanColumn) => {
-    if (col.is_system) { alert("Coluna de sistema não pode ser apagada"); return; }
-    if (!confirm(`Apagar "${col.label}"? Leads com esse status não são apagados, mas ficam órfãos.`)) return;
-    const r = await fetch(`/api/kanban-columns/${col.id}`, { method: "DELETE" });
-    const d = await r.json();
-    if (!d.ok) { alert("Erro: " + d.error); return; }
-    reload();
+    if (col.is_system) {
+      toast.error("Coluna de sistema não pode ser apagada");
+      return;
+    }
+    const confirmed = await confirmAction({
+      title: "Apagar coluna",
+      description: `Apagar "${col.label}"? Leads com esse status não são apagados, mas ficam órfãos.`,
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
+    try {
+      const r = await fetch(`/api/kanban-columns/${col.id}`, { method: "DELETE" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        toast.error("Erro: " + (d.error || "Falha ao apagar coluna"));
+        return;
+      }
+      reload();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Falha de rede ao apagar coluna");
+    }
   };
 
   const moveColumn = async (idx: number, direction: -1 | 1) => {
+    if (movingColumn) return;
     const newIdx = idx + direction;
     if (newIdx < 0 || newIdx >= columns.length) return;
+    const previous = columns;
     const swap = [...columns];
     [swap[idx], swap[newIdx]] = [swap[newIdx], swap[idx]];
     const updates = swap.map((c, i) => ({ id: c.id, order_index: i }));
     setColumns(swap.map((c, i) => ({ ...c, order_index: i })));
-    await fetch("/api/kanban-columns", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ columns: updates }),
-    });
+    setMovingColumn(true);
+    try {
+      const r = await fetch("/api/kanban-columns", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ columns: updates }),
+      });
+      const d = await r.json().catch(() => ({ ok: r.ok }));
+      if (!r.ok || d?.ok === false) {
+        throw new Error(d?.error || "Falha ao reordenar colunas");
+      }
+    } catch (err: unknown) {
+      setColumns(previous);
+      toast.error(err instanceof Error ? err.message : "Falha ao reordenar colunas");
+    } finally {
+      setMovingColumn(false);
+    }
   };
 
   // ============= IA SUGGEST =============
   const generateSuggestion = async () => {
-    if (!suggestAgentId) { alert("Escolha um agente IA primeiro"); return; }
+    if (!suggestAgentId) {
+      toast.error("Escolha um agente IA primeiro");
+      return;
+    }
     setSuggesting(true);
     setError(null);
     setSuggestion(null);
@@ -448,33 +596,48 @@ export default function OrganizadorPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agentId: suggestAgentId || undefined, model: suggestModel || defaultAiModel }),
       });
-      const d = await r.json();
-      if (!d.ok) setError(d.error);
-      else setSuggestion(d.suggestion || d);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        const msg = d.error || "Falha ao gerar sugestão";
+        setError(msg);
+        toast.error(msg);
+      } else {
+        setSuggestion(d.suggestion || d);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha de rede ao gerar sugestão";
+      setError(msg);
+      toast.error(msg);
     } finally { setSuggesting(false); }
   };
 
   const applySuggestion = async () => {
     if (!suggestion) return;
-    if (!confirm(
-      `Aplicar sugestão?\n\n` +
-      `• Apaga colunas atuais do Kanban (não-sistema)\n` +
-      `• Cria ${suggestion.columns.length} novas\n` +
-      `• Substitui o prompt do Organizador\n\n` +
-      `Continuar?`
-    )) return;
+    const confirmed = await confirmAction({
+      title: "Aplicar sugestão",
+      description:
+        `Aplicar sugestão?\n\n` +
+        `• Apaga colunas atuais do Kanban (não-sistema)\n` +
+        `• Cria ${suggestion.columns.length} novas\n` +
+        `• Substitui o prompt do Organizador\n\n` +
+        `Continuar?`,
+      confirmLabel: "Aplicar",
+    });
+    if (!confirmed) return;
 
     setSuggesting(true);
     try {
       const toDelete = columns.filter((c) => !c.is_system);
-      await Promise.all(toDelete.map((c) =>
+      const delResults = await Promise.all(toDelete.map((c) =>
         fetch(`/api/kanban-columns/${c.id}`, { method: "DELETE" })
       ));
+      const failedDel = delResults.find((res) => !res.ok);
+      if (failedDel) throw new Error("Falha ao remover colunas antigas");
       const systemCount = columns.filter((c) => c.is_system).length;
       for (let i = 0; i < suggestion.columns.length; i++) {
         const col = suggestion.columns[i];
         if (columns.some((c) => c.is_system && c.status_key === col.status_key)) continue;
-        await fetch("/api/kanban-columns", {
+        const postRes = await fetch("/api/kanban-columns", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -483,17 +646,23 @@ export default function OrganizadorPage() {
             is_terminal: !!col.is_terminal,
           }),
         });
+        if (!postRes.ok) throw new Error(`Falha ao criar coluna ${col.label}`);
       }
-      await fetch("/api/organizer", {
+      const orgPatch = await fetch("/api/organizer", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: enabledDraft, prompt: suggestion.organizer_prompt }),
       });
+      if (!orgPatch.ok) throw new Error("Falha ao atualizar prompt do Organizador");
       setSuggestion(null);
       setEditingSuggestion(false);
       setInfo("Sugestão aplicada — Kanban e prompt atualizados");
       setTimeout(() => setInfo(null), 4000);
       reload();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Falha ao aplicar sugestão";
+      setError(msg);
+      toast.error(msg);
     } finally { setSuggesting(false); }
   };
 
@@ -790,7 +959,15 @@ export default function OrganizadorPage() {
                       {promptDraft && (
                         <button
                           type="button"
-                          onClick={() => { if (confirm("Voltar pro manual padrão? Seu texto custom será apagado.")) setPromptDraft(""); }}
+                          onClick={async () => {
+                            const confirmed = await confirmAction({
+                              title: "Restaurar manual padrão",
+                              description: "Voltar pro manual padrão? Seu texto custom será apagado.",
+                              confirmLabel: "Restaurar",
+                              variant: "destructive",
+                            });
+                            if (confirmed) setPromptDraft("");
+                          }}
                           className="text-[10px] px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-muted-foreground hover:text-red-300 hover:border-red-500/30 flex items-center gap-1.5"
                         >
                           <RefreshCw className="w-3 h-3" /> Voltar pro manual padrão
@@ -860,9 +1037,18 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                           setError(null);
                           try {
                             const r = await fetch("/api/organizer/audit", { cache: "no-store" });
-                            const d = await r.json();
-                            if (!d.ok) setError(d.error || "Falha na auditoria");
-                            else setAuditReport(d.report);
+                            const d = await r.json().catch(() => ({}));
+                            if (!r.ok || !d.ok) {
+                              const msg = d.error || "Falha na auditoria";
+                              setError(msg);
+                              toast.error(msg);
+                            } else {
+                              setAuditReport(d.report);
+                            }
+                          } catch (err: unknown) {
+                            const msg = err instanceof Error ? err.message : "Falha de rede na auditoria";
+                            setError(msg);
+                            toast.error(msg);
                           } finally { setAuditing(false); }
                         }}
                         className="text-[11px] h-8 gap-1.5"
@@ -884,13 +1070,20 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                                 headers: { "Content-Type": "application/json" },
                                 body: JSON.stringify({ autoFix: true }),
                               });
-                              const d = await r.json();
-                              if (!d.ok) setError(d.error || "Falha no reparo");
-                              else {
+                              const d = await r.json().catch(() => ({}));
+                              if (!r.ok || !d.ok) {
+                                const msg = d.error || "Falha no reparo";
+                                setError(msg);
+                                toast.error(msg);
+                              } else {
                                 setAuditReport(d.report);
                                 setInfo(`Reparo concluído: ${d.fixedCount || 0} registro(s) ajustado(s).`);
                                 setTimeout(() => setInfo(null), 4000);
                               }
+                            } catch (err: unknown) {
+                              const msg = err instanceof Error ? err.message : "Falha de rede no reparo";
+                              setError(msg);
+                              toast.error(msg);
                             } finally { setAuditing(false); }
                           }}
                           className="text-[11px] h-8 bg-emerald-600 hover:bg-emerald-500 gap-1.5"
@@ -947,8 +1140,8 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                   {columns.map((col, idx) => (
                     <div key={col.id} className={styles.columnRow}>
                       <div className={styles.reorder}>
-                        <button type="button" aria-label={`Mover coluna ${col.label} para cima`} onClick={() => moveColumn(idx, -1)} disabled={idx === 0} className="h-4 w-5 text-muted-foreground hover:text-white disabled:opacity-20 flex items-center justify-center"><ChevronUp className="w-3 h-3" /></button>
-                        <button type="button" aria-label={`Mover coluna ${col.label} para baixo`} onClick={() => moveColumn(idx, 1)} disabled={idx === columns.length - 1} className="h-4 w-5 text-muted-foreground hover:text-white disabled:opacity-20 flex items-center justify-center"><ChevronDown className="w-3 h-3" /></button>
+                        <button type="button" aria-label={`Mover coluna ${col.label} para cima`} onClick={() => moveColumn(idx, -1)} disabled={movingColumn || idx === 0} className="h-4 w-5 text-muted-foreground hover:text-white disabled:opacity-20 flex items-center justify-center"><ChevronUp className="w-3 h-3" /></button>
+                        <button type="button" aria-label={`Mover coluna ${col.label} para baixo`} onClick={() => moveColumn(idx, 1)} disabled={movingColumn || idx === columns.length - 1} className="h-4 w-5 text-muted-foreground hover:text-white disabled:opacity-20 flex items-center justify-center"><ChevronDown className="w-3 h-3" /></button>
                       </div>
                       <input
                         type="color"
@@ -963,8 +1156,19 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                       />
                       <Input
                         aria-label={`Nome da coluna ${col.label}`}
-                        defaultValue={col.label}
-                        onBlur={(e) => { if (e.target.value.trim() !== col.label) updateColumn(col.id, { label: e.target.value.trim() }); }}
+                        value={colLabelDrafts[col.id] ?? col.label}
+                        onChange={(e) => setColLabelDrafts((prev) => ({ ...prev, [col.id]: e.target.value }))}
+                        onBlur={(e) => {
+                          const trimmed = e.target.value.trim();
+                          if (trimmed && trimmed !== col.label) {
+                            void updateColumn(col.id, { label: trimmed });
+                          }
+                          setColLabelDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[col.id];
+                            return next;
+                          });
+                        }}
                         className="flex-1 bg-white/5 border-white/10 h-9 text-sm"
                       />
                       <code className="text-[10px] text-muted-foreground font-mono shrink-0 px-2 py-1 bg-black/40 rounded">{col.status_key}</code>
@@ -980,7 +1184,7 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
 
                 <div className={styles.newColumn}>
                   <input type="color" aria-label="Cor da nova coluna" value={newColColor} onChange={(e) => setNewColColor(e.target.value)} className="w-8 h-8 rounded cursor-pointer bg-transparent border border-white/10" />
-                  <Input aria-label="Nome da nova coluna" value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addColumn()} placeholder="Nova coluna (ex: Em negociação)" className="flex-1 bg-white/5 border-white/10 h-9 text-sm" />
+                  <Input aria-label="Nome da nova coluna" value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void addColumn(); }} placeholder="Nova coluna (ex: Em negociação)" className="flex-1 bg-white/5 border-white/10 h-9 text-sm" />
                   <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer px-2">
                     <input type="checkbox" checked={newColTerminal} onChange={(e) => setNewColTerminal(e.target.checked)} className="accent-emerald-500 w-3 h-3" />
                     Coluna final
@@ -990,7 +1194,9 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                       <button key={c} type="button" aria-label={`Usar cor ${c}`} aria-pressed={newColColor === c} onClick={() => setNewColColor(c)} className={cn("w-5 h-5 rounded border-2", newColColor === c ? "border-white" : "border-transparent")} style={{ background: c }} />
                     ))}
                   </div>
-                  <Button onClick={addColumn} disabled={!newColLabel.trim()} className="text-xs gap-1"><Plus className="w-3 h-3" /> Adicionar</Button>
+                  <Button onClick={addColumn} disabled={addingColumn || !newColLabel.trim()} className="text-xs gap-1">
+                    {addingColumn ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />} Adicionar
+                  </Button>
                 </div>
               </section>
 
@@ -1013,7 +1219,11 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                     </label>
                     {org?.agents.length === 0 ? (
                       <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-200 text-[11px]">
-                        Nenhum agente IA cadastrado pra essa conta. Crie um em <code>/agente</code> antes de pedir sugestão.
+                        Nenhum agente IA cadastrado pra essa conta. Crie um em{" "}
+                        <Link href="/agente" className="underline font-medium hover:text-amber-100">
+                          /agente
+                        </Link>{" "}
+                        antes de pedir sugestão.
                       </div>
                     ) : (
                       <select
@@ -1261,11 +1471,12 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                                 </div>
                                 <div className="flex justify-end pt-1 border-t border-white/5">
                                   <Button
-                                    onClick={(e) => { e.stopPropagation(); deleteHistoryItem(h.id); }}
+                                    onClick={(e) => { e.stopPropagation(); void deleteHistoryItem(h.id); }}
+                                    disabled={deletingHistoryId === h.id}
                                     variant="outline"
                                     className="text-[10px] h-7 px-2 gap-1 text-red-300 border-red-500/30 hover:bg-red-500/10"
                                   >
-                                    <Trash2 className="w-3 h-3" /> Apagar
+                                    {deletingHistoryId === h.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />} Apagar
                                   </Button>
                                 </div>
                               </div>
@@ -1323,9 +1534,17 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                       </div>
                       {(columns.length === 0 || (org?.agents?.length || 0) === 0) && (
                         <p className="text-[10px] text-amber-300">
-                          {(org?.agents?.length || 0) === 0
-                            ? "Crie um agente IA em /agente primeiro."
-                            : "Configure colunas no Kanban antes."}
+                          {(org?.agents?.length || 0) === 0 ? (
+                            <>
+                              Crie um agente IA em{" "}
+                              <Link href="/agente" className="underline font-medium hover:text-amber-200">
+                                /agente
+                              </Link>{" "}
+                              primeiro.
+                            </>
+                          ) : (
+                            "Configure colunas no Kanban antes."
+                          )}
                         </p>
                       )}
                       {/* Seletor de modelo IA para prompt sugerido */}
@@ -1418,20 +1637,31 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                               Cancelar
                             </Button>
                             <Button
+                              disabled={savingOrg}
                               onClick={async () => {
-                                // Salvar como prompt customizado do cliente
-                                setPromptDraft(defaultDraft);
-                                const r = await fetch("/api/organizer", {
-                                  method: "PATCH",
-                                  headers: { "Content-Type": "application/json" },
-                                  body: JSON.stringify({ enabled: enabledDraft, prompt: defaultDraft, executionHour: hourDraft }),
-                                });
-                                const d = await r.json();
-                                if (!d.ok) { alert("Erro: " + d.error); return; }
-                                setInfo("Prompt salvo como customizado pra essa conta");
-                                setTimeout(() => setInfo(null), 2500);
-                                setEditingDefault(false);
-                                reload();
+                                setSavingOrg(true);
+                                try {
+                                  // Salvar como prompt customizado do cliente
+                                  const r = await fetch("/api/organizer", {
+                                    method: "PATCH",
+                                    headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ enabled: enabledDraft, prompt: defaultDraft, executionHour: hourDraft }),
+                                  });
+                                  const d = await r.json().catch(() => ({}));
+                                  if (!r.ok || !d.ok) {
+                                    toast.error("Erro: " + (d.error || "Falha ao salvar prompt"));
+                                    return;
+                                  }
+                                  setPromptDraft(defaultDraft);
+                                  setInfo("Prompt salvo como customizado pra essa conta");
+                                  setTimeout(() => setInfo(null), 2500);
+                                  setEditingDefault(false);
+                                  reload();
+                                } catch (err: unknown) {
+                                  toast.error(err instanceof Error ? err.message : "Falha de rede ao salvar prompt");
+                                } finally {
+                                  setSavingOrg(false);
+                                }
                               }}
                               className="bg-amber-600 hover:bg-amber-500 text-white text-[10px] h-7 px-2 gap-1"
                             >
@@ -1470,10 +1700,17 @@ NUNCA mova de "agendado" pra "interessado" só porque ela perguntou algo.
                     {/* Copy do prompt completo */}
                     <div className="flex justify-end pt-2 border-t border-amber-500/10">
                       <Button
-                        onClick={() => {
-                          navigator.clipboard.writeText(effective.fullPrompt);
-                          setInfo("Prompt completo copiado");
-                          setTimeout(() => setInfo(null), 2000);
+                        onClick={async () => {
+                          try {
+                            if (!navigator.clipboard?.writeText) {
+                              throw new Error("Clipboard indisponível");
+                            }
+                            await navigator.clipboard.writeText(effective.fullPrompt);
+                            setInfo("Prompt completo copiado");
+                            setTimeout(() => setInfo(null), 2000);
+                          } catch {
+                            toast.error("Não foi possível copiar o prompt completo.");
+                          }
                         }}
                         variant="outline"
                         className="text-[10px] h-7 px-2 gap-1"

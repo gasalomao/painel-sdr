@@ -8,6 +8,7 @@ import { Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { CLIENT_FIELDS, formatRelative, isOverrideSkill, isPublishableBuild, isSelectableSkill, matchesModelFilters, modelModeLabel, modelPriceLabel, runStatusLabel, safeSiteUrl, skillTriggerLabel, tokenUsage } from "@/lib/sites/ui-helpers";
 import type { ModelMode, WebsiteBuild, WebsiteDeployment, WebsiteMessage, WebsiteModel, WebsiteProject, WebsiteRevision, WebsiteRun, WebsiteSkill } from "@/lib/sites/types";
 import { apiJson, errorMessage, jsonBody, selectClass } from "./api";
@@ -136,7 +137,13 @@ export function SiteProjectPanel({ draftScope, project, runs, disabled, filesDir
   }
 
   async function restore(id: string): Promise<void> {
-    if (busy || filesDirty || draft || !window.confirm("Restaurar esta revisão? Uma nova revisão será criada, sem apagar o histórico ou alterar o site publicado.") || !onMutationStart()) return;
+    if (busy || filesDirty || draft) return;
+    const confirmed = await confirmAction({
+      title: "Restaurar revisão",
+      description: "Restaurar esta revisão? Uma nova revisão será criada, sem apagar o histórico ou alterar o site publicado.",
+      confirmLabel: "Restaurar",
+    });
+    if (!confirmed || !onMutationStart()) return;
     setRestoring(true);
     try {
       await apiJson(`${base}/revisions/${id}/restore`, jsonBody({ expected_revision_id: project.current_revision_id }));
@@ -175,7 +182,18 @@ export function SiteProjectPanel({ draftScope, project, runs, disabled, filesDir
       </fieldset>
       {draft && <p role="status" className="text-xs text-muted-foreground">Ajustes não salvos.</p>}
       <Button type="submit" className="w-full" disabled={busy || !draft}>{saving ? "Salvando..." : "Salvar ajustes"}</Button>
-      {draft && <Button type="button" variant="outline" className="w-full" disabled={busy} onClick={() => { if (window.confirm("Descartar os ajustes não salvos?")) { setDraft(null); onDirtyChange(false); } }}>Descartar ajustes</Button>}
+      {draft && <Button type="button" variant="outline" className="w-full" disabled={busy} onClick={async () => {
+        const confirmed = await confirmAction({
+          title: "Descartar ajustes",
+          description: "Descartar os ajustes não salvos?",
+          confirmLabel: "Descartar",
+          variant: "destructive",
+        });
+        if (confirmed) {
+          setDraft(null);
+          onDirtyChange(false);
+        }
+      }}>Descartar ajustes</Button>}
     </form>
     <section className="space-y-2 border-t border-border pt-4"><h3 className="font-medium">Skills aplicadas ao site</h3>
       {skillsError ? <div role="alert" className="space-y-2"><p className="text-xs">Não foi possível carregar as skills.</p><Button size="sm" variant="outline" onClick={() => void loadSkills()}>Tentar novamente</Button></div>

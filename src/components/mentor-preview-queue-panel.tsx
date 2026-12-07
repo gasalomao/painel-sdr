@@ -51,6 +51,7 @@ export function MentorPreviewQueuePanel({
   const [previewUrl, setPreviewUrl] = useState("");
   const [slot, setSlot] = useState<"now" | "plus_3h" | "evening_18h" | "next_morning_09h">("plus_3h");
   const [submitting, setSubmitting] = useState(false);
+  const [cancelingId, setCancelingId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!instanceName && instances.length > 0) setInstanceName(instances[0]);
@@ -124,15 +125,25 @@ export function MentorPreviewQueuePanel({
   };
 
   const handleCancel = async (id: string) => {
-    const res = await fetch("/api/prospeccao-sites/preview-queue", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "cancel", id }),
-    });
-    const json = await res.json().catch(() => null);
-    if (json?.ok) {
+    if (cancelingId) return;
+    setCancelingId(id);
+    try {
+      const res = await fetch("/api/prospeccao-sites/preview-queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "cancel", id }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) {
+        toast.error(json?.error || "Falha ao cancelar entrega");
+        return;
+      }
       toast.success("Entrega cancelada");
       void loadData();
+    } catch {
+      toast.error("Erro ao cancelar entrega");
+    } finally {
+      setCancelingId(null);
     }
   };
 
@@ -353,9 +364,11 @@ export function MentorPreviewQueuePanel({
                 {d.status === "pending" && (
                   <button
                     type="button"
+                    disabled={cancelingId !== null}
                     onClick={() => void handleCancel(d.id)}
-                    className="text-red-300 hover:text-red-200 p-1"
+                    className="text-red-300 hover:text-red-200 p-1 disabled:opacity-50"
                     title="Cancelar entrega"
+                    aria-label="Cancelar entrega"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>

@@ -103,7 +103,7 @@ export default function SitesPage(): React.JSX.Element {
           <div className={styles.projectContent}>
             <Badge variant={project.status === "published" ? "default" : "secondary"}>{projectStatusLabel(project.status)}</Badge>
             <h2 className={`${styles.projectTitle} mt-3`}>{project.name}</h2>
-            <p className={styles.projectClient}>{project.client_context.name || "Sem cliente vinculado"}</p>
+            <p className={styles.projectClient}>{project.client_context?.name || "Sem cliente vinculado"}</p>
             <dl className={styles.projectMeta}>
               <div><dt className="inline">Última alteração: </dt><dd className="inline">{formatRelative(project.updated_at)}</dd></div>
               <div><dt className="inline">IA: </dt><dd className="inline">{modelModeLabel(project.model_mode)}{project.model_id ? ` · ${project.model_id}` : ""}</dd></div>

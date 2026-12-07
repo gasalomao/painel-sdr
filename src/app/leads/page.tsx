@@ -400,7 +400,6 @@ export default function LeadsPage() {
     fetch("/api/kanban-columns", { cache: "no-store" })
       .then(async (r) => {
         const j = await r.json();
-        console.log("[kanban-cols] GET", r.status, j);
         if (j?.ok && Array.isArray(j.columns) && j.columns.length > 0) {
           setColumns(j.columns.map((c: any) => ({ id: c.status_key, uuid: c.id, label: c.label, color: c.color, isTerminal: !!c.is_terminal })));
         }

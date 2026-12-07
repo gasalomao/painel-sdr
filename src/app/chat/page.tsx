@@ -479,7 +479,7 @@ function ChatPageContent() {
       });
 
       autoSelectedForDeepLinkRef.current = conv.id;
-      router.replace(`/chat?c=${conv.id}`, { scroll: false });
+      router.replace(`/chat?c=${encodeURIComponent(conv.id)}`, { scroll: false });
     },
     [activeConversation?.id, router]
   );
@@ -615,7 +615,7 @@ function ChatPageContent() {
       );
     } catch (err) {
       console.error("[chat] delete message error:", err);
-      alert("Falha ao deletar mensagem: " + (err as Error).message);
+      toast.error("Falha ao deletar mensagem: " + (err instanceof Error ? err.message : "Erro desconhecido"));
       // Revert: força reload das mensagens
       setResyncToken((t) => t + 1);
     }
@@ -770,7 +770,7 @@ function ChatPageContent() {
         message_id: data.msgId,
       });
     },
-    [clientId, activeInstance, handleNewMessage],
+    [clientId, activeInstance, instances, handleNewMessage],
   );
 
   const handleContactUpdate = useCallback(

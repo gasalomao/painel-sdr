@@ -5,6 +5,7 @@ import type { Conversation, Contact, Message, ConversationStatus } from "@/types
 import { getPossibleJids } from "@/lib/inbox/conversations";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { MessageBubble } from "./message-bubble";
 import { MessageComposer, SendMediaPayload } from "./message-composer";
 import { AiThreadBanner } from "./ai-thread-banner";
@@ -825,12 +826,14 @@ export function MessageThread({
               </DropdownMenuItem>
               {onDeleteConversation && (
                 <DropdownMenuItem
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        "Apagar esta conversa? Todas as mensagens serão removidas do painel."
-                      )
-                    ) {
+                  onClick={async () => {
+                    const confirmed = await confirmAction({
+                      title: "Apagar conversa",
+                      description: "Apagar esta conversa? Todas as mensagens serão removidas do painel.",
+                      confirmLabel: "Apagar",
+                      variant: "destructive",
+                    });
+                    if (confirmed) {
                       onDeleteConversation();
                     }
                   }}

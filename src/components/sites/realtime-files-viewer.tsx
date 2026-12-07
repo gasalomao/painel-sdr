@@ -112,9 +112,9 @@ export function RealtimeFilesViewer({
       </div>
 
       {/* Lista de arquivos com destaque para mudanças */}
-      <div className="flex flex-1 gap-3 overflow-hidden">
+      <div className="flex flex-1 flex-col gap-3 overflow-hidden md:flex-row">
         {/* Sidebar com lista */}
-        <ScrollArea className="h-full w-48 shrink-0 border-r border-border pr-2">
+        <ScrollArea className="max-h-40 w-full shrink-0 border-b border-border pb-2 md:h-full md:max-h-none md:w-48 md:border-b-0 md:border-r md:pb-0 md:pr-2">
           <div className="space-y-1">
             {allFiles.map((path) => {
               const change = changes.find((c) => c.path === path);

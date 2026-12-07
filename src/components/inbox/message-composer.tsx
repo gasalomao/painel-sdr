@@ -231,13 +231,15 @@ export function MessageComposer({
   }, [conversationId, sessionId, suggestingX1, sessionExpired, text, adjustHeight, canUseSites]);
 
   // Enviar mensagem de texto
+  const replyToId = replyTo?.id;
+
   const handleSend = useCallback(async () => {
     const trimmed = text.trim();
     if (!trimmed || sending || sessionExpired) return;
 
     setSending(true);
     try {
-      await onSend(trimmed, replyTo?.id);
+      await onSend(trimmed, replyToId);
       setText("");
       adjustHeight();
     } catch {
@@ -247,7 +249,7 @@ export function MessageComposer({
     } finally {
       setSending(false);
     }
-  }, [text, sending, sessionExpired, onSend, replyTo?.id, adjustHeight]);
+  }, [text, sending, sessionExpired, onSend, replyToId, adjustHeight]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -429,7 +431,7 @@ export function MessageComposer({
         mimetype: draft.mimetype,
         filename: draft.filename,
         caption: draft.kind === "audio" ? undefined : draft.caption.trim() || undefined,
-        replyToId: replyTo?.id,
+        replyToId,
       });
       if (result === false) {
         return;
@@ -443,7 +445,7 @@ export function MessageComposer({
     } finally {
       setBusy(false);
     }
-  }, [draft, busy, onSendMedia, replyTo?.id, onClearReply, onCancelReply]);
+  }, [draft, busy, onSendMedia, replyToId, onClearReply, onCancelReply]);
 
   const discardDraft = useCallback(() => {
     setDraft(null);

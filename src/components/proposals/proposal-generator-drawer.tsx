@@ -499,19 +499,19 @@ export function ProposalGeneratorDrawer({
     }
     setSendingWhatsapp(true);
     try {
-      let messageToSend = effectiveWhatsappCopy;
-      if (!existingToken) {
-        const saved = await persistProposal({ status: "sent", silent: true });
-        if (saved && !whatsappOverride) {
-          messageToSend = generateProposalWhatsAppCopy({
+      const saved = await persistProposal({ status: "sent", silent: true });
+      if (!saved) {
+        return;
+      }
+      const messageToSend = whatsappOverride
+        ? effectiveWhatsappCopy
+        : generateProposalWhatsAppCopy({
             template,
             clientInfo,
             pricing,
             selectedPlan,
             proposalUrl: saved.fullUrl,
           });
-        }
-      }
       await onSendToWhatsApp(messageToSend);
       toast.success("Proposta enviada no WhatsApp.");
       onOpenChange(false);

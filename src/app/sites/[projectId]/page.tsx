@@ -9,6 +9,7 @@ import { ArrowLeft, CheckCircle2, ExternalLink, Rocket } from "lucide-react";
 import styles from "../sites.module.css";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiJson, ApiError, errorMessage, friendlyRunError, isActiveRun, jsonBody } from "@/components/sites/api";
 import { SiteChat } from "@/components/sites/site-chat";
@@ -368,7 +369,13 @@ function Editor({ projectId, clientId, draftScope }: { projectId: string; client
   }
 
   async function rollback(deploymentId: string): Promise<void> {
-    if (actionLock.current || activeRun || deploymentPending || !window.confirm("Voltar o site público para esta publicação? O código em edição não será alterado.") || !beginMutation()) return;
+    if (actionLock.current || activeRun || deploymentPending) return;
+    const confirmed = await confirmAction({
+      title: "Restaurar publicação",
+      description: "Voltar o site público para esta publicação? O código em edição não será alterado.",
+      confirmLabel: "Restaurar",
+    });
+    if (!confirmed || !beginMutation()) return;
     setOperationError(""); setOperation("Restaurando publicação...");
     const signal = lifecycle.current!.signal;
     try {

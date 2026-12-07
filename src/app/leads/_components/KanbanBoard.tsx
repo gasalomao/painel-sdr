@@ -16,6 +16,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Phone, Clock, Star, Plus, MoreVertical, Pencil, Trash2, MapPin, Download, Loader2, UserCheck, AlertTriangle, Megaphone, ShieldCheck, Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
+import { confirmAction, promptAction } from "@/components/ui/confirm-dialog";
 import { useClientSession } from "@/lib/use-session";
 import { LeadAvatar } from "@/components/leads/lead-avatar";
 import type { LeadCrmSummary } from "@/lib/crm-lead-profile";
@@ -113,7 +115,7 @@ export default function KanbanBoard({ leads, columns, onLeadClick, formatPhone, 
   // --- CRUD colunas (otimista + rollback) ---
   const persistColumn = useCallback(async (uuid: string, patch: Partial<KanbanColumnDef>) => {
     if (!uuid) {
-      alert("Coluna ainda carregando do servidor. Recarregue a página e tente novamente.");
+      toast.error("Coluna ainda carregando do servidor. Recarregue a página e tente novamente.");
       return;
     }
     let prev: KanbanColumnDef[] = [];
@@ -143,18 +145,30 @@ export default function KanbanBoard({ leads, columns, onLeadClick, formatPhone, 
   }, [onColumnsChange]);
 
   const addColumn = useCallback(async () => {
-    const label = prompt("Nome da nova coluna:");
+    const label = await promptAction({
+      title: "Nova coluna",
+      label: "Nome da nova coluna",
+      placeholder: "Ex.: Em negociação",
+      confirmLabel: "Criar coluna",
+      required: true,
+    });
     if (!label?.trim()) return;
     const color = COLOR_PRESETS[localCols.length % COLOR_PRESETS.length];
-    const status_key = label.trim().toLowerCase().slice(0, 20).replace(/[^a-z0-9_-]/g, "_");
+    const status_key = label
+      .trim()
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9_-]/g, "_")
+      .slice(0, 20);
     try {
       const res = await fetch("/api/kanban-columns", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status_key, label: label.trim(), color }),
       });
-      const j = await res.json();
-      if (!j.ok) throw new Error(j.error || "POST fail");
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) throw new Error(j.error || "POST fail");
       const newCol: KanbanColumnDef = {
         id: j.column.status_key, uuid: j.column.id,
         label: j.column.label, color: j.column.color, isTerminal: !!j.column.is_terminal,
@@ -163,20 +177,26 @@ export default function KanbanBoard({ leads, columns, onLeadClick, formatPhone, 
       onColumnsChange?.([...localCols, newCol]);
     } catch (err) {
       console.error("coluna add fail", err);
-      alert("Erro ao criar coluna: " + (err as Error).message);
+      toast.error("Erro ao criar coluna: " + (err instanceof Error ? err.message : "Erro desconhecido"));
     }
   }, [localCols, onColumnsChange]);
 
   const deleteColumn = useCallback(async (uuid: string) => {
-    if (!confirm("Apagar essa coluna? Leads dentro dela não serão removidos, mas ficarão sem coluna visual.")) return;
+    const confirmed = await confirmAction({
+      title: "Apagar coluna",
+      description: "Apagar essa coluna? Leads dentro dela não serão removidos, mas ficarão sem coluna visual.",
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const res = await fetch(`/api/kanban-columns/${uuid}`, { method: "DELETE" });
-      const j = await res.json();
-      if (!j.ok) throw new Error(j.error || "DELETE fail");
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j.ok) throw new Error(j.error || "DELETE fail");
       setLocalCols(localCols.filter((c) => c.uuid !== uuid));
       onColumnsChange?.(localCols.filter((c) => c.uuid !== uuid));
     } catch (err) {
-      alert("Erro ao apagar coluna: " + (err as Error).message);
+      toast.error("Erro ao apagar coluna: " + (err instanceof Error ? err.message : "Erro desconhecido"));
     }
   }, [localCols, onColumnsChange]);
 

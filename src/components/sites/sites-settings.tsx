@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { formatRelative } from "@/lib/sites/ui-helpers";
 import { siteDraftScope, useDraftUnloadWarning, useSiteDraft, useSiteIdentity } from "@/lib/sites/ui";
 import type { WebsiteModel, WebsiteSettings } from "@/lib/sites/types";
@@ -161,7 +162,13 @@ function PreviewDomainsSection(): React.JSX.Element {
 
   async function handleDelete(domain: PreviewDomainItem): Promise<void> {
     if (busyId) return;
-    if (!window.confirm(`Remover o domínio isolado ${domain.hostname}? Prévias passarão a usar o domínio fallback.`)) {
+    const confirmed = await confirmAction({
+      title: "Remover domínio isolado",
+      description: `Remover o domínio isolado ${domain.hostname}? Prévias passarão a usar o domínio fallback.`,
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) {
       return;
     }
     setBusyId(domain.id);
@@ -468,9 +475,23 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
     <section className="space-y-4 rounded-xl border border-border p-4 sm:p-6"><h2 className="text-lg font-semibold">Prompt criativo global</h2><p className="text-sm text-muted-foreground">A direção criativa não substitui as regras de segurança do agente. Cada salvamento cria uma versão nova.</p>
       <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void promptOperation({ prompt: promptValue }, "Nova versão do prompt salva."); }}>
         <label className="block space-y-1 text-sm">Instruções criativas<Textarea required maxLength={12000} rows={10} disabled={busy} value={promptValue} onChange={(event) => setPrompt(event.target.value)} /></label>
-        <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || !promptValue.trim() || promptValue === data.settings.creative_prompt}>Salvar nova versão</Button><Button type="button" variant="outline" disabled={busy || prompt === null} onClick={() => setPrompt(null)}>Descartar edições</Button><Button type="button" variant="outline" disabled={busy} onClick={() => { if (window.confirm("Criar uma nova versão com o prompt padrão do servidor? O histórico será preservado.")) void promptOperation({ reset: true }, "Prompt restaurado ao padrão do servidor."); }}>Restaurar padrão</Button></div>
+        <div className="flex flex-wrap gap-2"><Button type="submit" disabled={busy || !promptValue.trim() || promptValue === data.settings.creative_prompt}>Salvar nova versão</Button><Button type="button" variant="outline" disabled={busy || prompt === null} onClick={() => setPrompt(null)}>Descartar edições</Button><Button type="button" variant="outline" disabled={busy} onClick={async () => {
+          const confirmed = await confirmAction({
+            title: "Restaurar prompt padrão",
+            description: "Criar uma nova versão com o prompt padrão do servidor? O histórico será preservado.",
+            confirmLabel: "Restaurar padrão",
+          });
+          if (confirmed) void promptOperation({ reset: true }, "Prompt restaurado ao padrão do servidor.");
+        }}>Restaurar padrão</Button></div>
       </form>
-      <h3 className="font-medium">Histórico do prompt</h3>{data.promptVersions.length === 0 ? <p className="text-sm text-muted-foreground">Nenhuma versão personalizada salva.</p> : <ul className="space-y-3">{data.promptVersions.map((version) => <li key={version.id} className="rounded-lg border border-border p-3"><details><summary className="cursor-pointer text-sm">Versão {version.version} · {formatRelative(version.created_at)}</summary><p className="mt-3 whitespace-pre-wrap break-words text-sm text-muted-foreground">{version.prompt}</p></details><Button className="mt-3" size="sm" variant="outline" disabled={busy || version.prompt === data.settings.creative_prompt} onClick={() => { if (window.confirm("Restaurar esta versão como a versão atual? Uma nova versão será criada e o histórico será preservado.")) void promptOperation({ restore_version_id: version.id }, "Versão restaurada como nova."); }}>Restaurar esta versão</Button></li>)}</ul>}
+      <h3 className="font-medium">Histórico do prompt</h3>{data.promptVersions.length === 0 ? <p className="text-sm text-muted-foreground">Nenhuma versão personalizada salva.</p> : <ul className="space-y-3">{data.promptVersions.map((version) => <li key={version.id} className="rounded-lg border border-border p-3"><details><summary className="cursor-pointer text-sm">Versão {version.version} · {formatRelative(version.created_at)}</summary><p className="mt-3 whitespace-pre-wrap break-words text-sm text-muted-foreground">{version.prompt}</p></details><Button className="mt-3" size="sm" variant="outline" disabled={busy || version.prompt === data.settings.creative_prompt} onClick={async () => {
+        const confirmed = await confirmAction({
+          title: "Restaurar versão",
+          description: "Restaurar esta versão como a versão atual? Uma nova versão será criada e o histórico será preservado.",
+          confirmLabel: "Restaurar esta versão",
+        });
+        if (confirmed) void promptOperation({ restore_version_id: version.id }, "Versão restaurada como nova.");
+      }}>Restaurar esta versão</Button></li>)}</ul>}
     </section>
   </div>;
 }

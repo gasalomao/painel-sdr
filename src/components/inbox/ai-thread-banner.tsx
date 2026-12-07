@@ -5,6 +5,7 @@ import { Sparkles, Hand, Play, Loader2, Timer, ChevronDown, Clock, Bot, UserChec
 import { cn } from "@/lib/utils";
 import styles from "./inbox.module.css";
 import { toast } from "sonner";
+import { promptAction } from "@/components/ui/confirm-dialog";
 import { useClientSession } from "@/lib/use-session";
 import {
   DropdownMenu,
@@ -179,7 +180,14 @@ export function AiThreadBanner({
 
       // Opção de tempo customizado em minutos
       if (minutes === -1) {
-        const input = window.prompt("Digite o tempo em minutos para silenciar a IA nesta conversa:", "30");
+        const input = await promptAction({
+          title: "Silenciar IA temporariamente",
+          description: "Digite o tempo em minutos para silenciar a IA nesta conversa:",
+          label: "Minutos",
+          defaultValue: "30",
+          confirmLabel: "Silenciar",
+          required: true,
+        });
         if (!input) return;
         const parsed = parseInt(input.trim(), 10);
         if (isNaN(parsed) || parsed <= 0) {

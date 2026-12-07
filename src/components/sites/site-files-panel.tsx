@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { FileCode2, Lock, Redo2, Save, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { editableFile } from "@/lib/sites/ui-helpers";
 import { useSiteDraft } from "@/lib/sites/ui";
 import type { WebsiteFiles, WebsiteRevision } from "@/lib/sites/types";
@@ -103,7 +104,17 @@ export function SiteFilesPanel({ draftScope, projectId, files, currentRevisionId
   }
 
   async function reload(): Promise<void> {
-    if (saving || disabled || (draft && !window.confirm("Descartar suas alterações locais e recarregar os arquivos?")) || !onMutationStart()) return;
+    if (saving || disabled) return;
+    if (draft) {
+      const confirmed = await confirmAction({
+        title: "Descartar alterações locais",
+        description: "Descartar suas alterações locais e recarregar os arquivos?",
+        confirmLabel: "Descartar e recarregar",
+        variant: "destructive",
+      });
+      if (!confirmed) return;
+    }
+    if (!onMutationStart()) return;
     setSaving(true);
     try { await onSaved(); setDraft(null); setConflict(false); setUndoStack([]); setRedoStack([]); onDirtyChange(false); }
     catch (error) { toast.error(errorMessage(error)); }

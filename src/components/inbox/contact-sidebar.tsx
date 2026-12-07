@@ -94,11 +94,15 @@ function getDefaultReminderMessage(minutes: number): string {
   return "Oi {nome}! Lembrete da nossa reunião agendada para às {hora_agendamento}.";
 }
 
+function formatLocalDateTimeInput(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function getInitialDateTime(): string {
   const date = new Date(Date.now() + 60 * 60 * 1000);
   date.setMinutes(0, 0, 0);
-  const tzOffset = date.getTimezoneOffset() * 60000;
-  return new Date(date.getTime() - tzOffset).toISOString().slice(0, 16);
+  return formatLocalDateTimeInput(date);
 }
 
 function formatMeetingDateBR(isoString: string): string {
@@ -578,9 +582,16 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
   // Copiar telefone do contato
   const handleCopyPhone = useCallback(async () => {
     if (!contact?.phone) return;
-    await navigator.clipboard.writeText(contact.phone);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard indisponível");
+      }
+      await navigator.clipboard.writeText(contact.phone);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast.error("Não foi possível copiar o telefone.");
+    }
   }, [contact]);
 
   const resolvedIgHandle = cleanInstagramHandleClient(
@@ -591,9 +602,16 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
 
   const handleCopyInstagram = useCallback(async () => {
     if (!resolvedIgHandle) return;
-    await navigator.clipboard.writeText(`@${resolvedIgHandle}`);
-    setCopiedIg(true);
-    setTimeout(() => setCopiedIg(false), 2000);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard indisponível");
+      }
+      await navigator.clipboard.writeText(`@${resolvedIgHandle}`);
+      setCopiedIg(true);
+      setTimeout(() => setCopiedIg(false), 2000);
+    } catch {
+      toast.error("Não foi possível copiar o @ do Instagram.");
+    }
   }, [resolvedIgHandle]);
 
   // Atualizar o Agente de IA responsável por este atendimento
@@ -1181,7 +1199,7 @@ function ContactSidebarContent({ contact, clientId, aiAgents = [], onContactUpda
                       type="datetime-local"
                       value={meetingDate}
                       onChange={(e) => setMeetingDate(e.target.value)}
-                      min={new Date().toISOString().slice(0, 16)}
+                      min={formatLocalDateTimeInput(new Date())}
                       className="w-full text-xs bg-card border border-border/80 rounded-md px-2.5 py-1.5 text-foreground focus:outline-none focus:border-primary/50"
                     />
                   </div>

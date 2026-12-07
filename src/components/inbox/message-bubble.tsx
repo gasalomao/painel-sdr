@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { format } from "date-fns";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { ReplyQuote } from "./reply-quote";
 import { MessageReactions } from "./message-reactions";
 import { transcriptionProviderLabel, extractProviderFromMime } from "@/lib/transcription-label";
@@ -377,8 +378,14 @@ export function MessageBubble({
       </div>
       {onDelete && (
         <button
-          onClick={() => {
-            if (window.confirm("Deletar esta mensagem do painel?")) {
+          onClick={async () => {
+            const confirmed = await confirmAction({
+              title: "Deletar mensagem",
+              description: "Deletar esta mensagem do painel?",
+              confirmLabel: "Deletar",
+              variant: "destructive",
+            });
+            if (confirmed) {
               onDelete(message.id);
             }
           }}
