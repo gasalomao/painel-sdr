@@ -90,7 +90,7 @@ export const DEFAULT_PREVIEW_SAMPLE: PreviewSample = {
   telefone: "11999998888",
   endereco: "Rua A, 123 - Centro, São Paulo - SP, 01001-000",
   categoria: "Padaria",
-  website: "padariacentro.com.br",
+  website: "instagram.com/padariacentro",
   avaliacao: "4.8",
   reviews: "127",
   resumo_avaliacoes: "Clientes elogiam o pão francês quentinho, doces frescos e atendimento rápido.",
@@ -115,10 +115,10 @@ export const DEFAULT_PREVIEW_SAMPLE: PreviewSample = {
   link_previa: "https://padaria-centro.vercel.app",
   email: "contato@padariacentro.com.br",
   observacoes: "Cliente com boa reputação no Google Maps",
-  resumo_ia: "Negócio tradicional com alta demanda matinal e oportunidade de pedidos digitais.",
+  resumo_ia: "Negócio tradicional com alta demanda matinal e grande oportunidade de pedidos pelo WhatsApp.",
   intelligence: {
-    dores: ["Dependência de balcão presencial", "Site desatualizado no celular"],
-    abordagem: "Mostrar página rápida com cardápio e encomendas direto no WhatsApp.",
+    dores: ["Dependência de balcão presencial", "Sem site próprio vinculado no Google"],
+    abordagem: "Mostrar página rápida que transforma buscas do Google em pedidos direto no WhatsApp.",
   },
   business_details: {
     services: ["Pães artesanais", "Confeitaria fina"],
@@ -132,22 +132,70 @@ export const DEFAULT_PREVIEW_SAMPLE: PreviewSample = {
       porte: "EPP",
       capitalSocial: 80000,
       anosEmpresa: 7,
-      siteStatusLabel: "Site lento / SSL vencido",
-      siteDiagnostico: "Certificado SSL expirado e carregamento acima de 6s no celular",
-      discoveredRealWebsite: "https://padariacentro.com.br",
+      siteHealth: "no_site",
+      siteStatusLabel: "Apenas Instagram no Google (sem site próprio)",
+      siteDiagnostico: "Quem pesquisa no Google encontra apenas o Instagram, sem site próprio vinculado para tirar dúvidas e chamar no WhatsApp",
+      discoveredRealWebsite: "https://instagram.com/padariacentro",
       telefoneSocio: "11999998888",
       telefoneRecepcao: "1132221100",
       whatsappChannelType: "socio_direto",
       hasPaidTrafficTag: true,
-      trafficTags: ["Meta Pixel", "Google Ads/GTM"],
+      trafficTags: ["Anúncios Google e Instagram"],
       managementTools: ["RD Station"],
       empresaCurta: "Padaria Centro",
       servicoPrincipal: "Pães artesanais",
       qualificationScore: 84,
-      qualificationReasons: ["7 anos de CNPJ", "127 avaliações Google", "Investe em anúncios"],
+      qualificationReasons: ["7 anos de CNPJ", "127 avaliações Google", "Sem site próprio vinculado"],
     },
   },
 };
+
+export type SandboxSiteScenarioMode = "no_site" | "weak_site";
+
+/**
+ * Alterna rapidamente o cenário do Sandbox entre prospecção fria sem site no Google
+ * e empresa com site lento no celular (sem jargões técnicos).
+ */
+export function applySandboxScenarioPreset(
+  current: PreviewSample,
+  mode: SandboxSiteScenarioMode,
+): PreviewSample {
+  const prevDetails = (current.business_details || {}) as Record<string, unknown>;
+  const prevEnr = (prevDetails.enrichment || {}) as Record<string, unknown>;
+  const defaultEnr = ((DEFAULT_PREVIEW_SAMPLE.business_details || {}) as Record<string, unknown>)
+    .enrichment as Record<string, unknown>;
+  const isWeak = mode === "weak_site";
+  return {
+    ...current,
+    website: isWeak ? "padariacentro.com.br" : "instagram.com/padariacentro",
+    intelligence: {
+      ...(current.intelligence || {}),
+      dores: isWeak
+        ? ["Dependência de balcão presencial", "Site atual lento para abrir no celular"]
+        : ["Dependência de balcão presencial", "Sem site próprio vinculado no Google"],
+      abordagem:
+        "Mostrar página rápida que transforma buscas do Google em pedidos direto no WhatsApp.",
+    },
+    business_details: {
+      ...prevDetails,
+      enrichment: {
+        ...defaultEnr,
+        ...prevEnr,
+        siteHealth: isWeak ? "weak_site" : "no_site",
+        siteStatusLabel: isWeak
+          ? "Site lento no celular"
+          : "Apenas Instagram no Google (sem site próprio)",
+        siteDiagnostico: isWeak
+          ? "Página atual demora para abrir no celular e não leva direto para o WhatsApp"
+          : "Quem pesquisa no Google encontra apenas o Instagram, sem site próprio vinculado para tirar dúvidas e chamar no WhatsApp",
+        discoveredRealWebsite: isWeak
+          ? "https://padariacentro.com.br"
+          : "https://instagram.com/padariacentro",
+        trafficTags: ["Anúncios Google e Instagram"],
+      },
+    },
+  };
+}
 
 export function leadToPreviewSample(lead: PreviewLead): PreviewSample {
   const ctx = leadRowToTemplateContext(lead as Record<string, unknown>);
@@ -230,6 +278,11 @@ export function LeadSelectorUI({
   }, [leads, leadQuery]);
 
   const selectedLead = leads.find((l) => l.id === selectedLeadId) || null;
+  const currentEnr = ((sample.business_details || {}) as Record<string, unknown>)?.enrichment as
+    | Record<string, unknown>
+    | undefined;
+  const activeScenarioMode: SandboxSiteScenarioMode =
+    currentEnr?.siteHealth === "weak_site" ? "weak_site" : "no_site";
 
   const primaryFields: Array<[keyof PreviewSample, string]> = [
     ["nome_negocio", "Nome empresa"],
@@ -273,11 +326,37 @@ export function LeadSelectorUI({
       {/* Header */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <p className="text-[10px] font-black uppercase tracking-widest text-cyan-300">Simular com qual cliente?</p>
-        {selectedLead && (
-          <span className="text-[10px] text-emerald-300 font-mono">
-            ✓ usando: {selectedLead.nome_negocio || selectedLead.telefone || selectedLead.remoteJid?.replace(/@.*$/, "")}
-          </span>
-        )}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {selectedLead && (
+            <span className="text-[10px] text-emerald-300 font-mono mr-1">
+              ✓ usando: {selectedLead.nome_negocio || selectedLead.telefone || selectedLead.remoteJid?.replace(/@.*$/, "")}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setSample(applySandboxScenarioPreset(sample, "no_site"))}
+            className={cn(
+              "px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer",
+              activeScenarioMode === "no_site"
+                ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-200"
+                : "bg-black/40 border-white/10 text-muted-foreground hover:text-white",
+            )}
+          >
+            Foco: Sem site no Google
+          </button>
+          <button
+            type="button"
+            onClick={() => setSample(applySandboxScenarioPreset(sample, "weak_site"))}
+            className={cn(
+              "px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer",
+              activeScenarioMode === "weak_site"
+                ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                : "bg-black/40 border-white/10 text-muted-foreground hover:text-white",
+            )}
+          >
+            Com site lento
+          </button>
+        </div>
       </div>
 
       {/* Picker dropdown */}

@@ -154,7 +154,6 @@ export function buildSdrLeadDossierBlock(
   const discoveredRealWebsite = asString(enr.discoveredRealWebsite, 200);
   const abandonedCopyrightYear = asNumber(enr.abandonedCopyrightYear);
   const hasPaidTrafficTag = enr.hasPaidTrafficTag === true;
-  const trafficTags = asStringArray(enr.trafficTags);
   const managementTools = asStringArray(enr.managementTools);
   const reviewsCount = asNumber(lead.reviews);
   const rating = asNumber(lead.avaliacao);
@@ -228,23 +227,47 @@ export function buildSdrLeadDossierBlock(
     dossierLines.push(`- Canal WhatsApp identificado: ${formatChannelLabel(channelType)}`);
   }
 
+  const TECHNICAL_JARGON_REPLACEMENTS: Array<[RegExp, string]> = [
+    [
+      /(?:certificado\s+)?\b(?:ssl|tls)\b(?:\s+(?:expirado|vencido|inv[áa]lido|ausente|quebrado))?/gi,
+      "aviso de página não segura no celular",
+    ],
+    [/\bmeta\s*pixel\b|\bfacebook\s*pixel\b|\bpixel\b/gi, "anúncios nas redes"],
+    [/google\s*ads\/gtm|google\s*tag\s*manager|\bgtm\b/gi, "anúncios no Google"],
+    [/\bdns\b/gi, "configuração do endereço"],
+    [/\bwaf\b|bloqueio\s+anti-?rob[ôo]/gi, "proteção automática do servidor"],
+    [/(?:erro\s+)?\bhttps?\b(?!:\/\/)(?:\s*[45]\d{2})?/gi, "erro ao abrir a página"],
+    [/\b(?:seo|geo)\b/gi, "destaque nas buscas do Google"],
+    [/\bcrm\b/gi, "sistema de atendimento"],
+  ];
+
+  const humanizeDiagForLeadContext = (rawText: string): string => {
+    let cleaned = rawText;
+    for (const [pattern, replacement] of TECHNICAL_JARGON_REPLACEMENTS) {
+      cleaned = cleaned.replace(pattern, replacement);
+    }
+    return cleaned.replace(/\s{2,}/g, " ").trim();
+  };
+
+  const safeSiteStatusLabel = humanizeDiagForLeadContext(siteStatusLabel);
+  const safeSiteDiagnostico = humanizeDiagForLeadContext(siteDiagnostico);
   const siteParts: string[] = [];
   const siteQualityScore = asNumber(enr.siteQualityScore);
-  const siteWeaknesses = asStringArray(enr.siteWeaknesses, 3);
+  const siteWeaknesses = asStringArray(enr.siteWeaknesses, 3).map(humanizeDiagForLeadContext);
   if (siteHealth === "broken_site") {
     siteParts.push(
-      `Site QUEBRADO/COM FALHA (${siteDiagnostico || siteStatusLabel || "erro ao abrir"})`,
+      `Site QUEBRADO/COM FALHA (${safeSiteDiagnostico || safeSiteStatusLabel || "erro ao abrir"})`,
     );
   } else if (siteHealth === "weak_site") {
     siteParts.push(
-      `Site FRACO/DEFASADO (${siteDiagnostico || siteStatusLabel || "estrutura improvisada/lenta"})`,
+      `Site FRACO/DEFASADO (${safeSiteDiagnostico || safeSiteStatusLabel || "estrutura improvisada/lenta"})`,
     );
   } else if (siteHealth === "no_site") {
-    siteParts.push(`Sem site próprio (${siteDiagnostico || siteStatusLabel || "apenas Google/redes sociais"})`);
+    siteParts.push(`Sem site próprio (${safeSiteDiagnostico || safeSiteStatusLabel || "apenas Google/redes sociais"})`);
   } else if (auditUncertain) {
-    siteParts.push(`Site ativo / não verificado (${siteStatusLabel || "protegido por WAF ou verificação incompleta"})`);
+    siteParts.push(`Site ativo / não verificado (${safeSiteStatusLabel || "protegido por verificação automática ou incompleta"})`);
   } else {
-    siteParts.push(`Site ativo (${siteStatusLabel || "funcionando"})`);
+    siteParts.push(`Site ativo (${safeSiteStatusLabel || "funcionando"})`);
   }
   if (siteQualityScore != null) {
     siteParts.push(`Nota técnica ${Math.round(siteQualityScore)}/100`);
@@ -262,14 +285,10 @@ export function buildSdrLeadDossierBlock(
 
   const investSignals: string[] = [];
   if (hasPaidTrafficTag) {
-    investSignals.push(
-      trafficTags.length > 0
-        ? `Anúncios pagos detectados (${trafficTags.join(", ")})`
-        : "Anúncios pagos detectados",
-    );
+    investSignals.push("Anúncios pagos detectados (Google/Instagram)");
   }
   if (managementTools.length > 0) {
-    investSignals.push(`Sistemas de agenda/CRM detectados (${managementTools.join(", ")})`);
+    investSignals.push(`Sistemas de agenda/atendimento detectados (${managementTools.join(", ")})`);
   }
   if (investSignals.length > 0) {
     dossierLines.push(`- Sinais de investimento atual: ${investSignals.join(" | ")}`);
@@ -315,29 +334,29 @@ export function buildSdrLeadDossierBlock(
   }
 
   if (siteHealth === "broken_site") {
-    const diagText = siteDiagnostico || siteStatusLabel || "apresentando falha ao abrir";
+    const diagText = safeSiteDiagnostico || safeSiteStatusLabel || "apresentando falha ao abrir";
     dossierLines.push(
-      `- ÂNGULO OBRIGATÓRIO (SITE QUEBRADO): PROIBIDO dizer que a empresa "não tem site" ou "está sem site vinculado". Eles JÁ TÊM um endereço vinculado, porém o site está ${diagText}. Use isso com tato consultivo (sem citar siglas técnicas como DNS, SSL ou HTTP): explique que clientes procurando no Google clicam para conhecer e dão de cara com a página fora do ar ou com erro, e ofereça montar uma prévia gratuita de como ficaria um site novo profissional para recuperar esses clientes. Se o cliente disser "Já tenho site", NUNCA diga que o botão do site não apareceu no Maps — confirme que viu o endereço vinculado lá, porém ele falhou ao abrir no celular.`,
+      `- ÂNGULO OBRIGATÓRIO (SITE QUEBRADO): PROIBIDO dizer que a empresa "não tem site" ou "está sem site vinculado". Eles JÁ TÊM um endereço vinculado, porém o site está ${diagText}. Fale na língua do dono do negócio, sem usar termos técnicos de informática: explique que clientes procurando no Google clicam para conhecer e dão de cara com a página fora do ar ou com erro ao abrir no celular. Respeite a cadência: na 1ª resposta após um "oi", dê 1 elogio real + comente essa falha ao abrir e faça uma pergunta curta antes de oferecer a prévia gratuita na etapa seguinte. Se o cliente disser "Já tenho site", NUNCA diga que o botão do site não apareceu no Maps — confirme que viu o endereço vinculado lá, porém ele falhou ao abrir no celular.`,
     );
   } else if (siteHealth === "weak_site") {
-    const diagText = siteDiagnostico || siteStatusLabel || "estrutura improvisada/lenta";
+    const diagText = safeSiteDiagnostico || safeSiteStatusLabel || "estrutura improvisada/lenta";
     const adsNote = hasPaidTrafficTag
       ? " — especialmente relevante porque já investem em anúncios pagos e podem estar perdendo cliques"
       : "";
     dossierLines.push(
-      `- ÂNGULO OBRIGATÓRIO (SITE FRACO / IMPROVISADO): PROIBIDO dizer que "não têm site". Reconheça que hoje usam estrutura simples/lenta (${diagText})${adsNote}. Ofereça mostrar numa prévia gratuita uma página profissional mais rápida e pensada para transformar visitantes em contatos no WhatsApp. Se o cliente disser "Já tenho site", reconheça o link existente e explique com leveza que dá para comparar com uma página própria mais rápida.`,
+      `- ÂNGULO OBRIGATÓRIO (SITE FRACO / IMPROVISADO): PROIBIDO dizer que "não têm site". Reconheça que hoje usam estrutura improvisada/lenta (${diagText})${adsNote}. Traduza qualquer gargalo para a língua do dono (lentidão ou página difícil no celular), sem citar jargões de tecnologia. Respeite a cadência: se for a 1ª resposta após um "oi", elogie primeiro + comente o gargalo no celular com pergunta curta antes de oferecer a prévia gratuita após a resposta; quando avançar para a prévia, mostre uma página profissional mais rápida para transformar visitantes em contatos no WhatsApp. Se o cliente disser "Já tenho site", reconheça o link existente e explique com leveza que dá para comparar com uma página própria mais rápida.`,
     );
   } else if (siteHealth === "no_site") {
     dossierLines.push(
-      `- ÂNGULO OBRIGATÓRIO (SEM SITE): A empresa se destaca no Google${nomeEmpresa ? ` (${nomeEmpresa})` : ""}, mas ainda está sem um site profissional próprio vinculado para transformar quem pesquisa em novos atendimentos. Ofereça a prévia gratuita sob medida.`,
+      `- ÂNGULO OBRIGATÓRIO (SEM SITE): A empresa tem presença no Google${nomeEmpresa ? ` (${nomeEmpresa})` : ""}, mas ainda está sem um site próprio vinculado lá para transformar quem pesquisa em contatos no WhatsApp. Fale como gente na língua do dono do negócio, sem usar siglas de informática. CADÊNCIA EM 2 TEMPOS: se o cliente acabou de mandar apenas "oi" ou na 1ª abordagem, faça só 1 elogio real + mencione que viu o perfil no Google sem site vinculado e faça 1 pergunta fácil de responder (ex.: hoje atendem só pelo Instagram e WhatsApp?), SEM ainda oferecer prévia gratuita. Só após a resposta dele faça a ponte (Vitrine vs Balcão de Atendimento) e peça permissão para mandar a prévia gratuita sob medida.`,
     );
   } else if (auditUncertain) {
     dossierLines.push(
-      `- ÂNGULO CONSULTIVO (SITE PROTEGIDO/INCONCLUSIVO): A verificação automática não conseguiu auditar o conteúdo por bloqueio anti-robô (WAF) ou lentidão temporária. PROIBIDO dizer ou insinuar que o site está fora do ar, quebrado ou com erro. Foque apenas em conversão para WhatsApp e melhora de resultados caso faça sentido para a empresa.`,
+      `- ÂNGULO CONSULTIVO (SITE PROTEGIDO/INCONCLUSIVO): A verificação automática não conseguiu auditar o conteúdo por bloqueio automático de segurança ou lentidão temporária. PROIBIDO dizer ou insinuar que o site está fora do ar, quebrado ou com erro. Foque apenas em conversão para WhatsApp e melhora de resultados em linguagem natural, caso faça sentido para a empresa.`,
     );
   } else {
     dossierLines.push(
-      `- ÂNGULO CONSULTIVO (SITE ATIVO): Foque em melhorar a conversão de visitantes no Google para o WhatsApp e ofereça mostrar uma prévia gratuita com nova proposta visual sem compromisso.`,
+      `- ÂNGULO CONSULTIVO (SITE ATIVO): Foque em melhorar a conversão de visitantes no Google para o WhatsApp em linguagem do dia a dia; após ouvir o lead, ofereça mostrar uma prévia gratuita com nova proposta visual sem compromisso.`,
     );
   }
 

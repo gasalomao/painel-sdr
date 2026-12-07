@@ -100,8 +100,13 @@ import {
 } from "@/lib/agent/closer-tools";
 import { SARAH_AUTONOMOUS_CLOSER_PROMPT } from "@/lib/mentor-presets";
 import { SITES_CLOSER_AULA_FOLLOWUP_STRATEGY } from "@/lib/followup-presets";
+import { buildSdrLeadDossierBlock } from "@/lib/agent/sdr-enrichment-dossier";
 import { sanitizeHallucinatedImages } from "@/lib/agent/image-whitelist";
 import { proposalTemplateKey } from "@/lib/proposals-shared";
+import {
+  DEFAULT_PREVIEW_SAMPLE,
+  applySandboxScenarioPreset,
+} from "@/app/agente/_components/lead-selector";
 
 function basePromptParams() {
   return {
@@ -578,5 +583,91 @@ describe("Wave 4 — <closer_playbook> Estático, Tools Constantes & Áudio PTT 
     });
     expect(blockedPixObs.success).toBe(false);
     expect(blockedPixObs.blocked).toBe(true);
+  });
+
+  it("humaniza jargões técnicos no dossiê SDR e blinda promptMaster + SARAH contra SSL/DNS/Pixel na abertura fria", () => {
+    const stripUrls = (text: string) => text.replace(/https?:\/\/\S+/gi, "");
+    const rawDossier = buildSdrLeadDossierBlock(
+      {
+        nome_negocio: "Clínica Alpha",
+        website: "clinicaalpha.com.br",
+        reviews: 95,
+        avaliacao: 4.9,
+        business_details: {
+          enrichment: {
+            siteHealth: "broken_site",
+            siteStatusLabel: "Site lento / SSL vencido",
+            siteDiagnostico: "Certificado SSL expirado e erro DNS com HTTP 500 sob WAF",
+            siteWeaknesses: ["Meta Pixel mal configurado", "GTM pesado"],
+            hasPaidTrafficTag: true,
+            trafficTags: ["Meta Pixel", "Google Ads/GTM"],
+            managementTools: ["Trinks"],
+            whatsappChannelType: "socio_direto",
+            primeiroNomeSocio: "Rafael",
+          },
+        },
+      },
+      "full",
+    );
+
+    expect(stripUrls(rawDossier)).not.toMatch(
+      /\b(?:SSL|TLS|DNS|HTTPS?|WAF|GTM|SEO|GEO|CRM|Meta Pixel)\b/i,
+    );
+    expect(rawDossier).toContain("aviso de página não segura no celular");
+    expect(rawDossier).toContain("Anúncios pagos detectados (Google/Instagram)");
+    expect(rawDossier).toContain("Trinks");
+
+    const noSiteDossier = buildSdrLeadDossierBlock(
+      {
+        nome_negocio: "Padaria Centro",
+        website: "",
+        reviews: 127,
+        avaliacao: 4.8,
+        business_details: {
+          enrichment: {
+            siteHealth: "no_site",
+            whatsappChannelType: "socio_direto",
+            primeiroNomeSocio: "Carlos",
+          },
+        },
+      },
+      "strategic",
+    );
+    expect(noSiteDossier).toContain("ÂNGULO OBRIGATÓRIO (SEM SITE)");
+    expect(noSiteDossier).toContain("CADÊNCIA EM 2 TEMPOS");
+
+    const bundle = buildAgentPromptBundle({
+      ...basePromptParams(),
+      sdrDossierEnabled: true,
+      sitePreviewEnabled: true,
+      isSiteSeller: true,
+      autonomousCloserMode: "sites_method",
+    });
+    for (const surface of [bundle.promptMaster, SARAH_AUTONOMOUS_CLOSER_PROMPT]) {
+      expect(stripUrls(surface)).not.toMatch(
+        /\b(?:SSL|TLS|DNS|HTTPS?|WAF|GTM|SEO|GEO|Meta Pixel|50\/50)\b/i,
+      );
+      expect(surface).not.toMatch(/50%/i);
+      expect(surface.toLowerCase()).toContain("zero jargão técnico");
+    }
+    expect(bundle.promptMaster).toContain("CADÊNCIA EM 2 TEMPOS");
+    expect(SARAH_AUTONOMOUS_CLOSER_PROMPT).toContain("PROIBIDO oferecer prévia gratuita");
+  });
+
+  it("Sandbox padrão foca prospecção fria sem site no Google e alterna cenário sem jargão técnico", () => {
+    const defaultEnr = (DEFAULT_PREVIEW_SAMPLE.business_details?.enrichment || {}) as Record<
+      string,
+      unknown
+    >;
+    expect(defaultEnr.siteHealth).toBe("no_site");
+    expect(JSON.stringify(DEFAULT_PREVIEW_SAMPLE)).not.toMatch(
+      /\b(?:SSL|DNS|Meta Pixel|GTM)\b/i,
+    );
+
+    const weakSample = applySandboxScenarioPreset(DEFAULT_PREVIEW_SAMPLE, "weak_site");
+    const weakEnr = (weakSample.business_details?.enrichment || {}) as Record<string, unknown>;
+    expect(weakEnr.siteHealth).toBe("weak_site");
+    expect(weakSample.website).toBe("padariacentro.com.br");
+    expect(JSON.stringify(weakSample)).not.toMatch(/\b(?:SSL|DNS|Meta Pixel|GTM)\b/i);
   });
 });
