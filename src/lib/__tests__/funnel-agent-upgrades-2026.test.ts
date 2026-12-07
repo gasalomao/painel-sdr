@@ -7,6 +7,7 @@ const dbState: Record<string, Array<Record<string, unknown>>> = {
   app_settings: [],
   channel_connections: [],
   chats_dashboard: [],
+  clients: [],
   contacts: [],
   historico_ia_leads: [],
   kanban_columns: [],
@@ -450,6 +451,12 @@ describe("Funnel & Agent Upgrades 2026 (#1, #4, #5, #9, #10)", () => {
 
   it("#1: desacopla prospeccao_sites — bloqueia geração automática mas detecta aceite, move para previa_aceita e dispara handoff X1", async () => {
     const remoteJid = "5511988881111@s.whatsapp.net";
+    dbState.clients.push({
+      id: CLIENT_ID,
+      is_admin: false,
+      is_active: true,
+      features: { sites: true, prospeccao_sites: true },
+    });
     dbState.channel_connections.push({
       instance_name: "sarah_01",
       agent_id: 1,

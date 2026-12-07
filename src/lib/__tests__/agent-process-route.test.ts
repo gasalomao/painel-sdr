@@ -469,6 +469,12 @@ describe("POST /api/agent/process", () => {
   });
 
   it("detecta aceite de prévia de site automaticamente e atualiza testStateUpdate para PREVIA_SOLICITADA", async () => {
+    state.requireClientId.mockResolvedValueOnce({
+      ok: true,
+      clientId: CLIENT_A,
+      isAdmin: true,
+      features: { sites: true, prospeccao_sites: true },
+    });
     state.rows.agent_settings = {
       ...agentConfig(7, CLIENT_A),
       options: {
