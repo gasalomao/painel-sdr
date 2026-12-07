@@ -300,16 +300,50 @@ describe("Hardening de rotas de instância, send-message, chat/sync e webhook", 
     expect(errJson.error).toBe("Erro interno ao enviar mensagem");
   });
 
-  it("webhooks/whatsapp não vaza mensagem de exceção interna no HTTP 500", async () => {
+  it("webhooks/whatsapp retorna 400 para JSON malformado e não vaza mensagem de exceção interna no HTTP 500", async () => {
     const { POST } = await import("@/app/api/webhooks/whatsapp/route");
-    const req = new NextRequest("http://localhost/api/webhooks/whatsapp", {
+
+    const badJsonReq = new NextRequest("http://localhost/api/webhooks/whatsapp", {
       method: "POST",
       body: "{json-malformado-segredo",
     });
+    const badJsonRes = await POST(badJsonReq);
+    const badJson = await badJsonRes.json();
+    expect(badJsonRes.status).toBe(400);
+    expect(badJson).toEqual({ ok: false, error: "JSON inválido" });
+    expect(JSON.stringify(badJson)).not.toContain("segredo");
 
-    const res = await POST(req);
+    state.selectResults.set("channel_connections", {
+      data: {
+        client_id: "tenant-a",
+        provider_config: { webhook_secret: "sec-webhook-1" },
+      },
+      error: null,
+    });
+
+    const errReq = new NextRequest("http://localhost/api/webhooks/whatsapp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-webhook-secret": "sec-webhook-1",
+      },
+      body: JSON.stringify({
+        instance: "inst-a",
+        event: "messages.upsert",
+        data: {
+          key: { id: "msg-err-500", remoteJid: "5511999990000@s.whatsapp.net", fromMe: false },
+          message: { conversation: "oi" },
+        },
+      }),
+    });
+    vi.spyOn(errReq.nextUrl.searchParams, "get").mockImplementation(() => {
+      throw new Error("segredo-interno-db");
+    });
+
+    const res = await POST(errReq);
     const json = await res.json();
     expect(res.status).toBe(500);
     expect(json.error).toBe("Erro interno ao processar webhook");
+    expect(JSON.stringify(json)).not.toContain("segredo-interno-db");
   });
 });
