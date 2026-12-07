@@ -23,7 +23,7 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { RadixModelOptions } from "@/components/ai-module-shared";
+import { formatModelLabel, RadixModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { Loader2, Sparkles, Send, Smartphone, ShieldAlert, X, CheckCircle2 } from "lucide-react";
 
@@ -172,6 +172,18 @@ export function SendFollowupDialog({
   }
 
   const phone = appointment?.remote_jid.replace(/@.*$/, "") || "";
+  const selectedInstance = instances.find((i) => i.instance_name === instance);
+  const instanceLabel = instance
+    ? selectedInstance
+      ? `${selectedInstance.instance_name}${selectedInstance.status === "open" ? " (online)" : ""}`
+      : instance
+    : undefined;
+  const selectedModelOption = modelOptions.find((m) => m.id === model);
+  const modelLabel = !model
+    ? "Default do organizer (não trocar)"
+    : selectedModelOption
+      ? formatModelLabel(selectedModelOption)
+      : model;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -246,7 +258,9 @@ export function SendFollowupDialog({
             ) : (
               <Select value={instance} onValueChange={(v) => setInstance(v || "")}>
                 <SelectTrigger className="text-sm mt-1">
-                  <SelectValue placeholder="Selecionar instância" />
+                  <SelectValue placeholder="Selecionar instância">
+                    {instanceLabel}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   {instances.map((i) => (
@@ -282,7 +296,9 @@ export function SendFollowupDialog({
               ) : (
                 <Select value={model || "_default"} onValueChange={(v) => setModel(v === "_default" ? "" : (v || ""))}>
                   <SelectTrigger className="text-sm h-11 bg-white/5 border-purple-500/20 hover:bg-white/[0.07] font-mono">
-                    <SelectValue placeholder="Default do organizer" />
+                    <SelectValue placeholder="Default do organizer">
+                      {modelLabel}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent className="max-h-[40vh]">
                     <SelectItem value="_default" className="text-xs">

@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Header } from "@/components/layout/header";
 import { SystemHealthPanel } from "@/components/system-health-panel";
 import { Button } from "@/components/ui/button";
@@ -203,9 +205,9 @@ export default function ConfiguracoesPage() {
       if (!d.success) throw new Error(d.error || "Falha");
       setGoApiKey("");
       await loadGoConfig();
-      alert("Evolution GO salvo! Cole a URL do webhook no .env do GO: " + window.location.origin + "/api/webhooks/evolution-go");
+      toast.success("Evolution GO salvo! Cole a URL do webhook no .env do GO: " + window.location.origin + "/api/webhooks/evolution-go");
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setGoSaving(false);
     }
@@ -327,7 +329,7 @@ export default function ConfiguracoesPage() {
       setEvoApiKey("");
       await loadEvolutionConfig();
     } catch (e: any) {
-      alert("Erro ao salvar: " + e.message);
+      toast.error("Erro ao salvar: " + e.message);
       setEvoSaving(false);
       return;
     }
@@ -421,7 +423,7 @@ export default function ConfiguracoesPage() {
       setDbCopied(true);
       setTimeout(() => setDbCopied(false), 2500);
     } catch {
-      alert("Não consegui copiar. Selecione o texto manualmente e copie com Ctrl+C.");
+      toast.error("Não consegui copiar. Selecione o texto manualmente e copie com Ctrl+C.");
     }
   }
 
@@ -480,7 +482,7 @@ export default function ConfiguracoesPage() {
 
   async function handleSaveOpenRouter() {
     if (!orKey.trim()) {
-      alert("Cole a API Key do OpenRouter antes de salvar.");
+      toast.error("Cole a API Key do OpenRouter antes de salvar.");
       return;
     }
     setOrSaving(true);
@@ -499,16 +501,22 @@ export default function ConfiguracoesPage() {
       if (cf?.success && Array.isArray(cf.config?.openrouter_keys)) {
         setOrKeysList(cf.config.openrouter_keys);
       }
-      alert("API Key do OpenRouter adicionada com sucesso! O sistema usará rotação automática 9Router-style caso uma chave atinja 429/limite de quota.");
+      toast.success("API Key do OpenRouter adicionada com sucesso! O sistema usará rotação automática 9Router-style caso uma chave atinja 429/limite de quota.");
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setOrSaving(false);
     }
   }
 
   async function handleRemoveOpenRouterKey(index: number) {
-    if (!confirm("Tem certeza que deseja remover esta chave do OpenRouter?")) return;
+    const confirmed = await confirmAction({
+      title: "Remover chave OpenRouter",
+      description: "Tem certeza que deseja remover esta chave do OpenRouter?",
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setOrSaving(true);
     try {
       const r = await fetch("/api/ai-organize/config", {
@@ -524,7 +532,7 @@ export default function ConfiguracoesPage() {
         setOrKeysList(Array.isArray(cf.config?.openrouter_keys) ? cf.config.openrouter_keys : []);
       }
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setOrSaving(false);
     }
@@ -550,7 +558,7 @@ export default function ConfiguracoesPage() {
         setOrKeysList(Array.isArray(cf.config?.openrouter_keys) ? cf.config.openrouter_keys : []);
       }
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setOrSaving(false);
     }
@@ -590,7 +598,7 @@ export default function ConfiguracoesPage() {
 
   async function handleSaveNvidia() {
     if (!nvKey.trim()) {
-      alert("Cole a API Key da NVIDIA (nvapi-...) antes de salvar.");
+      toast.error("Cole a API Key da NVIDIA (nvapi-...) antes de salvar.");
       return;
     }
     setNvSaving(true);
@@ -617,16 +625,22 @@ export default function ConfiguracoesPage() {
       setNvKey("");
       setNvLabel("");
       setNvTestResult(null);
-      alert(`Conta NVIDIA "${label}" salva com sucesso! Os modelos NVIDIA NIM agora estão disponíveis com failover automático.`);
+      toast.success(`Conta NVIDIA "${label}" salva com sucesso! Os modelos NVIDIA NIM agora estão disponíveis com failover automático.`);
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setNvSaving(false);
     }
   }
 
   async function handleRemoveNvidiaAccount(id: string) {
-    if (!confirm("Tem certeza que deseja remover esta conta da NVIDIA?")) return;
+    const confirmed = await confirmAction({
+      title: "Remover conta NVIDIA",
+      description: "Tem certeza que deseja remover esta conta da NVIDIA?",
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setNvSaving(true);
     try {
       const r = await fetch("/api/ai-organize/config", {
@@ -645,14 +659,20 @@ export default function ConfiguracoesPage() {
       }
       setNvTestResult(null);
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setNvSaving(false);
     }
   }
 
   async function handleRemoveNvidia() {
-    if (!confirm("Tem certeza que deseja remover todas as contas e chaves da NVIDIA?")) return;
+    const confirmed = await confirmAction({
+      title: "Remover contas NVIDIA",
+      description: "Tem certeza que deseja remover todas as contas e chaves da NVIDIA?",
+      confirmLabel: "Remover todas",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setNvSaving(true);
     try {
       const r = await fetch("/api/ai-organize/config", {
@@ -668,7 +688,7 @@ export default function ConfiguracoesPage() {
       setNvLabel("");
       setNvTestResult(null);
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setNvSaving(false);
     }
@@ -792,21 +812,27 @@ export default function ConfiguracoesPage() {
       if (!d.success) throw new Error(d.error || "Falha ao salvar");
       await refreshGatewayConns();
       if (d.warning) {
-        alert("⚠ " + d.warning);
+        toast.warning("⚠ " + d.warning);
       } else if (conns.length === 0) {
-        alert("Nenhuma conexão ativa. O sistema usa as API keys (Gemini/OpenRouter).");
+        toast.info("Nenhuma conexão ativa. O sistema usa as API keys (Gemini/OpenRouter).");
       } else {
-        alert(`${conns.length} conexão(ões) salva(s)! Em qualquer seletor de modelo, o grupo "Gateway (Assinatura)" lista os modelos das suas contas — sem gastar crédito de API. Se um proxy cair, o sistema usa o modelo de fallback automaticamente.`);
+        toast.success(`${conns.length} conexão(ões) salva(s)! Em qualquer seletor de modelo, o grupo "Gateway (Assinatura)" lista os modelos das suas contas — sem gastar crédito de API. Se um proxy cair, o sistema usa o modelo de fallback automaticamente.`);
       }
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setGwSaving(false);
     }
   }
 
   async function handleDisconnectGateway() {
-    if (!confirm("Desconectar TODAS as contas do Gateway de Assinatura? O sistema volta a usar API key (Gemini/OpenRouter). Você pode reconectar quando quiser.")) {
+    const confirmed = await confirmAction({
+      title: "Desconectar Gateway de Assinatura",
+      description: "Desconectar TODAS as contas do Gateway de Assinatura? O sistema volta a usar API key (Gemini/OpenRouter). Você pode reconectar quando quiser.",
+      confirmLabel: "Desconectar tudo",
+      variant: "destructive",
+    });
+    if (!confirmed) {
       return;
     }
     setGwSaving(true);
@@ -820,9 +846,9 @@ export default function ConfiguracoesPage() {
       const d = await r.json();
       if (!d.success) throw new Error(d.error || "Falha ao desconectar");
       setGwConns([]);
-      alert("Todas as conexões desconectadas. O sistema voltou a usar as API keys configuradas.");
+      toast.success("Todas as conexões desconectadas. O sistema voltou a usar as API keys configuradas.");
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setGwSaving(false);
     }
@@ -975,7 +1001,7 @@ export default function ConfiguracoesPage() {
         if (s.status === "ok") {
           await ensureLocalConnSaved(String(start.v1Url || s.v1Url || "http://127.0.0.1:8317/v1"));
           await refreshProxyStatus();
-          alert("Conta conectada! Os modelos dela já aparecem no grupo \"Gateway (Assinatura)\" de todos os seletores — sem gastar API.");
+          toast.success("Conta conectada! Os modelos dela já aparecem no grupo \"Gateway (Assinatura)\" de todos os seletores — sem gastar API.");
           return;
         }
         if (s.status === "error") throw new Error(s.error || "O login falhou. Tente de novo.");
@@ -1086,7 +1112,13 @@ export default function ConfiguracoesPage() {
   /** Remove a conta logada (apaga o arquivo OAuth do conector). */
   async function handleDeleteAccount(acc: PxAccount) {
     const friendly = acc.label || acc.email || acc.name;
-    if (!confirm(`Remover a conta "${friendly}" do conector?\n\nEla precisará logar de novo se quiser usar.`)) return;
+    const confirmed = await confirmAction({
+      title: "Remover conta do conector",
+      description: `Remover a conta "${friendly}" do conector?\n\nEla precisará logar de novo se quiser usar.`,
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setPxAcctBusy(acc.name);
     setPxError(null);
     try {
@@ -1306,7 +1338,13 @@ export default function ConfiguracoesPage() {
   }
 
   async function handleDsDelete(t: DsTok) {
-    if (!confirm(`Remover a conta DeepSeek "${t.label}"?\n\nVocê precisará capturar o userToken de novo se quiser reconectar.`)) return;
+    const confirmed = await confirmAction({
+      title: "Remover conta DeepSeek",
+      description: `Remover a conta DeepSeek "${t.label}"?\n\nVocê precisará capturar o userToken de novo se quiser reconectar.`,
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setDsBusy(t.id);
     setDsError(null);
     try {
@@ -1328,7 +1366,7 @@ export default function ConfiguracoesPage() {
     const safeP = JSON.stringify(painelUrl);
     const safeC = JSON.stringify(code);
     // Tudo em 1 linha — javascript: URLs não comem newlines bem em alguns browsers.
-    const body = `(function(){try{var P=${safeP};var C=${safeC};function clean(t){if(!t||typeof t!=='string')return null;var c=t.trim().replace(/^"|"$/g,'');if(c.length>20)return c;return null;}var keys=['userToken','user_token','__token__','deepseek_token','accessToken','token','auth_token','sessionToken'];var t=null;for(var i=0;i<keys.length;i++){var raw=localStorage.getItem(keys[i])||sessionStorage.getItem(keys[i]);if(!raw)continue;if(raw.indexOf('{')===0){try{var j=JSON.parse(raw);var c=j.userToken||j.token||j.access_token||j.accessToken||j.value||j.user_token;t=clean(c);if(t)break;}catch(_){}}t=clean(raw);if(t)break;}if(!t){for(var k in localStorage){try{var raw=localStorage.getItem(k);if(!raw)continue;if(raw.indexOf('{')===0){var j=JSON.parse(raw);var c=j.userToken||j.token||j.access_token||j.accessToken||j.value||j.user_token;t=clean(c);if(t)break;}t=clean(raw);if(t)break;}catch(_){}}}if(!t&&typeof document!=='undefined'&&document.cookie){var cp=document.cookie.split(';');for(var x=0;x<cp.length;x++){var p=cp[x].trim().split('=');var n=p[0]?p[0].trim():'';var v=p[1]?decodeURIComponent(p[1].trim()):'';if(['userToken','user_token','token','auth_token','accessToken'].indexOf(n)!==-1||n.indexOf('token')!==-1){t=clean(v);if(t)break;}}}if(!t){alert('Nao achei o token de login. Voce esta logado em chat.deepseek.com?');return;}fetch(P+'/api/deepseek-chat/import-bookmarklet',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({code:C,token:t})}).then(function(r){return r.json();}).then(function(d){if(d.success){alert('Conta conectada com sucesso no painel!');}else{alert('Erro: '+(d.error||'falhou'));}}).catch(function(e){alert('Erro de rede: '+e.message);});}catch(e){alert('Erro: '+e.message);}})();`;
+    const body = `(function(){try{var P=${safeP};var C=${safeC};function msg(s,ok){var b=document.createElement('div');b.textContent=s;b.style.cssText='position:fixed;top:16px;right:16px;z-index:2147483647;background:#111;color:#fff;padding:12px 16px;border-radius:8px;border:1px solid '+(ok?'#10b981':'#ef4444')+';font:13px/1.4 sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4)';document.body.appendChild(b);setTimeout(function(){b.remove();},5000);}function clean(t){if(!t||typeof t!=='string')return null;var c=t.trim().replace(/^"|"$/g,'');if(c.length>20)return c;return null;}var keys=['userToken','user_token','__token__','deepseek_token','accessToken','token','auth_token','sessionToken'];var t=null;for(var i=0;i<keys.length;i++){var raw=localStorage.getItem(keys[i])||sessionStorage.getItem(keys[i]);if(!raw)continue;if(raw.indexOf('{')===0){try{var j=JSON.parse(raw);var c=j.userToken||j.token||j.access_token||j.accessToken||j.value||j.user_token;t=clean(c);if(t)break;}catch(_){}}t=clean(raw);if(t)break;}if(!t){for(var k in localStorage){try{var raw=localStorage.getItem(k);if(!raw)continue;if(raw.indexOf('{')===0){var j=JSON.parse(raw);var c=j.userToken||j.token||j.access_token||j.accessToken||j.value||j.user_token;t=clean(c);if(t)break;}t=clean(raw);if(t)break;}catch(_){}}}if(!t&&typeof document!=='undefined'&&document.cookie){var cp=document.cookie.split(';');for(var x=0;x<cp.length;x++){var p=cp[x].trim().split('=');var n=p[0]?p[0].trim():'';var v=p[1]?decodeURIComponent(p[1].trim()):'';if(['userToken','user_token','token','auth_token','accessToken'].indexOf(n)!==-1||n.indexOf('token')!==-1){t=clean(v);if(t)break;}}}if(!t){msg('Nao achei o token de login. Voce esta logado em chat.deepseek.com?',false);return;}fetch(P+'/api/deepseek-chat/import-bookmarklet',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({code:C,token:t})}).then(function(r){return r.json();}).then(function(d){if(d.success){msg('Conta conectada com sucesso no painel!',true);}else{msg('Erro: '+(d.error||'falhou'),false);}}).catch(function(e){msg('Erro de rede: '+e.message,false);});}catch(e){msg('Erro: '+e.message,false);}})();`;
     return `javascript:${encodeURI(body)}`;
   }
 
@@ -1484,7 +1522,13 @@ export default function ConfiguracoesPage() {
   }, [dsWaitingClipboard]);
 
   async function handleRevokeSub(code: string) {
-    if (!confirm("Revogar esta subscription?\n\nO userscript instalado vai parar de funcionar (mas você pode gerar outra e reinstalar).")) return;
+    const confirmed = await confirmAction({
+      title: "Revogar subscription",
+      description: "Revogar esta subscription?\n\nO userscript instalado vai parar de funcionar (mas você pode gerar outra e reinstalar).",
+      confirmLabel: "Revogar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setDsSubBusy(true);
     setDsError(null);
     try {
@@ -1632,7 +1676,7 @@ export default function ConfiguracoesPage() {
 
   async function handleSave() {
     if (!apiKey.trim()) {
-      alert("Cole a API Key antes de salvar.");
+      toast.error("Cole a API Key antes de salvar.");
       return;
     }
     setSaving(true);
@@ -1646,9 +1690,9 @@ export default function ConfiguracoesPage() {
       if (!d.success) throw new Error(d.error || "Falha ao salvar");
       setHasKey(true);
       setApiKey("");
-      alert("API Key salva! Todos os serviços (Agente IA, Disparo, Follow-up, Organizador) já estão usando essa chave.");
+      toast.success("API Key salva! Todos os serviços (Agente IA, Disparo, Follow-up, Organizador) já estão usando essa chave.");
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setSaving(false);
     }
@@ -1688,7 +1732,7 @@ export default function ConfiguracoesPage() {
   const selectedSection = settingsSections.find((section) => section.id === activeTab)!;
 
   return (
-    <div className={cn(styles.settings, "flex flex-col h-[100dvh] max-h-[100dvh] overflow-hidden")}>
+    <div className={cn(styles.settings, "flex flex-col h-full max-h-full overflow-hidden")}>
       <Header />
       <main className={cn(styles.main, "flex-1 overflow-y-auto w-full mobile-safe-bottom")}>
         <div className={styles.heading}>
@@ -2445,7 +2489,7 @@ export default function ConfiguracoesPage() {
                             <Button
                               onClick={async () => {
                                 if (!customUrl || !customAnonKey || !customServiceRole) {
-                                  alert("Preencha todos os campos");
+                                  toast.error("Preencha todos os campos");
                                   return;
                                 }
                                 try {
@@ -2456,12 +2500,12 @@ export default function ConfiguracoesPage() {
                                   });
                                   const data = await res.json();
                                   if (data.success) {
-                                    alert("✅ CREDENCIAIS SALVAS NO .ENV.LOCAL COM SUCESSO!\n\nPara o sistema passar a usar esse banco de dados agora, você PRECISA:\n1. Parar o terminal atual (Ctrl+C).\n2. Rodar 'npm run dev' novamente.");
+                                    toast.success("Credenciais salvas no .env.local! Pare o terminal atual (Ctrl+C) e rode 'npm run dev' novamente.");
                                   } else {
-                                    alert("Erro ao salvar: " + data.error);
+                                    toast.error("Erro ao salvar: " + data.error);
                                   }
                                 } catch (err: any) {
-                                  alert("Erro ao salvar: " + err.message);
+                                  toast.error("Erro ao salvar: " + err.message);
                                 }
                               }}
                               disabled={!customUrl || !customAnonKey || !customServiceRole}
@@ -3539,7 +3583,7 @@ export default function ConfiguracoesPage() {
                             <div className="space-y-1.5">
                               {dsSubs.map((s) => {
                                 const last = s.lastUsedAt ? new Date(s.lastUsedAt) : null;
-                                const lastTxt = last ? last.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : "never";
+                                const lastTxt = last ? last.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : "nunca";
                                 return (
                                   <div key={s.code} className="flex items-center justify-between gap-3 p-2 border border-emerald-500/10 bg-black/40 rounded">
                                     <div className="flex-1 min-w-0">
@@ -3618,7 +3662,7 @@ export default function ConfiguracoesPage() {
                               <div className="rounded border border-dashed border-emerald-400 bg-emerald-500/10 p-3 text-center">
                                 <a
                                   href={dsBookmarklet.href}
-                                  onClick={(e) => { e.preventDefault(); alert("Arraste esse botão para a sua barra de favoritos!"); }}
+                                  onClick={(e) => { e.preventDefault(); toast.info("Arraste esse botão para a sua barra de favoritos!"); }}
                                   draggable
                                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500/30 text-emerald-50 border border-emerald-400/60 font-black text-xs cursor-grab"
                                 >
@@ -3987,7 +4031,12 @@ function EmbeddingModelSettings() {
   };
 
   const reindex = async () => {
-    if (!confirm("Re-indexar TODA a base de conhecimento com o modelo de embeddings atual? Pode levar alguns minutos.")) return;
+    const confirmed = await confirmAction({
+      title: "Re-indexar base de conhecimento",
+      description: "Re-indexar TODA a base de conhecimento com o modelo de embeddings atual? Pode levar alguns minutos.",
+      confirmLabel: "Re-indexar",
+    });
+    if (!confirmed) return;
     setReindexing(true); setReindexResult(null);
     try {
       const r = await fetch("/api/agent/reindex-kb", { method: "POST" });

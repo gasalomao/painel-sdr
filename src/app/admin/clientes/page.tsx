@@ -21,6 +21,7 @@ import {
   Shield, Users, AlertCircle, AlertTriangle, Info, Copy, ClipboardCheck, Search, MoreHorizontal, RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { DEFAULT_ORGANIZER_BASE_PROMPT } from "@/lib/organizer-prompt";
@@ -120,7 +121,7 @@ export default function AdminClientesPage(): JSX.Element {
     try {
       const r = await fetch(`/api/admin/clients/${c.id}/impersonate`, { method: "POST" });
       const d = await r.json();
-      if (!d.ok) { alert("Erro: " + d.error); return; }
+      if (!d.ok) { toast.error("Erro: " + d.error); return; }
       // Navega pro painel do cliente — usa window.location pra garantir
       // que todos os componentes (banner, sidebar, dados) reinicializem
       // com a nova sessão de impersonação.
@@ -153,11 +154,16 @@ export default function AdminClientesPage(): JSX.Element {
 
   // ============= DELETE =============
   const handleDelete = async (c: Client) => {
-    if (!confirm(
-      `APAGAR "${c.name}"?\n\nIsso REMOVE todos os dados do cliente:\n` +
-      `- Leads, conversas, mensagens, automações, follow-ups, tokens.\n\n` +
-      `Esta ação é IRREVERSÍVEL. Continuar?`
-    )) return;
+    const confirmed = await confirmAction({
+      title: `Apagar "${c.name}"?`,
+      description:
+        `Isso REMOVE todos os dados do cliente:\n` +
+        `- Leads, conversas, mensagens, automações, follow-ups, tokens.\n\n` +
+        `Esta ação é IRREVERSÍVEL. Continuar?`,
+      confirmLabel: "Apagar cliente",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusy(true);
     try {
       const r = await fetch(`/api/admin/clients/${c.id}`, { method: "DELETE" });

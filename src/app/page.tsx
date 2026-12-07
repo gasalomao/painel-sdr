@@ -24,7 +24,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { DashboardCalendarWidget } from "@/components/dashboard-calendar-widget";
 import { DashboardRemindersWidget } from "@/components/dashboard-reminders-widget";
-import { isFeatureEnabledForSession, type SaasTenantLimits } from "@/lib/saas-policy";
+import { isFeatureEnabledForSession, SAAS_FEATURE_LABELS, type SaasFeatureKey, type SaasTenantLimits } from "@/lib/saas-policy";
 import { cn } from "@/lib/utils";
 import styles from "./dashboard.module.css";
 
@@ -74,6 +74,13 @@ function greeting() {
   return "Boa noite";
 }
 
+function getBlockedFeatureLabel(key: string): string | null {
+  if (Object.prototype.hasOwnProperty.call(SAAS_FEATURE_LABELS, key)) {
+    return SAAS_FEATURE_LABELS[key as SaasFeatureKey];
+  }
+  return null;
+}
+
 function BlockedFeatureBanner() {
   const [blocked, setBlocked] = useState<string | null>(null);
 
@@ -85,11 +92,17 @@ function BlockedFeatureBanner() {
 
   if (!blocked) return null;
 
+  const friendlyLabel = getBlockedFeatureLabel(blocked);
+
   return (
     <div className="flex items-start gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 p-4 text-sm text-amber-100">
       <div>
         <p className="font-semibold">Módulo indisponível</p>
-        <p className="mt-1 text-amber-100/75">O módulo “{blocked}” não está liberado para esta conta.</p>
+        <p className="mt-1 text-amber-100/75">
+          {friendlyLabel
+            ? `O módulo “${friendlyLabel}” não está liberado para esta conta.`
+            : "Este módulo não está liberado para esta conta."}
+        </p>
       </div>
     </div>
   );
@@ -118,24 +131,18 @@ export default function DashboardPage(): React.JSX.Element {
   const [accountUsage, setAccountUsage] = useState<AccountUsage | null>(null);
 
   useEffect(() => {
-    async function loadDashboard() {
+    let cancelled = false;
+    let intervalId: number | null = null;
+    let canPollMetrics = false;
+
+    async function loadMetrics() {
+      if (!canPollMetrics) return;
       try {
-        const sessionResponse = await fetch("/api/auth/session");
-        const session = await sessionResponse.json();
-        if (!session?.authenticated) return;
-
-        setUserName(session.name ? String(session.name).split(" ")[0] || "" : "");
-        setFeatures(session.features || {});
-        const isAdmin = !!session.isAdmin && !session.impersonating;
-        setIsAdminView(isAdmin);
-
-        const clientId = session.clientId;
-        if (!isAdmin && !clientId) return;
-
         const [summaryRes, usageRes] = await Promise.all([
           fetch("/api/dashboard/summary", { cache: "no-store" }),
           fetch("/api/account/usage", { cache: "no-store" }).catch(() => null),
         ]);
+        if (cancelled) return;
         const summary = await summaryRes.json().catch(() => null);
         if (summaryRes.ok && summary?.success) {
           if (summary.metrics) {
@@ -154,18 +161,15 @@ export default function DashboardPage(): React.JSX.Element {
       } catch (error) {
         console.error("Erro ao carregar dashboard:", error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
-    loadDashboard();
-
-    let intervalId: number | null = null;
     const startPolling = () => {
-      if (intervalId === null) {
+      if (intervalId === null && canPollMetrics) {
         intervalId = window.setInterval(() => {
           if (!document.hidden) {
-            void loadDashboard();
+            void loadMetrics();
           }
         }, 30000);
       }
@@ -179,18 +183,49 @@ export default function DashboardPage(): React.JSX.Element {
     const handleVisibility = () => {
       if (document.hidden) {
         stopPolling();
-      } else {
-        void loadDashboard();
+      } else if (canPollMetrics) {
+        void loadMetrics();
         startPolling();
       }
     };
 
-    if (!document.hidden) {
-      startPolling();
+    async function initDashboard() {
+      try {
+        const sessionResponse = await fetch("/api/auth/session");
+        const session = await sessionResponse.json();
+        if (cancelled) return;
+        if (!session?.authenticated) {
+          setLoading(false);
+          return;
+        }
+
+        setUserName(session.name ? String(session.name).split(" ")[0] || "" : "");
+        setFeatures(session.features || {});
+        const isAdmin = !!session.isAdmin && !session.impersonating;
+        setIsAdminView(isAdmin);
+
+        const clientId = session.clientId;
+        if (!isAdmin && !clientId) {
+          setLoading(false);
+          return;
+        }
+
+        canPollMetrics = true;
+        await loadMetrics();
+        if (!cancelled && !document.hidden) {
+          startPolling();
+        }
+      } catch (error) {
+        console.error("Erro ao carregar sessão do dashboard:", error);
+        if (!cancelled) setLoading(false);
+      }
     }
+
+    void initDashboard();
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
+      cancelled = true;
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibility);
     };

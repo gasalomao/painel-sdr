@@ -7,8 +7,9 @@ import { useEffect, useState } from "react";
 import {
   LayoutDashboard, Users, MessageSquare, MapPin, Smartphone, History,
   Bot, Zap, Cpu, LogOut, ArrowLeftRight, Loader2, Shield, ChevronDown,
-  CalendarDays, Globe, Coins, Flame, UserCircle, Settings2, Repeat, LayoutTemplate,
+  CalendarDays, Globe, Coins, Flame, UserCircle, Settings2, Repeat, LayoutTemplate, HardDrive,
 } from "lucide-react";
+import { toast } from "sonner";
 import { NgrokQuickConnect } from "@/components/ngrok-quick-connect";
 import { cn } from "@/lib/utils";
 import { BRAND } from "@/lib/brand";
@@ -18,6 +19,7 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
   "/": { title: "Dashboard", description: "Visão geral da operação", icon: LayoutDashboard },
   "/leads": { title: "Gestão de Leads", description: "CRM completo", icon: Users },
   "/admin/clientes": { title: "Administração", description: "Contas e permissões", icon: Shield },
+  "/admin/backup": { title: "Backup & Restauração", description: "Cópias de segurança e diagnóstico", icon: HardDrive },
   "/chat": { title: "Atendimento", description: "Chat em tempo real", icon: MessageSquare },
   "/agente": { title: "Agente IA", description: "Configuração de comportamento e conhecimento", icon: Bot },
   "/captador": { title: "Captador Maps", description: "Extração Google Maps", icon: MapPin },
@@ -29,6 +31,8 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
   "/calendario": { title: "Calendário", description: "Agendamentos dos leads — sincronizado com Google Calendar", icon: CalendarDays },
   "/prospeccao-sites": { title: "Prospecção Sites", description: "Empresas sem site — disparo personalizado", icon: Globe },
   "/sites": { title: "Sites IA", description: "Criação e publicação de sites com IA", icon: LayoutTemplate },
+  "/sites/settings": { title: "Configurações · Sites IA", description: "Domínios, provedores e variáveis do Site Studio", icon: Settings2 },
+  "/sites/skills": { title: "Diretrizes de IA · Sites", description: "Regras e instruções para geração de sites", icon: Bot },
   "/follow-up": { title: "Follow-up", description: "Campanhas e sequências de retorno", icon: Repeat },
   "/follow-up-control": { title: "Follow-up do Agente", description: "Sequência automática vinculada ao agente IA", icon: Bot },
   "/tokens": { title: "Tokens IA", description: "Consumo e custos de inteligência artificial", icon: Coins },
@@ -37,9 +41,26 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
   "/configuracoes": { title: "Configurações", description: "Integrações e preferências do sistema", icon: Settings2 },
 };
 
+const siteSubroutePage = {
+  title: "Editor de Site IA",
+  description: "Prévia, edição e publicação do projeto",
+  icon: LayoutTemplate,
+};
+
+function resolvePageTitle(pathname: string | null | undefined) {
+  if (!pathname) return pageTitles["/"];
+  if (pageTitles[pathname]) return pageTitles[pathname];
+  if (pathname.startsWith("/sites/")) return siteSubroutePage;
+  const prefixMatch = Object.keys(pageTitles)
+    .filter((key) => key !== "/")
+    .sort((a, b) => b.length - a.length)
+    .find((key) => pathname.startsWith(key + "/"));
+  return prefixMatch ? pageTitles[prefixMatch] : pageTitles["/"];
+}
+
 export function Header() {
   const pathname = usePathname();
-  const page = pageTitles[pathname] || pageTitles["/"];
+  const page = resolvePageTitle(pathname);
   const Icon = page.icon;
   const { session } = useClientSession();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -66,11 +87,11 @@ export function Header() {
         // Hard navigation pra resetar TODO estado de cliente (sidebar, dados em cache, etc)
         window.location.href = "/admin/clientes";
       } else {
-        alert("Erro: " + (d.error || "falha ao sair"));
+        toast.error("Erro: " + (d.error || "falha ao sair"));
         setStopping(false);
       }
     } catch (e: unknown) {
-      alert("Erro: " + (e instanceof Error ? e.message : "falha ao sair"));
+      toast.error("Erro: " + (e instanceof Error ? e.message : "falha ao sair"));
       setStopping(false);
     }
   };

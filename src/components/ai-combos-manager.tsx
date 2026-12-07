@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -74,11 +76,11 @@ export function AiCombosManager() {
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 3000);
       } else {
-        alert(json.error || "Erro ao salvar combos.");
+        toast.error(json.error || "Erro ao salvar combos.");
       }
     } catch (err) {
       console.error("Erro ao salvar combos:", err);
-      alert("Erro ao salvar combos. Verifique o console.");
+      toast.error("Erro ao salvar combos. Verifique o console.");
     } finally {
       setSaving(false);
     }
@@ -100,9 +102,15 @@ export function AiCombosManager() {
     handleSave(next);
   };
 
-  const handleDeleteCombo = (id: string) => {
+  const handleDeleteCombo = async (id: string) => {
     const combo = combos.find((c) => c.id === id);
-    if (!confirm(`Excluir o combo "${combo?.name || id}"? Os agentes que o usam devem ser trocados de modelo.`)) return;
+    const confirmed = await confirmAction({
+      title: "Excluir combo",
+      description: `Excluir o combo "${combo?.name || id}"? Os agentes que o usam devem ser trocados de modelo.`,
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     const next = combos.filter((c) => c.id !== id);
     setCombos(next);
     handleSave(next);

@@ -2,10 +2,17 @@
 
 import { useEffect, useState } from "react";
 import { LogOut } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 
+interface ImpersonationSession {
+  authenticated?: boolean;
+  impersonating?: boolean;
+  email?: string;
+}
+
 export function ImpersonationBanner() {
-  const [session, setSession] = useState<any>(null);
+  const [session, setSession] = useState<ImpersonationSession | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,10 +48,10 @@ export function ImpersonationBanner() {
           window.location.href = "/admin/clientes";
         }
       } else {
-        alert("Erro ao restaurar a sessão de administrador.");
+        toast.error("Erro ao restaurar a sessão de administrador.");
       }
     } catch {
-      alert("Erro de conexão ao restaurar a sessão.");
+      toast.error("Erro de conexão ao restaurar a sessão.");
     }
   }
 

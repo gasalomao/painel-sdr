@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import AdminClientesPage from "./page";
 
 vi.mock("@/components/layout/header", () => ({ Header: () => <header>Painel</header> }));
@@ -86,7 +87,12 @@ describe("Gestão de clientes", () => {
   });
 
   it("mantém proteções de apresentação e exclusão e confirmação destrutiva", async () => {
-    render(<AdminClientesPage />);
+    render(
+      <>
+        <AdminClientesPage />
+        <ConfirmDialogHost />
+      </>
+    );
     let menu = await openMenu("Bruno");
     expect(within(menu).getByRole("menuitem", { name: "Entrar como cliente" })).toHaveAttribute("aria-disabled", "true");
     fireEvent.keyDown(menu, { key: "Escape" });
@@ -94,10 +100,12 @@ describe("Gestão de clientes", () => {
     expect(within(menu).queryByRole("menuitem", { name: "Entrar como cliente" })).not.toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: /Excluir cliente/ })).toHaveAttribute("aria-disabled", "true");
     fireEvent.keyDown(menu, { key: "Escape" });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     menu = await openMenu("Ana Silva");
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Excluir cliente" }));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("IRREVERSÍVEL"));
+    const confirmDialog = await screen.findByRole("dialog");
+    expect(confirmDialog).toHaveTextContent("IRREVERSÍVEL");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(fetchMock.mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);
   });
 

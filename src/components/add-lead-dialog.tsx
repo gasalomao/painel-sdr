@@ -95,6 +95,10 @@ export function AddLeadDialog({
   }, [open, defaultRemoteJid, defaultName, defaultStatus]);
 
   const options = (statusOptions && statusOptions.length > 0) ? statusOptions : FALLBACK_STATUS;
+  const selectedStatusLabel =
+    options.find((o) => o.key === status)?.label ||
+    FALLBACK_STATUS.find((o) => o.key === status)?.label ||
+    "Selecionar status";
 
   async function save() {
     setError(null);
@@ -165,7 +169,11 @@ export function AddLeadDialog({
             <div>
               <label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">Status inicial</label>
               <Select value={status} onValueChange={(v) => setStatus(v || "novo")}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger>
+                  <SelectValue placeholder="Selecionar status">
+                    {status ? selectedStatusLabel : undefined}
+                  </SelectValue>
+                </SelectTrigger>
                 <SelectContent>
                   {options.map(o => <SelectItem key={o.key} value={o.key}>{o.label}</SelectItem>)}
                 </SelectContent>

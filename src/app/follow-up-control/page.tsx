@@ -10,6 +10,8 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast as notify } from "sonner";
+import { Header } from "@/components/layout/header";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Loader2, Save, RotateCcw, Bot, AlertCircle, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useClientSession } from "@/lib/use-session";
@@ -276,8 +278,14 @@ export default function FollowUpControlPage() {
     }
   }
 
-  function resetToDefaults() {
-    if (confirm("Tem certeza que deseja restaurar as configurações padrão?")) {
+  async function resetToDefaults() {
+    const confirmed = await confirmAction({
+      title: "Restaurar configurações padrão",
+      description: "Tem certeza que deseja restaurar as configurações padrão?",
+      confirmLabel: "Restaurar",
+      variant: "destructive",
+    });
+    if (confirmed) {
       setConfig(activeDefaultConfig);
       toast({
         title: "Restaurado",
@@ -288,21 +296,27 @@ export default function FollowUpControlPage() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+      <div className="flex flex-col h-full overflow-hidden">
+        <Header />
+        <div className="flex flex-1 items-center justify-center">
+          <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        </div>
       </div>
     );
   }
 
   if (agents.length === 0) {
     return (
-      <div className="container mx-auto h-full overflow-y-auto py-8 px-4 max-w-5xl">
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertDescription>
-            Nenhum agente encontrado para sua conta. Crie um agente primeiro em &quot;Agente IA&quot;.
-          </AlertDescription>
-        </Alert>
+      <div className="flex flex-col h-full overflow-hidden">
+        <Header />
+        <div className="container mx-auto flex-1 min-h-0 overflow-y-auto py-8 px-4 max-w-5xl mobile-safe-bottom">
+          <Alert variant="destructive">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>
+              Nenhum agente encontrado para sua conta. Crie um agente primeiro em &quot;Agente IA&quot;.
+            </AlertDescription>
+          </Alert>
+        </div>
       </div>
     );
   }
@@ -310,7 +324,9 @@ export default function FollowUpControlPage() {
   const selectedAgent = agents.find(a => a.id === selectedAgentId);
 
   return (
-    <div className="container mx-auto h-full overflow-y-auto py-8 px-4 max-w-5xl">
+    <div className="flex flex-col h-full overflow-hidden">
+      <Header />
+      <main className="container mx-auto flex-1 min-h-0 overflow-y-auto py-8 px-4 max-w-5xl mobile-safe-bottom">
       <div className="mb-6">
         <h1 className="text-3xl font-bold flex items-center gap-3">
           <Bot className="h-8 w-8 text-primary" />
@@ -337,7 +353,9 @@ export default function FollowUpControlPage() {
             disabled={saving}
           >
             <SelectTrigger>
-              <SelectValue placeholder="Selecione um agente" />
+              <SelectValue placeholder="Selecione um agente">
+                {selectedAgent ? selectedAgent.name : (selectedAgentId ? "Carregando agente…" : undefined)}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               {agents.map((agent) => (
@@ -696,6 +714,7 @@ export default function FollowUpControlPage() {
           </ul>
         </CardContent>
       </Card>
+      </main>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
 import { Toaster } from "sonner";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import "./globals.css";
 import { Sidebar } from "@/components/layout/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -35,13 +36,14 @@ export default function RootLayout({
       <body className={`${inter.variable} font-sans flex flex-col h-[100dvh] overflow-hidden`}>
         <TooltipProvider>
           <ImpersonationBanner />
-          <div className="flex flex-1 overflow-hidden">
+          <div className="flex flex-1 min-h-0 overflow-hidden">
             <Sidebar />
-            <div className="flex-1 min-w-0">
+            <div className="flex-1 min-w-0 h-full min-h-0 overflow-y-auto pb-[calc(4rem+env(safe-area-inset-bottom,0px))] lg:pb-0">
               {children}
             </div>
           </div>
         </TooltipProvider>
+        <ConfirmDialogHost />
         <Toaster richColors position="top-right" theme="dark" />
       </body>
     </html>

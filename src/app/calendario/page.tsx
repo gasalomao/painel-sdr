@@ -21,6 +21,7 @@ import { openGoogleCalendarOAuth } from "@/lib/google-oauth-popup";
 import { ConnectGoogleDialog } from "@/components/connect-google-dialog";
 import { CalendarStatusBar } from "@/components/calendar-status-bar";
 import { SendFollowupDialog } from "@/components/send-followup-dialog";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import AppointmentDialog from "./_components/AppointmentDialog";
 import type { Agent, Appointment } from "./types";
 import "./calendar-theme.css";
@@ -381,7 +382,14 @@ export default function CalendarioPage() {
   // Cancela um appointment ativo. Soft delete: vira status=cancelled, evento
   // no Google é removido. Mantém row pra histórico.
   async function deleteAppointment(id: string) {
-    if (!confirm("Cancelar este agendamento?\n\nIsso vai marcar como cancelado e REMOVER o evento do Google Calendar.")) return;
+    const confirmed = await confirmAction({
+      title: "Cancelar agendamento",
+      description: "Cancelar este agendamento?\n\nIsso vai marcar como cancelado e REMOVER o evento do Google Calendar.",
+      confirmLabel: "Cancelar agendamento",
+      cancelLabel: "Manter",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const r = await fetch(`/api/appointments/${id}`, { method: "DELETE" });
       const d = await r.json();
@@ -405,7 +413,13 @@ export default function CalendarioPage() {
   // Calendar (DELETE soft cancela no Google + marca cancelled) e em seguida
   // apaga a row do painel (hard). Resultado: some da agenda E do Google.
   async function deleteFromDialog(id: string) {
-    if (!confirm("Excluir este agendamento?\n\nIsso remove do Google Calendar e do painel.")) return;
+    const confirmed = await confirmAction({
+      title: "Excluir agendamento",
+      description: "Excluir este agendamento?\n\nIsso remove do Google Calendar e do painel.",
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const r1 = await fetch(`/api/appointments/${id}`, { method: "DELETE" });
       const d1 = await r1.json().catch(() => ({}));
@@ -426,7 +440,13 @@ export default function CalendarioPage() {
   // Hard delete — só permitido pra agendamentos já cancelados/concluídos.
   // Remove a row do banco permanentemente.
   async function purgeAppointment(id: string) {
-    if (!confirm("Apagar permanentemente este agendamento?\n\nIsso REMOVE do sistema (não pode desfazer). Use pra limpar agendamentos cancelados/concluídos que poluem a lista.")) return;
+    const confirmed = await confirmAction({
+      title: "Apagar permanentemente",
+      description: "Apagar permanentemente este agendamento?\n\nIsso REMOVE do sistema (não pode desfazer). Use pra limpar agendamentos cancelados/concluídos que poluem a lista.",
+      confirmLabel: "Apagar permanentemente",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const r = await fetch(`/api/appointments/${id}?hard=true`, { method: "DELETE" });
       const d = await r.json();

@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useCallback } from "react";
-import { Calendar, dateFnsLocalizer } from "react-big-calendar";
-import withDragAndDrop from "react-big-calendar/lib/addons/dragAndDrop";
+import { Calendar, dateFnsLocalizer, type SlotInfo, type View } from "react-big-calendar";
+import withDragAndDrop, { type EventInteractionArgs } from "react-big-calendar/lib/addons/dragAndDrop";
 import { format as dfFormat, parse as dfParse, startOfWeek as dfStartOfWeek, getDay as dfGetDay } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import "react-big-calendar/lib/css/react-big-calendar.css";
@@ -19,7 +19,16 @@ const rbcLocalizer = dateFnsLocalizer({
   getDay: dfGetDay,
   locales: { "pt-BR": ptBR },
 });
-const DnDCalendar = withDragAndDrop(Calendar as any);
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  start: Date;
+  end: Date;
+  allDay: boolean;
+  resource: Appointment;
+}
+
+const DnDCalendar = withDragAndDrop<CalendarEvent>(Calendar);
 
 const RBC_MESSAGES = {
   date: "Data", time: "Hora", event: "Evento", allDay: "Dia todo",
@@ -46,11 +55,11 @@ export default function CalendarGrid({
   view: ViewMode;
   onNavigate: (d: Date) => void;
   onView: (v: ViewMode) => void;
-  onSelectSlot: (slot: any) => void;
-  onSelectEvent: (event: any) => void;
-  onEventDropOrResize: (data: { event: any; start: Date | string; end: Date | string }) => void;
+  onSelectSlot: (slot: SlotInfo) => void;
+  onSelectEvent: (event: CalendarEvent) => void;
+  onEventDropOrResize: (data: EventInteractionArgs<CalendarEvent>) => void;
 }) {
-  const rbcEvents = useMemo(
+  const rbcEvents = useMemo<CalendarEvent[]>(
     () =>
       appointments.map((a) => ({
         id: a.id,
@@ -64,8 +73,8 @@ export default function CalendarGrid({
   );
 
   const eventPropGetter = useCallback(
-    (event: any) => {
-      const a = event.resource as Appointment;
+    (event: CalendarEvent) => {
+      const a = event.resource;
       const past = new Date(a.end_at).getTime() < Date.now();
       return {
         style: {
@@ -93,17 +102,26 @@ export default function CalendarGrid({
   }, []);
 
   const handleEventDrop = useCallback(
-    (data: { event: any; start: Date | string; end: Date | string }) => {
+    (data: EventInteractionArgs<CalendarEvent>) => {
       onEventDropOrResize(data);
     },
     [onEventDropOrResize]
   );
 
   const handleEventResize = useCallback(
-    (data: { event: any; start: Date | string; end: Date | string }) => {
+    (data: EventInteractionArgs<CalendarEvent>) => {
       onEventDropOrResize(data);
     },
     [onEventDropOrResize]
+  );
+
+  const handleViewChange = useCallback(
+    (nextView: View) => {
+      if (nextView === "day" || nextView === "week" || nextView === "month" || nextView === "agenda") {
+        onView(nextView);
+      }
+    },
+    [onView]
   );
 
   return (
@@ -117,8 +135,8 @@ export default function CalendarGrid({
         events={rbcEvents}
         date={anchor}
         onNavigate={onNavigate}
-        view={view as any}
-        onView={onView as any}
+        view={view}
+        onView={handleViewChange}
         views={["month", "week", "day"]}
         toolbar={false}
         popup
@@ -134,8 +152,8 @@ export default function CalendarGrid({
         onSelectSlot={onSelectSlot}
         onEventDrop={handleEventDrop}
         onEventResize={handleEventResize}
-        draggableAccessor={(e: any) => e.resource?.status !== "cancelled"}
-        resizableAccessor={(e: any) => e.resource?.status !== "cancelled"}
+        draggableAccessor={(e) => e.resource.status !== "cancelled"}
+        resizableAccessor={(e) => e.resource.status !== "cancelled"}
         style={{ height: "100%" }}
       />
     </div>

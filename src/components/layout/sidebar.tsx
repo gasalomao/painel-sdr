@@ -29,6 +29,7 @@ import {
   Flame,
 } from "lucide-react";
 import { useState, useEffect } from "react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { BRAND } from "@/lib/brand";
 import { isFeatureEnabledForSession } from "@/lib/saas-policy";
@@ -93,6 +94,12 @@ function isPublicStandalonePath(pathname: string | null | undefined): boolean {
   return pathname === "/login" || pathname.startsWith("/proposta/");
 }
 
+function isNavItemActive(pathname: string | null | undefined, href: string): boolean {
+  if (!pathname) return false;
+  if (href === "/") return pathname === "/";
+  return pathname === href || pathname.startsWith(href + "/");
+}
+
 function useSidebarSession(): SessionInfo | null {
   const pathname = usePathname();
   const { session, loading } = useClientSession();
@@ -128,7 +135,7 @@ async function stopImpersonateSession(): Promise<void> {
       window.location.href = "/admin/clientes";
     }
   } catch {
-    alert("Erro ao restaurar sessão.");
+    toast.error("Erro ao restaurar sessão.");
   }
 }
 
@@ -198,7 +205,7 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
               </p>
             )}
             {visibleAdmin.map((item) => {
-              const isActive = pathname === item.href || pathname.startsWith(item.href + "/");
+              const isActive = isNavItemActive(pathname, item.href);
               const ItemIcon = item.icon;
               const className = cn(styles.navLink, styles.adminLink, isActive && styles.active);
               const link = (
@@ -221,7 +228,7 @@ function SidebarContent({ collapsed, onToggle, onNavigate }: { collapsed: boolea
         )}
 
         {visibleNav.map((item) => {
-          const isActive = pathname === item.href;
+          const isActive = isNavItemActive(pathname, item.href);
           const ItemIcon = item.icon;
 
           const linkContent = (
@@ -328,7 +335,7 @@ function MobileBottomNav() {
         )}
       >
         {visibleBottomNav.map((item) => {
-          const isActive = pathname === item.href;
+          const isActive = isNavItemActive(pathname, item.href);
           const ItemIcon = item.icon;
           return (
             <Link
@@ -394,7 +401,7 @@ function MobileBottomNav() {
 
           <nav className="px-3 pb-6 space-y-1 overflow-y-auto">
             {allMobileItems.map((item) => {
-              const isActive = pathname === item.href;
+              const isActive = isNavItemActive(pathname, item.href);
               const ItemIcon = item.icon;
               return (
                 <Link

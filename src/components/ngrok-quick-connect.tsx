@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Globe, Loader2, RefreshCw, Sparkles, CheckCircle2, XCircle, AlertTriangle, Server, Laptop } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -102,10 +103,10 @@ export function NgrokQuickConnect() {
         setInput(data.url);
         await handleSave(data.url);
       } else {
-        alert("Não detectei nenhum túnel ngrok rodando localmente. Abra o ngrok com 'ngrok http 3000' e tente de novo.");
+        toast.error("Não detectei nenhum túnel ngrok rodando localmente. Abra o ngrok com 'ngrok http 3000' e tente de novo.");
       }
     } catch (err: any) {
-      alert("Erro ao detectar ngrok: " + err.message);
+      toast.error("Erro ao detectar ngrok: " + err.message);
     } finally {
       setDetecting(false);
     }
@@ -114,7 +115,7 @@ export function NgrokQuickConnect() {
   async function handleSave(forced?: string) {
     const target = (forced || input).trim();
     if (!target.startsWith("http")) {
-      alert("URL inválida — precisa começar com https://");
+      toast.error("URL inválida — precisa começar com https://");
       return;
     }
     setSaving(true);
@@ -142,10 +143,10 @@ export function NgrokQuickConnect() {
         }
       } else {
         setResult({ success: false });
-        alert("Falha ao salvar: " + (data?.error || "erro desconhecido"));
+        toast.error("Falha ao salvar: " + (data?.error || "erro desconhecido"));
       }
     } catch (err: any) {
-      alert("Erro: " + err.message);
+      toast.error("Erro: " + err.message);
     } finally {
       setSaving(false);
     }

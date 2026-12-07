@@ -20,7 +20,7 @@ import styles from "@/app/calendario/calendar.module.css";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { RadixModelOptions } from "@/components/ai-module-shared";
+import { formatModelLabel, RadixModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { cn } from "@/lib/utils";
 
@@ -103,6 +103,15 @@ export function CalendarStatusBar({
     }
   }, [isAdmin, currentModel, onModelChange]);
 
+  const selectedModelOption = modelOptions.find((m) => m.id === currentModel);
+  const currentModelLabel = savingModel
+    ? "Salvando…"
+    : selectedModelOption
+      ? formatModelLabel(selectedModelOption)
+      : currentModel
+        ? `${currentModel} (salvo)`
+        : undefined;
+
   return (
     <div className={styles.statusBar} aria-label="Contexto da agenda">
       {/* Card 1: Modelo IA (visível apenas para administradores) */}
@@ -117,7 +126,9 @@ export function CalendarStatusBar({
             </div>
             <Select value={currentModel} onValueChange={(v) => saveModel(v || "")} disabled={savingModel}>
               <SelectTrigger className={styles.modelSelect} aria-label="Modelo IA da agenda">
-                <SelectValue placeholder={savingModel ? "salvando…" : "—"} />
+                <SelectValue placeholder={savingModel ? "salvando…" : "—"}>
+                  {currentModelLabel}
+                </SelectValue>
                 {savingModel && <Loader2 className="w-3 h-3 animate-spin ml-1" />}
               </SelectTrigger>
               <SelectContent className={cn(styles.popover, "max-h-[50vh]")}>

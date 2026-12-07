@@ -53,3 +53,9 @@ body {
   color: hsl(var(--color-foreground));
   background: hsl(var(--color-background));
 }
+
+@media (max-width: 1023px) {
+  .mobile-safe-bottom {
+    padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
+}
