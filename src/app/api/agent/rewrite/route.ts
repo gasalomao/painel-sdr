@@ -6,6 +6,7 @@ import { checkTenantRateLimit } from "@/lib/saas-limits";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { getAiKeys } from "@/lib/ai-keys";
 import { startAiChat, providerOf, providerDisplayName, aiUsageFromError, addAiUsage, type AiProvider, type AiUsage } from "@/lib/ai-provider";
+import { sanitizeAgentAnswer } from "@/lib/agent-format";
 
 export async function POST(req: NextRequest) {
   // AUTH: precisa de sessão. Sem auth qualquer um queimava a Gemini API key.
@@ -90,8 +91,8 @@ export async function POST(req: NextRequest) {
     // 3. Montar Prompt do Sistema
     const customInstructions = customPrompt?.trim();
     const sys = customInstructions
-      ? `${customInstructions}\n\nDADOS DO LEAD:\n- Empresa: ${nomeEmpresa || "(não informada)"}\n- Ramo: ${ramo || "(não informado)"}\n\nMENSAGEM-BASE (template do operador):\n"""\n${baseMessage}\n"""\n\n${useWebSearch ? "Ferramenta web_search disponível: use no máximo 1x pra pegar UM detalhe relevante da empresa." : ""}\n\nDevolva APENAS a mensagem final, em PT-BR, sem aspas, sem explicação.`
-      : `Você é um SDR experiente fazendo uma primeira abordagem PROFISSIONAL via WhatsApp.\n\nDADOS DO LEAD:\n- Empresa: ${nomeEmpresa || "(não informada)"}\n- Ramo: ${ramo || "(não informado)"}\n\nMENSAGEM-BASE (template do operador):\n"""\n${baseMessage}\n"""\n\nINSTRUÇÕES:\n- Reescreva a MENSAGEM-BASE de forma natural, curta (até 3 frases), em PT-BR.\n- Mantenha o sentido original do template.\n- Personalize SUTILMENTE pra empresa/ramo (sem inventar nada).\n${useWebSearch ? "- Se útil, use a tool web_search pra confirmar UM detalhe da empresa (1 chamada no máximo). NÃO repita pesquisas." : ""}\n- Não use emojis exagerados.\n- NÃO invente dados que não tem certeza.\n- Devolva APENAS a mensagem final, sem aspas e sem explicação.`;
+      ? `${customInstructions}\n\nDADOS DO LEAD:\n- Empresa: ${nomeEmpresa || "(não informada)"}\n- Ramo: ${ramo || "(não informado)"}\n\nMENSAGEM-BASE (template do operador):\n"""\n${baseMessage}\n"""\n\n${useWebSearch ? "Ferramenta web_search disponível: use no máximo 1x pra pegar UM detalhe relevante da empresa." : ""}\n\nDevolva APENAS a mensagem final, em PT-BR, sem aspas, sem JSON, sem explicação.`
+      : `Você é um SDR experiente fazendo uma primeira abordagem PROFISSIONAL via WhatsApp.\n\nDADOS DO LEAD:\n- Empresa: ${nomeEmpresa || "(não informada)"}\n- Ramo: ${ramo || "(não informado)"}\n\nMENSAGEM-BASE (template do operador):\n"""\n${baseMessage}\n"""\n\nINSTRUÇÕES:\n- Reescreva a MENSAGEM-BASE de forma natural, curta (até 3 frases), em PT-BR.\n- Mantenha o sentido original do template.\n- Personalize SUTILMENTE pra empresa/ramo (sem inventar nada).\n${useWebSearch ? "- Se útil, use a tool web_search pra confirmar UM detalhe da empresa (1 chamada no máximo). NÃO repita pesquisas." : ""}\n- Não use emojis exagerados.\n- NÃO invente dados que não tem certeza.\n- Devolva APENAS a mensagem final, sem aspas, sem JSON e sem explicação.`;
 
     // Sessão de chat unificada (Gemini, OpenRouter ou NVIDIA, conforme o modelo).
     const session = await startAiChat({
@@ -115,7 +116,7 @@ export async function POST(req: NextRequest) {
     let tp = turn.usage.promptTokens, tc = turn.usage.completionTokens, tt = turn.usage.totalTokens;
     let tCached = turn.usage.cachedTokens || 0;
     let tCost: number | null = typeof turn.usage.costUsd === "number" ? turn.usage.costUsd : null;
-    let finalText = turn.text.replace(/^["']|["']$/g, "");
+    let finalText = sanitizeAgentAnswer(turn.text).replace(/^["']|["']$/g, "").trim();
 
     // 4. Lidar com Web Search Tool Call em lote único para todas as tool calls do turno
     const searchCalls = (turn.toolCalls || []).filter((c) => useWebSearch && c.name === "web_search");
@@ -146,7 +147,7 @@ export async function POST(req: NextRequest) {
         if (typeof turn.usage.costUsd === "number") {
           tCost = (tCost ?? 0) + turn.usage.costUsd;
         }
-        finalText = turn.text.replace(/^["']|["']$/g, "");
+        finalText = sanitizeAgentAnswer(turn.text).replace(/^["']|["']$/g, "").trim();
       } catch (toolErr: unknown) {
         const errUsage = aiUsageFromError(toolErr);
         if (errUsage) {
@@ -175,9 +176,11 @@ export async function POST(req: NextRequest) {
     });
     usageLogged = true;
 
+    const safeText = finalText || String(baseMessage).trim();
+
     return NextResponse.json({
       success: true,
-      text: finalText,
+      text: safeText,
       usage: { promptTokens: tp, completionTokens: tc, totalTokens: tt }
     });
   } catch (error: any) {

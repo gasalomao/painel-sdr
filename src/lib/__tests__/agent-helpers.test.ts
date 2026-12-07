@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, sanitizeAgentAnswer, sandboxSuppressionMessage, splitMessage, normalizeSplitIntensity, minifyPromptMaster, type FunnelStage } from "../agent-format";
+import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, sanitizeAgentAnswer, unwrapStructuredAgentReply, sandboxSuppressionMessage, splitMessage, normalizeSplitIntensity, minifyPromptMaster, type FunnelStage } from "../agent-format";
 import { calculateChunkTypingMs, calculateTypingDelayMs } from "../agent-delay";
 import { getBrazilPhoneVariants } from "../jid-utils";
 
@@ -103,6 +103,74 @@ describe("sanitizeAgentAnswer", () => {
     expect(sanitizeAgentAnswer("```\n{{nome}}\n```")).toBe("");
     expect(sanitizeAgentAnswer(" \r\n```text\r\n{{nome}}\r\n``` \r\n")).toBe("");
   });
+  test("desenrola JSON conversacional exatamente como o retorno da baidu/ernie no print (greeting/contextual_hook/cta)", () => {
+    const rawFromErnie = JSON.stringify({
+      greeting: "Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.",
+      contextual_hook:
+        "Vi as avaliações de vocês e os comentários positivos sobre o pão francês e o atendimento — parabéns! O site da padaria está no ar e com anúncios ativos, o que é ótimo. Posso enviar uma nova proposta visual e funcional para você dar uma olhadinha? Leva menos de 2 minutos para ler.",
+      cta: "Posso enviar a proposta agora?",
+    });
+    const sanitized = sanitizeAgentAnswer(rawFromErnie);
+    expect(sanitized).toBe(
+      "Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.\n\nVi as avaliações de vocês e os comentários positivos sobre o pão francês e o atendimento — parabéns! O site da padaria está no ar e com anúncios ativos, o que é ótimo. Posso enviar uma nova proposta visual e funcional para você dar uma olhadinha? Leva menos de 2 minutos para ler.\n\nPosso enviar a proposta agora?",
+    );
+    expect(sanitized).not.toContain("{");
+    expect(sanitized).not.toContain("}");
+    expect(sanitized).not.toContain('"greeting"');
+    expect(sanitized).not.toContain('"contextual_hook"');
+    expect(sanitized).not.toContain('"cta"');
+
+    const chunks = splitMessage(sanitized, 3);
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    expect(chunks[0]).toBe("Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.");
+    expect(chunks[chunks.length - 1]).toBe("Posso enviar a proposta agora?");
+    expect(chunks.every((c) => !/[{}]/.test(c) && !/"(?:greeting|contextual_hook|cta)"/.test(c))).toBe(true);
+  });
+
+  test("suporta cercas markdown ```json, vírgula sobrando, JSON truncado, wrappers, arrays e preservação de [IMAGEM:]", () => {
+    expect(sanitizeAgentAnswer("```json\n{\"message\": \"Olá, tudo bem?\"}\n```")).toBe("Olá, tudo bem?");
+    expect(sanitizeAgentAnswer('{\n  "reply": "Bom dia!",\n  "cta": "Quer ver a prévia?",\n}')).toBe(
+      "Bom dia!\n\nQuer ver a prévia?",
+    );
+    expect(
+      sanitizeAgentAnswer('{"greeting": "Oi! Tudo bem?", "contextual_hook": "Vi seu perfil no Google com ótimas notas'),
+    ).toBe("Oi! Tudo bem?\n\nVi seu perfil no Google com ótimas notas");
+    expect(sanitizeAgentAnswer('["Oi! Tudo bem?", "Posso mandar?"]')).toBe("Oi! Tudo bem?\n\nPosso mandar?");
+    expect(sanitizeAgentAnswer('{"messages": [{"text": "Oi!"}, {"text": "Tudo bem?"}]}')).toBe("Oi!\n\nTudo bem?");
+    expect(sanitizeAgentAnswer('{"response": {"greeting": "Olá!", "cta": "Vamos conversar?"}}')).toBe(
+      "Olá!\n\nVamos conversar?",
+    );
+    expect(
+      sanitizeAgentAnswer(
+        '{"thought":"cliente frio","intent":"first_contact","should_pause":false,"greeting":"Oi!","cta":"Posso enviar?"}',
+      ),
+    ).toBe("Oi!\n\nPosso enviar?");
+    expect(
+      sanitizeAgentAnswer(
+        '{"message":"Veja a foto oficial:","body":"[IMAGEM: https://cdn.loja.com/polo.jpg]"}',
+      ),
+    ).toBe("Veja a foto oficial:\n\n[IMAGEM: https://cdn.loja.com/polo.jpg]");
+  });
+
+  test("preserva texto humano normal, placeholders simples de calendário e tags [IMAGEM:] sem falso positivo", () => {
+    const calendarTemplate = "{nome}, seu horário está confirmado para às {hora}.";
+    expect(sanitizeAgentAnswer(calendarTemplate)).toBe(calendarTemplate);
+    expect(unwrapStructuredAgentReply(calendarTemplate)).toEqual({ kind: "plain", text: calendarTemplate });
+
+    const mediaTag = "[IMAGEM: https://cdn.loja.com/polo.jpg]";
+    expect(sanitizeAgentAnswer(mediaTag)).toBe(mediaTag);
+    expect(unwrapStructuredAgentReply(mediaTag)).toEqual({ kind: "plain", text: mediaTag });
+
+    const humanWithBraces = "Pode mandar assim {exemplo} que eu entendo perfeitamente.";
+    expect(sanitizeAgentAnswer(humanWithBraces)).toBe(humanWithBraces);
+  });
+
+  test("suprime tool-call JSON alucinada e payloads apenas técnicos em sanitizeAgentAnswer", () => {
+    expect(sanitizeAgentAnswer('{"name": "solicitar_previa_site", "arguments": {"empresa": "Padaria Centro"}}')).toBe("");
+    expect(sanitizeAgentAnswer('{"tool_calls": [{"name": "buscar_kb", "args": {"q": "preco"}}]}')).toBe("");
+    expect(sanitizeAgentAnswer('{"lead_status": "qualified", "priority": "high"}')).toBe("");
+    expect(sanitizeAgentAnswer('{"thought": "aguardar resposta", "should_pause": true}')).toBe("");
+  });
 });
 
 describe("resolveAgentOutput", () => {
@@ -132,6 +200,29 @@ describe("resolveAgentOutput", () => {
     expect(resolveAgentOutput(text, 0)).toEqual({ send: true, text });
   });
 
+  test("desenrola JSON conversacional da baidu/ernie antes de enviar sem retornar chaves", () => {
+    const rawFromErnie = `{
+      "greeting": "Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.",
+      "contextual_hook": "Vi as avaliações de vocês e os comentários positivos sobre o pão francês e o atendimento — parabéns!",
+      "cta": "Posso enviar a proposta agora?"
+    }`;
+    const decision = resolveAgentOutput(rawFromErnie, 0);
+    expect(decision).toEqual({
+      send: true,
+      text: "Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.\n\nVi as avaliações de vocês e os comentários positivos sobre o pão francês e o atendimento — parabéns!\n\nPosso enviar a proposta agora?",
+    });
+  });
+
+  test.each([
+    '{"name": "solicitar_previa_site", "arguments": {"empresa": "Padaria Centro"}}',
+    '{"tool": "consultar_cardapio_proposta", "params": {"ramo": "padaria"}}',
+    '{"tool_calls": [{"name": "buscar", "arguments": {}}]}',
+    '{"lead_status": "qualified", "priority": "high"}',
+    '{"thought": "aguardar resposta", "should_pause": true}',
+  ])("suprime payload técnico ou tool-call JSON alucinada (%s)", (payload) => {
+    expect(resolveAgentOutput(payload, 0)).toEqual({ send: false, suppressed: "structured_payload" });
+  });
+
   test("suprime resposta enquanto houver ferramenta pendente", () => {
     expect(resolveAgentOutput("texto parcial", 1)).toEqual({ send: false, suppressed: "tool_loop_exhausted" });
   });
@@ -142,6 +233,7 @@ describe("sandboxSuppressionMessage", () => {
     expect(sandboxSuppressionMessage("empty_output")).toBe("Resposta vazia suprimida. Nenhuma mensagem foi enviada.");
     expect(sandboxSuppressionMessage("tool_loop_exhausted")).toBe("Limite de ferramentas atingido. Nenhuma mensagem foi enviada.");
     expect(sandboxSuppressionMessage("safety_classification")).toBe("O modelo retornou uma classificação de segurança, não uma resposta de conversa. Nenhuma mensagem foi enviada. Verifique o modelo configurado; se estiver usando seleção automática, teste um modelo de chat específico.");
+    expect(sandboxSuppressionMessage("structured_payload")).toContain("dados técnicos estruturados (JSON/chamada interna)");
     expect(sandboxSuppressionMessage("unknown")).toBeNull();
   });
 });

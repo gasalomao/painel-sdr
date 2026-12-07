@@ -11,7 +11,7 @@ import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { hasInternalSecret } from "@/lib/internal-auth";
 import { shouldLogOnce } from "@/lib/webhook-security";
 import { maskJid } from "@/lib/pii";
-import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, splitMessage, normalizeSplitIntensity, minifyPromptMaster, type FunnelStage } from "@/lib/agent-format";
+import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, unwrapStructuredAgentReply, splitMessage, normalizeSplitIntensity, minifyPromptMaster, type FunnelStage } from "@/lib/agent-format";
 import { detectBotOrUraLoop, isExplicitOptOutRequest, shouldAutoPauseAfterClosing, type GuardHistoryMessage } from "@/lib/agent-guards";
 import { isLeadOptedOut, recordLeadOptOut } from "@/lib/opt-out";
 import { buildLeadJidCandidates, isInstagramJid } from "@/lib/jid-utils";
@@ -2493,7 +2493,7 @@ export async function POST(req: NextRequest) {
           fallbackModelRef: agentFallbackModelRef,
         });
         const synthTurn = await synthSession.sendUser(
-          `Resultados das ferramentas já executadas:\n${compactToolData}\n\nVocê já executou todas as ferramentas disponíveis neste turno. Responda agora diretamente ao cliente em texto claro e natural usando apenas os dados obtidos acima (sem chamar ferramentas).`,
+          `Resultados das ferramentas já executadas:\n${compactToolData}\n\nVocê já executou todas as ferramentas disponíveis neste turno. Responda agora diretamente ao cliente em texto claro e natural de conversa (nunca em JSON ou blocos de código) usando apenas os dados obtidos acima (sem chamar ferramentas).`,
         );
         totalPrompt += synthTurn.usage.promptTokens;
         totalCompletion += synthTurn.usage.completionTokens;
@@ -2559,6 +2559,7 @@ export async function POST(req: NextRequest) {
     });
     usageLogged = true;
 
+    const structuredResolution = unwrapStructuredAgentReply(finalAnswer);
     const outputDecision = resolveAgentOutput(finalAnswer, pendingToolCallsAfterSynthesis);
 
     if (!outputDecision.send && outputDecision.suppressed === "tool_loop_exhausted") {
@@ -2582,7 +2583,12 @@ export async function POST(req: NextRequest) {
       await supabase.from("webhook_logs").insert({
         instance_name: instanceName,
         client_id: clientId,
-        event: outputDecision.suppressed === "safety_classification" ? "AGENT_SAFETY_CLASSIFICATION" : "AGENT_EMPTY_OUTPUT",
+        event:
+          outputDecision.suppressed === "safety_classification"
+            ? "AGENT_SAFETY_CLASSIFICATION"
+            : outputDecision.suppressed === "structured_payload"
+              ? "AGENT_STRUCTURED_PAYLOAD"
+              : "AGENT_EMPTY_OUTPUT",
         payload: {
           agent_id: agentId,
           remote_jid: maskJid(remoteJid),
@@ -2593,6 +2599,13 @@ export async function POST(req: NextRequest) {
         created_at: new Date().toISOString(),
       }).then(() => { }, () => { });
       return NextResponse.json({ success: true, ai_responded: false, suppressed: outputDecision.suppressed });
+    }
+
+    if (structuredResolution.kind === "unwrapped") {
+      callLogs.push({
+        role: "system",
+        content: "[Sanitizer] Resposta JSON estruturada do modelo convertida automaticamente para texto natural.",
+      });
     }
 
     finalAnswer = sanitizeHallucinatedImages(outputDecision.text, validImageUrls);

@@ -22,6 +22,7 @@ import { resolveModel } from "@/lib/ai-default-model";
 import { logTokenUsage } from "@/lib/token-usage";
 import { generateText, providerOf, providerDisplayName } from "@/lib/ai-provider";
 import { getAiKeys } from "@/lib/ai-keys";
+import { sanitizeAgentAnswer } from "@/lib/agent-format";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -109,7 +110,7 @@ REGRAS ABSOLUTAS:
 4. MANTENHA conciso — WhatsApp não é e-mail. Idealmente 1-3 linhas.
 5. Use tom natural brasileiro, sem ser robótico nem formal demais.
 6. NÃO use emojis exageradamente — no máx 1 ou 2.
-7. Devolva APENAS a mensagem reescrita, sem aspas, sem comentários, sem "Aqui está:".`;
+7. Devolva APENAS a mensagem reescrita, sem aspas, sem JSON, sem comentários, sem "Aqui está:".`;
 
   const userPrompt = `Mensagem original:\n${message}\n${context ? `\n${context}` : ""}\nReescreva agora:`;
 
@@ -121,7 +122,7 @@ REGRAS ABSOLUTAS:
       geminiApiKey: keys.gemini,
       openrouterApiKey: keys.openrouter,
     });
-    const rewritten = out.text;
+    const rewritten = sanitizeAgentAnswer(out.text).replace(/^["']|["']$/g, "").trim();
 
     // Token tracking (admin gosta de saber quanto custou)
     try {

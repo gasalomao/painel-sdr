@@ -696,4 +696,113 @@ describe("POST /api/agent/process", () => {
     expect(json.testStateUpdate?.closingAutoPaused).toBe(false);
     expect(json.testStateUpdate?.closingAutoPauseReason).toBeNull();
   });
+
+  describe("blindagem contra resposta JSON estruturada (baidu/ernie e modelos preview)", () => {
+    const ernieJsonReply = JSON.stringify({
+      greeting: "Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.",
+      contextual_hook:
+        "Vi as avaliações de vocês e os comentários positivos sobre o pão francês e o atendimento — parabéns! O site da padaria está no ar e com anúncios ativos, o que é ótimo. Posso enviar uma nova proposta visual e funcional para você dar uma olhadinha? Leva menos de 2 minutos para ler.",
+      cta: "Posso enviar a proposta agora?",
+    });
+
+    it("Sandbox converte resposta JSON da baidu/ernie em balões humanos limpos e injeta regra anti-JSON no prompt", async () => {
+      state.rows.agent_settings = agentConfig({ humanize_messages: true, split_intensity: 3 });
+      state.startAiChat.mockResolvedValue({
+        provider: "openrouter",
+        modelUsed: () => "baidu/ernie-5.5-flash-preview:free",
+        sendUser: vi.fn().mockResolvedValue({
+          text: ernieJsonReply,
+          toolCalls: [],
+          usage: { promptTokens: 120, completionTokens: 90, totalTokens: 210 },
+        }),
+        sendToolResults: vi.fn(),
+      });
+
+      const response = await POST(sandboxRequest("7", { text: "oi" }) as never);
+      const json = await response.json();
+
+      expect(response.status).toBe(200);
+      expect(json.success).toBe(true);
+      expect(json.ai_responded).toBe(true);
+      expect(json.text).not.toContain("{");
+      expect(json.text).not.toContain("}");
+      expect(json.text).not.toContain('"greeting"');
+      expect(json.text).not.toContain('"contextual_hook"');
+      expect(json.text).not.toContain('"cta"');
+      expect(Array.isArray(json.chunks)).toBe(true);
+      expect(json.chunks.length).toBeGreaterThanOrEqual(3);
+      expect(json.chunks[0]).toBe("Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.");
+      expect(json.chunks[json.chunks.length - 1]).toBe("Posso enviar a proposta agora?");
+      expect(
+        Array.isArray(json.logs) &&
+          json.logs.some((entry: { content?: string }) => String(entry?.content || "").includes("[Sanitizer]")),
+      ).toBe(true);
+
+      const startOpts = state.startAiChat.mock.calls[0]?.[0] as { systemInstruction?: string } | undefined;
+      expect(startOpts?.systemInstruction).toContain("PROIBIDO responder em formato JSON");
+    });
+
+    it("Produção WhatsApp envia somente balões limpos quando o modelo responde JSON estruturado", async () => {
+      state.rows.agent_settings = agentConfig({ humanize_messages: true, split_intensity: 3 });
+      state.startAiChat.mockResolvedValue({
+        provider: "openrouter",
+        modelUsed: () => "baidu/ernie-5.5-flash-preview:free",
+        sendUser: vi.fn().mockResolvedValue({
+          text: ernieJsonReply,
+          toolCalls: [],
+          usage: { promptTokens: 120, completionTokens: 90, totalTokens: 210 },
+        }),
+        sendToolResults: vi.fn(),
+      });
+
+      const req = new Request("http://localhost/api/agent/process", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-agent-id": "7" },
+        body: JSON.stringify({ instanceName: "inst-a", remoteJid: REMOTE_JID, text: "oi", isTestMode: false }),
+      });
+      const response = await POST(req as never);
+      const json = await response.json();
+
+      expect(json).toMatchObject({ success: true, ai_responded: true });
+      expect(state.sendMessage).toHaveBeenCalled();
+      const sentTexts = state.sendMessage.mock.calls.map((c) => String(c[1] || ""));
+      expect(sentTexts[0]).toBe("Oi! Tudo bem? Aqui é a Sarah, da equipe do Salomão.");
+      expect(sentTexts[sentTexts.length - 1]).toBe("Posso enviar a proposta agora?");
+      for (const sent of sentTexts) {
+        expect(sent).not.toContain("{");
+        expect(sent).not.toContain("}");
+        expect(sent).not.toContain('"greeting"');
+        expect(sent).not.toContain('"cta"');
+      }
+    });
+
+    it("Suprime tool-call JSON alucinada antes do envio e registra AGENT_STRUCTURED_PAYLOAD", async () => {
+      state.startAiChat.mockResolvedValue({
+        provider: "openrouter",
+        modelUsed: () => "baidu/ernie-5.5-flash-preview:free",
+        sendUser: vi.fn().mockResolvedValue({
+          text: '{"name": "solicitar_previa_site", "arguments": {"empresa": "Padaria Centro"}}',
+          toolCalls: [],
+          usage: { promptTokens: 50, completionTokens: 25, totalTokens: 75 },
+        }),
+        sendToolResults: vi.fn(),
+      });
+
+      const req = new Request("http://localhost/api/agent/process", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-agent-id": "7" },
+        body: JSON.stringify({ instanceName: "inst-a", remoteJid: REMOTE_JID, text: "oi", isTestMode: false }),
+      });
+      const response = await POST(req as never);
+
+      expect(await response.json()).toEqual({
+        success: true,
+        ai_responded: false,
+        suppressed: "structured_payload",
+      });
+      expect(webhookEvents()).toContain("AGENT_STRUCTURED_PAYLOAD");
+      expect(state.sendMessage).not.toHaveBeenCalled();
+      expect(state.sendMedia).not.toHaveBeenCalled();
+    });
+  });
 });

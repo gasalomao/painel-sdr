@@ -21,7 +21,7 @@ import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
 import { webSearch, formatResultsForAI } from "@/lib/web-search";
 import { logTokenUsage } from "@/lib/token-usage";
 import { registerAiSend, registerPendingAutomatedMedia, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
-import { splitMessage } from "@/lib/agent-format";
+import { sanitizeAgentAnswer, splitMessage } from "@/lib/agent-format";
 import { isInstanceOwnedByClient } from "@/lib/tenant";
 import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
@@ -5083,7 +5083,7 @@ ${opts.baseMessage}
 
 ${opts.useWebSearch ? "Ferramenta web_search disponível: use no máximo 1x pra pegar UM detalhe relevante da empresa." : ""}
 
-Devolva APENAS a mensagem final, em PT-BR, sem aspas, sem explicação.`
+Devolva APENAS a mensagem final, em PT-BR, sem aspas, sem JSON, sem explicação.`
     : isPraiseOpener
     ? `Você é uma pessoa real iniciando um primeiro contato de alta conversão via WhatsApp (Elogio Personalizado + Pergunta Fácil de 1 Palavra).
 
@@ -5101,7 +5101,7 @@ REGRAS OBRIGATÓRIAS:
 - Linha 1: saudação + elogio sincero à empresa/avaliação no Google (sem inventar notas).
 - Linha 2: pergunta fácil de responder em 1 palavra sobre se usam site próprio ou mais Instagram e WhatsApp.
 - PROIBIDO fazer pitch de vendas, falar de serviços/preços, colocar links ou fazer críticas ao negócio.
-- Devolva APENAS a mensagem final, sem aspas e sem explicação.`
+- Devolva APENAS a mensagem final, sem aspas, sem JSON e sem explicação.`
     : isHandshake
     ? `Você é uma pessoa real iniciando um primeiro contato rápido via WhatsApp para confirmar se está falando com a empresa certa (abordagem Two-Step Handshake anti-ban).
 
@@ -5116,7 +5116,7 @@ ${opts.baseMessage}
 REGRAS OBRIGATÓRIAS:
 - Escreva APENAS 1 linha curta (máximo 12 palavras), natural como um cliente humano perguntando se é da empresa.
 - PROIBIDO fazer oferta comercial, falar de serviços, preços ou colocar links.
-- Devolva APENAS a frase final, sem aspas e sem explicação.`
+- Devolva APENAS a frase final, sem aspas, sem JSON e sem explicação.`
     : `Você é um SDR experiente fazendo uma primeira abordagem PROFISSIONAL via WhatsApp.
 
 ${intelContext}DADOS DO LEAD:
@@ -5135,7 +5135,7 @@ INSTRUÇÕES:
 ${opts.useWebSearch ? "- Se útil, use a tool web_search pra confirmar UM detalhe da empresa (1 chamada no máximo). NÃO repita pesquisas." : ""}
 - Não use emojis exagerados.
 - NÃO invente dados que não tem certeza.
-- Devolva APENAS a mensagem final, sem aspas e sem explicação.`;
+- Devolva APENAS a mensagem final, sem aspas, sem JSON e sem explicação.`;
 
   // thinkingBudget=0: geração one-shot de mensagem de disparo não precisa de
   // raciocínio em cadeia (cobrado como saída, caro). Economiza sem perder nada.
@@ -5157,7 +5157,7 @@ ${opts.useWebSearch ? "- Se útil, use a tool web_search pra confirmar UM detalh
 
   // Acumula tokens
   let tp = turn.usage.promptTokens, tc = turn.usage.completionTokens, tt = turn.usage.totalTokens;
-  let finalText = turn.text.replace(/^["']|["']$/g, "");
+  let finalText = sanitizeAgentAnswer(turn.text).replace(/^["']|["']$/g, "").trim();
 
   // Trata 1 chamada de tool (web_search) se houver
   const call = turn.toolCalls[0];
@@ -5170,7 +5170,7 @@ const results = await webSearch(q, 8);
           : "Nenhum resultado.";
       turn = await session.sendToolResults([{ name: "web_search", id: call.id, response: { results: summary } }]);
       tp += turn.usage.promptTokens; tc += turn.usage.completionTokens; tt += turn.usage.totalTokens;
-      finalText = turn.text.replace(/^["']|["']$/g, "");
+      finalText = sanitizeAgentAnswer(turn.text).replace(/^["']|["']$/g, "").trim();
     } catch {
       // mantém finalText anterior
     }
@@ -5189,7 +5189,7 @@ const results = await webSearch(q, 8);
     metadata: { useWebSearch: opts.useWebSearch, nomeEmpresa: opts.nomeEmpresa },
   });
 
-  return finalText;
+  return finalText || opts.baseMessage;
 }
 
 export interface CampaignMessagePreviewResult {

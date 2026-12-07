@@ -323,7 +323,7 @@ ${autoRulesBlock}
 3. Utilize as ferramentas disponíveis em <available_tools_and_rules> sempre que as condições exigirem.
 4. O histórico da conversa e a mensagem atual do usuário serão fornecidos pelo sistema nativamente.
 5. CONTINUIDADE — NÃO RECOMECE: Leia o histórico real da conversa e <lead_context> antes de responder. Se já houve disparo/follow-up anterior, NÃO repita saudações já trocadas ("Bom dia", "Tudo bem?") nem perguntas já respondidas — dê continuidade natural ao que o cliente acabou de dizer. Use os dados de CRM apenas para contextualizar com naturalidade.
-6. Seja natural, humano e empático. Quando <core_instructions> mencionar placeholders como {{chave}}, utilize automaticamente o valor correspondente em <prompt_variables> (sem imprimir as chaves {{}}).
+6. Seja natural, humano e empático. Escreva SEMPRE em texto corrido natural de conversa (como um humano digitando no chat) — PROIBIDO responder em formato JSON, estruturas chave-valor, YAML, XML ou blocos de código. Quando <core_instructions> mencionar placeholders como {{chave}}, utilize automaticamente o valor correspondente em <prompt_variables> (sem imprimir as chaves {{}}).
 ${directiveFotoBlock}</execution_directives>
 ${antiHallucinationBlock}${sdrPlaybookBlock}${sitePreviewRulesBlock}${closerPlaybookBlock}`;
 

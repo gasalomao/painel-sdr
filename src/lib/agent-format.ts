@@ -21,14 +21,435 @@ export type FunnelResolution = {
   skippedStages: number[];
 };
 
-export function sanitizeAgentAnswer(text: string): string {
-  return text
+const SAFETY_CLASSIFICATION_RE =
+  /(?:^|[\r\n{,])[\t "'`*_#>\-]*(?:user|response)[\t _]+safety["'`*_\t ]*:[\t "'`*_]*(?:safe|unsafe)\b/i;
+
+const METADATA_KEYS = new Set([
+  "thought",
+  "thinking",
+  "reasoning",
+  "analysis",
+  "rationale",
+  "chain_of_thought",
+  "scratchpad",
+  "internal_notes",
+  "internal_note",
+  "notes",
+  "debug",
+  "intent",
+  "detected_intent",
+  "stage",
+  "funnel_stage",
+  "step",
+  "tone",
+  "sentiment",
+  "emotion",
+  "confidence",
+  "score",
+  "status",
+  "state",
+  "action",
+  "next_action",
+  "should_pause",
+  "pause",
+  "handover",
+  "handoff",
+  "escalate",
+  "language",
+  "lang",
+  "locale",
+  "channel",
+  "platform",
+  "lead_id",
+  "session_id",
+  "agent_id",
+  "metadata",
+  "meta",
+  "tags",
+  "flags",
+  "variables",
+  "captured_variables",
+  "extracted_variables",
+  "tool",
+  "tool_name",
+  "tool_calls",
+  "tool_call",
+  "function_call",
+  "function",
+  "arguments",
+  "args",
+  "parameters",
+  "params",
+  "error",
+  "err",
+  "ok",
+  "success",
+  "type",
+  "role",
+  "sender",
+  "model",
+  "usage",
+  "provider",
+  "finish_reason",
+  "timestamp",
+  "created_at",
+  "id",
+  "uuid",
+  "reason",
+  "category",
+]);
+
+const CONVERSATIONAL_KEYS = new Set([
+  "greeting",
+  "saudacao",
+  "opening",
+  "abertura",
+  "intro",
+  "introduction",
+  "introducao",
+  "hook",
+  "contextual_hook",
+  "gancho",
+  "context",
+  "body",
+  "corpo",
+  "message",
+  "messages",
+  "mensagem",
+  "mensagens",
+  "reply",
+  "replies",
+  "resposta",
+  "respostas",
+  "response",
+  "responses",
+  "text",
+  "texto",
+  "content",
+  "conteudo",
+  "answer",
+  "pitch",
+  "offer",
+  "oferta",
+  "proposal",
+  "proposta",
+  "details",
+  "detalhes",
+  "value_prop",
+  "closing",
+  "fechamento",
+  "cta",
+  "call_to_action",
+  "chamada",
+  "question",
+  "pergunta",
+  "next_step",
+  "proximo_passo",
+  "follow_up",
+  "followup",
+  "outro",
+  "sign_off",
+  "chunks",
+  "bubbles",
+  "parts",
+  "partes",
+  "paragraphs",
+  "paragrafos",
+  "lines",
+  "linhas",
+  "final_message",
+  "mensagem_final",
+  "rewritten",
+  "rewritten_message",
+  "output",
+]);
+
+const WRAPPER_KEYS = new Set([
+  "data",
+  "result",
+  "payload",
+  "response",
+  "output",
+  "reply",
+  "message",
+  "messages",
+  "bubbles",
+  "chunks",
+  "parts",
+]);
+
+const TOOL_NAME_KEYS = new Set(["name", "tool", "tool_name", "function"]);
+const TOOL_ARGS_KEYS = new Set(["arguments", "args", "parameters", "params", "input"]);
+const TOOL_CONTAINER_KEYS = new Set(["tool_calls", "function_call", "tool_call"]);
+
+function normalizeStructuredKey(key: string): string {
+  return key.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function stripCodeFences(text: string): string {
+  return String(text || "")
     .trim()
-    .replace(/^```\w*\r?\n?/g, "")
+    .replace(/^```[\w-]*[ \t]*\r?\n?/g, "")
     .replace(/\r?\n?```$/g, "")
+    .trim();
+}
+
+function finalizeSanitizedText(text: string): string {
+  return text
     .replace(/\{\{[^}]*\}\}/g, "")
     .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isLikelyHumanSentence(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length < 2) return false;
+  if (!/[a-zA-ZÀ-ÿ]/.test(trimmed)) return false;
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return false;
+  if (/^[a-z0-9]+(?:[_:-][a-z0-9]+)+$/i.test(trimmed)) return false;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) return false;
+  if (/^\d{4}-\d{2}-\d{2}(?:T|\s|$)/.test(trimmed)) return false;
+  return /\S+\s+\S+/.test(trimmed) || /[.!?]/.test(trimmed);
+}
+
+function hasSafetyKey(value: unknown, depth = 0): boolean {
+  if (depth > 3 || value == null) return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasSafetyKey(item, depth + 1));
+  }
+  if (!isPlainRecord(value)) return false;
+  for (const [k, v] of Object.entries(value)) {
+    const norm = normalizeStructuredKey(k);
+    if (norm === "user_safety" || norm === "response_safety") return true;
+    if (hasSafetyKey(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+function isToolCallJsonObject(obj: Record<string, unknown>): boolean {
+  const normalizedKeys = Object.keys(obj).map(normalizeStructuredKey);
+  if (normalizedKeys.some((k) => CONVERSATIONAL_KEYS.has(k))) return false;
+  if (normalizedKeys.some((k) => TOOL_CONTAINER_KEYS.has(k))) return true;
+  const hasToolName = normalizedKeys.some((k) => TOOL_NAME_KEYS.has(k));
+  const hasToolArgs = normalizedKeys.some((k) => TOOL_ARGS_KEYS.has(k));
+  return hasToolName && hasToolArgs;
+}
+
+function pushUniquePart(parts: string[], candidate: string): void {
+  const trimmed = candidate.trim();
+  if (!trimmed) return;
+  if (parts.length > 0 && parts[parts.length - 1] === trimmed) return;
+  parts.push(trimmed);
+}
+
+function extractConversationalParts(
+  value: unknown,
+  parts: string[],
+  depth = 0,
+  fromConversationalKey = false,
+): void {
+  if (depth > 3 || value == null) return;
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (fromConversationalKey || isLikelyHumanSentence(trimmed)) {
+      pushUniquePart(parts, trimmed);
+    }
+    return;
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        extractConversationalParts(item, parts, depth + 1, fromConversationalKey);
+      } else if (isPlainRecord(item) && !isToolCallJsonObject(item)) {
+        extractConversationalParts(item, parts, depth + 1, fromConversationalKey);
+      }
+    }
+    return;
+  }
+
+  if (!isPlainRecord(value)) return;
+  if (isToolCallJsonObject(value)) return;
+
+  for (const [rawKey, rawVal] of Object.entries(value)) {
+    const key = normalizeStructuredKey(rawKey);
+    if (METADATA_KEYS.has(key)) continue;
+    if (rawVal == null || typeof rawVal === "boolean" || typeof rawVal === "number") continue;
+
+    const isConversational = CONVERSATIONAL_KEYS.has(key);
+    const isWrapper = WRAPPER_KEYS.has(key);
+
+    if (typeof rawVal === "string") {
+      extractConversationalParts(rawVal, parts, depth + 1, isConversational);
+    } else if (Array.isArray(rawVal)) {
+      extractConversationalParts(rawVal, parts, depth + 1, isConversational);
+    } else if (isPlainRecord(rawVal)) {
+      if (isConversational || isWrapper || !isToolCallJsonObject(rawVal)) {
+        extractConversationalParts(rawVal, parts, depth + 1, isConversational);
+      }
+    }
+  }
+}
+
+function unescapeJsonStringFragment(fragment: string): string {
+  return fragment
+    .replace(/\\"/g, '"')
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\r")
+    .replace(/\\t/g, "\t")
+    .replace(/\\\\/g, "\\");
+}
+
+function extractFallbackObjectPairs(candidate: string): { hasToolOrTechKeys: boolean; parts: string[] } {
+  const parts: string[] = [];
+  let hasToolOrTechKeys = false;
+  const seenKeys: string[] = [];
+  const pairRe = /"([a-zA-Z0-9_\s-]{1,64})"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = pairRe.exec(candidate)) !== null) {
+    const key = normalizeStructuredKey(match[1]);
+    seenKeys.push(key);
+    const decoded = unescapeJsonStringFragment(match[2]).trim();
+    if (METADATA_KEYS.has(key) || TOOL_NAME_KEYS.has(key) || TOOL_ARGS_KEYS.has(key) || TOOL_CONTAINER_KEYS.has(key)) {
+      hasToolOrTechKeys = true;
+      continue;
+    }
+    if (!decoded) continue;
+    if (CONVERSATIONAL_KEYS.has(key) || isLikelyHumanSentence(decoded)) {
+      pushUniquePart(parts, decoded);
+    } else {
+      hasToolOrTechKeys = true;
+    }
+  }
+
+  if (seenKeys.length > 0 && seenKeys.some((k) => TOOL_NAME_KEYS.has(k)) && seenKeys.some((k) => TOOL_ARGS_KEYS.has(k))) {
+    const hasConv = seenKeys.some((k) => CONVERSATIONAL_KEYS.has(k));
+    if (!hasConv) {
+      return { hasToolOrTechKeys: true, parts: [] };
+    }
+  }
+
+  return { hasToolOrTechKeys, parts };
+}
+
+function parseLooseJson(candidate: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(candidate) };
+  } catch {
+    const repaired = candidate.replace(/,\s*([}\]])/g, "$1");
+    try {
+      return { ok: true, value: JSON.parse(repaired) };
+    } catch {
+      return { ok: false };
+    }
+  }
+}
+
+export type StructuredReplyResolution =
+  | { kind: "plain"; text: string }
+  | { kind: "unwrapped"; text: string }
+  | { kind: "structured_payload" }
+  | { kind: "safety_classification" };
+
+/**
+ * Detecta e desenrola respostas estruturadas em JSON (comuns em modelos preview/free),
+ * bloqueando classificações técnicas ou tool-calls alucinadas sem afetar texto comum,
+ * placeholders de chaves simples `{nome}` ou tags `[IMAGEM: URL]`.
+ */
+export function unwrapStructuredAgentReply(rawText: string): StructuredReplyResolution {
+  const candidate = stripCodeFences(rawText);
+  if (!candidate) return { kind: "plain", text: "" };
+
+  if (SAFETY_CLASSIFICATION_RE.test(candidate)) {
+    return { kind: "safety_classification" };
+  }
+
+  const looksLikeJsonObject =
+    candidate.startsWith("{") &&
+    (candidate.endsWith("}") || /^\{\s*"[^"]+"\s*:/.test(candidate));
+  const looksLikeJsonArray = candidate.startsWith("[") && candidate.endsWith("]");
+
+  if (!looksLikeJsonObject && !looksLikeJsonArray) {
+    return { kind: "plain", text: candidate };
+  }
+
+  const parsed = parseLooseJson(candidate);
+  if (!parsed.ok) {
+    if (looksLikeJsonArray) {
+      return { kind: "plain", text: candidate };
+    }
+    if (!/^\{\s*"[^"]+"\s*:/.test(candidate)) {
+      return { kind: "plain", text: candidate };
+    }
+    const fallback = extractFallbackObjectPairs(candidate);
+    if (fallback.parts.length > 0) {
+      return { kind: "unwrapped", text: fallback.parts.join("\n\n") };
+    }
+    if (fallback.hasToolOrTechKeys) {
+      return { kind: "structured_payload" };
+    }
+    return { kind: "plain", text: candidate };
+  }
+
+  const val = parsed.value;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed ? { kind: "unwrapped", text: trimmed } : { kind: "structured_payload" };
+  }
+
+  if (hasSafetyKey(val)) {
+    return { kind: "safety_classification" };
+  }
+
+  if (Array.isArray(val)) {
+    const objItems = val.filter(isPlainRecord);
+    if (objItems.length > 0 && objItems.length === val.length && objItems.every(isToolCallJsonObject)) {
+      return { kind: "structured_payload" };
+    }
+    const parts: string[] = [];
+    for (const item of val) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed && /[a-zA-ZÀ-ÿ]/.test(trimmed) && !/^[a-z0-9]+(?:[_:-][a-z0-9]+)+$/i.test(trimmed)) {
+          pushUniquePart(parts, trimmed);
+        }
+      } else if (isPlainRecord(item) && !isToolCallJsonObject(item)) {
+        extractConversationalParts(item, parts, 1, false);
+      }
+    }
+    return parts.length > 0 ? { kind: "unwrapped", text: parts.join("\n\n") } : { kind: "structured_payload" };
+  }
+
+  if (!isPlainRecord(val)) {
+    return { kind: "structured_payload" };
+  }
+
+  if (isToolCallJsonObject(val)) {
+    return { kind: "structured_payload" };
+  }
+
+  const parts: string[] = [];
+  extractConversationalParts(val, parts, 0, false);
+  if (parts.length > 0) {
+    return { kind: "unwrapped", text: parts.join("\n\n") };
+  }
+  return { kind: "structured_payload" };
+}
+
+export function sanitizeAgentAnswer(text: string): string {
+  const resolution = unwrapStructuredAgentReply(text);
+  if (resolution.kind === "structured_payload" || resolution.kind === "safety_classification") {
+    return "";
+  }
+  return finalizeSanitizedText(resolution.text);
 }
 
 /**
@@ -48,13 +469,20 @@ export function minifyPromptMaster(prompt: string): string {
 
 export type AgentOutputDecision =
   | { send: true; text: string }
-  | { send: false; suppressed: "empty_output" | "tool_loop_exhausted" | "safety_classification" };
+  | { send: false; suppressed: "empty_output" | "tool_loop_exhausted" | "safety_classification" | "structured_payload" };
 
 export function resolveAgentOutput(text: string, pendingToolCalls: number): AgentOutputDecision {
   if (pendingToolCalls > 0) return { send: false, suppressed: "tool_loop_exhausted" };
-  const sanitized = sanitizeAgentAnswer(text);
+  const resolution = unwrapStructuredAgentReply(text);
+  if (resolution.kind === "safety_classification") {
+    return { send: false, suppressed: "safety_classification" };
+  }
+  if (resolution.kind === "structured_payload") {
+    return { send: false, suppressed: "structured_payload" };
+  }
+  const sanitized = finalizeSanitizedText(resolution.text);
   // ponytail: bloqueia rótulos conhecidos de moderadores; novas saídas técnicas exigem novos casos de teste.
-  if (/(?:^|[\r\n{,])[\t "'`*_#>\-]*(?:user|response)[\t _]+safety["'`*_\t ]*:[\t "'`*_]*(?:safe|unsafe)\b/i.test(sanitized)) {
+  if (SAFETY_CLASSIFICATION_RE.test(sanitized)) {
     return { send: false, suppressed: "safety_classification" };
   }
   return sanitized ? { send: true, text: sanitized } : { send: false, suppressed: "empty_output" };
@@ -64,6 +492,7 @@ export function sandboxSuppressionMessage(suppressed: unknown): string | null {
   if (suppressed === "empty_output") return "Resposta vazia suprimida. Nenhuma mensagem foi enviada.";
   if (suppressed === "tool_loop_exhausted") return "Limite de ferramentas atingido. Nenhuma mensagem foi enviada.";
   if (suppressed === "safety_classification") return "O modelo retornou uma classificação de segurança, não uma resposta de conversa. Nenhuma mensagem foi enviada. Verifique o modelo configurado; se estiver usando seleção automática, teste um modelo de chat específico.";
+  if (suppressed === "structured_payload") return "O modelo retornou dados técnicos estruturados (JSON/chamada interna) em vez de uma resposta de conversa. Nenhuma mensagem foi enviada. Verifique o modelo configurado ou o prompt do agente.";
   return null;
 }
 

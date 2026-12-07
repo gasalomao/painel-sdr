@@ -16,7 +16,7 @@
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
 import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
-import { splitMessage } from "@/lib/agent-format";
+import { sanitizeAgentAnswer, splitMessage } from "@/lib/agent-format";
 import {
   findOrCreateContactSession,
   persistOutgoingMessage,
@@ -524,7 +524,7 @@ Antes de escrever, faça essa análise mental (não devolva, é só pra você):
 - Se cliente já pediu pra parar / não tem interesse → escreva algo que ENCERRE com classe ("entendido, fico à disposição se mudar de ideia") em vez de mais um pitch.
 - Sem emojis exagerados (no máx 1 emoji se fizer sentido).
 - NÃO invente dados (preço, prazo, condições) que não estão no histórico.
-- Devolva APENAS a mensagem final. Sem aspas, sem markdown, sem explicação, sem rótulo.`;
+- Devolva APENAS a mensagem final. Sem aspas, sem JSON, sem markdown, sem explicação, sem rótulo.`;
 
   // thinkingBudget=0 + maxOutputTokens=280: follow-up curto economiza tokens de saída em todos os provedores.
   const { generateText, providerOf } = await import("@/lib/ai-provider");
@@ -567,7 +567,7 @@ Antes de escrever, faça essa análise mental (não devolva, é só pra você):
     metadata: { stepNumber: opts.stepNumber, nome_empresa: opts.nome_empresa },
   });
 
-  return out.text.replace(/^["']|["']$/g, "");
+  return sanitizeAgentAnswer(out.text).replace(/^["']|["']$/g, "").trim();
 }
 
 // ============================================================

@@ -3,6 +3,7 @@ import { evolution } from "@/lib/evolution";
 import * as channel from "@/lib/channel";
 import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { generateText } from "@/lib/ai-provider";
+import { sanitizeAgentAnswer } from "@/lib/agent-format";
 import { getAiKeys } from "@/lib/ai-keys";
 import { registerWarmupSend } from "@/lib/manual-send-registry";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
@@ -788,7 +789,7 @@ REGRAS OBRIGATÓRIAS:
 2. Use linguagem casual e gírias leves (ex: 'blz', 'show', 'tbm', 'vc', 'kkk', 'mano', 'cara', 'valeu').
 3. NUNCA faça ofertas comerciais, nunca fale como atendente, robô ou empresa.
 4. Mantenha coerência com as mensagens anteriores e NÃO repita frases já ditas (${avoidSample || "nenhuma"}).
-5. Devolva APENAS o texto da mensagem, sem aspas, sem explicações.`;
+5. Devolva APENAS o texto da mensagem, sem aspas, sem JSON, sem explicações.`;
 
     const userPrompt =
       history.length === 0
@@ -808,7 +809,7 @@ REGRAS OBRIGATÓRIAS:
       gatewayApiKey: keys.gatewayApiKey,
     });
 
-    const cleanText = (res.text || "").trim().replace(/^["']|["']$/g, "");
+    const cleanText = sanitizeAgentAnswer(res.text || "").replace(/^["']|["']$/g, "").trim();
     if (cleanText.length > 2) {
       if (senderInstance) recordRecentWarmupText(senderInstance, cleanText, clientId);
       return {
