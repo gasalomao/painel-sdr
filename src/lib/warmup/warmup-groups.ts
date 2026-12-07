@@ -2043,7 +2043,60 @@ export async function cleanupDeadWarmupGroups(
         for (const m of members || []) {
           if (!m?.instance_name) continue;
           const leaveKey = `${clientId}:${m.instance_name}:${dayKey}`;
-          const leavesToday = _dailyGroupLeavesPerChip.get(leaveKey) || 0;
+          let leavesToday = _dailyGroupLeavesPerChip.get(leaveKey);
+          if (leavesToday === undefined) {
+            let seedLeaves = 0;
+            try {
+              const dayStartIso = new Date(`${dayKey}T00:00:00-03:00`).toISOString();
+              const baseLogQ = supabaseAdmin
+                .from("whatsapp_warmup_logs")
+                .select("action_type, message_text, details, created_at")
+                .eq("client_id", clientId)
+                .eq("sender_instance", m.instance_name);
+              const scopedLogQ =
+                typeof (baseLogQ as unknown as { gte?: (col: string, val: string) => unknown }).gte === "function"
+                  ? (
+                      baseLogQ as unknown as {
+                        gte: (
+                          col: string,
+                          val: string
+                        ) => Promise<{
+                          data?: Array<{
+                            action_type?: string | null;
+                            message_text?: string | null;
+                            details?: Record<string, unknown> | null;
+                            created_at?: string | null;
+                          }> | null;
+                        }>;
+                      }
+                    ).gte("created_at", dayStartIso)
+                  : (baseLogQ as unknown as Promise<{
+                      data?: Array<{
+                        action_type?: string | null;
+                        message_text?: string | null;
+                        details?: Record<string, unknown> | null;
+                        created_at?: string | null;
+                      }> | null;
+                    }>);
+              const { data: leaveRows } = await scopedLogQ;
+              for (const r of leaveRows || []) {
+                const isLeaveLog =
+                  r?.action_type === "group_leave" ||
+                  (r?.action_type === "system" &&
+                    ((r?.details && typeof r.details === "object" && r.details.kind === "group_leave") ||
+                      /saiu do grupo|group_leave/i.test(String(r?.message_text || ""))));
+                if (!isLeaveLog) continue;
+                if (!r?.created_at || getBrazilDayKey(String(r.created_at)) === dayKey) {
+                  seedLeaves++;
+                }
+              }
+            } catch {
+              seedLeaves = 0;
+            }
+            leavesToday = seedLeaves;
+            _dailyGroupLeavesPerChip.set(leaveKey, leavesToday);
+            pruneMapToLimit(_dailyGroupLeavesPerChip, 3000);
+          }
           if (leavesToday >= GROUP_LEAVE_MAX_PER_CHIP_PER_DAY) {
             allMembersLeft = false;
             continue;
@@ -2066,6 +2119,14 @@ export async function cleanupDeadWarmupGroups(
               .eq("group_id", g.id)
               .eq("instance_name", m.instance_name)
               .eq("client_id", clientId);
+            await logWarmupAction({
+              client_id: clientId,
+              sender_instance: m.instance_name,
+              receiver_instance: g.name || g.group_jid,
+              message_text: `🚪 Chip ${m.instance_name} saiu do grupo silencioso (${g.group_jid})`,
+              action_type: "system",
+              details: { kind: "group_leave", group_id: g.id, group_jid: g.group_jid },
+            }).catch(() => {});
           } else {
             allMembersLeft = false;
           }

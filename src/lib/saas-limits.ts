@@ -3,6 +3,8 @@
  * de IA (tokens/USD) e rate-limit por tenant — zero DB migration via `app_settings`.
  */
 
+import net from "node:net";
+import tls from "node:tls";
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import {
@@ -15,17 +17,198 @@ import {
 
 const LIMITS_KEY_PREFIX = "saas_limits:";
 const CACHE_TTL_MS = 60_000;
+const NEAR_LIMIT_RATIO = 0.8;
 const RATE_LIMIT_MAX_KEYS = 5_000;
 const CACHE_MAX_ENTRIES = 2_000;
+const REDIS_QUOTA_PREFIX = "sdr:ai_quota:";
+const REDIS_IO_TIMEOUT_MS = 2_000;
+
+export type SaasRedisExecutor = (
+  args: string[],
+  timeoutMs?: number,
+) => Promise<string | number | null>;
+
+interface MonthlyUsageCacheEntry {
+  monthKey: string;
+  tokens: number;
+  usd: number;
+  dbBaseTokens: number;
+  dbBaseUsd: number;
+  localDeltaTokens: number;
+  localDeltaUsd: number;
+  at: number;
+}
 
 const limitsCache = new Map<string, { value: SaasTenantLimits; at: number }>();
 const adminFlagCache = new Map<string, { isAdmin: boolean; at: number }>();
 const activeFlagCache = new Map<string, { isActive: boolean; at: number }>();
-const monthlyUsageCache = new Map<
-  string,
-  { monthKey: string; tokens: number; usd: number; at: number }
->();
+const monthlyUsageCache = new Map<string, MonthlyUsageCacheEntry>();
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
+const quotaMutexes = new Map<string, Promise<unknown>>();
+let _customRedisExecutor: SaasRedisExecutor | null = null;
+
+export function setSaasLimitsRedisExecutorForTests(executor: SaasRedisExecutor | null): void {
+  _customRedisExecutor = executor;
+}
+
+function encodeRespCommand(args: string[]): Buffer {
+  const parts: string[] = [`*${args.length}\r\n`];
+  for (const arg of args) {
+    const str = String(arg);
+    parts.push(`$${Buffer.byteLength(str, "utf8")}\r\n${str}\r\n`);
+  }
+  return Buffer.from(parts.join(""), "utf8");
+}
+
+function parseRespReply(raw: string): {
+  complete: boolean;
+  value: string | number | null;
+  error?: string;
+} {
+  if (!raw) return { complete: false, value: null };
+  const firstCrlf = raw.indexOf("\r\n");
+  if (firstCrlf === -1) return { complete: false, value: null };
+
+  const prefix = raw[0];
+  const line = raw.slice(1, firstCrlf);
+
+  if (prefix === "+") return { complete: true, value: line };
+  if (prefix === "-") return { complete: true, value: null, error: line };
+  if (prefix === ":") return { complete: true, value: Number(line) };
+  if (prefix === "$") {
+    const len = Number(line);
+    if (len === -1) return { complete: true, value: null };
+    const bodyStart = firstCrlf + 2;
+    if (raw.length < bodyStart + len + 2) return { complete: false, value: null };
+    return { complete: true, value: raw.slice(bodyStart, bodyStart + len) };
+  }
+  return { complete: true, value: null, error: `Unexpected RESP reply: ${raw.slice(0, 40)}` };
+}
+
+async function runNativeRedisCommand(
+  redisUrl: string,
+  args: string[],
+  timeoutMs = REDIS_IO_TIMEOUT_MS,
+): Promise<string | number | null> {
+  const parsed = new URL(redisUrl);
+  const useTls = parsed.protocol === "rediss:";
+  const host = parsed.hostname || "127.0.0.1";
+  const port = Number(parsed.port || (useTls ? 6380 : 6379));
+  const password = parsed.password ? decodeURIComponent(parsed.password) : "";
+  const username = parsed.username ? decodeURIComponent(parsed.username) : "";
+  const dbIndex =
+    parsed.pathname && parsed.pathname.length > 1 ? Number(parsed.pathname.slice(1)) : 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const socket = useTls
+      ? tls.connect({ host, port, servername: host })
+      : net.createConnection({ host, port });
+
+    const finish = (err: Error | null, value?: string | number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(value ?? null);
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Redis timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const commands: string[][] = [];
+    if (password) {
+      commands.push(username ? ["AUTH", username, password] : ["AUTH", password]);
+    }
+    if (Number.isInteger(dbIndex) && dbIndex > 0) {
+      commands.push(["SELECT", String(dbIndex)]);
+    }
+    commands.push(args);
+
+    let stepIdx = 0;
+    let buffer = "";
+
+    const sendNext = () => {
+      const cmd = commands[stepIdx];
+      if (!cmd) {
+        finish(null, null);
+        return;
+      }
+      buffer = "";
+      socket.write(encodeRespCommand(cmd));
+    };
+
+    socket.once("error", (err) => finish(err));
+    socket.once(useTls ? "secureConnect" : "connect", () => {
+      sendNext();
+    });
+
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const reply = parseRespReply(buffer);
+      if (!reply.complete) return;
+      if (reply.error) {
+        finish(new Error(`Redis error: ${reply.error}`));
+        return;
+      }
+      stepIdx++;
+      if (stepIdx >= commands.length) {
+        finish(null, reply.value);
+      } else {
+        sendNext();
+      }
+    });
+  });
+}
+
+function hasRedisConfigured(): boolean {
+  return Boolean(_customRedisExecutor || String(process.env.REDIS_URL || "").trim());
+}
+
+async function execRedis(
+  args: string[],
+): Promise<{ available: boolean; value?: string | number | null }> {
+  if (_customRedisExecutor) {
+    try {
+      const value = await _customRedisExecutor(args, REDIS_IO_TIMEOUT_MS);
+      return { available: true, value };
+    } catch {
+      return { available: false };
+    }
+  }
+
+  const redisUrl = String(process.env.REDIS_URL || "").trim();
+  if (!redisUrl) return { available: false };
+
+  try {
+    const value = await runNativeRedisCommand(redisUrl, args, REDIS_IO_TIMEOUT_MS);
+    return { available: true, value };
+  } catch {
+    return { available: false };
+  }
+}
+
+async function withTenantQuotaMutex<T>(clientId: string, fn: () => Promise<T>): Promise<T> {
+  const key = clientId || "__default__";
+  const prev = quotaMutexes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  quotaMutexes.set(key, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (quotaMutexes.get(key) === current) {
+      quotaMutexes.delete(key);
+    }
+  }
+}
 
 function hasDb(): boolean {
   return Boolean(supabaseAdmin && typeof supabaseAdmin.from === "function");
@@ -67,6 +250,15 @@ export function resetSaasLimitsStateForTests(): void {
   activeFlagCache.clear();
   monthlyUsageCache.clear();
   rateLimitBuckets.clear();
+  quotaMutexes.clear();
+}
+
+export function invalidateMonthlyUsageCache(clientId?: string): void {
+  if (!clientId) {
+    monthlyUsageCache.clear();
+    return;
+  }
+  monthlyUsageCache.delete(clientId);
 }
 
 const DEFAULT_USAGE_PAGE_SIZE = 1_000;
@@ -464,40 +656,24 @@ function currentUtcMonthKey(nowMs = Date.now()): string {
   return `${y}-${m}`;
 }
 
-export function recordTenantUsageDelta(
-  clientId: string | null | undefined,
-  tokens: number,
-  costUsd?: number | null,
-  nowMs = Date.now(),
-): void {
-  const cleanId = String(clientId || "").trim();
-  if (!cleanId || !Number.isFinite(tokens) || tokens <= 0) return;
-
-  const monthKey = currentUtcMonthKey(nowMs);
-  const existing = monthlyUsageCache.get(cleanId);
-  if (!existing || existing.monthKey !== monthKey) {
-    return;
-  }
-
-  existing.tokens += Math.max(0, Math.floor(tokens));
-  if (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0) {
-    existing.usd += costUsd;
-  }
+function monthlyQuotaTtlSeconds(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  const nextMonthStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0, 0);
+  return Math.max(86_400, Math.ceil((nextMonthStartMs - nowMs) / 1000) + 86_400);
 }
 
-export async function getTenantMonthlyAiUsage(
-  clientId: string,
-  nowMs = Date.now(),
+function redisQuotaKeys(clientId: string, monthKey: string): { tokensKey: string; usdKey: string } {
+  return {
+    tokensKey: `${REDIS_QUOTA_PREFIX}tokens:${clientId}:${monthKey}`,
+    usdKey: `${REDIS_QUOTA_PREFIX}usd:${clientId}:${monthKey}`,
+  };
+}
+
+async function queryTenantMonthlyAiUsageFromDb(
+  cleanId: string,
+  monthKey: string,
 ): Promise<{ tokens: number; usd: number; error?: boolean }> {
-  const cleanId = String(clientId || "").trim();
   if (!cleanId || !hasDb()) return { tokens: 0, usd: 0, error: true };
-
-  const monthKey = currentUtcMonthKey(nowMs);
-  const cached = monthlyUsageCache.get(cleanId);
-  if (cached && cached.monthKey === monthKey && nowMs - cached.at < CACHE_TTL_MS) {
-    return { tokens: cached.tokens, usd: cached.usd };
-  }
-
   try {
     const monthStartIso = `${monthKey}-01T00:00:00.000Z`;
 
@@ -516,10 +692,10 @@ export async function getTenantMonthlyAiUsage(
             if (row.total_tokens !== undefined || row.total_cost_usd !== undefined) {
               const t = Number(row.total_tokens || 0);
               const c = Number(row.total_cost_usd || 0);
-              const tokens = Number.isFinite(t) && t > 0 ? t : 0;
-              const usd = Number.isFinite(c) && c > 0 ? c : 0;
-              setBounded(monthlyUsageCache, cleanId, { monthKey, tokens, usd, at: nowMs });
-              return { tokens, usd };
+              return {
+                tokens: Number.isFinite(t) && t > 0 ? t : 0,
+                usd: Number.isFinite(c) && c > 0 ? c : 0,
+              };
             }
           }
         }
@@ -549,11 +725,217 @@ export async function getTenantMonthlyAiUsage(
       if (Number.isFinite(c) && c > 0) usd += c;
     }
 
-    setBounded(monthlyUsageCache, cleanId, { monthKey, tokens, usd, at: nowMs });
     return { tokens, usd };
   } catch {
     return { tokens: 0, usd: 0, error: true };
   }
+}
+
+async function ensureRedisMonthlySeeded(
+  cleanId: string,
+  monthKey: string,
+  ttlSec: number,
+): Promise<{ available: boolean; tokens: number; usd: number; error?: boolean }> {
+  if (!hasRedisConfigured()) return { available: false, tokens: 0, usd: 0 };
+  const { tokensKey, usdKey } = redisQuotaKeys(cleanId, monthKey);
+  const [tokGet, usdGet] = await Promise.all([
+    execRedis(["GET", tokensKey]),
+    execRedis(["GET", usdKey]),
+  ]);
+  if (!tokGet.available || !usdGet.available) {
+    return { available: false, tokens: 0, usd: 0 };
+  }
+  if (tokGet.value !== null && tokGet.value !== undefined && usdGet.value !== null && usdGet.value !== undefined) {
+    const t = Number(tokGet.value || 0);
+    const u = Number(usdGet.value || 0);
+    return {
+      available: true,
+      tokens: Number.isFinite(t) && t > 0 ? t : 0,
+      usd: Number.isFinite(u) && u > 0 ? u : 0,
+    };
+  }
+
+  const db = await queryTenantMonthlyAiUsageFromDb(cleanId, monthKey);
+  if (db.error) {
+    return { available: true, tokens: 0, usd: 0, error: true };
+  }
+
+  const seedTokens = Math.max(0, Math.floor(db.tokens));
+  const seedUsd = Math.max(0, db.usd);
+  if (tokGet.value === null || tokGet.value === undefined) {
+    const setRes = await execRedis(["SET", tokensKey, String(seedTokens), "NX", "EX", String(ttlSec)]);
+    if (!setRes.available) return { available: false, tokens: 0, usd: 0 };
+  }
+  if (usdGet.value === null || usdGet.value === undefined) {
+    const setRes = await execRedis(["SET", usdKey, String(seedUsd), "NX", "EX", String(ttlSec)]);
+    if (!setRes.available) return { available: false, tokens: 0, usd: 0 };
+  }
+
+  const [tokAfter, usdAfter] = await Promise.all([
+    execRedis(["GET", tokensKey]),
+    execRedis(["GET", usdKey]),
+  ]);
+  if (!tokAfter.available || !usdAfter.available) {
+    return { available: false, tokens: 0, usd: 0 };
+  }
+  const finalT = Number(tokAfter.value ?? seedTokens);
+  const finalU = Number(usdAfter.value ?? seedUsd);
+  return {
+    available: true,
+    tokens: Number.isFinite(finalT) && finalT > 0 ? finalT : 0,
+    usd: Number.isFinite(finalU) && finalU > 0 ? finalU : 0,
+  };
+}
+
+function syncMonthlyUsageCache(
+  cleanId: string,
+  monthKey: string,
+  tokens: number,
+  usd: number,
+  nowMs: number,
+): void {
+  setBounded(monthlyUsageCache, cleanId, {
+    monthKey,
+    tokens,
+    usd,
+    dbBaseTokens: tokens,
+    dbBaseUsd: usd,
+    localDeltaTokens: 0,
+    localDeltaUsd: 0,
+    at: nowMs,
+  });
+}
+
+async function applyRedisUsageDelta(
+  cleanId: string,
+  monthKey: string,
+  addTokens: number,
+  addUsd: number,
+  nowMs: number,
+): Promise<void> {
+  if (!hasRedisConfigured()) return;
+  const ttlSec = monthlyQuotaTtlSeconds(nowMs);
+  const { tokensKey, usdKey } = redisQuotaKeys(cleanId, monthKey);
+  const [tokGet, usdGet] = await Promise.all([
+    execRedis(["GET", tokensKey]),
+    execRedis(["GET", usdKey]),
+  ]);
+  if (!tokGet.available || !usdGet.available) return;
+
+  if (tokGet.value === null || tokGet.value === undefined || usdGet.value === null || usdGet.value === undefined) {
+    // Se Redis ainda não estava semeado, invalida cache local para próxima checagem ler do DB/Redis.
+    monthlyUsageCache.delete(cleanId);
+    return;
+  }
+
+  let nextTokens = Number(tokGet.value || 0);
+  let nextUsd = Number(usdGet.value || 0);
+  if (addTokens > 0) {
+    const incTok = await execRedis(["INCRBY", tokensKey, String(addTokens)]);
+    if (incTok.available && incTok.value !== null && incTok.value !== undefined) {
+      nextTokens = Number(incTok.value);
+      await execRedis(["EXPIRE", tokensKey, String(ttlSec)]);
+    }
+  }
+  if (addUsd > 0) {
+    const incUsd = await execRedis(["INCRBYFLOAT", usdKey, String(addUsd)]);
+    if (incUsd.available && incUsd.value !== null && incUsd.value !== undefined) {
+      nextUsd = Number(incUsd.value);
+      await execRedis(["EXPIRE", usdKey, String(ttlSec)]);
+    }
+  }
+  syncMonthlyUsageCache(
+    cleanId,
+    monthKey,
+    Number.isFinite(nextTokens) && nextTokens > 0 ? nextTokens : 0,
+    Number.isFinite(nextUsd) && nextUsd > 0 ? nextUsd : 0,
+    nowMs,
+  );
+}
+
+export function recordTenantUsageDelta(
+  clientId: string | null | undefined,
+  tokens: number,
+  costUsd?: number | null,
+  nowMs = Date.now(),
+): void {
+  const cleanId = String(clientId || "").trim();
+  if (!cleanId || !Number.isFinite(tokens) || tokens <= 0) return;
+
+  const monthKey = currentUtcMonthKey(nowMs);
+  const addTokens = Math.max(0, Math.floor(tokens));
+  const addUsd =
+    typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+
+  const existing = monthlyUsageCache.get(cleanId);
+  if (existing && existing.monthKey === monthKey) {
+    existing.localDeltaTokens += addTokens;
+    existing.localDeltaUsd += addUsd;
+    existing.tokens += addTokens;
+    existing.usd += addUsd;
+  }
+
+  if (hasRedisConfigured()) {
+    void applyRedisUsageDelta(cleanId, monthKey, addTokens, addUsd, nowMs);
+  }
+}
+
+export async function getTenantMonthlyAiUsage(
+  clientId: string,
+  nowMs = Date.now(),
+  options?: { bypassCache?: boolean },
+): Promise<{ tokens: number; usd: number; error?: boolean }> {
+  const cleanId = String(clientId || "").trim();
+  if (!cleanId || !hasDb()) return { tokens: 0, usd: 0, error: true };
+
+  const monthKey = currentUtcMonthKey(nowMs);
+
+  if (hasRedisConfigured()) {
+    const seeded = await ensureRedisMonthlySeeded(cleanId, monthKey, monthlyQuotaTtlSeconds(nowMs));
+    if (seeded.available) {
+      if (seeded.error) return { tokens: 0, usd: 0, error: true };
+      syncMonthlyUsageCache(cleanId, monthKey, seeded.tokens, seeded.usd, nowMs);
+      return { tokens: seeded.tokens, usd: seeded.usd };
+    }
+  }
+
+  const cached = monthlyUsageCache.get(cleanId);
+  if (
+    !options?.bypassCache &&
+    cached &&
+    cached.monthKey === monthKey &&
+    nowMs - cached.at < CACHE_TTL_MS
+  ) {
+    return { tokens: cached.tokens, usd: cached.usd };
+  }
+
+  const db = await queryTenantMonthlyAiUsageFromDb(cleanId, monthKey);
+  if (db.error) {
+    return { tokens: 0, usd: 0, error: true };
+  }
+
+  const sameWindow = Boolean(
+    cached && cached.monthKey === monthKey && nowMs - cached.at < CACHE_TTL_MS,
+  );
+  const localTargetTokens = sameWindow ? cached!.dbBaseTokens + cached!.localDeltaTokens : 0;
+  const localTargetUsd = sameWindow ? cached!.dbBaseUsd + cached!.localDeltaUsd : 0;
+  const preserveLocalTokens = sameWindow && db.tokens < localTargetTokens;
+  const preserveLocalUsd = sameWindow && db.usd < localTargetUsd;
+
+  const tokens = preserveLocalTokens ? localTargetTokens : db.tokens;
+  const usd = preserveLocalUsd ? localTargetUsd : db.usd;
+
+  setBounded(monthlyUsageCache, cleanId, {
+    monthKey,
+    tokens,
+    usd,
+    dbBaseTokens: preserveLocalTokens ? cached!.dbBaseTokens : db.tokens,
+    dbBaseUsd: preserveLocalUsd ? cached!.dbBaseUsd : db.usd,
+    localDeltaTokens: preserveLocalTokens ? cached!.localDeltaTokens : 0,
+    localDeltaUsd: preserveLocalUsd ? cached!.localDeltaUsd : 0,
+    at: nowMs,
+  });
+  return { tokens, usd };
 }
 
 export async function getAllTenantsMonthlyUsage(
@@ -586,12 +968,7 @@ export async function getAllTenantsMonthlyUsage(
       if (Number.isFinite(c) && c > 0) out[cid].usd += c;
     }
     for (const cid of cleanIds) {
-      setBounded(monthlyUsageCache, cid, {
-        monthKey,
-        tokens: out[cid].tokens,
-        usd: out[cid].usd,
-        at: nowMs,
-      });
+      syncMonthlyUsageCache(cid, monthKey, out[cid].tokens, out[cid].usd, nowMs);
     }
   } catch {
     // non-fatal
@@ -706,6 +1083,227 @@ export async function logAdminAudit(params: {
   }
 }
 
+function buildQuotaExceededReason(
+  usage: { tokens: number; usd: number },
+  limits: SaasTenantLimits,
+  mode: "check" | "reserve",
+): string | null {
+  if (limits.monthly_token_limit !== null) {
+    const exceeded =
+      mode === "reserve"
+        ? usage.tokens > limits.monthly_token_limit
+        : usage.tokens >= limits.monthly_token_limit;
+    if (exceeded) {
+      return `Cota mensal de tokens IA atingida (${usage.tokens.toLocaleString("pt-BR")} / ${limits.monthly_token_limit.toLocaleString("pt-BR")}).`;
+    }
+  }
+  if (limits.monthly_usd_limit !== null) {
+    const exceeded =
+      mode === "reserve"
+        ? usage.usd > limits.monthly_usd_limit + 1e-9
+        : usage.usd >= limits.monthly_usd_limit;
+    if (exceeded) {
+      return `Limite mensal de consumo IA atingido (\$${usage.usd.toFixed(2)} / \$${limits.monthly_usd_limit.toFixed(2)}).`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reserva cota mensal de IA de forma atômica antes da chamada ao provedor.
+ * - Com Redis: usa `INCRBY` / `INCRBYFLOAT` + TTL mensal e faz rollback automático se exceder o teto.
+ * - Sem Redis: serializa por tenant via mutex e consulta o DB sem depender de cache stale de 60s.
+ */
+export async function reserveTenantAiQuota(
+  clientId: string,
+  options: {
+    tokens?: number;
+    usd?: number;
+    isAdmin?: boolean;
+    nowMs?: number;
+  } = {},
+): Promise<{
+  allowed: boolean;
+  reason?: string;
+  usage: { tokens: number; usd: number };
+  limits: SaasTenantLimits;
+  reserved?: { tokens: number; usd: number };
+  backend: "redis" | "db_mutex" | "admin_bypass" | "unlimited";
+}> {
+  if (options.isAdmin) {
+    const unlimited = { ...SAAS_PLAN_PRESETS.unlimited };
+    return {
+      allowed: true,
+      usage: { tokens: 0, usd: 0 },
+      limits: unlimited,
+      backend: "admin_bypass",
+    };
+  }
+
+  const cleanId = String(clientId || "").trim();
+  const nowMs = options.nowMs ?? Date.now();
+  const limits = await getTenantSaasLimits(cleanId, false);
+  const needsUsageCheck =
+    limits.monthly_token_limit !== null || limits.monthly_usd_limit !== null;
+  if (!needsUsageCheck) {
+    return {
+      allowed: true,
+      usage: { tokens: 0, usd: 0 },
+      limits,
+      backend: "unlimited",
+    };
+  }
+
+  const reserveTokens = Math.max(0, Math.floor(Number(options.tokens || 0)));
+  const rawUsd = Number(options.usd || 0);
+  const reserveUsd = Number.isFinite(rawUsd) && rawUsd > 0 ? rawUsd : 0;
+  const monthKey = currentUtcMonthKey(nowMs);
+  const ttlSec = monthlyQuotaTtlSeconds(nowMs);
+
+  if (cleanId && hasDb() && hasRedisConfigured()) {
+    const seeded = await ensureRedisMonthlySeeded(cleanId, monthKey, ttlSec);
+    if (seeded.available) {
+      if (seeded.error) {
+        return {
+          allowed: false,
+          reason:
+            "Não foi possível verificar a cota mensal de IA no momento. Execução bloqueada por segurança.",
+          usage: { tokens: 0, usd: 0 },
+          limits,
+          backend: "redis",
+        };
+      }
+
+      const { tokensKey, usdKey } = redisQuotaKeys(cleanId, monthKey);
+      let currentTokens = seeded.tokens;
+      let currentUsd = seeded.usd;
+      let incrementedTokens = false;
+      let incrementedUsd = false;
+
+      if (reserveTokens > 0) {
+        const incTok = await execRedis(["INCRBY", tokensKey, String(reserveTokens)]);
+        if (incTok.available && incTok.value !== null && incTok.value !== undefined) {
+          currentTokens = Number(incTok.value);
+          incrementedTokens = true;
+          await execRedis(["EXPIRE", tokensKey, String(ttlSec)]);
+        } else {
+          incrementedTokens = false;
+        }
+      }
+
+      if (reserveUsd > 0 && (reserveTokens === 0 || incrementedTokens)) {
+        const incUsd = await execRedis(["INCRBYFLOAT", usdKey, String(reserveUsd)]);
+        if (incUsd.available && incUsd.value !== null && incUsd.value !== undefined) {
+          currentUsd = Number(incUsd.value);
+          incrementedUsd = true;
+          await execRedis(["EXPIRE", usdKey, String(ttlSec)]);
+        }
+      }
+
+      if (
+        (reserveTokens === 0 || incrementedTokens) &&
+        (reserveUsd === 0 || incrementedUsd)
+      ) {
+        const nextUsage = {
+          tokens: Number.isFinite(currentTokens) && currentTokens > 0 ? currentTokens : 0,
+          usd: Number.isFinite(currentUsd) && currentUsd > 0 ? currentUsd : 0,
+        };
+        const mode = reserveTokens > 0 || reserveUsd > 0 ? "reserve" : "check";
+        const exceededReason = buildQuotaExceededReason(nextUsage, limits, mode);
+
+        if (exceededReason) {
+          let rolledTokens = nextUsage.tokens;
+          let rolledUsd = nextUsage.usd;
+          if (incrementedTokens) {
+            const decTok = await execRedis(["DECRBY", tokensKey, String(reserveTokens)]);
+            rolledTokens =
+              decTok.available && decTok.value !== null && decTok.value !== undefined
+                ? Math.max(0, Number(decTok.value))
+                : Math.max(0, nextUsage.tokens - reserveTokens);
+          }
+          if (incrementedUsd) {
+            const decUsd = await execRedis(["INCRBYFLOAT", usdKey, String(-reserveUsd)]);
+            rolledUsd =
+              decUsd.available && decUsd.value !== null && decUsd.value !== undefined
+                ? Math.max(0, Number(decUsd.value))
+                : Math.max(0, nextUsage.usd - reserveUsd);
+          }
+          const rolledUsage = { tokens: rolledTokens, usd: rolledUsd };
+          syncMonthlyUsageCache(cleanId, monthKey, rolledUsage.tokens, rolledUsage.usd, nowMs);
+          return {
+            allowed: false,
+            reason: exceededReason,
+            usage: rolledUsage,
+            limits,
+            backend: "redis",
+          };
+        }
+
+        syncMonthlyUsageCache(cleanId, monthKey, nextUsage.tokens, nextUsage.usd, nowMs);
+        return {
+          allowed: true,
+          usage: nextUsage,
+          limits,
+          reserved: { tokens: reserveTokens, usd: reserveUsd },
+          backend: "redis",
+        };
+      }
+
+      // Rollback parcial se apenas um comando Redis completou antes de falha transitória
+      if (incrementedTokens) {
+        await execRedis(["DECRBY", tokensKey, String(reserveTokens)]);
+      }
+      if (incrementedUsd) {
+        await execRedis(["INCRBYFLOAT", usdKey, String(-reserveUsd)]);
+      }
+      monthlyUsageCache.delete(cleanId);
+    }
+  }
+
+  return withTenantQuotaMutex(cleanId, async () => {
+    const usageResult = await getTenantMonthlyAiUsage(cleanId, nowMs, { bypassCache: true });
+    const usage = { tokens: usageResult.tokens, usd: usageResult.usd };
+    if (usageResult.error) {
+      return {
+        allowed: false,
+        reason:
+          "Não foi possível verificar a cota mensal de IA no momento. Execução bloqueada por segurança.",
+        usage,
+        limits,
+        backend: "db_mutex",
+      };
+    }
+
+    const projectedUsage = {
+      tokens: usage.tokens + reserveTokens,
+      usd: usage.usd + reserveUsd,
+    };
+    const mode = reserveTokens > 0 || reserveUsd > 0 ? "reserve" : "check";
+    const exceededReason = buildQuotaExceededReason(projectedUsage, limits, mode);
+    if (exceededReason) {
+      return {
+        allowed: false,
+        reason: exceededReason,
+        usage,
+        limits,
+        backend: "db_mutex",
+      };
+    }
+
+    if (reserveTokens > 0 || reserveUsd > 0) {
+      recordTenantUsageDelta(cleanId, reserveTokens, reserveUsd, nowMs);
+    }
+
+    return {
+      allowed: true,
+      usage: projectedUsage,
+      limits,
+      reserved: { tokens: reserveTokens, usd: reserveUsd },
+      backend: "db_mutex",
+    };
+  });
+}
+
 export async function checkTenantAiQuota(
   clientId: string,
   isAdmin = false,
@@ -721,44 +1319,55 @@ export async function checkTenantAiQuota(
     return { allowed: true, usage: { tokens: 0, usd: 0 }, limits: unlimited };
   }
 
-  const limits = await getTenantSaasLimits(clientId, false);
+  const cleanId = String(clientId || "").trim();
+  const limits = await getTenantSaasLimits(cleanId, false);
   const needsUsageCheck =
     limits.monthly_token_limit !== null || limits.monthly_usd_limit !== null;
   if (!needsUsageCheck) {
     return { allowed: true, usage: { tokens: 0, usd: 0 }, limits };
   }
 
-  const usageResult = await getTenantMonthlyAiUsage(clientId, nowMs);
-  const usage = { tokens: usageResult.tokens, usd: usageResult.usd };
+  return withTenantQuotaMutex(cleanId, async () => {
+    const monthKey = currentUtcMonthKey(nowMs);
+    const cached = monthlyUsageCache.get(cleanId);
+    const nearTokenCap =
+      limits.monthly_token_limit !== null &&
+      cached &&
+      cached.monthKey === monthKey &&
+      cached.tokens >= limits.monthly_token_limit * NEAR_LIMIT_RATIO;
+    const nearUsdCap =
+      limits.monthly_usd_limit !== null &&
+      cached &&
+      cached.monthKey === monthKey &&
+      cached.usd >= limits.monthly_usd_limit * NEAR_LIMIT_RATIO;
 
-  if (usageResult.error) {
-    return {
-      allowed: false,
-      reason: "Não foi possível verificar a cota mensal de IA no momento. Execução bloqueada por segurança.",
-      usage,
-      limits,
-    };
-  }
+    const usageResult = await getTenantMonthlyAiUsage(cleanId, nowMs, {
+      bypassCache: Boolean(nearTokenCap || nearUsdCap),
+    });
+    const usage = { tokens: usageResult.tokens, usd: usageResult.usd };
 
-  if (limits.monthly_token_limit !== null && usage.tokens >= limits.monthly_token_limit) {
-    return {
-      allowed: false,
-      reason: `Cota mensal de tokens IA atingida (${usage.tokens.toLocaleString("pt-BR")} / ${limits.monthly_token_limit.toLocaleString("pt-BR")}).`,
-      usage,
-      limits,
-    };
-  }
+    if (usageResult.error) {
+      return {
+        allowed: false,
+        reason:
+          "Não foi possível verificar a cota mensal de IA no momento. Execução bloqueada por segurança.",
+        usage,
+        limits,
+      };
+    }
 
-  if (limits.monthly_usd_limit !== null && usage.usd >= limits.monthly_usd_limit) {
-    return {
-      allowed: false,
-      reason: `Limite mensal de consumo IA atingido (\$${usage.usd.toFixed(2)} / \$${limits.monthly_usd_limit.toFixed(2)}).`,
-      usage,
-      limits,
-    };
-  }
+    const exceededReason = buildQuotaExceededReason(usage, limits, "check");
+    if (exceededReason) {
+      return {
+        allowed: false,
+        reason: exceededReason,
+        usage,
+        limits,
+      };
+    }
 
-  return { allowed: true, usage, limits };
+    return { allowed: true, usage, limits };
+  });
 }
 
 export function checkTenantRateLimit(

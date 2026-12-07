@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomInt } from "node:crypto";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { getEffectiveStatus, isGroupJid } from "@/lib/bot-status";
 import { leadRowToTemplateContext, renderTemplate } from "@/lib/template-vars";
@@ -229,23 +230,37 @@ async function stealExpiredChatBufferLock(
   return !retry.error;
 }
 
+function createChatBufferExpiresAt(bufferSeconds: number, nowMs = Date.now()): string {
+  const jitterMs = randomInt(1, 500);
+  return new Date(nowMs + (bufferSeconds + 10) * 1000 + jitterMs).toISOString();
+}
+
 async function deleteChatBufferLock(
   remoteJid: string,
   instanceName: string,
   clientId: string,
+  expectedExpiresAt?: string,
 ): Promise<void> {
-  const res = await supabase
+  let query = supabase
     .from("chat_buffers")
     .delete()
     .eq("remote_jid", remoteJid)
     .eq("instance_name", instanceName)
     .eq("client_id", clientId);
+  if (expectedExpiresAt) {
+    query = query.eq("expires_at", expectedExpiresAt);
+  }
+  const res = await query;
   if (res.error && isMissingChatBufferClientIdError(res.error)) {
-    await supabase
+    let fbQuery = supabase
       .from("chat_buffers")
       .delete()
       .eq("remote_jid", remoteJid)
       .eq("instance_name", instanceName);
+    if (expectedExpiresAt) {
+      fbQuery = fbQuery.eq("expires_at", expectedExpiresAt);
+    }
+    await fbQuery;
   }
 }
 
@@ -1006,7 +1021,8 @@ export async function POST(req: NextRequest) {
 
       // Lote inclui tudo enviado pelo cliente desde a última resposta do assistente (ou últimos 60s)
       batchStartTime = lastOutbound?.created_at || batchStartTime || new Date(Date.now() - 60000).toISOString();
-      const expiresAt = new Date(Date.now() + (bufferSeconds + 10) * 1000).toISOString();
+      const expiresAt = createChatBufferExpiresAt(bufferSeconds);
+      let ownedExpiresAt = expiresAt;
 
       // Tenta ser o "Líder" do lote (escopado por client_id quando coluna existe)
       const { error: lockErr } = await insertChatBufferLock(remoteJid, instanceName, clientId, expiresAt);
@@ -1014,23 +1030,26 @@ export async function POST(req: NextRequest) {
       if (lockErr) {
         if (lockErr.code === "23505") {
           const staleExpiresAt = await selectChatBufferExpiry(remoteJid, instanceName, clientId);
-          const orphan = !!staleExpiresAt && new Date(staleExpiresAt).getTime() < Date.now();
+          const nowMs = Date.now();
+          const orphan = !!staleExpiresAt && new Date(staleExpiresAt).getTime() < nowMs;
           if (!orphan) {
             console.log(`[BUFFER] Outro processo já é o líder para ${maskJid(remoteJid)}. Este encerra e cede ao lote.`);
             return NextResponse.json({ success: true, status: "batching_active" });
           }
           console.warn(`[BUFFER] Lock ÓRFÃO expirado de ${maskJid(remoteJid)} — assumindo liderança.`);
+          const stealExpiresAt = createChatBufferExpiresAt(bufferSeconds, nowMs);
           const stolen = await stealExpiredChatBufferLock(
             remoteJid,
             instanceName,
             clientId,
-            new Date().toISOString(),
-            expiresAt,
+            new Date(nowMs).toISOString(),
+            stealExpiresAt,
           );
           if (!stolen) {
             // Outro request roubou junto — ele venceu.
             return NextResponse.json({ success: true, status: "batching_active" });
           }
+          ownedExpiresAt = stealExpiresAt;
         } else {
           console.error("[BUFFER] Erro inesperado ao criar lock:", lockErr);
           // Não-conflito: pula o buffer e processa AGORA (não trava).
@@ -1077,7 +1096,7 @@ export async function POST(req: NextRequest) {
             console.log(`[BUFFER] Lote FINAL consolidado com ${rawContents.length} mensagens para ${maskJid(remoteJid)}`);
           }
         } finally {
-          await deleteChatBufferLock(remoteJid, instanceName, clientId).catch(() => { });
+          await deleteChatBufferLock(remoteJid, instanceName, clientId, ownedExpiresAt).catch(() => { });
         }
       }
     }

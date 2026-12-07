@@ -550,8 +550,17 @@ export async function POST(req: NextRequest) {
   }
   const rawBody = bodyRead.rawText;
 
+  let body;
   try {
-    const body = JSON.parse(rawBody);
+    body = JSON.parse(rawBody);
+  } catch {
+    return NextResponse.json({ ok: false, error: "JSON inválido" }, { status: 400 });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ ok: false, error: "JSON inválido" }, { status: 400 });
+  }
+
+  try {
 
     // ============================================================
     // VALIDAÇÃO DE ORIGEM — per-instância (STRICT por padrão) ANTES de rotear eventos

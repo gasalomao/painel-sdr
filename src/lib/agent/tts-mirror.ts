@@ -1,9 +1,192 @@
+import net from "node:net";
+import tls from "node:tls";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 
 export const DEFAULT_TTS_MAX_CHARS = 420;
 export const DEFAULT_TTS_DAILY_CAP = 30;
 export const DEFAULT_TTS_MODEL = "tts-1";
 export const DEFAULT_TTS_VOICE = "nova";
+
+const REDIS_TTS_PREFIX = "sdr:tts_daily:";
+const REDIS_TTS_TTL_SEC = 48 * 60 * 60;
+const REDIS_IO_TIMEOUT_MS = 2_000;
+const CAS_MAX_ATTEMPTS = 5;
+
+export type TtsRedisExecutor = (
+  args: string[],
+  timeoutMs?: number,
+) => Promise<string | number | null>;
+
+let _customTtsRedisExecutor: TtsRedisExecutor | null = null;
+const ttsMutexes = new Map<string, Promise<unknown>>();
+const memoryDailyUsage = new Map<string, DailyTtsUsagePayload>();
+
+export function setTtsMirrorRedisExecutorForTests(executor: TtsRedisExecutor | null): void {
+  _customTtsRedisExecutor = executor;
+}
+
+export function resetTtsMirrorStateForTests(): void {
+  ttsMutexes.clear();
+  memoryDailyUsage.clear();
+}
+
+function encodeRespCommand(args: string[]): Buffer {
+  const parts: string[] = [`*${args.length}\r\n`];
+  for (const arg of args) {
+    const str = String(arg);
+    parts.push(`$${Buffer.byteLength(str, "utf8")}\r\n${str}\r\n`);
+  }
+  return Buffer.from(parts.join(""), "utf8");
+}
+
+function parseRespReply(raw: string): {
+  complete: boolean;
+  value: string | number | null;
+  error?: string;
+} {
+  if (!raw) return { complete: false, value: null };
+  const firstCrlf = raw.indexOf("\r\n");
+  if (firstCrlf === -1) return { complete: false, value: null };
+
+  const prefix = raw[0];
+  const line = raw.slice(1, firstCrlf);
+
+  if (prefix === "+") return { complete: true, value: line };
+  if (prefix === "-") return { complete: true, value: null, error: line };
+  if (prefix === ":") return { complete: true, value: Number(line) };
+  if (prefix === "$") {
+    const len = Number(line);
+    if (len === -1) return { complete: true, value: null };
+    const bodyStart = firstCrlf + 2;
+    if (raw.length < bodyStart + len + 2) return { complete: false, value: null };
+    return { complete: true, value: raw.slice(bodyStart, bodyStart + len) };
+  }
+  return { complete: true, value: null, error: `Unexpected RESP reply: ${raw.slice(0, 40)}` };
+}
+
+async function runNativeRedisCommand(
+  redisUrl: string,
+  args: string[],
+  timeoutMs = REDIS_IO_TIMEOUT_MS,
+): Promise<string | number | null> {
+  const parsed = new URL(redisUrl);
+  const useTls = parsed.protocol === "rediss:";
+  const host = parsed.hostname || "127.0.0.1";
+  const port = Number(parsed.port || (useTls ? 6380 : 6379));
+  const password = parsed.password ? decodeURIComponent(parsed.password) : "";
+  const username = parsed.username ? decodeURIComponent(parsed.username) : "";
+  const dbIndex =
+    parsed.pathname && parsed.pathname.length > 1 ? Number(parsed.pathname.slice(1)) : 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const socket = useTls
+      ? tls.connect({ host, port, servername: host })
+      : net.createConnection({ host, port });
+
+    const finish = (err: Error | null, value?: string | number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(value ?? null);
+    };
+
+    const timer = setTimeout(() => {
+      finish(new Error(`Redis timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const commands: string[][] = [];
+    if (password) {
+      commands.push(username ? ["AUTH", username, password] : ["AUTH", password]);
+    }
+    if (Number.isInteger(dbIndex) && dbIndex > 0) {
+      commands.push(["SELECT", String(dbIndex)]);
+    }
+    commands.push(args);
+
+    let stepIdx = 0;
+    let buffer = "";
+
+    const sendNext = () => {
+      const cmd = commands[stepIdx];
+      if (!cmd) {
+        finish(null, null);
+        return;
+      }
+      buffer = "";
+      socket.write(encodeRespCommand(cmd));
+    };
+
+    socket.once("error", (err) => finish(err));
+    socket.once(useTls ? "secureConnect" : "connect", () => {
+      sendNext();
+    });
+
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const reply = parseRespReply(buffer);
+      if (!reply.complete) return;
+      if (reply.error) {
+        finish(new Error(`Redis error: ${reply.error}`));
+        return;
+      }
+      stepIdx++;
+      if (stepIdx >= commands.length) {
+        finish(null, reply.value);
+      } else {
+        sendNext();
+      }
+    });
+  });
+}
+
+function hasRedisConfigured(): boolean {
+  return Boolean(_customTtsRedisExecutor || String(process.env.REDIS_URL || "").trim());
+}
+
+async function execRedis(
+  args: string[],
+): Promise<{ available: boolean; value?: string | number | null }> {
+  if (_customTtsRedisExecutor) {
+    try {
+      const value = await _customTtsRedisExecutor(args, REDIS_IO_TIMEOUT_MS);
+      return { available: true, value };
+    } catch {
+      return { available: false };
+    }
+  }
+
+  const redisUrl = String(process.env.REDIS_URL || "").trim();
+  if (!redisUrl) return { available: false };
+
+  try {
+    const value = await runNativeRedisCommand(redisUrl, args, REDIS_IO_TIMEOUT_MS);
+    return { available: true, value };
+  } catch {
+    return { available: false };
+  }
+}
+
+async function withTtsMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = ttsMutexes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  ttsMutexes.set(key, current);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (ttsMutexes.get(key) === current) {
+      ttsMutexes.delete(key);
+    }
+  }
+}
 
 export interface MirrorAudioPttConfig {
   enabled: boolean;
@@ -209,28 +392,45 @@ export function prepareTextForTts(rawText: string, maxChars: number = DEFAULT_TT
   return cleaned;
 }
 
+interface TtsSlotReservation {
+  reserved: boolean;
+  backend: "redis" | "app_settings" | "memory";
+  dailyCount: number;
+  redisKey?: string;
+}
+
+function parseDailyTtsPayload(raw: unknown, fallbackIso: string): DailyTtsUsagePayload {
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<DailyTtsUsagePayload>;
+      return {
+        count: Number.isFinite(Number(parsed.count)) ? Math.max(0, Math.floor(Number(parsed.count))) : 0,
+        chars: Number.isFinite(Number(parsed.chars)) ? Math.max(0, Math.floor(Number(parsed.chars))) : 0,
+        updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : fallbackIso,
+      };
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  return { count: 0, chars: 0, updated_at: fallbackIso };
+}
+
 async function readDailyTtsUsage(clientId: string, now: Date): Promise<DailyTtsUsagePayload> {
+  const fallbackIso = now.toISOString();
   if (!clientId || !supabase) {
-    return { count: 0, chars: 0, updated_at: now.toISOString() };
+    return { count: 0, chars: 0, updated_at: fallbackIso };
   }
   try {
     const { data } = await supabase
       .from("app_settings")
-      .select("value")
+      .select("value, updated_at")
       .eq("key", getTtsDailyUsageKey(clientId, now))
       .maybeSingle();
-    if (typeof data?.value === "string" && data.value.trim()) {
-      const parsed = JSON.parse(data.value) as Partial<DailyTtsUsagePayload>;
-      return {
-        count: Number.isFinite(Number(parsed.count)) ? Math.max(0, Math.floor(Number(parsed.count))) : 0,
-        chars: Number.isFinite(Number(parsed.chars)) ? Math.max(0, Math.floor(Number(parsed.chars))) : 0,
-        updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
-      };
-    }
+    return parseDailyTtsPayload(data?.value, fallbackIso);
   } catch {
     // ignore parse/db error
   }
-  return { count: 0, chars: 0, updated_at: now.toISOString() };
+  return { count: 0, chars: 0, updated_at: fallbackIso };
 }
 
 async function writeDailyTtsUsage(
@@ -246,12 +446,201 @@ async function writeDailyTtsUsage(
         {
           key: getTtsDailyUsageKey(clientId, now),
           value: JSON.stringify(usage),
+          updated_at: usage.updated_at,
         },
         { onConflict: "key" },
       );
   } catch {
     // best-effort persistence
   }
+}
+
+async function reserveDailyTtsSlot(
+  clientId: string,
+  now: Date,
+  dailyCap: number,
+  charDelta: number,
+): Promise<TtsSlotReservation> {
+  const usageKey = getTtsDailyUsageKey(clientId, now);
+  const dateKey = getBrtDateKey(now);
+  const redisKey = `${REDIS_TTS_PREFIX}${clientId}:${dateKey}`;
+
+  return withTtsMutex(usageKey, async () => {
+    if (hasRedisConfigured()) {
+      const existing = await execRedis(["GET", redisKey]);
+      if (existing.available) {
+        if (existing.value === null || existing.value === undefined) {
+          const initial = await readDailyTtsUsage(clientId, now);
+          await execRedis(["SET", redisKey, String(initial.count), "NX", "EX", String(REDIS_TTS_TTL_SEC)]);
+        }
+        const inc = await execRedis(["INCR", redisKey]);
+        if (inc.available && inc.value !== null && inc.value !== undefined) {
+          await execRedis(["EXPIRE", redisKey, String(REDIS_TTS_TTL_SEC)]);
+          const nextCount = Number(inc.value);
+          if (nextCount > dailyCap) {
+            await execRedis(["DECR", redisKey]);
+            return { reserved: false, backend: "redis", dailyCount: nextCount - 1, redisKey };
+          }
+          return { reserved: true, backend: "redis", dailyCount: nextCount, redisKey };
+        }
+      }
+    }
+
+    if (clientId && supabase) {
+      for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+        try {
+          const { data, error } = await supabase
+            .from("app_settings")
+            .select("value, updated_at")
+            .eq("key", usageKey)
+            .maybeSingle();
+
+          if (error) break;
+
+          const nowIso = new Date().toISOString();
+          if (!data) {
+            if (dailyCap <= 0) {
+              return { reserved: false, backend: "app_settings", dailyCount: 0 };
+            }
+            const nextPayload: DailyTtsUsagePayload = {
+              count: 1,
+              chars: Math.max(0, charDelta),
+              updated_at: nowIso,
+            };
+            const { error: insertErr } = await supabase.from("app_settings").insert({
+              key: usageKey,
+              value: JSON.stringify(nextPayload),
+              updated_at: nowIso,
+            });
+            if (!insertErr) {
+              return { reserved: true, backend: "app_settings", dailyCount: 1 };
+            }
+            const code = String((insertErr as { code?: string }).code || "");
+            if (code === "23505") {
+              continue;
+            }
+            break;
+          }
+
+          const row = data as { value?: string | null; updated_at?: string | null };
+          const rawExisting = typeof row.value === "string" ? row.value : "";
+          const parsed = parseDailyTtsPayload(rawExisting, nowIso);
+          if (parsed.count >= dailyCap) {
+            return { reserved: false, backend: "app_settings", dailyCount: parsed.count };
+          }
+
+          const nextPayload: DailyTtsUsagePayload = {
+            count: parsed.count + 1,
+            chars: parsed.chars + Math.max(0, charDelta),
+            updated_at: nowIso,
+          };
+
+          let casQuery = supabase
+            .from("app_settings")
+            .update({
+              value: JSON.stringify(nextPayload),
+              updated_at: nowIso,
+            })
+            .eq("key", usageKey)
+            .eq("value", rawExisting);
+
+          if (typeof row.updated_at === "string" && row.updated_at) {
+            casQuery = casQuery.eq("updated_at", row.updated_at);
+          }
+
+          const casRes = (await casQuery.select("key")) as {
+            data?: unknown;
+            error?: unknown;
+          };
+          if (!casRes?.error && Array.isArray(casRes?.data) && casRes.data.length > 0) {
+            return { reserved: true, backend: "app_settings", dailyCount: nextPayload.count };
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+
+    const mem = memoryDailyUsage.get(usageKey) ?? {
+      count: 0,
+      chars: 0,
+      updated_at: now.toISOString(),
+    };
+    if (mem.count >= dailyCap) {
+      return { reserved: false, backend: "memory", dailyCount: mem.count };
+    }
+    const nextMem: DailyTtsUsagePayload = {
+      count: mem.count + 1,
+      chars: mem.chars + Math.max(0, charDelta),
+      updated_at: new Date().toISOString(),
+    };
+    memoryDailyUsage.set(usageKey, nextMem);
+    return { reserved: true, backend: "memory", dailyCount: nextMem.count };
+  });
+}
+
+async function releaseDailyTtsSlot(
+  clientId: string,
+  now: Date,
+  charDelta: number,
+  reservation: TtsSlotReservation,
+): Promise<void> {
+  const usageKey = getTtsDailyUsageKey(clientId, now);
+  await withTtsMutex(usageKey, async () => {
+    if (reservation.backend === "redis" && reservation.redisKey) {
+      const dec = await execRedis(["DECR", reservation.redisKey]);
+      if (dec.available && Number(dec.value) < 0) {
+        await execRedis(["SET", reservation.redisKey, "0", "EX", String(REDIS_TTS_TTL_SEC)]);
+      }
+      return;
+    }
+
+    if (reservation.backend === "app_settings" && clientId && supabase) {
+      for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+        try {
+          const { data } = await supabase
+            .from("app_settings")
+            .select("value, updated_at")
+            .eq("key", usageKey)
+            .maybeSingle();
+          if (!data) return;
+          const row = data as { value?: string | null; updated_at?: string | null };
+          const rawExisting = typeof row.value === "string" ? row.value : "";
+          const nowIso = new Date().toISOString();
+          const parsed = parseDailyTtsPayload(rawExisting, nowIso);
+          const nextPayload: DailyTtsUsagePayload = {
+            count: Math.max(0, parsed.count - 1),
+            chars: Math.max(0, parsed.chars - Math.max(0, charDelta)),
+            updated_at: nowIso,
+          };
+          let casQuery = supabase
+            .from("app_settings")
+            .update({ value: JSON.stringify(nextPayload), updated_at: nowIso })
+            .eq("key", usageKey)
+            .eq("value", rawExisting);
+          if (typeof row.updated_at === "string" && row.updated_at) {
+            casQuery = casQuery.eq("updated_at", row.updated_at);
+          }
+          const casRes = (await casQuery.select("key")) as { data?: unknown; error?: unknown };
+          if (!casRes?.error && Array.isArray(casRes?.data) && casRes.data.length > 0) {
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+
+    const mem = memoryDailyUsage.get(usageKey);
+    if (mem) {
+      memoryDailyUsage.set(usageKey, {
+        count: Math.max(0, mem.count - 1),
+        chars: Math.max(0, mem.chars - Math.max(0, charDelta)),
+        updated_at: new Date().toISOString(),
+      });
+    }
+  });
 }
 
 /**
@@ -286,8 +675,13 @@ export async function synthesizePttAudioOggOpus(params: {
     return { ok: false, reason: "text_not_eligible_for_ptt" };
   }
 
-  const currentUsage = await readDailyTtsUsage(params.clientId, now);
-  if (currentUsage.count >= dailyCap) {
+  const reservation = await reserveDailyTtsSlot(
+    params.clientId,
+    now,
+    dailyCap,
+    cleanText.length,
+  );
+  if (!reservation.reserved) {
     return { ok: false, reason: "daily_tts_cap_exceeded" };
   }
 
@@ -309,21 +703,25 @@ export async function synthesizePttAudioOggOpus(params: {
     });
 
     if (!response.ok) {
+      await releaseDailyTtsSlot(params.clientId, now, cleanText.length, reservation);
       return { ok: false, reason: `tts_http_${response.status}` };
     }
 
     const arrayBuf = await response.arrayBuffer();
     if (!arrayBuf || arrayBuf.byteLength === 0) {
+      await releaseDailyTtsSlot(params.clientId, now, cleanText.length, reservation);
       return { ok: false, reason: "tts_empty_audio" };
     }
 
     const base64 = Buffer.from(arrayBuf).toString("base64");
-    const nextUsage: DailyTtsUsagePayload = {
-      count: currentUsage.count + 1,
-      chars: currentUsage.chars + cleanText.length,
-      updated_at: now.toISOString(),
-    };
-    await writeDailyTtsUsage(params.clientId, now, nextUsage);
+    if (reservation.backend === "redis") {
+      const prev = await readDailyTtsUsage(params.clientId, now);
+      await writeDailyTtsUsage(params.clientId, now, {
+        count: reservation.dailyCount,
+        chars: prev.chars + cleanText.length,
+        updated_at: now.toISOString(),
+      });
+    }
 
     const usdPerChar = /tts-1-hd/i.test(model) ? 30e-6 : 15e-6;
     const estimatedUsd = Math.round(cleanText.length * usdPerChar * 1e10) / 1e10;
@@ -356,10 +754,11 @@ export async function synthesizePttAudioOggOpus(params: {
       mimetype: "audio/ogg; codecs=opus",
       fileName: `ptt-${Date.now()}.ogg`,
       chars: cleanText.length,
-      dailyCount: nextUsage.count,
+      dailyCount: reservation.dailyCount,
       dailyCap,
     };
   } catch (err: unknown) {
+    await releaseDailyTtsSlot(params.clientId, now, cleanText.length, reservation);
     return {
       ok: false,
       reason: err instanceof Error ? err.message : "tts_request_failed",

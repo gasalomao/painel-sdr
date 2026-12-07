@@ -131,6 +131,19 @@ const ACTION_BLOCKED_PATTERNS = [
   /bloqueado\s+temporariamente/i,
 ];
 
+const ACCOUNT_STATE_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_TRACKED_ACCOUNT_STATES = 500;
+const BRT_DAY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function getBrtDayKey(now = new Date()) {
+  return BRT_DAY_FORMATTER.format(now);
+}
+
 /** @type {Map<string, any>} */
 const accountStates = new Map();
 /** @type {Map<string, any>} */
@@ -145,8 +158,43 @@ function sanitizeAccountId(raw) {
   return clean;
 }
 
-function getOrCreateAccountState(accountId) {
+export function pruneAccountStates(nowMs = Date.now()) {
+  for (const [id, entry] of accountStates.entries()) {
+    if (!entry || entry.inFlight || activeBrowsers.has(id)) continue;
+    if (entry.status === "stopped") {
+      accountStates.delete(id);
+      continue;
+    }
+    const lastAccessAt = Number(entry.lastAccessAt || 0);
+    const expiredIdle = entry.status === "idle" && lastAccessAt > 0 && nowMs - lastAccessAt > ACCOUNT_STATE_IDLE_TTL_MS;
+    const actionBlockExpired =
+      entry.status === "paused_action_blocked" &&
+      entry.actionBlockedUntil &&
+      new Date(entry.actionBlockedUntil).getTime() <= nowMs &&
+      lastAccessAt > 0 &&
+      nowMs - lastAccessAt > ACCOUNT_STATE_IDLE_TTL_MS;
+    if (expiredIdle || actionBlockExpired) {
+      accountStates.delete(id);
+    }
+  }
+  while (accountStates.size > MAX_TRACKED_ACCOUNT_STATES) {
+    let evicted = false;
+    for (const [id, entry] of accountStates.entries()) {
+      if (!entry?.inFlight && !activeBrowsers.has(id)) {
+        accountStates.delete(id);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) break;
+  }
+}
+
+function getOrCreateAccountState(accountId, now = new Date()) {
+  const nowMs = now.getTime();
+  pruneAccountStates(nowMs);
   const id = sanitizeAccountId(accountId);
+  const todayKey = getBrtDayKey(now);
   let state = accountStates.get(id);
   if (!state) {
     state = {
@@ -154,7 +202,7 @@ function getOrCreateAccountState(accountId) {
       status: "idle", // idle | sending | paused_action_blocked | stopped_checkpoint | retired_selfie | stopped
       sentToday: 0,
       sentLastHour: 0,
-      dayKey: new Date().toISOString().slice(0, 10),
+      dayKey: todayKey,
       hourTimestamps: [],
       lastSentAt: null,
       lastHandle: null,
@@ -164,16 +212,17 @@ function getOrCreateAccountState(accountId) {
       checkpointTriggeredAt: null,
       selfieBlocked: false,
       inFlight: false,
+      lastAccessAt: nowMs,
       fingerprint: buildAccountBrowserFingerprint(id),
     };
     accountStates.set(id, state);
   }
-  const todayKey = new Date().toISOString().slice(0, 10);
+  state.lastAccessAt = nowMs;
   if (state.dayKey !== todayKey) {
     state.dayKey = todayKey;
     state.sentToday = 0;
   }
-  const oneHourAgo = Date.now() - 60 * 60 * 1000;
+  const oneHourAgo = nowMs - 60 * 60 * 1000;
   state.hourTimestamps = state.hourTimestamps.filter((ts) => ts >= oneHourAgo);
   state.sentLastHour = state.hourTimestamps.length;
   return state;
@@ -314,6 +363,11 @@ export async function resolveAndPinDedicatedBrProxy(proxyUrl, proxyType, lookupF
         error: `DNS do proxy resolveu para IP privado/loopback bloqueado (${addr.address}).`,
       };
     }
+  }
+
+  // Proxies HTTPS exigem hostname original para handshake TLS/SNI válido.
+  if (parsed.protocol === "https:") {
+    return base;
   }
 
   const pinnedIp = resolved[0].address;
@@ -838,8 +892,14 @@ export async function sendFirstColdDm(params) {
     };
   } finally {
     state.inFlight = false;
+    state.lastAccessAt = Date.now();
     // Fecha o browser imediatamente após a 1ª DM fria — ZERO polling de inbox!
     await closeAccountBrowser(accountId);
+    if (state.status === "stopped") {
+      accountStates.delete(accountId);
+    } else {
+      pruneAccountStates();
+    }
   }
 }
 
@@ -876,26 +936,27 @@ export function getAccountStatus(accountId) {
 export async function stopAccount(accountId, reason = "manual_stop") {
   const id = sanitizeAccountId(accountId);
   await closeAccountBrowser(id);
-  const state = getOrCreateAccountState(id);
-  state.inFlight = false;
-  if (state.status === "sending" || state.status === "idle") {
-    state.status = "stopped";
-  }
-  state.lastCode = reason;
+  const existing = accountStates.get(id);
+  const nextStatus =
+    existing && existing.status !== "sending" && existing.status !== "idle"
+      ? existing.status
+      : "stopped";
+  accountStates.delete(id);
   return {
     statusCode: 200,
-    body: { ok: true, accountId: id, status: state.status, reason },
+    body: { ok: true, accountId: id, status: nextStatus, reason },
   };
 }
 
 export async function stopAllAccounts(reason = "shutdown") {
-  const ids = Array.from(activeBrowsers.keys());
+  const ids = new Set([...activeBrowsers.keys(), ...accountStates.keys()]);
   for (const id of ids) {
     await stopAccount(id, reason);
   }
 }
 
 export function getWorkerHealthSnapshot() {
+  pruneAccountStates();
   return {
     ok: true,
     service: "ig-browser-worker",
