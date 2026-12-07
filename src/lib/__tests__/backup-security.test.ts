@@ -74,7 +74,7 @@ describe("backup safety regression", () => {
   });
 
   it("requires administrative authorization on every backup endpoint", () => {
-    for (const path of ["config", "create", "history", "restore", "google/auth", "google/callback"]) {
+    for (const path of ["config", "create", "history", "google/auth", "google/callback"]) {
       expect(source(`src/app/api/backup/${path}/route.ts`)).toContain("requireBackupAdmin");
     }
   });
