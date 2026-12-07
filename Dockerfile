@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.npm \
 # ===== STAGE 2: Builder ==================================================
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
+COPY --link --from=deps /app/node_modules ./node_modules
 COPY . .
 
 ARG NEXT_PUBLIC_SUPABASE_URL=
@@ -34,7 +34,7 @@ ENV NEXT_PUBLIC_SUPABASE_URL=$NEXT_PUBLIC_SUPABASE_URL \
     NEXT_TELEMETRY_DISABLED=1 \
     NEXT_SKIP_TYPECHECK=$NEXT_SKIP_TYPECHECK \
     NEXT_LOW_MEMORY_BUILD=$NEXT_LOW_MEMORY_BUILD \
-    RAYON_NUM_THREADS=1 \
+    RAYON_NUM_THREADS=2 \
     NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=1536
 
@@ -238,14 +238,8 @@ ENV NODE_ENV=production \
     ROUTER_BASE_URL=http://9router:20128/v1 \
     WHISPER_MODEL=${WHISPER_MODEL}
 
-COPY --from=builder --chown=nextjs:nodejs /app/public           ./public
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static     ./.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/sandbox          ./sandbox
-# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules/typescript ./node_modules/typescript
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
-
+# Whisper.cpp + dirs de runtime ficam ANTES do COPY --from=builder para preservar
+# o cache (~500 MB) entre deploys quando apenas o código da aplicação muda.
 RUN mkdir -p /app/.gateway-proxy /app/.deepseek-chat \
     && chown -R nextjs:nodejs /app/.gateway-proxy /app/.deepseek-chat
 
@@ -281,6 +275,14 @@ RUN if [ "$INSTALL_OPENCODE" = "true" ]; then \
       mkdir -p /home/nextjs/.config/opencode /app/.opencode && \
       chown -R nextjs:nodejs /home/nextjs/.config/opencode /app/.opencode; \
     fi
+
+COPY --link --from=builder --chown=nextjs:nodejs /app/public           ./public
+COPY --link --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --link --from=builder --chown=nextjs:nodejs /app/.next/static     ./.next/static
+COPY --link --from=builder --chown=nextjs:nodejs /app/sandbox          ./sandbox
+# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
+COPY --link --from=builder --chown=nextjs:nodejs /app/node_modules/typescript ./node_modules/typescript
+COPY --link --from=builder --chown=nextjs:nodejs /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
 
 USER nextjs
 EXPOSE 3000

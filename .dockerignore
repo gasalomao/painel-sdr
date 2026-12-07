@@ -40,6 +40,7 @@ build
 .deepseek-chat/
 .gateway-proxy/
 .impeccable/
+.swarm-audit/
 maturador-de-chips-main/
 temp_wacrm/
 storage/

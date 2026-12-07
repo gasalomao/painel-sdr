@@ -80,6 +80,7 @@ const nextConfig: NextConfig = {
       "@dnd-kit/utilities",
     ],
     serverSourceMaps: false,
+    preloadEntriesOnStart: false,
     memoryBasedWorkersCount: true,
     webpackMemoryOptimizations: true,
     webpackBuildWorker: true,
@@ -88,6 +89,7 @@ const nextConfig: NextConfig = {
           cpus: 1,
           staticGenerationMaxConcurrency: 2,
           staticGenerationMinPagesPerWorker: 50,
+          turbopackFileSystemCacheForBuild: false,
         }
       : {}),
   },
