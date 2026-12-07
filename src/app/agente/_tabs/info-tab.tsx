@@ -27,6 +27,7 @@ import type { PreviewLead, PreviewSample } from "../_components/lead-selector";
 import { ModelOptions } from "@/components/ai-module-shared";
 import type { GroupableModel } from "@/lib/model-grouping";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import type { SplitIntensity } from "@/lib/agent-format";
 import { getPromptVariables } from "@/lib/template-vars";
 
@@ -652,9 +653,12 @@ export function InfoTab(p: InfoTabProps) {
 
         if (res.status === 409 && data?.conflict && instanceName) {
           const ownerName = data.owner_agent_name || "outro agente";
-          const confirmed = window.confirm(
-            `A conta Instagram "${instanceName}" já está vinculada ao agente "${ownerName}". Deseja transferir para este agente?`,
-          );
+          const confirmed = await confirmAction({
+            title: "Transferir conta Instagram",
+            description: `A conta Instagram "${instanceName}" já está vinculada ao agente "${ownerName}". Deseja transferir para este agente?`,
+            confirmLabel: "Transferir",
+            variant: "destructive",
+          });
           if (!confirmed) {
             setBoundIgInstance(previous);
             return;
@@ -713,13 +717,13 @@ export function InfoTab(p: InfoTabProps) {
       const ok2 = await p.saveCalendarConfig(true);
       const ok3 = await p.savePrompt(true);
       if (ok1 && ok2 && ok3) {
-        alert("Tudo salvo com sucesso!");
+        toast.success("Tudo salvo com sucesso!");
         return true;
       }
-      alert("Erro ao salvar — verifique os campos e tente novamente.");
+      toast.error("Erro ao salvar — verifique os campos e tente novamente.");
       return false;
     } catch {
-      alert("Erro de rede ao salvar — tente novamente.");
+      toast.error("Erro de rede ao salvar — tente novamente.");
       return false;
     }
   };

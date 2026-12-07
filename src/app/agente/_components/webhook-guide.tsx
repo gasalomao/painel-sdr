@@ -177,7 +177,7 @@ export function WebhookGuide({ webhookUrl }: { webhookUrl: string }) {
           <StepNumber n={7} color="cyan" />
           <div className="space-y-1">
             <p className="text-[11px] font-bold text-white">
-              Clique em <span className="text-emerald-400">Save</span> na Evolution
+              Clique em <span className="text-emerald-400">Salvar</span> na Evolution
             </p>
             <p className="text-[10px] text-muted-foreground">
               Pronto. A Evolution agora vai mandar cada mensagem recebida pra este painel em tempo real. Pode testar enviando uma mensagem pro WhatsApp dessa instância.

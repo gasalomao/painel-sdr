@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 
 vi.mock("@/components/layout/header", () => ({ Header: () => null }));
 vi.mock("@/lib/use-session", () => ({ useClientSession: () => ({ clientId: "client-test" }) }));
@@ -124,7 +125,12 @@ describe("interface de disparo sem mudança do contrato", () => {
 
   it("mantém retomar, histórico e exclusão; histórico não contém controles do formulário", async () => {
     mockRequests([campaign]);
-    render(<DisparoPage />);
+    render(
+      <>
+        <DisparoPage />
+        <ConfirmDialogHost />
+      </>,
+    );
     fireEvent.click(await screen.findByRole("button", { name: "Retomar", exact: true }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/campaigns/campaign-test", expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "start" }) })));
     fireEvent.click(screen.getByRole("button", { name: "Ver mensagens enviadas (1/3)" }));
@@ -132,7 +138,9 @@ describe("interface de disparo sem mudança do contrato", () => {
     expect(screen.queryByRole("checkbox", { name: "Humanizar disparo", exact: true })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Anexar arquivo de teste" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Excluir Campanha de teste" }));
-    expect(window.confirm).toHaveBeenCalled();
+    const confirmDialog = await screen.findByRole("dialog");
+    expect(confirmDialog).toHaveTextContent("Apagar esta campanha");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Apagar" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/campaigns/campaign-test", { method: "DELETE" }));
   });
 

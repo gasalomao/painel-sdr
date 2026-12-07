@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { Header } from "@/components/layout/header";
+import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { subscribeTenantStream } from "@/hooks/use-realtime";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -362,7 +364,6 @@ export default function DisparoPage() {
 
   const loadInstances = useCallback(async () => {
     if (!clientId) return;
-    console.log("[DISPARO] loadInstances() iniciado");
     setLoadingInstances(true);
     setInstancesError(null);
     try {
@@ -416,7 +417,6 @@ export default function DisparoPage() {
       setIgConnections(igOnly);
       const myInstances = new Set(waConns.map((c: { instance_name?: string; instanceName?: string }) => c.instance_name || c.instanceName).filter(Boolean));
       const d = evoRes || {};
-      console.log("[DISPARO] loadInstances() resposta:", d);
       if (d.success && Array.isArray(d.instances)) {
         const filtered = d.instances.filter((i: any) => myInstances.has(i.instanceName));
         setInstances(filtered);
@@ -431,7 +431,6 @@ export default function DisparoPage() {
         : (e?.message || "Falha ao carregar instâncias.");
       setInstancesError(msg);
     } finally {
-      console.log("[DISPARO] loadInstances() terminou");
       setLoadingInstances(false);
     }
   }, [clientId]);
@@ -820,24 +819,33 @@ export default function DisparoPage() {
   async function handleCreate(startImmediately: boolean = false) {
     const needsWaInstance = campaignChannel !== "instagram";
     if (!name || (needsWaInstance && !instanceName) || !template) {
-      return alert(
+      toast.error(
         needsWaInstance
           ? "Preencha nome, instância e template."
           : "Preencha nome e template da campanha.",
       );
+      return;
     }
     if (!editingCampaignId && selectedLeadIds.size === 0) {
-      return alert("Selecione pelo menos 1 lead.");
+      toast.error("Selecione pelo menos 1 lead.");
+      return;
     }
     if (minSec < 1 || maxSec < 1 || minSec > maxSec) {
-      return alert("Intervalo inválido. Mínimo 1s, e min ≤ max.");
+      toast.error("Intervalo inválido. Mínimo 1s, e min ≤ max.");
+      return;
     }
     if (minSec < 5) {
-      const ok = confirm(`Intervalo de ${minSec}s é muito agressivo — risco de ban pelo WhatsApp. Quer continuar assim mesmo?`);
+      const ok = await confirmAction({
+        title: "Intervalo agressivo",
+        description: `Intervalo de ${minSec}s é muito agressivo — risco de ban pelo WhatsApp. Quer continuar assim mesmo?`,
+        confirmLabel: "Continuar mesmo assim",
+        variant: "destructive",
+      });
       if (!ok) return;
     }
     if (personalizeWithAI && canConfigureAiModels && !aiModel) {
-      return alert("Personalizar com IA ligado — escolha o modelo Gemini da campanha.");
+      toast.error("Personalizar com IA ligado — escolha o modelo Gemini da campanha.");
+      return;
     }
     setCreating(true);
     try {
@@ -892,12 +900,12 @@ export default function DisparoPage() {
           });
           const startData = await startRes.json();
           if (!startData.success) {
-            alert(`Campanha atualizada, mas não pôde iniciar: ${startData.error}`);
+            toast.warning(`Campanha atualizada, mas não pôde iniciar: ${startData.error}`);
           } else {
-            alert(`Campanha "${name}" atualizada e iniciada!`);
+            toast.success(`Campanha "${name}" atualizada e iniciada!`);
           }
         } else {
-          alert(`Campanha "${name}" atualizada como rascunho.`);
+          toast.success(`Campanha "${name}" atualizada como rascunho.`);
         }
       } else {
         // CRIAR
@@ -918,19 +926,19 @@ export default function DisparoPage() {
           });
           const startData = await startRes.json();
           if (!startData.success) {
-            alert(`Campanha salva, mas não pôde iniciar: ${startData.error}`);
+            toast.warning(`Campanha salva, mas não pôde iniciar: ${startData.error}`);
           } else {
-            alert(`Campanha "${name}" criada e iniciada com ${d.campaign.total_targets} leads.`);
+            toast.success(`Campanha "${name}" criada e iniciada com ${d.campaign.total_targets} leads.`);
           }
         } else {
-          alert(`Campanha "${name}" salva como rascunho com ${d.campaign.total_targets} leads.`);
+          toast.success(`Campanha "${name}" salva como rascunho com ${d.campaign.total_targets} leads.`);
         }
       }
       resetForm();
       setTab("list");
       loadCampaigns();
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setCreating(false);
     }
@@ -950,15 +958,15 @@ export default function DisparoPage() {
         if (action === "start") setActiveLogCampaignId(id);
         const actionLabel =
           action === "start" ? "iniciar" : action === "pause" ? "pausar" : "cancelar";
-        alert(
-          `Não foi possível ${actionLabel}:\n\n` +
+        toast.error(
+          `Não foi possível ${actionLabel}: ` +
             (d?.error || `Erro HTTP ${r.status}`) +
-            "\n\n(o motivo fica salvo no card da campanha também)",
+            " (o motivo fica salvo no card da campanha também)",
         );
       }
       await loadCampaigns();
     } catch (e: unknown) {
-      alert("Erro de rede ao controlar campanha: " + (e instanceof Error ? e.message : String(e)));
+      toast.error("Erro de rede ao controlar campanha: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyCampaignId(null);
     }
@@ -966,34 +974,52 @@ export default function DisparoPage() {
 
   async function deleteCampaign(id: string) {
     if (busyCampaignId === id) return;
-    if (!confirm("Apagar esta campanha (e todos os targets)?")) return;
+    const confirmed = await confirmAction({
+      title: "Excluir campanha",
+      description: "Apagar esta campanha (e todos os targets)?",
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusyCampaignId(id);
     try {
       const r = await fetch(`/api/campaigns/${id}`, { method: "DELETE" });
       const d = await r.json().catch(() => null);
       if (!r.ok || d?.success === false) {
-        alert("Erro ao apagar campanha: " + (d?.error || `Erro HTTP ${r.status}`));
+        toast.error("Erro ao apagar campanha: " + (d?.error || `Erro HTTP ${r.status}`));
         return;
       }
       await loadCampaigns();
     } catch (e: unknown) {
-      alert("Erro de rede ao apagar campanha: " + (e instanceof Error ? e.message : String(e)));
+      toast.error("Erro de rede ao apagar campanha: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyCampaignId(null);
     }
   }
 
   async function clearLogs(campaignId: string) {
-    if (!confirm("Tem certeza que deseja apagar todo o histórico de logs desta campanha?")) return;
+    const confirmed = await confirmAction({
+      title: "Limpar histórico de logs",
+      description: "Tem certeza que deseja apagar todo o histórico de logs desta campanha?",
+      confirmLabel: "Apagar logs",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     const r = await fetch(`/api/campaigns/logs?campaign_id=${encodeURIComponent(campaignId)}`, { method: "DELETE" });
     const d = await r.json().catch(() => null);
-    if (!r.ok || !d?.success) alert("Erro ao apagar logs: " + (d?.error || "falha no servidor"));
+    if (!r.ok || !d?.success) toast.error("Erro ao apagar logs: " + (d?.error || "falha no servidor"));
     else setLogs([]);
   }
 
-  // Aviso visual de horário fora do ideal (madrugada)
-  const currentHour = new Date().getHours();
-  const isLateNight = currentHour >= 0 && currentHour < 6;
+  // Aviso visual de horário fora do ideal (madrugada) calculado após montagem (evita hydration mismatch SSR UTC vs BRT)
+  const [isLateNight, setIsLateNight] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const currentHour = new Date().getHours();
+      setIsLateNight(currentHour >= 0 && currentHour < 6);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const campaignStatus: Record<string, string> = { running: "Em andamento", paused: "Pausada", done: "Concluída", cancelled: "Cancelada", draft: "Rascunho" };
   const targetStatus: Record<string, string> = { sent: "Enviada", failed: "Falha", pending: "Pendente", skipped: "Ignorada", sending: "Enviando" };

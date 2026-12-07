@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, useCallback, type ReactElement } from "react";
 import styles from "./followup.module.css";
 import { Header } from "@/components/layout/header";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NumberInput } from "@/components/ui/number-input";
@@ -717,7 +718,13 @@ export default function FollowUpPage(): ReactElement {
 
   const deleteCampaign = async (id: string) => {
     if (busyCampaignId === id) return;
-    if (!confirm("Excluir esta campanha de follow-up? Targets e histórico local serão removidos.")) return;
+    const confirmed = await confirmAction({
+      title: "Excluir campanha de follow-up",
+      description: "Excluir esta campanha de follow-up? Targets e histórico local serão removidos.",
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusyCampaignId(id);
     setActioning(true);
     setMsg(null);
@@ -827,9 +834,9 @@ export default function FollowUpPage(): ReactElement {
           <a href="/follow-up-control" className="underline text-primary">Follow-up do Agente</a> ou{" "}
           <a href="/agente" className="underline text-primary">Agente IA → Ajustes</a>{" "}
           {agentWorkerStatus === "enabled"
-            ? "(worker do agente ativo: AGENT_FOLLOWUP_WORKER_ENABLED=true)."
+            ? "(follow-up automático do agente ativo no servidor)."
             : agentWorkerStatus === "disabled"
-              ? "(worker do agente desligado no servidor: AGENT_FOLLOWUP_WORKER_ENABLED != true)."
+              ? "(follow-up automático do agente desativado no servidor)."
               : "(separado das configurações do agente)."}
         </div>
 
@@ -953,7 +960,7 @@ export default function FollowUpPage(): ReactElement {
                         <span className={styles.activityDot} aria-hidden="true" />
                         <div className="min-w-0 flex-1">
                           <p className={styles.activityTitle}>
-                            Última atividade · {new Date(latestLogByCampaign[c.id].created_at).toLocaleTimeString()}
+                            Última atividade · {new Date(latestLogByCampaign[c.id].created_at).toLocaleTimeString("pt-BR")}
                           </p>
                           <p className={cn(
                             "text-[11px] break-words mt-0.5",
@@ -1022,7 +1029,7 @@ export default function FollowUpPage(): ReactElement {
                             const color = log.level === "error" ? "text-red-400" : log.level === "success" ? "text-green-400" : log.level === "warning" ? "text-yellow-400" : "text-blue-300";
                             return (
                               <div key={log.id || i} className="flex gap-2 leading-relaxed">
-                                <span className="text-muted-foreground shrink-0">[{new Date(log.created_at).toLocaleTimeString()}]</span>
+                                <span className="text-muted-foreground shrink-0">[{new Date(log.created_at).toLocaleTimeString("pt-BR")}]</span>
                                 <span className={cn("font-bold", color)}>{log.message}</span>
                               </div>
                             );

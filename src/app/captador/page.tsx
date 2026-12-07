@@ -276,6 +276,8 @@ export default function CaptadorPage() {
 
   const logsEndRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const sseReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sseUnmountedRef = useRef(false);
 
   function addLog(message: string, type: string = "info") {
     const time = new Date().toLocaleTimeString("pt-BR");
@@ -284,6 +286,11 @@ export default function CaptadorPage() {
 
   // SSE Connection
   const connectSSE = useCallback(() => {
+    if (sseUnmountedRef.current) return;
+    if (sseReconnectTimerRef.current) {
+      clearTimeout(sseReconnectTimerRef.current);
+      sseReconnectTimerRef.current = null;
+    }
     if (eventSourceRef.current) eventSourceRef.current.close();
     const es = new EventSource("/api/scraper");
     es.onmessage = (event) => {
@@ -308,18 +315,31 @@ export default function CaptadorPage() {
     };
     es.onerror = () => {
       es.close();
-      setTimeout(connectSSE, 5000);
+      if (sseUnmountedRef.current) return;
+      if (sseReconnectTimerRef.current) clearTimeout(sseReconnectTimerRef.current);
+      sseReconnectTimerRef.current = setTimeout(() => {
+        sseReconnectTimerRef.current = null;
+        if (!sseUnmountedRef.current) connectSSE();
+      }, 5000);
     };
     eventSourceRef.current = es;
   }, []);
 
   useEffect(() => {
+    sseUnmountedRef.current = false;
     connectSSE();
     fetch("/api/scraper", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "get_leads" }) })
       .then((r) => r.json())
       .then((d) => { if (d.leads) setLeads(d.leads); })
       .catch(() => { });
-    return () => { eventSourceRef.current?.close(); };
+    return () => {
+      sseUnmountedRef.current = true;
+      if (sseReconnectTimerRef.current) {
+        clearTimeout(sseReconnectTimerRef.current);
+        sseReconnectTimerRef.current = null;
+      }
+      eventSourceRef.current?.close();
+    };
   }, [connectSSE]);
 
   useEffect(() => {
@@ -744,7 +764,7 @@ export default function CaptadorPage() {
   }
 
   return (
-    <div className={cn(styles.workspace, "flex flex-col h-[100dvh] overflow-hidden bg-[#101411] text-[#edf2ee]")}>
+    <div className={cn(styles.workspace, "flex flex-col h-full max-h-full overflow-hidden bg-[#101411] text-[#edf2ee]")}>
       <Header />
 
       <div className="flex-1 p-3 sm:p-6 space-y-4 overflow-y-auto w-full max-w-7xl mx-auto mobile-safe-bottom">

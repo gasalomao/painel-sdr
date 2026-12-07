@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import type { ClientSession } from "@/lib/use-session";
 
 const hoisted = vi.hoisted(() => ({
@@ -598,12 +599,17 @@ describe("Lote 2 UI Ops — Regressão BUG-016, BUG-020, BUG-021, BUG-022, BUG-0
         return Response.json({ success: true, agents: [], instances: [], models: [] });
       });
 
-      render(<AutomacaoPage />);
+      render(
+        <>
+          <AutomacaoPage />
+          <ConfirmDialogHost />
+        </>,
+      );
 
       // 1. pauseAutomation falha com 500 -> não muda para "Pausada"
       const pauseBtn = await screen.findByRole("button", { name: /Pausar/i });
       fireEvent.click(pauseBtn);
-      await waitFor(() => expect(window.alert).toHaveBeenCalledWith(expect.stringContaining("Erro ao pausar automação")));
+      await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith(expect.stringContaining("Erro ao pausar automação")));
       expect(screen.getByText("Disparando")).toBeInTheDocument();
 
       // pauseAutomation com 200 -> muda para "Pausada"
@@ -625,9 +631,11 @@ describe("Lote 2 UI Ops — Regressão BUG-016, BUG-020, BUG-021, BUG-022, BUG-0
         typing_delay: { mode: "random", seconds: 10, min_seconds: 5, max_seconds: 25 },
       });
 
-      // 3. deleteAutomation -> remove imediatamente da lista em memória
+      // 3. deleteAutomation -> confirma no diálogo e remove imediatamente da lista em memória
       const deleteBtn = screen.getByRole("button", { name: "Apagar automação Automação Ativa" });
       fireEvent.click(deleteBtn);
+      const deleteDialog = await screen.findByRole("dialog");
+      fireEvent.click(within(deleteDialog).getByRole("button", { name: "Apagar" }));
       await waitFor(() => {
         expect(screen.queryByText("Automação Ativa")).not.toBeInTheDocument();
       });
@@ -700,7 +708,7 @@ describe("Lote 2 UI Ops — Regressão BUG-016, BUG-020, BUG-021, BUG-022, BUG-0
       await act(async () => {
         resolvePause(Response.json({ success: false, error: "Falha ao pausar" }, { status: 500 }));
       });
-      await waitFor(() => expect(window.alert).toHaveBeenCalledWith(expect.stringContaining("Falha ao pausar")));
+      await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith(expect.stringContaining("Falha ao pausar")));
       expect(pauseBtn).not.toBeDisabled();
     });
 
@@ -804,7 +812,7 @@ describe("Lote 2 UI Ops — Regressão BUG-016, BUG-020, BUG-021, BUG-022, BUG-0
       fireEvent.click(saveAllBtn);
 
       await waitFor(() => expect(saveIdentity).toHaveBeenCalledWith(true));
-      expect(window.alert).toHaveBeenCalledWith("Erro ao salvar — verifique os campos e tente novamente.");
+      expect(hoisted.toastError).toHaveBeenCalledWith("Erro ao salvar — verifique os campos e tente novamente.");
       expect(screen.queryByText("Salvo")).not.toBeInTheDocument();
     });
 
@@ -838,7 +846,7 @@ describe("Lote 2 UI Ops — Regressão BUG-016, BUG-020, BUG-021, BUG-022, BUG-0
       await act(async () => {
         rejectCreate(new Error("offline"));
       });
-      await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Erro de rede ao criar agente."));
+      await waitFor(() => expect(hoisted.toastError).toHaveBeenCalledWith("Erro de rede ao criar agente."));
       expect(createBtn).not.toBeDisabled();
     });
 

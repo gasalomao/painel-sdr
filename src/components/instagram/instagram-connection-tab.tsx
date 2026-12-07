@@ -27,6 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { useClientSession } from "@/lib/use-session";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import type {
   InstagramConnectionSummary,
   InstagramConnectionsResponse,
@@ -251,13 +252,16 @@ export function InstagramConnectionTab({
       return;
     }
     if (nextMode === "browser_worker") {
-      const confirmed = window.confirm(
-        "Modo Browser Worker (Avançado / Opt-in):\n\n" +
+      const confirmed = await confirmAction({
+        title: "Ativar modo Browser Worker",
+        description:
+          "Modo Browser Worker (Avançado / Opt-in):\n\n" +
           "• Use APENAS em contas secundárias com mais de 30 dias.\n" +
           "• Exige proxy residencial/4G BR dedicado (bloqueado sem proxy).\n" +
           "• Envia somente a 1ª DM fria em ritmo controlado pelo Governador.\n\n" +
           "Deseja ativar o modo Browser Worker nesta conta?",
-      );
+        confirmLabel: "Ativar",
+      });
       if (!confirmed) return;
     }
     setBusyAction(`mode:${nextMode}`);
@@ -412,10 +416,14 @@ export function InstagramConnectionTab({
 
   const handleDisconnect = async () => {
     if (!primaryConn) return;
-    const confirmed = window.confirm(
-      `Desconectar a conta ${primaryConn.ig_username ? `@${primaryConn.ig_username}` : primaryConn.instance_name}?\n\n` +
+    const confirmed = await confirmAction({
+      title: "Desconectar Instagram",
+      description:
+        `Desconectar a conta ${primaryConn.ig_username ? `@${primaryConn.ig_username}` : primaryConn.instance_name}?\n\n` +
         "O histórico de conversas será preservado no painel.",
-    );
+      confirmLabel: "Desconectar",
+      variant: "destructive",
+    });
     if (!confirmed) return;
     setBusyAction("disconnect");
     setStatusFeedback(null);

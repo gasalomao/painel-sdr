@@ -35,6 +35,7 @@ import { Activity, FlaskConical, Info, ListTree, Settings, type LucideIcon } fro
 import type { GroupableModel } from "@/lib/model-grouping";
 import { validateStageForSave, type Stage } from "./_components/sortable-stage";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import {
   DEFAULT_AGENT_CHANNEL_SETTINGS,
   normalizeAgentChannelSettings,
@@ -957,12 +958,16 @@ export default function AgentePage() {
         const existingAgentId = Number(data.existing_agent_id);
         const otherAgent = agentsList.find((a) => a.id === existingAgentId);
         const otherName = otherAgent?.name ? `${otherAgent.name} (ID ${existingAgentId})` : `agente ID ${existingAgentId}`;
-        const ok = window.confirm(
-          `A instância "${instanceName}" já está vinculada ao ${otherName}.\n\n` +
-          `Vincular ela a este agente vai TIRAR essa instância do outro agente — ` +
-          `o outro agente ficará sem instância e parará de receber mensagens.\n\n` +
-          `Quer continuar?`
-        );
+        const ok = await confirmAction({
+          title: "Transferir instância WhatsApp",
+          description:
+            `A instância "${instanceName}" já está vinculada ao ${otherName}.\n\n` +
+            `Vincular ela a este agente vai TIRAR essa instância do outro agente — ` +
+            `o outro agente ficará sem instância e parará de receber mensagens.\n\n` +
+            `Quer continuar?`,
+          confirmLabel: "Transferir",
+          variant: "destructive",
+        });
         if (!ok) {
           const curRes = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, { cache: "no-store" });
           const curData = await curRes.json().catch(() => null);
@@ -1298,13 +1303,13 @@ export default function AgentePage() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        if (!silent) alert("Erro: " + (json?.error || "falha ao salvar"));
+        if (!silent) toast.error("Erro: " + (json?.error || "falha ao salvar"));
         return false;
       }
-      if (!silent) alert("Identidade salva!");
+      if (!silent) toast.success("Identidade salva!");
       return true;
     } catch {
-      if (!silent) alert("Erro de rede ao salvar identidade.");
+      if (!silent) toast.error("Erro de rede ao salvar identidade.");
       return false;
     } finally {
       setSavingConfig(false);
@@ -1326,13 +1331,13 @@ export default function AgentePage() {
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        if (!silent) alert("Erro: " + (json?.error || "falha ao salvar"));
+        if (!silent) toast.error("Erro: " + (json?.error || "falha ao salvar"));
         return false;
       }
-      if (!silent) alert("Prompt salvo!");
+      if (!silent) toast.success("Prompt salvo!");
       return true;
     } catch {
-      if (!silent) alert("Erro de rede ao salvar prompt.");
+      if (!silent) toast.error("Erro de rede ao salvar prompt.");
       return false;
     } finally {
       setSavingConfig(false);
@@ -1373,18 +1378,18 @@ export default function AgentePage() {
       const json = await res.json().catch(() => null);
       const fupJson = await fupRes.json().catch(() => null);
       if (!res.ok) {
-        alert("Erro: " + (json?.error || "falha ao salvar"));
+        toast.error("Erro: " + (json?.error || "falha ao salvar"));
         return false;
       }
       if (!fupRes.ok) {
-        alert("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
+        toast.error("Erro ao salvar follow-up/áudio: " + (fupJson?.error || "falha ao salvar"));
         return false;
       }
       if (closerSaved === false) return false;
-      alert("Configurações salvas!");
+      toast.success("Configurações salvas!");
       return true;
     } catch {
-      alert("Erro de rede ao salvar configurações.");
+      toast.error("Erro de rede ao salvar configurações.");
       return false;
     } finally {
       setSavingConfig(false);
@@ -1641,7 +1646,12 @@ export default function AgentePage() {
 
   const disconnectGoogle = async () => {
     if (!activeAgentId) return;
-    const ok = confirm("Deseja realmente desconectar a conta do Google Calendar deste agente?");
+    const ok = await confirmAction({
+      title: "Desconectar Google Calendar",
+      description: "Deseja realmente desconectar a conta do Google Calendar deste agente?",
+      confirmLabel: "Desconectar",
+      variant: "destructive",
+    });
     if (!ok) return;
     try {
       const r = await fetch("/api/calendario/connect-google", {
@@ -1734,7 +1744,7 @@ export default function AgentePage() {
   ==================================================================== */
   const salvarNovoKnowledge = async (): Promise<boolean> => {
     if (!activeAgentId || !novoKContent.trim()) {
-      alert("Por favor, preencha o conteúdo da base de conhecimento.");
+      toast.error("Por favor, preencha o conteúdo da base de conhecimento.");
       return false;
     }
     if (knowledgeBusy) return false;
@@ -1762,11 +1772,11 @@ export default function AgentePage() {
         toast.success("Base de conhecimento salva com sucesso!");
         return true;
       } else {
-        alert("Erro ao salvar base de conhecimento: " + (data.error || "Falha na requisição"));
+        toast.error("Erro ao salvar base de conhecimento: " + (data.error || "Falha na requisição"));
         return false;
       }
     } catch (err) {
-      alert("Erro de conexão ao salvar: " + (err as Error).message);
+      toast.error("Erro de conexão ao salvar: " + (err as Error).message);
       return false;
     } finally {
       setKnowledgeBusy(false);
@@ -1775,7 +1785,13 @@ export default function AgentePage() {
 
   const deletarKnowledge = async (kid: string) => {
     if (knowledgeBusy) return;
-    if (!confirm("Excluir base de conhecimento?")) return;
+    const ok = await confirmAction({
+      title: "Excluir base de conhecimento",
+      description: "Excluir base de conhecimento?",
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!ok) return;
     setKnowledgeBusy(true);
     try {
       const res = await fetch("/api/agent/knowledge/save", {
@@ -1791,10 +1807,10 @@ export default function AgentePage() {
         await loadAgent(activeAgentId);
         toast.success("Base de conhecimento removida!");
       } else {
-        alert("Erro ao excluir: " + (data.error || "Falha"));
+        toast.error("Erro ao excluir: " + (data.error || "Falha"));
       }
     } catch (err) {
-      alert("Erro ao excluir: " + (err as Error).message);
+      toast.error("Erro ao excluir: " + (err as Error).message);
     } finally {
       setKnowledgeBusy(false);
     }
@@ -1836,11 +1852,11 @@ export default function AgentePage() {
         toast.success("Base de conhecimento atualizada!");
         return true;
       } else {
-        alert("Erro ao atualizar: " + (data.error || "Falha"));
+        toast.error("Erro ao atualizar: " + (data.error || "Falha"));
         return false;
       }
     } catch (err) {
-      alert("Erro ao atualizar: " + (err as Error).message);
+      toast.error("Erro ao atualizar: " + (err as Error).message);
       return false;
     } finally {
       setKnowledgeBusy(false);
@@ -1890,7 +1906,13 @@ export default function AgentePage() {
 
   const deletarStage = async (sid: string) => {
     if (stageBusy) return;
-    if (!confirm("Excluir esta etapa?")) return;
+    const ok = await confirmAction({
+      title: "Excluir etapa",
+      description: "Excluir esta etapa?",
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!ok) return;
     setStageBusy(true);
     try {
       const res = await fetch("/api/agent/settings", {
@@ -2047,7 +2069,10 @@ export default function AgentePage() {
      WEBHOOK SYNC — registra na Evolution e persiste public_url no DB.
   ==================================================================== */
   const onSyncWebhook = async () => {
-    if (!vinculoInstance) return alert("Vincule uma instância primeiro!");
+    if (!vinculoInstance) {
+      toast.error("Vincule uma instância primeiro!");
+      return;
+    }
     if (syncingWebhook) return;
     setSyncingWebhook(true);
     try {
@@ -2064,12 +2089,12 @@ export default function AgentePage() {
           setAppUrl(base);
           window.dispatchEvent(new CustomEvent("public-url-changed", { detail: { url: base } }));
         }
-        alert("Sincronizado e salvo!\nWebhook: " + (data.webhookUrl || "") + "\nApp URL: " + base);
+        toast.success("Sincronizado e salvo! Webhook: " + (data.webhookUrl || "") + (base ? " · App URL: " + base : ""));
       } else {
-        alert("Erro: " + (data?.error || `HTTP ${res.status}`));
+        toast.error("Erro: " + (data?.error || `HTTP ${res.status}`));
       }
     } catch (e) {
-      alert("Erro ao sincronizar: " + (e as Error).message);
+      toast.error("Erro ao sincronizar: " + (e as Error).message);
     } finally {
       setSyncingWebhook(false);
     }
@@ -2415,23 +2440,29 @@ export default function AgentePage() {
     ]);
   };
 
-  const handleTabChange = (nextTab: Tab) => {
+  const handleTabChange = async (nextTab: Tab) => {
     if (activeTab === "etapas" && nextTab !== "etapas" && dirtyStageIds.length > 0) {
-      const ok = window.confirm(
-        "Você tem alterações não salvas em etapas do funil. Deseja sair da aba mesmo assim?",
-      );
+      const ok = await confirmAction({
+        title: "Alterações não salvas",
+        description: "Você tem alterações não salvas em etapas do funil. Deseja sair da aba mesmo assim?",
+        confirmLabel: "Sair da aba",
+        variant: "destructive",
+      });
       if (!ok) return;
     }
     void flushPendingChannelSave();
     setActiveTab(nextTab);
   };
 
-  const handleSwitchAgentId = (nextAgentId: number) => {
+  const handleSwitchAgentId = async (nextAgentId: number): Promise<boolean> => {
     if (nextAgentId !== activeAgentId && dirtyStageIds.length > 0) {
-      const ok = window.confirm(
-        "Você tem alterações não salvas em etapas do funil. Deseja trocar de agente e descartar esses rascunhos?",
-      );
-      if (!ok) return;
+      const ok = await confirmAction({
+        title: "Descartar rascunhos",
+        description: "Você tem alterações não salvas em etapas do funil. Deseja trocar de agente e descartar esses rascunhos?",
+        confirmLabel: "Trocar de agente",
+        variant: "destructive",
+      });
+      if (!ok) return false;
     }
     if (nextAgentId !== activeAgentId) {
       resetVolatileSandboxState();
@@ -2440,6 +2471,7 @@ export default function AgentePage() {
       }
     }
     setActiveAgentId(nextAgentId);
+    return true;
   };
 
   /* ====================================================================
@@ -2477,7 +2509,7 @@ export default function AgentePage() {
             canUseSitesCloser
               ? () => {
                   setPrompt(SARAH_MENTOR_2STEP_PROMPT);
-                  handleTabChange("info");
+                  void handleTabChange("info");
                   toast.success("Prompt oficial Método Mentor (Fase 1) carregado no editor. Clique em Salvar para aplicar.");
                 }
               : undefined

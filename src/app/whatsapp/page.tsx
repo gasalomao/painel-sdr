@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { InstagramIcon as Instagram } from "@/components/instagram/instagram-icon";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { toast as sonnerToast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import styles from "./whatsapp.module.css";
 import { cn } from "@/lib/utils";
 import { useClientSession } from "@/lib/use-session";
@@ -594,10 +596,10 @@ function WhatsAppPageContent() {
         });
         setCloudOpen(instanceName);
       } else {
-        alert(d.error || "Erro ao carregar configuração");
+        sonnerToast.error(d.error || "Erro ao carregar configuração");
       }
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      sonnerToast.error("Erro: " + e.message);
     }
   };
 
@@ -662,16 +664,29 @@ function WhatsAppPageContent() {
 
   const deleteCloud = async () => {
     if (!cloudForm.instance_name.trim()) return;
-    if (!confirm(`Apagar a conexão Cloud "${cloudForm.instance_name}"?`)) return;
+    const confirmed = await confirmAction({
+      title: "Excluir conexão Cloud",
+      description: `Apagar a conexão Cloud "${cloudForm.instance_name}"?`,
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setCloudSaving(true);
     try {
-      await fetch("/api/whatsapp/cloud", {
+      const res = await fetch("/api/whatsapp/cloud", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "delete", instanceName: cloudForm.instance_name.trim() }),
       });
+      const data = (await res.json().catch(() => null)) as { success?: boolean; error?: string } | null;
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || `Erro ao apagar conexão Cloud (${res.status})`);
+      }
+      sonnerToast.success("Conexão Cloud apagada.");
       setCloudOpen(null);
       await loadData();
+    } catch (err: unknown) {
+      sonnerToast.error(err instanceof Error ? err.message : "Erro ao apagar conexão Cloud.");
     } finally {
       setCloudSaving(false);
     }
@@ -770,7 +785,13 @@ function WhatsAppPageContent() {
 
   const removeProxy = async () => {
     if (!proxyOpen) return;
-    if (!confirm("Remover o proxy desta instância? Ela vai voltar a sair pelo IP do servidor.")) return;
+    const confirmed = await confirmAction({
+      title: "Remover proxy",
+      description: "Remover o proxy desta instância? Ela vai voltar a sair pelo IP do servidor.",
+      confirmLabel: "Remover",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setProxySaving(true);
     setProxyMsg(null);
     try {
@@ -840,7 +861,10 @@ function WhatsAppPageContent() {
   // Salvar URL + Registrar webhooks
   const handleSaveNgrok = async (forcedUrl?: string) => {
     const targetUrl = forcedUrl || ngrokInput.trim();
-    if (!targetUrl) return alert("Digite uma URL válida");
+    if (!targetUrl) {
+      sonnerToast.error("Digite uma URL válida");
+      return;
+    }
 
     setNgrokSaving(true);
     setNgrokResult(null);
@@ -861,10 +885,10 @@ function WhatsAppPageContent() {
         });
       } else {
         setNgrokResult({ success: false });
-        alert("Erro: " + data.error);
+        sonnerToast.error("Erro: " + data.error);
       }
     } catch (err: any) {
-      alert("Erro: " + err.message);
+      sonnerToast.error("Erro: " + err.message);
     } finally {
       setNgrokSaving(false);
     }
@@ -881,10 +905,10 @@ function WhatsAppPageContent() {
         // Já salva automaticamente para facilitar
         handleSaveNgrok(data.url);
       } else {
-        alert("Não foi possível detectar um túnel Ngrok rodando localmente. Certifique-se de que o Ngrok está aberto.");
+        sonnerToast.error("Não foi possível detectar um túnel Ngrok rodando localmente. Certifique-se de que o Ngrok está aberto.");
       }
     } catch (err: any) {
-      alert("Erro na detecção: " + err.message);
+      sonnerToast.error("Erro na detecção: " + err.message);
     } finally {
       setNgrokDetecting(false);
     }
@@ -1027,13 +1051,17 @@ function WhatsAppPageContent() {
 
   const handleCreate = async () => {
     if (!novaInstancia || novaInstancia.includes(" ")) {
-      return alert("Digite um nome para a instancia (sem espacos)");
+      sonnerToast.error("Digite um nome para a instância (sem espaços)");
+      return;
     }
 
     const sessRes = await fetch("/api/auth/session");
     const session = await sessRes.json();
     const clientId = session?.clientId;
-    if (!clientId) return alert("Sessão inválida");
+    if (!clientId) {
+      sonnerToast.error("Sessão inválida");
+      return;
+    }
 
     const res = await fetch("/api/instances", {
       method: "POST",
@@ -1045,7 +1073,8 @@ function WhatsAppPageContent() {
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok) {
-      return alert(data?.error || "Erro ao criar instância");
+      sonnerToast.error(data?.error || "Erro ao criar instância");
+      return;
     }
 
     setNovaInstancia("");
@@ -1063,12 +1092,12 @@ function WhatsAppPageContent() {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
-        alert(data?.error || "Erro ao atualizar proxy automático");
+        sonnerToast.error(data?.error || "Erro ao atualizar proxy automático");
         return;
       }
       await loadData();
     } catch (err: any) {
-      alert("Erro: " + (err?.message || "falha ao atualizar proxy"));
+      sonnerToast.error("Erro: " + (err?.message || "falha ao atualizar proxy"));
     } finally {
       setActionLoading(prev => ({ ...prev, [`${instanceName}_auto_proxy`]: false }));
     }
@@ -1095,11 +1124,11 @@ function WhatsAppPageContent() {
         // Recarrega conexoes caso a instancia tenha sido criada
         loadData();
       } else {
-        alert("Erro ao conectar: " + (data.error || "Desconhecido"));
+        sonnerToast.error("Erro ao conectar: " + (data.error || "Desconhecido"));
       }
     } catch (err) {
       console.error(err);
-      alert("Erro de conexao: " + (err as Error).message);
+      sonnerToast.error("Erro de conexão: " + (err as Error).message);
     } finally {
       setActionLoading(prev => ({ ...prev, [instanceName]: false }));
     }
@@ -1122,11 +1151,11 @@ function WhatsAppPageContent() {
         }
         setStatusMap(prev => ({ ...prev, [instanceName]: { state: "connecting" } }));
       } else {
-        alert("Erro ao reiniciar: " + (data.error || "Desconhecido"));
+        sonnerToast.error("Erro ao reiniciar: " + (data.error || "Desconhecido"));
       }
     } catch (err) {
       console.error(err);
-      alert("Erro ao reiniciar: " + (err as Error).message);
+      sonnerToast.error("Erro ao reiniciar: " + (err as Error).message);
     } finally {
       setActionLoading(prev => ({ ...prev, [`${instanceName}_restart`]: false }));
     }
@@ -1152,22 +1181,29 @@ function WhatsAppPageContent() {
   const handleDelete = async (instanceName: string) => {
     // PASSO 1: confirmação básica — modo PRESERVAR mensagens é o padrão
     // (recomendado pra quem vai reconectar o mesmo número depois).
-    if (!confirm(
-      `Apagar a instância "${instanceName}"?\n\n` +
-      `MODO PADRÃO (recomendado):\n` +
-      `  ✓ Remove a instância da Evolution VPS\n` +
-      `  ✓ Remove a instância do sistema\n` +
-      `  ✓ PRESERVA todas as mensagens — quando você reconectar\n` +
-      `     o mesmo número, o histórico volta a aparecer\n\n` +
-      `Confirmar?`
-    )) return;
+    const confirmed = await confirmAction({
+      title: `Apagar instância "${instanceName}"`,
+      description:
+        `MODO PADRÃO (recomendado):\n` +
+        `  ✓ Remove a instância da Evolution VPS\n` +
+        `  ✓ Remove a instância do sistema\n` +
+        `  ✓ PRESERVA todas as mensagens — quando você reconectar o mesmo número, o histórico volta a aparecer\n\n` +
+        `Confirmar?`,
+      confirmLabel: "Continuar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
 
     // PASSO 2: opt-in pra purge total
-    const purgeAll = confirm(
-      `🔥 Quer ZERAR TUDO?\n\n` +
-      `OK = apaga TAMBÉM todas as mensagens dessa instância (irreversível).\n` +
-      `CANCELAR = mantém o histórico (recomendado).`
-    );
+    const purgeAll = await confirmAction({
+      title: "Zerar histórico de mensagens?",
+      description:
+        `Quer ZERAR TUDO?\n\n` +
+        `Apagar TAMBÉM todas as mensagens dessa instância (irreversível) ou manter o histórico (recomendado)?`,
+      confirmLabel: "Apagar tudo",
+      cancelLabel: "Manter histórico",
+      variant: "destructive",
+    });
 
     setActionLoading(prev => ({ ...prev, [instanceName]: true }));
     try {
@@ -1179,14 +1215,12 @@ function WhatsAppPageContent() {
       const d = await res.json();
       if (!d.ok) throw new Error(d.error || d.message || "Falha ao apagar");
       const dd = d.deleted || {};
-      alert(
-        `✓ Instância excluída.\n\n` +
+      sonnerToast.success(
+        `Instância excluída. ` +
         (purgeAll
-          ? `Mensagens apagadas: ${dd.chats || 0}\nSessões apagadas: ${dd.sessions || 0}\nLogs apagados: ${dd.logs || 0}`
-          : `📦 Mensagens PRESERVADAS: ${dd.preserved_chats || 0}\n` +
-          `Sessões preservadas: ${dd.preserved_sessions || 0}\n\n` +
-          `Reconecte o mesmo número quando quiser — o histórico volta automaticamente.`) +
-        (d.evolution ? "" : "\n\n⚠ Evolution VPS não respondeu, mas o sistema foi atualizado.")
+          ? `Mensagens apagadas: ${dd.chats || 0} · Sessões: ${dd.sessions || 0} · Logs: ${dd.logs || 0}`
+          : `Mensagens preservadas: ${dd.preserved_chats || 0} · Sessões: ${dd.preserved_sessions || 0}`) +
+        (d.evolution ? "" : " (Evolution VPS não respondeu, mas o sistema foi atualizado)"),
       );
       setQrCodes(prev => {
         const copy = { ...prev };
@@ -1195,7 +1229,7 @@ function WhatsAppPageContent() {
       });
       loadData();
     } catch (err: any) {
-      alert("Erro ao excluir: " + err.message);
+      sonnerToast.error("Erro ao excluir: " + err.message);
     } finally {
       setActionLoading(prev => ({ ...prev, [instanceName]: false }));
     }
@@ -1209,7 +1243,7 @@ function WhatsAppPageContent() {
     });
     const json = await res.json().catch(() => null);
     if (!res.ok || !json?.ok) {
-      alert(json?.error || "Erro ao vincular agente");
+      sonnerToast.error(json?.error || "Erro ao vincular agente");
       return;
     }
     loadData();
@@ -1261,10 +1295,9 @@ function WhatsAppPageContent() {
         `VEREDITO: ${data.verdict}\n\n` +
         (data.action ? `AÇÃO: ${data.action}` : "");
 
-      alert(body);
-      console.log("[DIAGNOSE]", data);
+      sonnerToast.info(body, { duration: 10000 });
     } catch (err: any) {
-      alert("Erro no diagnóstico: " + err.message);
+      sonnerToast.error("Erro no diagnóstico: " + err.message);
     } finally {
       setActionLoading(prev => ({ ...prev, [`${instanceName}_diagnose`]: false }));
     }
@@ -1415,7 +1448,7 @@ function WhatsAppPageContent() {
                     <code className="text-xs text-white/90 font-mono truncate block">{publicUrl}</code>
                   </div>
                   <Button size="icon" variant="ghost" aria-label="Copiar URL pública" className="h-8 w-8 text-muted-foreground hover:text-white rounded-lg"
-                    onClick={() => { navigator.clipboard.writeText(publicUrl); alert("URL copiada!"); }}>
+                    onClick={() => { void navigator.clipboard.writeText(publicUrl).then(() => sonnerToast.success("URL copiada!"), () => sonnerToast.error("Não foi possível copiar a URL.")); }}>
                     <Copy className="w-3.5 h-3.5" />
                   </Button>
                 </div>
@@ -1425,7 +1458,7 @@ function WhatsAppPageContent() {
                     <code className="text-xs text-blue-200/80 font-mono truncate block">{publicUrl}/api/webhooks/whatsapp</code>
                   </div>
                   <Button size="icon" variant="ghost" aria-label="Copiar URL do webhook" className="h-8 w-8 text-blue-400 hover:bg-blue-400/10 rounded-lg"
-                    onClick={() => { navigator.clipboard.writeText(`${publicUrl}/api/webhooks/whatsapp`); alert("Webhook copiado!"); }}>
+                    onClick={() => { void navigator.clipboard.writeText(`${publicUrl}/api/webhooks/whatsapp`).then(() => sonnerToast.success("Webhook copiado!"), () => sonnerToast.error("Não foi possível copiar o webhook.")); }}>
                     <Copy className="w-3.5 h-3.5" />
                   </Button>
                 </div>

@@ -2,6 +2,8 @@
 
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Header } from "@/components/layout/header";
+import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NumberInput } from "@/components/ui/number-input";
@@ -669,7 +671,7 @@ export default function AutomacaoPage() {
     const resolvedOutreachChannel: OutreachChannelStrategy =
       (formData.outreach_channel || formData.channel || formData.scrape_filters?.outreach_channel || "whatsapp") as OutreachChannelStrategy;
     if (!formData.name?.trim() || (resolvedOutreachChannel !== "instagram" && !formData.instance_name)) {
-      alert(
+      toast.error(
         resolvedOutreachChannel === "instagram"
           ? "Preencha o nome da automação antes de salvar."
           : "Preenche nome e instância antes de salvar.",
@@ -743,18 +745,18 @@ export default function AutomacaoPage() {
       if (startImmediately && automationId) {
         const startD = await safeJson(`/api/automations/${automationId}/start`, { method: "POST" });
         if (!startD.ok && !startD.success) {
-           alert("Automação salva, mas falhou ao iniciar:\n\n" + (startD.error || "Erro desconhecido"));
+          toast.warning("Automação salva, mas falhou ao iniciar: " + (startD.error || "Erro desconhecido"));
         } else {
-           alert("Automação salva e iniciada com sucesso!");
+          toast.success("Automação salva e iniciada com sucesso!");
         }
       } else {
-        alert("Automação salva como rascunho com sucesso!");
+        toast.success("Automação salva como rascunho com sucesso!");
       }
 
       closeForm();
       await loadAll();
     } catch (e: any) {
-      alert("Erro: " + e.message);
+      toast.error("Erro: " + e.message);
     } finally {
       setCreating(false);
     }
@@ -766,16 +768,16 @@ export default function AutomacaoPage() {
     try {
       const d = await safeJson(`/api/automations/${id}/start`, { method: "POST" });
       if (!d.ok) {
-        // Mostra erro no card (last_error) E em alert. Importante pra debug:
+        // Mostra erro no card (last_error) E em toast. Importante pra debug:
         // o usuário precisa ver POR QUE falhou, não só "falhou".
         const msg = d.error || "Erro desconhecido";
         await loadAll(false);
-        alert("❌ Falha ao iniciar:\n\n" + msg + "\n\n(também aparece em vermelho no card da automação)");
+        toast.error("Falha ao iniciar: " + msg + " (também aparece em vermelho no card da automação)");
         return;
       }
       await loadAll(false);
     } catch (e: any) {
-      alert("❌ Erro de rede: " + e.message);
+      toast.error("Erro de rede: " + e.message);
     } finally {
       setBusyId(null);
     }
@@ -788,12 +790,12 @@ export default function AutomacaoPage() {
       const r = await fetch(`/api/automations/${id}/pause`, { method: "POST" });
       const d = await r.json().catch(() => null);
       if (!r.ok || d?.success === false) {
-        alert("Erro ao pausar automação: " + (d?.error || `HTTP ${r.status}`));
+        toast.error("Erro ao pausar automação: " + (d?.error || `HTTP ${r.status}`));
         return;
       }
       setAutomations(prev => prev.map(a => a.id === id ? { ...a, status: "paused", phase: "paused" } : a));
     } catch (e: unknown) {
-      alert("Erro de rede ao pausar automação: " + (e instanceof Error ? e.message : String(e)));
+      toast.error("Erro de rede ao pausar automação: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyId(null);
     }
@@ -801,18 +803,24 @@ export default function AutomacaoPage() {
 
   async function deleteAutomation(id: string) {
     if (busyId === id) return;
-    if (!confirm("Apagar esta automação? Campanhas vinculadas vão parar.")) return;
+    const confirmed = await confirmAction({
+      title: "Excluir automação",
+      description: "Apagar esta automação? Campanhas vinculadas vão parar.",
+      confirmLabel: "Apagar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusyId(id);
     try {
       const d = await safeJson(`/api/automations/${id}`, { method: "DELETE" });
       if (!d.success) {
-        alert("Erro: " + (d.error || "falha ao apagar automação"));
+        toast.error("Erro: " + (d.error || "falha ao apagar automação"));
         return;
       }
       setAutomations(prev => prev.filter(a => a.id !== id));
       if (expanded === id) setExpanded(null);
     } catch (e: unknown) {
-      alert("Erro de rede ao apagar automação: " + (e instanceof Error ? e.message : String(e)));
+      toast.error("Erro de rede ao apagar automação: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyId(null);
     }

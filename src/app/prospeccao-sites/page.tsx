@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { Header } from "@/components/layout/header";
+import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -197,6 +199,13 @@ const CHANNEL_FILTER_LABELS: Record<string, string> = {
   paid_traffic: "Investe em Anúncios",
 };
 
+const KIT_TTL_LABELS: Record<"24" | "72" | "168" | "null", string> = {
+  "24": "24 horas",
+  "72": "72 horas (Recomendado)",
+  "168": "7 dias",
+  "null": "Sem expiração",
+};
+
 /**
  * Countdown auto-contido: tem intervalo próprio de 1s e re-renderiza SÓ ele.
  * Antes um setTick global re-renderizava a página inteira (2.2k linhas) por segundo.
@@ -311,7 +320,17 @@ export default function ProspeccaoSitesPage() {
   const [captureSyncNote, setCaptureSyncNote] = useState<string | null>(null);
   const [disparoSyncNote, setDisparoSyncNote] = useState<string | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const sseReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sseUnmountedRef = useRef(false);
   const logsEndRef = useRef<HTMLDivElement>(null);
+  const [currentYear, setCurrentYear] = useState<number>(2026);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setCurrentYear(new Date().getFullYear());
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const addLog = useCallback((message: string, type = "info") => {
     setLogs((p) => {
@@ -321,6 +340,11 @@ export default function ProspeccaoSitesPage() {
   }, []);
 
   const connectSSE = useCallback(() => {
+    if (sseUnmountedRef.current) return;
+    if (sseReconnectTimerRef.current) {
+      clearTimeout(sseReconnectTimerRef.current);
+      sseReconnectTimerRef.current = null;
+    }
     if (eventSourceRef.current) eventSourceRef.current.close();
     const es = new EventSource("/api/scraper");
     es.onmessage = (event) => {
@@ -336,13 +360,29 @@ export default function ProspeccaoSitesPage() {
         }
       } catch { /* ignore */ }
     };
-    es.onerror = () => { es.close(); setTimeout(connectSSE, 5000); };
+    es.onerror = () => {
+      es.close();
+      if (sseUnmountedRef.current) return;
+      if (sseReconnectTimerRef.current) clearTimeout(sseReconnectTimerRef.current);
+      sseReconnectTimerRef.current = setTimeout(() => {
+        sseReconnectTimerRef.current = null;
+        if (!sseUnmountedRef.current) connectSSE();
+      }, 5000);
+    };
     eventSourceRef.current = es;
   }, [addLog]);
 
   useEffect(() => {
+    sseUnmountedRef.current = false;
     connectSSE();
-    return () => { eventSourceRef.current?.close(); };
+    return () => {
+      sseUnmountedRef.current = true;
+      if (sseReconnectTimerRef.current) {
+        clearTimeout(sseReconnectTimerRef.current);
+        sseReconnectTimerRef.current = null;
+      }
+      eventSourceRef.current?.close();
+    };
   }, [connectSSE]);
 
   useEffect(() => { logsEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [logs]);
@@ -439,15 +479,23 @@ export default function ProspeccaoSitesPage() {
 
   const handleScraperAction = async (action: "stop" | "pause" | "resume") => {
     try {
-      await fetch("/api/scraper", {
+      const res = await fetch("/api/scraper", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false || data?.error) {
+        throw new Error(data?.error || `Falha ao executar ação (${res.status})`);
+      }
       if (action === "stop") { setIsRunning(false); setIsPaused(false); }
       if (action === "pause") setIsPaused(true);
       if (action === "resume") setIsPaused(false);
-    } catch (e: any) { addLog(`Erro: ${e.message}`, "error"); }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "Erro ao controlar captador.";
+      addLog(`Erro: ${msg}`, "error");
+      toast.error(msg);
+    }
   };
 
   // ----- Lista leads -----
@@ -591,7 +639,13 @@ export default function ProspeccaoSitesPage() {
 
   const deleteLeads = async (ids: number[]) => {
     if (!ids.length) return;
-    if (!confirm(`Deletar ${ids.length} lead(s) do banco? Esta ação não pode ser desfeita.`)) return;
+    const confirmed = await confirmAction({
+      title: "Excluir leads",
+      description: `Deletar ${ids.length} lead(s) do banco? Esta ação não pode ser desfeita.`,
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const res = await fetch("/api/prospeccao-sites/leads", {
         method: "DELETE",
@@ -603,7 +657,7 @@ export default function ProspeccaoSitesPage() {
       setSelected(new Map());
       await fetchLeads();
     } catch (e: any) {
-      alert("Erro ao deletar: " + e.message);
+      toast.error("Erro ao deletar: " + e.message);
     }
   };
 
@@ -940,7 +994,7 @@ export default function ProspeccaoSitesPage() {
     const nichesArr = autoNiches.split("\n").map(s => s.trim()).filter(Boolean);
     const regionsArr = autoRegions.split("\n").map(s => s.trim()).filter(Boolean);
     if (!autoName.trim() || (autoChannel !== "instagram" && !autoInstance) || !autoTemplate.trim() || nichesArr.length === 0 || regionsArr.length === 0) {
-      alert(
+      toast.error(
         autoChannel === "instagram"
           ? "Preencha nome, template, nichos e regiões."
           : "Preencha nome, instância, template, nichos e regiões.",
@@ -948,7 +1002,7 @@ export default function ProspeccaoSitesPage() {
       return;
     }
     if (autoFollowup && autoSteps.length === 0) {
-      alert("Adicione ao menos 1 passo de follow-up ou desative o follow-up.");
+      toast.error("Adicione ao menos 1 passo de follow-up ou desative o follow-up.");
       return;
     }
     setCreatingAuto(true);
@@ -1034,13 +1088,21 @@ export default function ProspeccaoSitesPage() {
       if (!j.success) throw new Error(j.error || "create fail");
       setAutoName("");
       loadAutomations();
-    } catch (e: any) { alert("Erro: " + e.message); }
+    } catch (e: any) { toast.error("Erro: " + e.message); }
     finally { setCreatingAuto(false); }
   };
 
   const autoAction = async (id: string, action: "start" | "pause" | "delete") => {
     if (pendingAutoActionsRef.current.has(id)) return;
-    if (action === "delete" && !confirm("Deletar esta automação?")) return;
+    if (action === "delete") {
+      const confirmed = await confirmAction({
+        title: "Excluir automação",
+        description: "Deletar esta automação?",
+        confirmLabel: "Excluir",
+        variant: "destructive",
+      });
+      if (!confirmed) return;
+    }
     pendingAutoActionsRef.current.add(id);
     setPendingAutoActions(new Set(pendingAutoActionsRef.current));
     try {
@@ -1054,7 +1116,7 @@ export default function ProspeccaoSitesPage() {
       }
       await loadAutomations();
     } catch (e: unknown) {
-      alert("Erro: " + (e instanceof Error ? e.message : "Não foi possível atualizar a automação."));
+      toast.error("Erro: " + (e instanceof Error ? e.message : "Não foi possível atualizar a automação."));
     } finally {
       pendingAutoActionsRef.current.delete(id);
       setPendingAutoActions(new Set(pendingAutoActionsRef.current));
@@ -1178,10 +1240,16 @@ export default function ProspeccaoSitesPage() {
   }
 
   async function clearLogs(campaignId: string) {
-    if (!confirm("Apagar todo o histórico de logs desta campanha?")) return;
+    const confirmed = await confirmAction({
+      title: "Limpar histórico de logs",
+      description: "Apagar todo o histórico de logs desta campanha?",
+      confirmLabel: "Apagar logs",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     const r = await fetch(`/api/campaigns/logs?campaign_id=${encodeURIComponent(campaignId)}`, { method: "DELETE" });
     const d = await r.json().catch(() => null);
-    if (!r.ok || !d?.success) alert("Erro: " + (d?.error || "falha no servidor"));
+    if (!r.ok || !d?.success) toast.error("Erro: " + (d?.error || "falha no servidor"));
     else setCampLogs([]);
   }
 
@@ -1303,7 +1371,7 @@ export default function ProspeccaoSitesPage() {
   const createCampaign = async () => {
     const needsWa = disparoChannel !== "instagram";
     if (!name.trim() || (needsWa && !instanceName) || !template.trim() || selected.size === 0) {
-      alert(
+      toast.error(
         needsWa
           ? "Preencha nome, instância, template e selecione ao menos 1 lead."
           : "Preencha nome, template e selecione ao menos 1 lead.",
@@ -1339,12 +1407,12 @@ export default function ProspeccaoSitesPage() {
       });
       const j = await r.json();
       if (!j.success) throw new Error(j.error || "POST fail");
-      alert(`Campanha criada com ${j.campaign.total_targets} alvos.`);
+      toast.success(`Campanha criada com ${j.campaign.total_targets} alvos.`);
       setName("");
       setSelected(new Map());
       setTab("historico");
       loadCampaigns();
-    } catch (e: any) { alert("Erro: " + e.message); }
+    } catch (e: any) { toast.error("Erro: " + e.message); }
     finally { setCreating(false); }
   };
 
@@ -1355,32 +1423,43 @@ export default function ProspeccaoSitesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: a }),
       });
-      const data = await res.json();
-      if (!data.success && data.error) {
-        alert("Erro: " + data.error);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || (!data?.success && data?.error)) {
+        toast.error("Erro: " + (data?.error || `Falha na ação (${res.status})`));
       }
       loadCampaigns();
-    } catch (e: any) { alert("Erro de conexão: " + e.message); }
+    } catch (e: any) { toast.error("Erro de conexão: " + e.message); }
   };
 
   const deleteCampaign = async (c: { id: string; name: string }) => {
-    if (!confirm(`Excluir a campanha "${c.name}"? Alvos, logs e histórico de envios serão removidos.`)) return;
+    const confirmed = await confirmAction({
+      title: "Excluir campanha",
+      description: `Excluir a campanha "${c.name}"? Alvos, logs e histórico de envios serão removidos.`,
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
       const res = await fetch(`/api/prospeccao-sites/campaigns/${c.id}`, { method: "DELETE" });
-      const data = await res.json();
-      if (!data.success && data.error) {
-        alert("Erro: " + data.error);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || (!data?.success && data?.error)) {
+        toast.error("Erro: " + (data?.error || `Falha ao excluir (${res.status})`));
         return;
       }
       loadCampaigns();
-    } catch (e: any) { alert("Erro de conexão: " + e.message); }
+    } catch (e: any) { toast.error("Erro de conexão: " + e.message); }
   };
 
   const runReviewsAi = async () => {
     const ids = selected.size > 0 ? Array.from(selected.keys()) : leads.map((l) => l.id);
-    if (ids.length === 0) { alert("Selecione leads na aba Leads (ou capture leads primeiro)."); return; }
-    if (!reviewsAiModel) { alert("Nenhum modelo de IA disponível (admin precisa configurar API key)."); return; }
-    if (!confirm(`Analisar avaliações de ${Math.min(ids.length, 50)} lead(s) com IA? (cache de 7 dias por lead)`)) return;
+    if (ids.length === 0) { toast.error("Selecione leads na aba Leads (ou capture leads primeiro)."); return; }
+    if (!reviewsAiModel) { toast.error("Nenhum modelo de IA disponível (admin precisa configurar API key)."); return; }
+    const confirmed = await confirmAction({
+      title: "Analisar avaliações com IA",
+      description: `Analisar avaliações de ${Math.min(ids.length, 50)} lead(s) com IA? (cache de 7 dias por lead)`,
+      confirmLabel: "Analisar",
+    });
+    if (!confirmed) return;
     setReviewsAiRunning(true);
     setReviewsAiResults(null);
     try {
@@ -1393,20 +1472,33 @@ export default function ProspeccaoSitesPage() {
       if (!j.success) throw new Error(j.error || "POST fail");
       setReviewsAiResults(j.results || []);
       fetchLeads();
-    } catch (e: any) { alert("Erro: " + e.message); }
+    } catch (e: any) { toast.error("Erro: " + e.message); }
     finally { setReviewsAiRunning(false); }
   };
 
   const markOptOut = async (lead: Lead) => {
-    if (!confirm(`Marcar ${lead.nome_negocio || lead.remoteJid} como opt-out?`)) return;
+    const confirmed = await confirmAction({
+      title: "Marcar opt-out",
+      description: `Marcar ${lead.nome_negocio || lead.remoteJid} como opt-out?`,
+      confirmLabel: "Confirmar",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     try {
-      await fetch("/api/prospeccao-sites/opt-out", {
+      const res = await fetch("/api/prospeccao-sites/opt-out", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ remote_jid: lead.remoteJid }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false || data?.error) {
+        throw new Error(data?.error || `Falha ao marcar opt-out (${res.status})`);
+      }
+      toast.success("Lead marcado como opt-out.");
       fetchLeads();
-    } catch (e) { console.error(e); }
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Erro ao marcar opt-out.");
+    }
   };
 
   // Estatísticas helper
@@ -1928,9 +2020,9 @@ export default function ProspeccaoSitesPage() {
                           <div className={styles.segmentedPills}>
                             {[
                               { label: "Qualquer ano", from: "0", to: "0" },
-                              { label: "Desde 2019 até hoje", from: "2019", to: String(new Date().getFullYear()) },
-                              { label: "Desde 2020 até hoje", from: "2020", to: String(new Date().getFullYear()) },
-                              { label: "Desde 2022 até hoje", from: "2022", to: String(new Date().getFullYear()) },
+                              { label: "Desde 2019 até hoje", from: "2019", to: String(currentYear) },
+                              { label: "Desde 2020 até hoje", from: "2020", to: String(currentYear) },
+                              { label: "Desde 2022 até hoje", from: "2022", to: String(currentYear) },
                               { label: "Até 2019", from: "1900", to: "2019" },
                             ].map(preset => (
                               <button
@@ -1956,7 +2048,7 @@ export default function ProspeccaoSitesPage() {
                               id="ps-google-year-from"
                               type="number"
                               min={0}
-                              max={new Date().getFullYear() + 1}
+                              max={currentYear + 1}
                               step={1}
                               value={googleYearFrom}
                               onChange={(e) => { setGoogleYearFrom(e.target.value); setExtraFiltersError(""); }}
@@ -1969,11 +2061,11 @@ export default function ProspeccaoSitesPage() {
                               id="ps-google-year-to"
                               type="number"
                               min={0}
-                              max={new Date().getFullYear() + 1}
+                              max={currentYear + 1}
                               step={1}
                               value={googleYearTo}
                               onChange={(e) => { setGoogleYearTo(e.target.value); setExtraFiltersError(""); }}
-                              placeholder={`Ex: ${new Date().getFullYear()}`}
+                              placeholder={`Ex: ${currentYear}`}
                             />
                           </div>
                           <div>
@@ -2361,8 +2453,8 @@ export default function ProspeccaoSitesPage() {
                       <label>Nota máxima<Input aria-label="Nota máxima" placeholder="0 a 5" type="number" step="0.1" min="0" max="5" value={ratingMax} onChange={(e) => setRatingMax(e.target.value)} /></label>
                       <label>Avaliações mínimas<Input aria-label="Mínimo de avaliações dos leads" placeholder="Sem mínimo" type="number" min="0" value={reviewsMin} onChange={(e) => setReviewsMin(e.target.value)} /></label>
                       <label>Avaliações máximas<Input aria-label="Máximo de avaliações dos leads" placeholder="Sem máximo" type="number" min="0" value={reviewsMax} onChange={(e) => setReviewsMax(e.target.value)} /></label>
-                      <label>No Google desde (ano)<Input aria-label="No Google desde (ano) nos leads" placeholder="Ex.: 2019" type="number" min="1900" max={new Date().getFullYear() + 1} value={leadYearFrom} onChange={(e) => setLeadYearFrom(e.target.value)} /></label>
-                      <label>Até o ano (Google)<Input aria-label="Até o ano no Google nos leads" placeholder={`Ex.: ${new Date().getFullYear()}`} type="number" min="1900" max={new Date().getFullYear() + 1} value={leadYearTo} onChange={(e) => setLeadYearTo(e.target.value)} /></label>
+                      <label>No Google desde (ano)<Input aria-label="No Google desde (ano) nos leads" placeholder="Ex.: 2019" type="number" min="1900" max={currentYear + 1} value={leadYearFrom} onChange={(e) => setLeadYearFrom(e.target.value)} /></label>
+                      <label>Até o ano (Google)<Input aria-label="Até o ano no Google nos leads" placeholder={`Ex.: ${currentYear}`} type="number" min="1900" max={currentYear + 1} value={leadYearTo} onChange={(e) => setLeadYearTo(e.target.value)} /></label>
                       <div className={styles.selectField}><span>Presença de site</span><Select value={hasWebsite} onValueChange={(v: string | null) => setHasWebsite((v as any) || "only_empty")}>
                         <SelectTrigger aria-label="Presença de site" className="w-44"><SelectValue placeholder="Presença site">{HAS_WEBSITE_LABELS[hasWebsite] || "Presença site"}</SelectValue></SelectTrigger>
                         <SelectContent>
@@ -3144,7 +3236,7 @@ export default function ProspeccaoSitesPage() {
                                   <span className="inline-block w-2 h-2 rounded-full bg-[#6ee7b7] mt-1.5 shrink-0" />
                                   <div className="min-w-0 flex-1">
                                     <p className="text-xs font-medium text-[#9ce9bc]">
-                                      Agora · {new Date(latestLogByCampaign[c.id].created_at).toLocaleTimeString()}
+                                      Agora · {new Date(latestLogByCampaign[c.id].created_at).toLocaleTimeString("pt-BR")}
                                     </p>
                                     <p className={cn(
                                       "text-xs break-words mt-0.5 whitespace-pre-wrap",
@@ -3221,7 +3313,7 @@ export default function ProspeccaoSitesPage() {
                                   const color = log.level === "error" ? "text-red-400" : log.level === "success" ? "text-green-400" : log.level === "warning" ? "text-yellow-400" : "text-blue-300";
                                   return (
                                     <div key={log.id || i} className="flex gap-2 leading-relaxed">
-                                      <span className="text-white/30 shrink-0">[{new Date(log.created_at).toLocaleTimeString()}]</span>
+                                      <span className="text-white/30 shrink-0">[{new Date(log.created_at).toLocaleTimeString("pt-BR")}]</span>
                                       <span className={cn("font-bold whitespace-pre-wrap break-words", color)}>{log.message}</span>
                                     </div>
                                   );
@@ -3366,7 +3458,7 @@ export default function ProspeccaoSitesPage() {
                         <div>
                           <label>Instância WhatsApp</label>
                           <Select value={autoInstance} onValueChange={(v) => setAutoInstance(v || "")}>
-                            <SelectTrigger aria-label="Instância WhatsApp" className="w-full"><SelectValue placeholder="Selecionar…" /></SelectTrigger>
+                            <SelectTrigger aria-label="Instância WhatsApp" className="w-full"><SelectValue placeholder="Selecionar…">{autoInstance ? formatInstanceLabel(autoInstance) : "Selecionar…"}</SelectValue></SelectTrigger>
                             <SelectContent>
                               {instances.map((inst) => (
                                 <SelectItem key={inst.instance_name} value={inst.instance_name}>
@@ -3477,9 +3569,9 @@ export default function ProspeccaoSitesPage() {
                           <div className={styles.segmentedPills}>
                             {[
                               { label: "Qualquer ano", from: "0", to: "0" },
-                              { label: "Desde 2019 até hoje", from: "2019", to: String(new Date().getFullYear()) },
-                              { label: "Desde 2020 até hoje", from: "2020", to: String(new Date().getFullYear()) },
-                              { label: "Desde 2022 até hoje", from: "2022", to: String(new Date().getFullYear()) },
+                              { label: "Desde 2019 até hoje", from: "2019", to: String(currentYear) },
+                              { label: "Desde 2020 até hoje", from: "2020", to: String(currentYear) },
+                              { label: "Desde 2022 até hoje", from: "2022", to: String(currentYear) },
                               { label: "Até 2019", from: "1900", to: "2019" },
                             ].map(preset => (
                               <button
@@ -3505,7 +3597,7 @@ export default function ProspeccaoSitesPage() {
                               id="auto-google-year-from"
                               type="number"
                               min={0}
-                              max={new Date().getFullYear() + 1}
+                              max={currentYear + 1}
                               step={1}
                               value={autoGoogleYearFrom}
                               onChange={(e) => { setAutoGoogleYearFrom(e.target.value); setAutoExtraFiltersError(""); }}
@@ -3518,11 +3610,11 @@ export default function ProspeccaoSitesPage() {
                               id="auto-google-year-to"
                               type="number"
                               min={0}
-                              max={new Date().getFullYear() + 1}
+                              max={currentYear + 1}
                               step={1}
                               value={autoGoogleYearTo}
                               onChange={(e) => { setAutoGoogleYearTo(e.target.value); setAutoExtraFiltersError(""); }}
-                              placeholder={`Ex: ${new Date().getFullYear()}`}
+                              placeholder={`Ex: ${currentYear}`}
                             />
                           </div>
                           <div>
@@ -4435,7 +4527,7 @@ export default function ProspeccaoSitesPage() {
                         onValueChange={(v) => setKitTtlHours(v as "24" | "72" | "168" | "null")}
                       >
                         <SelectTrigger id="kit-ttl-select" className="bg-[#0f1512] border-[#26332b] text-[#edf2ee]">
-                          <SelectValue placeholder="Escolha a validade" />
+                          <SelectValue placeholder="Escolha a validade">{KIT_TTL_LABELS[kitTtlHours] || "Escolha a validade"}</SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="24">24 horas</SelectItem>

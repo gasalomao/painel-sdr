@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Bot, Copy, Plus, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/ui/confirm-dialog";
 
 type AgentRow = { id: number; name: string };
 type InstanceOption = string | { instance_name: string; agent_id?: number | null; status?: string };
@@ -27,7 +28,7 @@ export function AgentSwitcher({
   activeAgentId: number;
   agentsList: AgentRow[];
   setAgentsList: (v: AgentRow[]) => void;
-  setActiveAgentId: (id: number) => void;
+  setActiveAgentId: (id: number) => void | boolean | Promise<void | boolean>;
   loadAgent: (id: number) => void;
   clientId?: string | null;
   allInstances?: InstanceOption[];
@@ -110,7 +111,7 @@ export function AgentSwitcher({
       });
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.agent) {
-        alert("Erro ao criar agente: " + (json?.error || "erro desconhecido"));
+        toast.error("Erro ao criar agente: " + (json?.error || "erro desconhecido"));
         return;
       }
       const created: AgentRow = { id: json.agent.id, name: json.agent.name };
@@ -118,7 +119,7 @@ export function AgentSwitcher({
       setActiveAgentId(created.id);
       loadAgent(created.id);
     } catch {
-      alert("Erro de rede ao criar agente.");
+      toast.error("Erro de rede ao criar agente.");
     } finally {
       setBusyAction(null);
     }
@@ -126,7 +127,13 @@ export function AgentSwitcher({
 
   const handleDelete = async () => {
     if (busyAction || cloning) return;
-    if (!confirm("Deletar agente?")) return;
+    const confirmed = await confirmAction({
+      title: "Excluir agente",
+      description: "Deletar agente?",
+      confirmLabel: "Excluir",
+      variant: "destructive",
+    });
+    if (!confirmed) return;
     setBusyAction("delete");
     try {
       const res = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, {
@@ -134,7 +141,7 @@ export function AgentSwitcher({
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) {
-        alert("Erro ao deletar agente: " + (json?.error || "erro desconhecido"));
+        toast.error("Erro ao deletar agente: " + (json?.error || "erro desconhecido"));
         return;
       }
 
@@ -145,7 +152,7 @@ export function AgentSwitcher({
         loadAgent(filtered[0].id);
       }
     } catch {
-      alert("Erro de rede ao deletar agente.");
+      toast.error("Erro de rede ao deletar agente.");
     } finally {
       setBusyAction(null);
     }
@@ -162,9 +169,10 @@ export function AgentSwitcher({
           id="active-agent"
           value={activeAgentId}
           disabled={Boolean(busyAction) || cloning}
-          onChange={(e) => {
+          onChange={async (e) => {
             const id = Number(e.target.value);
-            setActiveAgentId(id);
+            const changed = await Promise.resolve(setActiveAgentId(id));
+            if (changed === false) return;
             loadAgent(id);
           }}
           className="w-full min-w-0 h-11 rounded-lg border border-white/15 bg-background text-foreground text-sm font-medium pl-3 pr-8 disabled:opacity-60"
