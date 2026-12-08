@@ -282,6 +282,66 @@ export async function readJsonObject(
   return { ok: true, body: obj };
 }
 
+function toOrigin(rawUrl: string | undefined): string | null {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+}
+
+function firstHeaderToken(raw: string | null): string {
+  return (raw || "").split(",")[0]?.trim() || "";
+}
+
+/**
+ * Valida proteção CSRF em mutações, considerando reverse proxy (EasyPanel/Traefik/Nginx)
+ * onde `req.nextUrl.origin` pode vir como `http://0.0.0.0:3000` enquanto o browser envia
+ * o domínio público em `Origin`, `x-forwarded-host` ou `NEXT_PUBLIC_APP_URL`.
+ */
+export function assertSameOriginMutation(req: NextRequest): NextResponse | null {
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (secFetchSite === "cross-site") {
+    return jsonNoStore({ ok: false, error: "Origem cross-site não permitida." }, 403);
+  }
+
+  const originHeader = req.headers.get("origin");
+  if (!originHeader) return null;
+
+  const requestOrigin = toOrigin(originHeader);
+  if (!requestOrigin) {
+    return jsonNoStore({ ok: false, error: "Origem da requisição não permitida." }, 403);
+  }
+
+  const allowedOrigins = new Set<string>([req.nextUrl.origin]);
+
+  const configuredAppOrigin = toOrigin(process.env.NEXT_PUBLIC_APP_URL);
+  if (configuredAppOrigin) allowedOrigins.add(configuredAppOrigin);
+
+  const fwdProto = firstHeaderToken(req.headers.get("x-forwarded-proto"));
+  const fwdHost = firstHeaderToken(req.headers.get("x-forwarded-host"));
+  if (fwdHost) {
+    const proto = fwdProto || req.nextUrl.protocol.replace(/:$/, "") || "https";
+    const fwdOrigin = toOrigin(`${proto}://${fwdHost}`);
+    if (fwdOrigin) allowedOrigins.add(fwdOrigin);
+  }
+
+  const hostHeader = firstHeaderToken(req.headers.get("host"));
+  if (hostHeader && !hostHeader.startsWith("0.0.0.0")) {
+    const proto = fwdProto || req.nextUrl.protocol.replace(/:$/, "") || "https";
+    const hostOrigin = toOrigin(`${proto}://${hostHeader}`);
+    if (hostOrigin) allowedOrigins.add(hostOrigin);
+  }
+
+  if (!allowedOrigins.has(requestOrigin)) {
+    return jsonNoStore({ ok: false, error: "Origem da requisição não permitida." }, 403);
+  }
+
+  return null;
+}
+
 /**
  * Guard unificado da Central Sites IA:
  * - Autenticação via `requireClientId(req)`
@@ -317,20 +377,9 @@ export async function requireSitesAdmin(
     opts?.mutation ?? !MUTATION_SAFE_METHODS.has(req.method.toUpperCase());
 
   if (shouldCheckMutation) {
-    const secFetchSite = req.headers.get("sec-fetch-site");
-    if (secFetchSite === "cross-site") {
-      return {
-        ok: false,
-        response: jsonNoStore({ ok: false, error: "Origem cross-site não permitida." }, 403),
-      };
-    }
-
-    const origin = req.headers.get("origin");
-    if (origin && origin !== req.nextUrl.origin) {
-      return {
-        ok: false,
-        response: jsonNoStore({ ok: false, error: "Origem da requisição não permitida." }, 403),
-      };
+    const csrfErr = assertSameOriginMutation(req);
+    if (csrfErr) {
+      return { ok: false, response: csrfErr };
     }
   }
 

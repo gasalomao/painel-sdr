@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId, type TenantContext } from "@/lib/tenant";
 import { requireFeatureAccess } from "@/lib/saas-limits";
+import { assertSameOriginMutation } from "@/lib/sites/sites-auth";
 import {
   LearnedGuidelineError,
   listDesignGuidelines,
@@ -15,24 +16,6 @@ export const dynamic = "force-dynamic";
 const NO_STORE_HEADERS = { "Cache-Control": "private, no-store" } as const;
 
 type AuthorizedTenantContext = Extract<TenantContext, { ok: true }>;
-
-function assertSafeMutationHeaders(req: NextRequest): NextResponse | null {
-  const secFetchSite = req.headers.get("sec-fetch-site");
-  if (secFetchSite === "cross-site") {
-    return NextResponse.json(
-      { ok: false, error: "Origem cross-site não permitida." },
-      { status: 403, headers: NO_STORE_HEADERS },
-    );
-  }
-  const origin = req.headers.get("origin");
-  if (origin && origin !== req.nextUrl.origin) {
-    return NextResponse.json(
-      { ok: false, error: "Origem da requisição não autorizada." },
-      { status: 403, headers: NO_STORE_HEADERS },
-    );
-  }
-  return null;
-}
 
 async function authorizeSitesGuidelinesRequest(
   req: NextRequest,
@@ -57,7 +40,7 @@ async function authorizeSitesGuidelinesRequest(
   }
 
   if (isMutation) {
-    const originErr = assertSafeMutationHeaders(req);
+    const originErr = assertSameOriginMutation(req);
     if (originErr) return { ok: false, response: originErr };
   }
 

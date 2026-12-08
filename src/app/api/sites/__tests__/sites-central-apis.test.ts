@@ -701,6 +701,39 @@ describe("Central Sites IA APIs", () => {
       expect(res.status).toBe(403);
     });
 
+    it("permite mutação atrás de reverse proxy quando Origin bate com x-forwarded-host/proto ou NEXT_PUBLIC_APP_URL", async () => {
+      const proxiedReq = new NextRequest("http://0.0.0.0:3000/api/sites/previews/generate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://sistema-sdr.ridnii.easypanel.host",
+          "x-forwarded-host": "sistema-sdr.ridnii.easypanel.host",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({ mode: "existing_lead", leadId: 101 }),
+      });
+      const res = await postGeneratePreview(proxiedReq);
+      expect(res.status).toBe(200);
+
+      const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+      process.env.NEXT_PUBLIC_APP_URL = "https://sistema-sdr.ridnii.easypanel.host";
+      try {
+        const appUrlReq = new NextRequest("http://127.0.0.1:3000/api/sites/previews/generate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://sistema-sdr.ridnii.easypanel.host",
+          },
+          body: JSON.stringify({ mode: "existing_lead", leadId: 101 }),
+        });
+        const resAppUrl = await postGeneratePreview(appUrlReq);
+        expect(resAppUrl.status).toBe(200);
+      } finally {
+        if (prevAppUrl === undefined) delete process.env.NEXT_PUBLIC_APP_URL;
+        else process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+      }
+    });
+
     it("respeita feature gate sites/prospeccao_sites quando requireSitesAdmin é chamado", async () => {
       const auth = await requireSitesAdmin(makeReq("/api/sites/settings"));
       expect(auth.ok).toBe(true);

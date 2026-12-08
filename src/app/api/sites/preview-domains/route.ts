@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId, type TenantContext } from "@/lib/tenant";
 import { requireFeatureAccess } from "@/lib/saas-limits";
+import { assertSameOriginMutation } from "@/lib/sites/sites-auth";
 import {
   createPreviewDomain,
   deletePreviewDomain,
@@ -40,16 +41,9 @@ async function requirePreviewDomainsAdmin(
   }
 
   if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-    const secFetchSite = req.headers.get("sec-fetch-site");
-    const origin = req.headers.get("origin");
-    if (secFetchSite === "cross-site" || (origin && origin !== req.nextUrl.origin)) {
-      return {
-        ok: false,
-        response: NextResponse.json(
-          { ok: false, error: "Origem da requisição não permitida." },
-          { status: 403 },
-        ),
-      };
+    const csrfErr = assertSameOriginMutation(req);
+    if (csrfErr) {
+      return { ok: false, response: csrfErr };
     }
   }
 
