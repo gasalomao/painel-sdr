@@ -5,6 +5,8 @@ import * as os from "node:os";
 import { getAiKeys } from "@/lib/ai-keys";
 import { extractGeminiUsage } from "@/lib/token-usage";
 import { validateHtmlCss } from "./impeccable-detector";
+import { executeOpenCodeBridgeChat } from "./opencode-bridge";
+import { formatAutonomousProviderLabel, resolveAutonomousPreviewModels } from "./autonomous-models";
 
 export type QaViewport = "desktop" | "mobile";
 
@@ -409,6 +411,7 @@ export async function critiqueWithVision(opts: {
   screenshotBase64?: string;
   leadName?: string;
   niche?: string;
+  qaModelRef?: string;
 }): Promise<{
   score: number;
   strengths: string[];
@@ -450,73 +453,74 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
   "summary": "Frase resumindo a impressão visual do site"
 }`;
 
-  // 1. Tenta o gateway 9Router respeitando ROUTER_BASE_URL
-  const rawRouterBase = (process.env.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1").replace(/\/+$/, "");
-  const routerChatUrl = rawRouterBase.endsWith("/v1")
-    ? `${rawRouterBase}/chat/completions`
-    : `${rawRouterBase}/v1/chat/completions`;
-  const routerApiKey = process.env.ROUTER_API_KEY?.trim() || "sk-9router";
-
+  // 1. Bridge interno (OpenRouter/Gemini/NVIDIA/Gateway/Combo) com o modelo de QA resolvido
   try {
-    const ninerouterRes = await fetch(routerChatUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${routerApiKey}`,
-      },
-      body: JSON.stringify({
-        model: "combo-principal",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
-              {
-                type: "image_url",
-                image_url: { url: `data:image/jpeg;base64,${screenshotBase64}` },
-              },
-            ],
-          },
-        ],
-        stream: false,
-        temperature: 0.2,
-      }),
-    });
+    const qaModelRef = opts.qaModelRef?.trim() || (await resolveAutonomousPreviewModels()).qaModelRef;
+    if (qaModelRef) {
+      const bridgeRes = await executeOpenCodeBridgeChat(
+        {
+          model: qaModelRef,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                {
+                  type: "image_url",
+                  image_url: { url: `data:image/jpeg;base64,${screenshotBase64}` },
+                },
+              ],
+            },
+          ],
+          stream: false,
+          temperature: 0.2,
+        },
+        { resolvedModelRef: qaModelRef },
+      );
 
-    if (ninerouterRes.ok) {
-      const data = await ninerouterRes.json();
-      const rawText = data?.choices?.[0]?.message?.content || "";
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
-          const promptTokens = Number(data?.usage?.prompt_tokens || 0);
-          const completionTokens = Number(data?.usage?.completion_tokens || 0);
-          const totalTokens = Number(data?.usage?.total_tokens || promptTokens + completionTokens);
-          return {
-            score: Math.max(0, Math.min(100, parsed.score)),
-            strengths: Array.isArray(parsed.strengths) ? parsed.strengths : [],
-            weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
-            summary: typeof parsed.summary === "string" ? parsed.summary : "Site visualmente avaliado.",
-            ...(totalTokens > 0
-              ? {
-                  usage: {
-                    model: String(data?.model || "combo-principal"),
-                    provider: "9Router",
-                    promptTokens,
-                    completionTokens,
-                    totalTokens,
-                  },
-                }
-              : {}),
+      if (bridgeRes.ok && !bridgeRes.stream) {
+        const data = bridgeRes.json as {
+          choices?: Array<{ message?: { content?: unknown } }>;
+          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
+        };
+        const content = data?.choices?.[0]?.message?.content;
+        const rawText = typeof content === "string" ? content : "";
+        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as {
+            score?: unknown;
+            strengths?: unknown;
+            weaknesses?: unknown;
+            summary?: unknown;
           };
+          if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+            const promptTokens = Number(data?.usage?.prompt_tokens || 0);
+            const completionTokens = Number(data?.usage?.completion_tokens || 0);
+            const totalTokens = Number(data?.usage?.total_tokens || promptTokens + completionTokens);
+            return {
+              score: Math.max(0, Math.min(100, parsed.score)),
+              strengths: Array.isArray(parsed.strengths) ? (parsed.strengths as string[]) : [],
+              weaknesses: Array.isArray(parsed.weaknesses) ? (parsed.weaknesses as string[]) : [],
+              summary: typeof parsed.summary === "string" ? parsed.summary : "Site visualmente avaliado.",
+              ...(totalTokens > 0
+                ? {
+                    usage: {
+                      model: bridgeRes.modelUsed || bridgeRes.model || qaModelRef,
+                      provider: bridgeRes.providerLabel || formatAutonomousProviderLabel(qaModelRef),
+                      promptTokens,
+                      completionTokens,
+                      totalTokens,
+                    },
+                  }
+                : {}),
+            };
+          }
         }
       }
     }
   } catch {
     // segue para fallback
   }
-
   // 2. Fallback: Gemini Oficial
   try {
     const keys = await getAiKeys();
@@ -568,10 +572,13 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
   return {
     score: 0,
     strengths: [],
-    weaknesses: ["Falha na auditoria visual por IA (9Router e Gemini indisponíveis ou resposta inválida)"],
+    weaknesses: ["Falha na auditoria visual por IA (bridge e Gemini indisponíveis ou resposta inválida)"],
     summary: "Auditoria visual reprovada (fail-closed): provedor de visão falhou.",
   };
 }
+
+/** Alias semântico da crítica visual (aceita qaModelRef). */
+export const evaluateVisualQuality = critiqueWithVision;
 
 /**
  * Orquestrador central da Auditoria Tripla de Qualidade pós-deploy.
@@ -580,8 +587,9 @@ export async function inspectAutonomousSitePreview(opts: {
   url: string;
   leadName?: string;
   niche?: string;
+  qaModelRef?: string;
 }): Promise<TripleQAReport> {
-  const { url, leadName, niche } = opts;
+  const { url, leadName, niche, qaModelRef } = opts;
 
   // 1. Healthcheck HTTP
   const httpResult = await checkHttpHealth(url);
@@ -611,6 +619,7 @@ export async function inspectAutonomousSitePreview(opts: {
     screenshotBase64: mobile.screenshotBase64,
     leadName,
     niche,
+    qaModelRef,
   });
 
   const browserFailed = audits.length < 2;

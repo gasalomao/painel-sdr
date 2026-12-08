@@ -109,6 +109,7 @@ Priorize acessibilidade (ARIA, keyboard, contrast), responsividade e desempenho.
   max_sites: 10, max_runs_per_day: 30, max_builds_per_day: 20, max_deploys_per_day: 10,
   max_storage_mb: 160, max_images_per_day: 0, max_tokens_per_month: 1_000_000,
   model_allowlist: [], quality_model: "", economy_model: "", image_model: "",
+  autonomous_build_model: "", autonomous_repair_model: "", autonomous_qa_model: "",
   image_generation_enabled: false, base_domain: "",
 });
 
@@ -335,8 +336,20 @@ export async function getWebsiteIntegrations(): Promise<Record<string, { configu
     () => false,
   );
   const aiKeys = await import("@/lib/ai-keys").then(({ getAiKeys }) => getAiKeys()).catch(() => null);
+  const hasOpenRouter = Boolean(aiKeys && ((aiKeys.openrouterKeys?.length ?? 0) > 0 || Boolean(aiKeys.openrouter?.trim())));
+  const hasGemini = Boolean(aiKeys?.gemini?.trim());
+  const hasNvidia = Boolean(aiKeys && ((aiKeys.nvidiaAccounts?.length ?? 0) > 0 || Boolean(aiKeys.nvidia?.trim())));
+  const hasGateway = Boolean(
+    aiKeys && (
+      Boolean(aiKeys.gatewayEndpoints?.some((ep) => Boolean(ep?.baseUrl) && !/deepseek-chat/i.test(ep.baseUrl))) ||
+      Boolean(aiKeys.gatewayBaseUrl?.trim() && !/deepseek-chat/i.test(aiKeys.gatewayBaseUrl))
+    ),
+  );
   return {
-    openrouter: { configured: Boolean(aiKeys && (aiKeys.openrouterKeys.length > 0 || aiKeys.gatewayEndpoints.length > 0)), settingsUrl: "/configuracoes" },
+    openrouter: { configured: hasOpenRouter, settingsUrl: "/configuracoes" },
+    gemini: { configured: hasGemini, settingsUrl: "/configuracoes" },
+    nvidia: { configured: hasNvidia, settingsUrl: "/configuracoes" },
+    gateway: { configured: hasGateway, settingsUrl: "/configuracoes" },
     worker: { configured: workerHealthy, settingsUrl: "/configuracoes" },
     e2b: { configured: Boolean(process.env.E2B_API_KEY?.trim() && process.env.E2B_SITE_TEMPLATE_ID?.trim()), settingsUrl: "/configuracoes" },
     cloudflare: { configured: Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim() && process.env.CLOUDFLARE_ACCOUNT_ID?.trim()), settingsUrl: "/configuracoes" },

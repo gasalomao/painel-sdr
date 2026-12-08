@@ -132,7 +132,11 @@ function sanitizeNonAdminFollowupStrategy(
 function sanitizeNonAdminSiteOptions(opts: JsonObject, allowProposals: boolean): JsonObject {
   const clean: JsonObject = { ...opts };
   for (const key of Object.keys(clean)) {
-    if (key === "site_preview_auto_detect" || key === "site_preview_eval_model") {
+    if (
+      key === "site_preview_auto_detect" ||
+      key === "site_preview_eval_model" ||
+      key === "site_preview_build_model"
+    ) {
       continue;
     }
     if (/^site_preview_/i.test(key)) {
@@ -772,6 +776,11 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
             ? incomingOpts.site_preview_eval_model
             : existingOpts.site_preview_eval_model)
           : existingOpts.site_preview_eval_model,
+        site_preview_build_model: canEditModels
+          ? (typeof incomingOpts.site_preview_build_model === "string"
+            ? incomingOpts.site_preview_build_model
+            : existingOpts.site_preview_build_model)
+          : existingOpts.site_preview_build_model,
         ...(canEditModels && typeof incomingOpts.custom_goal_eval_model === "string"
           ? { custom_goal_eval_model: incomingOpts.custom_goal_eval_model }
           : existingOpts.custom_goal_eval_model !== undefined

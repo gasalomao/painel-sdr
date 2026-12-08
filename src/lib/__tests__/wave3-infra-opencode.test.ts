@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runWorkerPreflightCheck } from "../../../scripts/autonomous-site-worker";
+import { runWorkerPreflightCheck, type ProvidersCheckItem } from "../../../scripts/autonomous-site-worker";
 
 const mocks = vi.hoisted(() => ({
   requireClientId: vi.fn(),
@@ -90,14 +90,34 @@ function readRepoFile(relPath: string): string {
   return fs.readFileSync(path.join(repoRoot, relPath), "utf-8");
 }
 
+const providersOk = async (): Promise<ProvidersCheckItem> => ({
+  checked: true,
+  configured: ["openrouter"],
+  compatible: true,
+  buildModelRef: "openrouter:anthropic/claude-sonnet-4",
+  repairModelRef: "openrouter:anthropic/claude-sonnet-4",
+  qaModelRef: "openrouter:anthropic/claude-sonnet-4",
+  providerLabel: "OpenRouter",
+});
+
+const providersNone = async (): Promise<ProvidersCheckItem> => ({
+  checked: true,
+  configured: [],
+  compatible: false,
+  buildModelRef: "",
+  repairModelRef: "",
+  qaModelRef: "",
+  providerLabel: "Gemini",
+  reason: "Nenhum modelo de IA configurado para o OpenCode.",
+});
+
 describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
-  it("aprova quando opencode, impeccable engine-probe, chromium e 9Router respondem", async () => {
+  it("aprova quando opencode, impeccable engine-probe, chromium e provedores de IA respondem", async () => {
     const logs: string[] = [];
     const report = await runWorkerPreflightCheck({
       platform: "linux",
       env: {
         PUPPETEER_EXECUTABLE_PATH: "/usr/bin/chromium",
-        ROUTER_BASE_URL: "http://9router:20128/v1",
       },
       fileExists: (p) => p === "/usr/bin/chromium",
       resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
@@ -110,7 +130,7 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
         }
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
       },
-      fetchFn: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+      resolveProviders: providersOk,
       logger: {
         info: (m) => logs.push(m),
         warn: (m) => logs.push(m),
@@ -128,21 +148,21 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
       path: "/usr/bin/chromium",
       detail: "PUPPETEER_EXECUTABLE_PATH",
     });
-    expect(report.router.reachable).toBe(true);
+    expect(report.providers.compatible).toBe(true);
+    expect(report.providers.configured).toEqual(["openrouter"]);
     expect(logs.some((l) => l.includes("preflight_ok"))).toBe(true);
+    expect(logs.some((l) => l.includes("preflight_router_offline"))).toBe(false);
   });
 
   it("aborta fail-fast se opencode, impeccable ou chromium estiverem ausentes/quebrados", async () => {
     const errorsLogged: string[] = [];
     const report = await runWorkerPreflightCheck({
       platform: "linux",
-      env: { ROUTER_BASE_URL: "http://9router:20128/v1" },
+      env: {},
       fileExists: () => false,
       resolveImpeccable: () => null,
       execCommand: async () => ({ exitCode: 127, stdout: "", stderr: "not found" }),
-      fetchFn: async () => {
-        throw new Error("ECONNREFUSED");
-      },
+      resolveProviders: providersNone,
       logger: {
         info: () => undefined,
         warn: () => undefined,
@@ -154,24 +174,24 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
     expect(report.opencode.ok).toBe(false);
     expect(report.impeccable.ok).toBe(false);
     expect(report.chromium.ok).toBe(false);
-    expect(report.router.reachable).toBe(false);
+    expect(report.providers.compatible).toBe(false);
     expect(report.errors.length).toBe(3);
     expect(errorsLogged.some((m) => m.includes("preflight_failed"))).toBe(true);
   });
 
-  it("loga router offline de forma estruturada sem derrubar boot quando binários críticos estão ok", async () => {
+  it("loga provedores indisponíveis de forma estruturada sem derrubar boot quando binários críticos estão ok", async () => {
     const warnings: string[] = [];
     const report = await runWorkerPreflightCheck({
       platform: "linux",
-      env: { ROUTER_BASE_URL: "http://9router:20128/v1" },
+      env: {},
       fileExists: (p) => p === "/usr/bin/chromium",
       resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
       execCommand: async (_cmd, args) => {
         if (args[0] === "--version") return { exitCode: 0, stdout: "2.4.1", stderr: "" };
         return { exitCode: 0, stdout: "impeccable-engine 0.1.18", stderr: "" };
       },
-      fetchFn: async () => {
-        throw new Error("connect ECONNREFUSED");
+      resolveProviders: async () => {
+        throw new Error("supabase offline");
       },
       logger: {
         info: () => undefined,
@@ -181,11 +201,29 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
     });
 
     expect(report.ok).toBe(true);
-    expect(report.router.reachable).toBe(false);
-    expect(warnings.some((w) => w.includes("preflight_router_offline"))).toBe(true);
+    expect(report.providers.compatible).toBe(false);
+    expect(report.providers.error).toBe("supabase offline");
+    expect(warnings.some((w) => w.includes("preflight_providers_unavailable"))).toBe(true);
+    expect(warnings.some((w) => w.includes("preflight_router_offline"))).toBe(false);
+  });
+
+  it("exige provedores compatíveis quando PREFLIGHT_REQUIRE_PROVIDERS=true", async () => {
+    const report = await runWorkerPreflightCheck({
+      platform: "linux",
+      env: { PREFLIGHT_REQUIRE_PROVIDERS: "true" },
+      fileExists: (p) => p === "/usr/bin/chromium",
+      resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
+      execCommand: async (_cmd, args) => {
+        if (args[0] === "--version") return { exitCode: 0, stdout: "2.4.1", stderr: "" };
+        return { exitCode: 0, stdout: "impeccable-engine 0.1.18", stderr: "" };
+      },
+      resolveProviders: providersNone,
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    });
+    expect(report.ok).toBe(false);
+    expect(report.errors.join(" ")).toContain("provedor");
   });
 });
-
 describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
   it(".dockerignore permite apenas .opencode/skills/impeccable e .opencode/opencode.json mantendo outras skills ignoradas", () => {
     const dockerignore = readRepoFile(".dockerignore");
@@ -198,6 +236,17 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
 
     const nextConfig = readRepoFile("next.config.ts");
     expect(nextConfig).toContain('"./.opencode/**"');
+
+    const gitignore = readRepoFile(".gitignore");
+    expect(gitignore).toContain("!.opencode/opencode.json");
+    expect(gitignore).toContain("!.opencode/commands/impeccable.md");
+    expect(gitignore).toContain("!.opencode/skills/impeccable/**");
+    expect(gitignore).toContain(".opencode/skills/impeccable/scripts/bin/");
+
+    const impeccableLauncherBytes = fs.readFileSync(
+      path.join(repoRoot, ".opencode", "skills", "impeccable", "scripts", "impeccable"),
+    );
+    expect(impeccableLauncherBytes.includes(13)).toBe(false);
   });
 
   it("Dockerfile preserva runner web e define stage autonomous-site-worker UID 1002 com checksums e template seguro", () => {
@@ -206,13 +255,14 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
     expect(dockerfile).toContain("--uid 1002");
     expect(dockerfile).toContain("USER 1002");
     expect(dockerfile).toContain("ARG INSTALL_OPENCODE=true");
-    expect(dockerfile).toContain("ARG OPENCODE_VERSION=2.4.1");
+    expect(dockerfile).toContain("ARG OPENCODE_VERSION=2.4.4");
+    expect(dockerfile).toContain("INTERNAL_APP_URL=http://127.0.0.1:3000");
     expect(dockerfile).toContain("ARG OPENCODE_TARBALL_SHA512=");
     expect(dockerfile).toContain("engine-checksums.txt");
     expect(dockerfile).toContain("sha256sum -c");
     expect(dockerfile).toContain("COPY --chown=worker:worker .opencode/skills/impeccable");
     expect(dockerfile).toContain("COPY --chown=worker:worker .opencode/opencode.json");
-    expect(dockerfile).toContain("{env:ROUTER_BASE_URL}");
+    expect(dockerfile).not.toContain("{env:ROUTER_BASE_URL}");
     expect(dockerfile).toContain('CMD ["npm", "run", "sites:autonomous-worker"]');
 
     // Preserva runner como stage final da aplicação web
@@ -233,7 +283,8 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
     expect(compose).toContain("AUTONOMOUS_SITE_WORKER_ENABLED=true");
     expect(compose).toContain("AUTONOMOUS_SITE_WORKER_EXTERNAL=true");
     expect(compose).toContain("AUTONOMOUS_LEGACY_3H_24H_FOLLOWUP_ENABLED=false");
-    expect(compose).toContain("ROUTER_BASE_URL=${ROUTER_BASE_URL:-http://9router:20128/v1}");
+    expect(compose).toContain("INTERNAL_APP_URL=${INTERNAL_APP_URL:-http://app:3000}");
+    expect(compose).not.toContain("ROUTER_BASE_URL");
     expect(compose).toContain("VERCEL_TOKEN=${VERCEL_TOKEN:-}");
     expect(compose).toContain("memory: 2048M");
     expect(compose).toContain('cpus: "1.5"');

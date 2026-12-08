@@ -15,13 +15,39 @@ export interface PreflightCheckItem {
   error?: string;
 }
 
-export interface RouterConnectivityItem {
+export interface ProvidersCheckItem {
   checked: boolean;
-  url: string;
-  reachable: boolean;
-  statusCode?: number;
-  latencyMs?: number;
+  /** Provedores com chave configurada (openrouter, gemini, nvidia, gateway). */
+  configured: string[];
+  compatible: boolean;
+  buildModelRef: string;
+  repairModelRef: string;
+  qaModelRef: string;
+  providerLabel: string;
+  reason?: string;
   error?: string;
+}
+
+async function defaultResolveProviders(): Promise<ProvidersCheckItem> {
+  const { getAiKeys } = await import("../src/lib/ai-keys");
+  const { resolveAutonomousPreviewModels } = await import("../src/lib/sites/autonomous-models");
+  const keys = await getAiKeys();
+  const configured: string[] = [];
+  if (keys.openrouterKeys.length > 0 || keys.openrouter?.trim()) configured.push("openrouter");
+  if (keys.gemini?.trim()) configured.push("gemini");
+  if (keys.nvidiaAccounts.length > 0 || keys.nvidia?.trim()) configured.push("nvidia");
+  if (keys.gatewayEndpoints.length > 0) configured.push("gateway");
+  const models = await resolveAutonomousPreviewModels();
+  return {
+    checked: true,
+    configured,
+    compatible: models.compatible,
+    buildModelRef: models.buildModelRef,
+    repairModelRef: models.repairModelRef,
+    qaModelRef: models.qaModelRef,
+    providerLabel: models.providerLabel,
+    ...(models.reason ? { reason: models.reason } : {}),
+  };
 }
 
 export interface WorkerPreflightReport {
@@ -29,7 +55,7 @@ export interface WorkerPreflightReport {
   opencode: PreflightCheckItem & { version?: string };
   impeccable: PreflightCheckItem & { engineVersion?: string };
   chromium: PreflightCheckItem;
-  router: RouterConnectivityItem;
+  providers: ProvidersCheckItem;
   errors: string[];
 }
 
@@ -49,7 +75,7 @@ export interface WorkerPreflightDeps {
   ) => Promise<ExecCommandResult>;
   fileExists?: (filePath: string) => boolean;
   resolveImpeccable?: () => string | null;
-  fetchFn?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  resolveProviders?: () => Promise<ProvidersCheckItem>;
   logger?: {
     info: (msg: string) => void;
     warn: (msg: string) => void;
@@ -190,7 +216,7 @@ function resolveChromiumPath(
 
 /**
  * Preflight fail-fast antes do loop de fila do Autonomous Site Worker.
- * Verifica OpenCode CLI, binário Impeccable (`engine-probe`), Chromium e conectividade opcional do 9Router.
+ * Verifica OpenCode CLI, binário Impeccable (`engine-probe`), Chromium e provedores/modelos de IA disponíveis.
  */
 export async function runWorkerPreflightCheck(
   deps: WorkerPreflightDeps = {},
@@ -200,7 +226,6 @@ export async function runWorkerPreflightCheck(
   const execCommand = deps.execCommand ?? defaultExecCommand;
   const fileExists = deps.fileExists ?? defaultFileExists;
   const resolveImpeccable = deps.resolveImpeccable ?? resolveImpeccableBinary;
-  const fetchFn = deps.fetchFn ?? fetch;
   const logger = deps.logger ?? {
     info: (msg: string) => console.info(msg),
     warn: (msg: string) => console.warn(msg),
@@ -264,39 +289,28 @@ export async function runWorkerPreflightCheck(
     errors.push(chromium.error);
   }
 
-  // (d) Conectividade opcional / ROUTER_BASE_URL logada de forma estruturada
-  const rawRouterUrl = env.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1";
-  const normalizedRouterUrl = rawRouterUrl.replace(/\/+$/, "");
-  const probeUrl = `${normalizedRouterUrl}/models`;
-  const startedAt = Date.now();
-  let router: RouterConnectivityItem;
+  // (d) Provedores/chaves de IA disponíveis (bridge interno) + modelos autônomos resolvidos
+  let providers: ProvidersCheckItem;
   try {
-    const res = await fetchFn(probeUrl, {
-      method: "GET",
-      signal: AbortSignal.timeout(3_000),
-    });
-    const latencyMs = Date.now() - startedAt;
-    const reachable = res.status < 500;
-    router = {
-      checked: true,
-      url: normalizedRouterUrl,
-      reachable,
-      statusCode: res.status,
-      latencyMs,
-      ...(reachable ? {} : { error: `HTTP ${res.status}` }),
-    };
+    const resolveProviders = deps.resolveProviders ?? defaultResolveProviders;
+    providers = await resolveProviders();
   } catch (err: unknown) {
-    router = {
+    providers = {
       checked: true,
-      url: normalizedRouterUrl,
-      reachable: false,
-      latencyMs: Date.now() - startedAt,
+      configured: [],
+      compatible: false,
+      buildModelRef: "",
+      repairModelRef: "",
+      qaModelRef: "",
+      providerLabel: "",
       error: err instanceof Error ? err.message : String(err),
     };
   }
 
-  if (env.PREFLIGHT_REQUIRE_ROUTER === "true" && !router.reachable) {
-    errors.push(`ROUTER_BASE_URL inacessível em ${probeUrl}: ${router.error || "offline"}`);
+  if (!providers.compatible && env.PREFLIGHT_REQUIRE_PROVIDERS === "true") {
+    errors.push(
+      `Nenhum provedor/modelo de IA compatível com o OpenCode: ${providers.reason || providers.error || "sem chaves configuradas"}`,
+    );
   }
 
   const ok = errors.length === 0;
@@ -319,18 +333,21 @@ export async function runWorkerPreflightCheck(
       path: chromium.path ?? null,
       error: chromium.error ?? null,
     },
-    router: {
-      url: router.url,
-      reachable: router.reachable,
-      statusCode: router.statusCode ?? null,
-      latencyMs: router.latencyMs ?? null,
-      error: router.error ?? null,
+    providers: {
+      configured: providers.configured,
+      compatible: providers.compatible,
+      buildModelRef: providers.buildModelRef || null,
+      repairModelRef: providers.repairModelRef || null,
+      qaModelRef: providers.qaModelRef || null,
+      providerLabel: providers.providerLabel || null,
+      reason: providers.reason ?? null,
+      error: providers.error ?? null,
     },
   };
 
   if (ok) {
-    if (!router.reachable) {
-      logger.warn(`[autonomous-site-worker] preflight_router_offline ${JSON.stringify(structuredPayload)}`);
+    if (!providers.compatible) {
+      logger.warn(`[autonomous-site-worker] preflight_providers_unavailable ${JSON.stringify(structuredPayload)}`);
     } else {
       logger.info(`[autonomous-site-worker] preflight_ok ${JSON.stringify(structuredPayload)}`);
     }
@@ -343,7 +360,7 @@ export async function runWorkerPreflightCheck(
     opencode,
     impeccable,
     chromium,
-    router,
+    providers,
     errors,
   };
 }

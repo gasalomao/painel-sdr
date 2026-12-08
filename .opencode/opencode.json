@@ -1,0 +1,32 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permission": {
+    "webfetch": "allow",
+    "websearch": "allow",
+    "read": {
+      "fotos/*": "deny",
+      "fotos/**": "deny",
+      "contact-sheets/*": "deny",
+      "contact-sheets/**": "deny",
+      "*.jpg": "deny",
+      "*.jpeg": "deny",
+      "*.png": "deny",
+      "*.webp": "deny",
+      ".env": "deny",
+      ".env*": "deny",
+      "**/.env*": "deny",
+      "*.pem": "deny",
+      "*.key": "deny"
+    },
+    "external_directory": {
+      "~/.config/opencode/skills/impeccable/*": "allow",
+      "~/.config/opencode/commands/impeccable.md": "allow",
+      "/app/.opencode/skills/impeccable/*": "allow",
+      "/app/.opencode/commands/impeccable.md": "allow",
+      "/home/nextjs/.config/opencode/skills/impeccable/*": "allow",
+      "/home/nextjs/.config/opencode/commands/impeccable.md": "allow",
+      ".opencode/skills/impeccable/*": "allow",
+      ".opencode/commands/impeccable.md": "allow"
+    }
+  }
+}

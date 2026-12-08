@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   runOpenCodeHeadless,
+  type OpenCodeRunOptions,
   type OpenCodeRunResult,
   type OpenCodeTokenUsage,
   type SiteBuildStage,
@@ -25,6 +26,10 @@ import {
 } from "./site-quality-gate";
 
 export interface GenerateSiteOptions {
+  /** Bridge interno OpenAI-compatible para o OpenCode CLI. */
+  bridge?: OpenCodeRunOptions["bridge"];
+  /** Exige ativação da skill impeccable no build (default true). */
+  requireSkillActivation?: boolean;
   workspaceDir: string;
   leadName?: string;
   niche?: string;
@@ -558,12 +563,14 @@ export async function generateSiteWithAutoCorrection(
       contactSheets: opts.contactSheets,
       timeoutMs: opts.timeoutMs,
       additionalPrompt,
+      bridge: opts.bridge,
       onLog: opts.onLog,
     });
 
   let attempts = 1;
   let run = await runOnce("build");
   accumulateUsage(run);
+  let everSkillActivated = run.skillActivated === true;
 
   if (!run.success) {
     return {
@@ -575,21 +582,50 @@ export async function generateSiteWithAutoCorrection(
     };
   }
 
+  const skillNotActivatedViolation: QualityViolation = {
+    code: "impeccable-skill-not-activated",
+    message:
+      'O agente não ativou a skill `impeccable` durante a geração. Ative-a com skill({ name: "impeccable" }) (ou /impeccable), siga seu craft floor e aplique-o ao index.html existente.',
+  };
+
+  const withSkillViolationIfMissing = (evalResult: SiteQualityEvaluation): SiteQualityEvaluation => {
+    if (everSkillActivated || opts.requireSkillActivation === false) {
+      return evalResult;
+    }
+    if (evalResult.violations.some((v) => v.code === "impeccable-skill-not-activated")) {
+      return evalResult;
+    }
+    return {
+      ...evalResult,
+      violations: [skillNotActivatedViolation, ...evalResult.violations],
+    };
+  };
+
   const browserSession = createQaBrowserSession();
   try {
-    let evaluation = await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession });
+    let evaluation = withSkillViolationIfMissing(
+      await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
+    );
 
     while (evaluation.violations.length > 0 && attempts <= maxLoops) {
       opts.onLog?.(
         `[Quality Gate] 🔁 Tentativa ${attempts}/${maxLoops} de correção — ${evaluation.violations.length} violação(ões): ${evaluation.violations.map((v) => v.code).join(", ")}`
       );
 
-      run = await runOnce("repair", buildQualityCorrectionPrompt(evaluation.violations, attempts, maxLoops));
+      const nextMode: "build" | "repair" = evaluation.violations.some(
+        (v) => v.code === "impeccable-skill-not-activated"
+      )
+        ? "build"
+        : "repair";
+      run = await runOnce(nextMode, buildQualityCorrectionPrompt(evaluation.violations, attempts, maxLoops));
       accumulateUsage(run);
+      everSkillActivated = everSkillActivated || run.skillActivated === true;
       attempts += 1;
 
       if (!run.success) break;
-      evaluation = await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession });
+      evaluation = withSkillViolationIfMissing(
+        await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
+      );
     }
 
     if (evaluation.violations.length === 0) {
@@ -614,6 +650,8 @@ export async function generateSiteWithAutoCorrection(
 }
 
 export interface CorrectSiteQualityOptions {
+  bridge?: OpenCodeRunOptions["bridge"];
+  requireSkillActivation?: boolean;
   workspaceDir: string;
   leadName?: string;
   niche?: string;
@@ -708,6 +746,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         buildStage,
         timeoutMs: opts.timeoutMs,
         additionalPrompt: repairPrompt,
+        bridge: opts.bridge,
         onLog: opts.onLog,
       });
 

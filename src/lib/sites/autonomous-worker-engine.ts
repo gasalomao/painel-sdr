@@ -7,6 +7,14 @@ import { provisionLeadWorkspace } from "./workspace-provisioner";
 import { correctSiteQuality, generateSiteWithAutoCorrection } from "./site-generation-loop";
 import { deleteVercelDeploymentAndProject, deployToVercel, type VercelBuildStage } from "./vercel-deployer";
 import { inspectAutonomousSitePreview, type TripleQAReport } from "./qa-inspector";
+import {
+  formatAutonomousProviderLabel,
+  resolveAutonomousPreviewModels,
+  resolveInternalBridgeBaseUrl,
+  type ResolvedAutonomousModels,
+} from "./autonomous-models";
+import { signOpenCodeBridgeToken } from "./opencode-bridge-auth";
+import type { OpenCodeBridgeConfig } from "./opencode-runner";
 import { renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
 import { isSitePreviewAllowedForLead, resolveSitePreviewPolicyForLeads } from "./preview-policy";
@@ -736,7 +744,7 @@ async function resolveAdmWhatsAppTarget(
 ): Promise<{ ownerJid: string | null; viaInstance: string }> {
   const exportedResolver =
     "resolveOwnerNotificationTarget" in mentorHandoff &&
-    typeof (mentorHandoff as { resolveOwnerNotificationTarget?: unknown }).resolveOwnerNotificationTarget === "function"
+      typeof (mentorHandoff as { resolveOwnerNotificationTarget?: unknown }).resolveOwnerNotificationTarget === "function"
       ? ((mentorHandoff as { resolveOwnerNotificationTarget: ResolveOwnerTargetFn }).resolveOwnerNotificationTarget)
       : null;
 
@@ -869,6 +877,8 @@ interface ResolvedPreviewAgentOptions {
   closerMode: "off" | "proposal_generic" | "sites_method";
   pingMessageTemplate: string | null;
   preferredSlots?: string[];
+  /** Opções cruas de `agent_settings.options` (modelos site_preview_*_model etc.). */
+  rawOptions: Record<string, unknown>;
 }
 
 async function resolvePreviewAgentOptions(
@@ -918,9 +928,9 @@ async function resolvePreviewAgentOptions(
   const rawTiming = options.site_preview_delivery_timing;
   const deliveryTiming: PreviewDeliveryTiming =
     rawTiming === "immediate" ||
-    rawTiming === "same_day_afternoon" ||
-    rawTiming === "next_day" ||
-    rawTiming === "d_plus_2"
+      rawTiming === "same_day_afternoon" ||
+      rawTiming === "next_day" ||
+      rawTiming === "d_plus_2"
       ? rawTiming
       : "same_day_afternoon";
 
@@ -955,6 +965,7 @@ async function resolvePreviewAgentOptions(
     closerMode,
     pingMessageTemplate,
     preferredSlots,
+    rawOptions: options,
   };
 }
 
@@ -1162,12 +1173,59 @@ export async function processSingleLeadPreview(
   console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3)`);
   await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`, "info", undefined, db);
 
+  // Resolve opções do agente + modelos autônomos (build/repair/qa) + token efêmero do bridge OpenCode
+  let earlyInstanceName: string | null = null;
+  let earlyAgentOptions: ResolvedPreviewAgentOptions | null = null;
+  try {
+    earlyInstanceName = await resolveInstanceForLead(resolveLeadRemoteJid(lead), policyClientId, db);
+    earlyAgentOptions = await resolvePreviewAgentOptions(db, policyClientId, earlyInstanceName);
+  } catch {
+    earlyAgentOptions = null;
+  }
+  const autonomousModels: ResolvedAutonomousModels = await resolveAutonomousPreviewModels({
+    clientId: policyClientId,
+    agentOptions: earlyAgentOptions?.rawOptions ?? null,
+  });
+  let bridgeConfig: OpenCodeBridgeConfig | undefined;
+  if (autonomousModels.compatible) {
+    bridgeConfig = {
+      baseUrl: resolveInternalBridgeBaseUrl(),
+      token: signOpenCodeBridgeToken(
+        {
+          jobId: `${String(leadId)}-${attemptNumber}`,
+          clientId: policyClientId,
+          models: {
+            build: autonomousModels.buildModelRef,
+            repair: autonomousModels.repairModelRef,
+            small: autonomousModels.smallModelRef,
+          },
+        },
+        90 * 60_000,
+      ),
+      buildModelRef: autonomousModels.buildModelRef,
+      repairModelRef: autonomousModels.repairModelRef,
+      smallModelRef: autonomousModels.smallModelRef,
+      providerLabel: autonomousModels.providerLabel,
+    };
+  } else {
+    console.warn(
+      `[autonomous-worker] #${leadId} Modelos autônomos incompatíveis com OpenCode: ${autonomousModels.reason || "sem modelo configurado"}`,
+    );
+  }
+
   let workspaceDir: string | null = null;
   let lastQaReport: TripleQAReport | null = null;
   let hasRecoverableHtml = false;
   const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
+    if (!bridgeConfig && !process.env.ROUTER_BASE_URL?.trim()) {
+      throw new Error(
+        autonomousModels.reason ||
+        "Nenhum modelo de IA compatível configurado para prévias autônomas."
+      );
+    }
+
     await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
     // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + WhatsApp + TXT)
@@ -1206,6 +1264,7 @@ export async function processSingleLeadPreview(
             leadName: nome,
             niche,
             maxLoops: 2,
+            bridge: bridgeConfig,
           });
           if (repairAttempt.success) {
             reusedHtmlPassed = true;
@@ -1225,6 +1284,7 @@ export async function processSingleLeadPreview(
         leadName: nome,
         niche,
         timeoutMs: 1_500_000,
+        bridge: bridgeConfig,
         onLog: (line) => {
           const trimmed = line.trim();
           if (
@@ -1252,8 +1312,8 @@ export async function processSingleLeadPreview(
           sourceId: String(leadId),
           sourceLabel: "Autonomous Site Worker",
           clientId: policyClientId,
-          model: generation.usage.model || process.env.OPENCODE_MODEL || "9router/combo-principal",
-          provider: "9Router",
+          model: generation.usage.model || autonomousModels.buildModelRef,
+          provider: formatAutonomousProviderLabel(generation.usage.model || autonomousModels.buildModelRef),
           promptTokens: generation.usage.promptTokens,
           completionTokens: generation.usage.completionTokens,
           totalTokens: generation.usage.totalTokens,
@@ -1286,8 +1346,8 @@ export async function processSingleLeadPreview(
 
       if (!generation.success) {
         if (generatedHtmlExists) {
-          await fs.mkdir(backupDir, { recursive: true }).catch(() => {});
-          await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => {});
+          await fs.mkdir(backupDir, { recursive: true }).catch(() => { });
+          await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => { });
         }
         const summary = generation.violations.slice(0, 8).map((v) => `[${v.code}] ${v.message}`).join(" | ");
         console.warn(`[autonomous-worker] #${leadId} ❌ Gate de qualidade reprovou o site (deploy bloqueado): ${summary}`);
@@ -1382,6 +1442,7 @@ export async function processSingleLeadPreview(
       url: deployResult.url,
       leadName: nome,
       niche,
+      qaModelRef: autonomousModels.qaModelRef,
     });
     lastQaReport = qaReport;
 
@@ -1417,17 +1478,19 @@ export async function processSingleLeadPreview(
           `DEFEITOS DETECTADOS NO QA/VISION:\n${qaIssues}\nScore: ${qaReport.score}/100`,
           "utf-8"
         )
-        .catch(() => {});
+        .catch(() => { });
 
       const repaired = await correctSiteQuality({
         workspaceDir: workspace.workspaceDir,
         leadName: nome,
         niche,
         maxLoops: 1,
+        defects: [qaIssues, ...(qaReport.critique.weaknesses || []).slice(0, 4)].filter(Boolean),
+        bridge: bridgeConfig,
       }).catch(() => ({ success: false, attempts: 0, violations: [] }));
 
       if (repaired.success) {
-        await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => {});
+        await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => { });
         const redeploy = await deployToVercel({
           workspaceDir: workspace.workspaceDir,
           projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
@@ -1442,6 +1505,7 @@ export async function processSingleLeadPreview(
             url: redeployUrl,
             leadName: nome,
             niche,
+            qaModelRef: autonomousModels.qaModelRef,
           });
           lastQaReport = qaReport;
           await recordQaVisionUsage(qaReport);
@@ -1456,8 +1520,11 @@ export async function processSingleLeadPreview(
       const readyNow = new Date(opts?.nowMs ?? Date.now());
       const readyAtIso = readyNow.toISOString();
       const targetRemoteJid = resolveLeadRemoteJid(lead);
-      const instanceName = await resolveInstanceForLead(targetRemoteJid, policyClientId, db);
-      const agentOptions = await resolvePreviewAgentOptions(db, policyClientId, instanceName);
+      const instanceName = earlyAgentOptions
+        ? earlyInstanceName
+        : await resolveInstanceForLead(targetRemoteJid, policyClientId, db);
+      const agentOptions =
+        earlyAgentOptions ?? (await resolvePreviewAgentOptions(db, policyClientId, instanceName));
       const resolvedTargetUrl = deployResult.targetUrl || deployResult.url || "";
 
       const trackedLink = await resolveTrackedPreviewLinkForLead({
@@ -1519,9 +1586,9 @@ export async function processSingleLeadPreview(
         const scheduledMessageText =
           agentOptions.deliveryMode === "ping_confirm"
             ? renderTemplate(
-                agentOptions.pingMessageTemplate || DEFAULT_SITE_PREVIEW_PING_MESSAGE,
-                { nome_negocio: nome }
-              )
+              agentOptions.pingMessageTemplate || DEFAULT_SITE_PREVIEW_PING_MESSAGE,
+              { nome_negocio: nome }
+            )
             : buildDefaultPreviewDeliveryMessage(nome, finalPreviewLink);
 
         await enqueueScheduledPreviewDelivery({
@@ -1815,7 +1882,7 @@ export async function tickExpiredPreviewTakedown(
     const clientId = typeof lead.client_id === "string" ? lead.client_id : "";
     if (leadId != null) {
       const storageDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
-      await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(storageDir, { recursive: true, force: true }).catch(() => { });
 
       if (clientId) {
         await supabase

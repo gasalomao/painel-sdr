@@ -24,6 +24,7 @@ vi.mock("../sites/opencode-runner", async (importOriginal) => {
 import {
   MAX_ROUTER_IMAGES,
   buildAutonomousSitePrompt,
+  buildOpenCodeSpawnEnv,
   buildWorkspaceOpencodeConfig,
   killProcessTree,
   resolveOpenCodeTimeoutMs,
@@ -35,9 +36,15 @@ import {
 } from "../sites/impeccable-detector";
 import { scanHtmlStatic } from "../sites/site-quality-gate";
 import {
+  ImpeccableSkillMissingError,
+  ensureWorkspaceOpencode,
+  generateAgentsMdForWorkspace,
+} from "../sites/workspace-provisioner";
+import {
   correctSiteQuality,
   createQaBrowserSession,
   evaluateSiteQuality,
+  generateSiteWithAutoCorrection,
   getBrowserMaxConcurrency,
   withBrowserSemaphore,
   type QaBrowserInstance,
@@ -533,4 +540,171 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     expect(capturedPrompts).toHaveLength(1);
     expect(capturedPrompts[0]).toContain("Contraste baixo no botão principal do Hero no mobile");
   });
+});
+
+describe("OpenCode bridge — config, env efêmero, skill impeccable e QA", () => {
+  const tmpDirs: string[] = [];
+
+  async function mkTmp(prefix: string): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+    tmpDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    runnerSpyState.override = null;
+    vi.restoreAllMocks();
+    for (const dir of tmpDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("buildWorkspaceOpencodeConfig({ bridge }) usa provider painel-sdr com {env:...}, 3 modelos e zero 9router/chave real", () => {
+    const config = buildWorkspaceOpencodeConfig({
+      bridge: {
+        baseUrl: "http://127.0.0.1:3000/api/internal/opencode-ai/v1",
+        token: "ocb1.segredo.real",
+        buildModelRef: "openrouter:anthropic/claude-sonnet-4",
+      },
+    });
+    expect(config.model).toBe("painel-sdr/build");
+    expect(config.small_model).toBe("painel-sdr/small");
+
+    const provider = config.provider as Record<
+      string,
+      {
+        npm?: string;
+        options?: { baseURL?: string; apiKey?: string };
+        models?: Record<string, { attachment?: boolean; modalities?: unknown; limit?: { context: number; output: number } }>;
+      }
+    >;
+    const bridge = provider["painel-sdr"];
+    expect(provider["9router"]).toBeUndefined();
+    expect(bridge?.npm).toBe("@ai-sdk/openai-compatible");
+    expect(bridge?.options).toEqual({
+      baseURL: "{env:OPENCODE_BRIDGE_BASE_URL}",
+      apiKey: "{env:OPENCODE_BRIDGE_TOKEN}",
+    });
+    expect(Object.keys(bridge?.models ?? {}).sort()).toEqual(["build", "repair", "small"]);
+    for (const model of Object.values(bridge?.models ?? {})) {
+      expect(model.attachment).toBe(true);
+      expect(model.modalities).toEqual({ input: ["text", "image"], output: ["text"] });
+      expect(model.limit).toEqual({ context: 200000, output: 65536 });
+    }
+
+    const serialized = JSON.stringify(config);
+    expect(serialized).not.toContain("9router");
+    expect(serialized).not.toContain("ocb1.segredo.real");
+
+    const permission = config.permission as { external_directory?: Record<string, string> };
+    expect(
+      Object.keys(permission.external_directory ?? {}).some((k) => k.endsWith("commands/impeccable.md")),
+    ).toBe(true);
+  });
+
+  it("buildOpenCodeSpawnEnv injeta só OPENCODE_BRIDGE_* com bridge e nunca vaza segredos do host", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      ROUTER_BASE_URL: "http://9router:20128/v1",
+      ROUTER_API_KEY: "sk-legado",
+      INTERNAL_SECRET: "super-secreto",
+      SUPABASE_SERVICE_ROLE_KEY: "service-role",
+      OPENROUTER_API_KEY: "sk-or",
+    };
+    const env = buildOpenCodeSpawnEnv(source, { baseUrl: "http://x/v1", token: "ocb1.tok" });
+    expect(env.OPENCODE_BRIDGE_BASE_URL).toBe("http://x/v1");
+    expect(env.OPENCODE_BRIDGE_TOKEN).toBe("ocb1.tok");
+    expect(env.ROUTER_BASE_URL).toBeUndefined();
+    expect(env.ROUTER_API_KEY).toBeUndefined();
+    expect(env.INTERNAL_SECRET).toBeUndefined();
+    expect(env.SUPABASE_SERVICE_ROLE_KEY).toBeUndefined();
+    expect(env.OPENROUTER_API_KEY).toBeUndefined();
+
+    const legacy = buildOpenCodeSpawnEnv(source);
+    expect(legacy.ROUTER_BASE_URL).toBe("http://9router:20128/v1");
+    expect(legacy.OPENCODE_BRIDGE_TOKEN).toBeUndefined();
+  });
+
+  it("generateAgentsMdForWorkspace usa skill({ name: \"impeccable\" })", () => {
+    const md = generateAgentsMdForWorkspace("Clínica Teste");
+    expect(md).toContain('skill({ name: "impeccable" })');
+    expect(md).not.toContain('skill({ id: "impeccable" })');
+  });
+
+  it("ensureWorkspaceOpencode copia só impeccable + comando /impeccable e falha explícito sem a skill", async () => {
+    const fixtureRoot = await mkTmp("opencode-fixture-");
+    const skillDir = path.join(fixtureRoot, ".opencode", "skills", "impeccable");
+    const otherSkillDir = path.join(fixtureRoot, ".opencode", "skills", "outra-skill");
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.mkdir(otherSkillDir, { recursive: true });
+    await fs.mkdir(path.join(fixtureRoot, ".opencode", "commands"), { recursive: true });
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# impeccable", "utf-8");
+    await fs.writeFile(path.join(otherSkillDir, "SKILL.md"), "# outra", "utf-8");
+    await fs.writeFile(path.join(fixtureRoot, ".opencode", "commands", "impeccable.md"), "---\n---\n", "utf-8");
+
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(fixtureRoot);
+    const workspace = await mkTmp("opencode-ws-");
+    await ensureWorkspaceOpencode(workspace);
+    await expect(
+      fs.stat(path.join(workspace, ".opencode", "skills", "impeccable", "SKILL.md")),
+    ).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(workspace, ".opencode", "commands", "impeccable.md"))).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(workspace, ".opencode", "skills", "outra-skill"))).rejects.toThrow();
+
+    // Sem skill em nenhum candidato do cwd (e sem cópia global na máquina) → erro explícito.
+    const emptyRoot = await mkTmp("opencode-empty-");
+    cwdSpy.mockReturnValue(emptyRoot);
+    const hostHasGlobalSkill = await fs
+      .stat(path.join(os.homedir(), ".config", "opencode", "skills", "impeccable"))
+      .then(() => true)
+      .catch(() => false);
+    if (!hostHasGlobalSkill) {
+      const emptyWorkspace = await mkTmp("opencode-ws-empty-");
+      await expect(ensureWorkspaceOpencode(emptyWorkspace)).rejects.toBeInstanceOf(ImpeccableSkillMissingError);
+    }
+  });
+
+  it("generateSiteWithAutoCorrection propaga bridge e adiciona violação impeccable-skill-not-activated no build", async () => {
+    const workspace = await mkTmp("opencode-skill-gate-");
+    const bridge = {
+      baseUrl: "http://127.0.0.1:3000/api/internal/opencode-ai/v1",
+      token: "ocb1.tok",
+      buildModelRef: "openrouter:anthropic/claude-sonnet-4",
+    };
+    const seenBridges: unknown[] = [];
+    runnerSpyState.override = async (opts) => {
+      seenBridges.push((opts as { bridge?: unknown }).bridge);
+      await fs.writeFile(path.join(opts.workspaceDir, "index.html"), buildValidHybridPreviewHtml(), "utf-8");
+      return {
+        success: true,
+        generatedFiles: ["index.html"],
+        stdout: "",
+        stderr: "",
+        durationMs: 5,
+        skillActivated: false,
+        modelUsed: bridge.buildModelRef,
+      };
+    };
+
+    const res = await generateSiteWithAutoCorrection({
+      workspaceDir: workspace,
+      leadName: "Clínica Exemplo",
+      niche: "Odontologia",
+      maxLoops: 0,
+      bridge,
+    });
+    expect(seenBridges[0]).toEqual(bridge);
+    expect(res.success).toBe(false);
+    expect(res.violations.map((v) => v.code)).toContain("impeccable-skill-not-activated");
+
+    const relaxed = await generateSiteWithAutoCorrection({
+      workspaceDir: workspace,
+      leadName: "Clínica Exemplo",
+      niche: "Odontologia",
+      maxLoops: 0,
+      bridge,
+      requireSkillActivation: false,
+    });
+    expect(relaxed.violations.map((v) => v.code)).not.toContain("impeccable-skill-not-activated");
+  }, 60_000);
 });

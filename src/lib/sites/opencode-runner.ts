@@ -15,7 +15,18 @@ export const DEFAULT_OPENCODE_BUILD_TIMEOUT_MS = 480_000;
 export const DEFAULT_OPENCODE_REPAIR_TIMEOUT_MS = 240_000;
 export const MAX_ROUTER_IMAGES = 8;
 
+export interface OpenCodeBridgeConfig {
+  baseUrl: string;
+  token: string;
+  buildModelRef: string;
+  repairModelRef?: string;
+  smallModelRef?: string;
+  providerLabel?: string;
+}
+
 export interface OpenCodeRunOptions {
+  /** Bridge interno OpenAI-compatible (token efêmero). Quando definido, substitui o gateway legado. */
+  bridge?: OpenCodeBridgeConfig;
   workspaceDir: string;
   leadName?: string;
   niche?: string;
@@ -61,6 +72,7 @@ export interface OpenCodeRunResult {
 export interface OpenCodeWorkspaceConfigOptions {
   routerBaseUrl?: string;
   routerApiKey?: string;
+  bridge?: OpenCodeBridgeConfig;
 }
 
 function escapePromptDelimiter(value: string, tagName: string): string {
@@ -93,6 +105,7 @@ export function resolveOpenCodeTimeoutMs(mode: "build" | "repair", overrideMs?: 
 export function buildWorkspaceOpencodeConfig(
   opts: OpenCodeWorkspaceConfigOptions = {}
 ): Record<string, unknown> {
+  const bridge = opts.bridge;
   const routerBaseUrl =
     opts.routerBaseUrl?.trim() ||
     process.env.ROUTER_BASE_URL?.trim() ||
@@ -102,32 +115,69 @@ export function buildWorkspaceOpencodeConfig(
     process.env.ROUTER_API_KEY?.trim() ||
     "sk-9router";
 
+  const permission = {
+    webfetch: "allow",
+    websearch: "allow",
+    read: {
+      "fotos/*": "deny",
+      "fotos/**": "deny",
+      "contact-sheets/*": "deny",
+      "contact-sheets/**": "deny",
+      "*.jpg": "deny",
+      "*.jpeg": "deny",
+      "*.png": "deny",
+      "*.webp": "deny",
+      ".env": "deny",
+      ".env*": "deny",
+      "**/.env*": "deny",
+      "*.pem": "deny",
+      "*.key": "deny",
+    },
+    external_directory: {
+      "~/.config/opencode/skills/impeccable/*": "allow",
+      "~/.config/opencode/commands/impeccable.md": "allow",
+      "/app/.opencode/skills/impeccable/*": "allow",
+      "/app/.opencode/commands/impeccable.md": "allow",
+      "/home/nextjs/.config/opencode/skills/impeccable/*": "allow",
+      "/home/nextjs/.config/opencode/commands/impeccable.md": "allow",
+      ".opencode/skills/impeccable/*": "allow",
+      ".opencode/commands/impeccable.md": "allow",
+    },
+  };
+
+  if (bridge) {
+    const bridgeModel = (name: string): Record<string, unknown> => ({
+      name,
+      attachment: true,
+      modalities: { input: ["text", "image"], output: ["text"] },
+      limit: { context: 200000, output: 65536 },
+    });
+    return {
+      $schema: "https://opencode.ai/config.json",
+      permission,
+      model: "painel-sdr/build",
+      small_model: "painel-sdr/small",
+      provider: {
+        "painel-sdr": {
+          npm: "@ai-sdk/openai-compatible",
+          name: bridge.providerLabel?.trim() || "Painel SDR AI Bridge",
+          options: {
+            baseURL: "{env:OPENCODE_BRIDGE_BASE_URL}",
+            apiKey: "{env:OPENCODE_BRIDGE_TOKEN}",
+          },
+          models: {
+            build: bridgeModel("Build"),
+            repair: bridgeModel("Repair"),
+            small: bridgeModel("Small"),
+          },
+        },
+      },
+    };
+  }
+
   return {
     $schema: "https://opencode.ai/config.json",
-    permission: {
-      webfetch: "allow",
-      websearch: "allow",
-      read: {
-        "fotos/*": "deny",
-        "fotos/**": "deny",
-        "contact-sheets/*": "deny",
-        "contact-sheets/**": "deny",
-        "*.jpg": "deny",
-        "*.jpeg": "deny",
-        "*.png": "deny",
-        "*.webp": "deny",
-        ".env": "deny",
-        ".env*": "deny",
-        "**/.env*": "deny",
-        "*.pem": "deny",
-        "*.key": "deny",
-      },
-      external_directory: {
-        "~/.config/opencode/skills/impeccable/*": "allow",
-        "/app/.opencode/skills/impeccable/*": "allow",
-        "/home/nextjs/.config/opencode/skills/impeccable/*": "allow",
-      },
-    },
+    permission,
     model: "9router/combo-principal",
     small_model: "9router/ag/gemini-3.7-flash-low",
     provider: {
@@ -224,7 +274,7 @@ export function buildAutonomousSitePrompt(opts: {
     `# DIRETIVA DE EXECUÇÃO DE FRONTEND — MODO HEADLESS AUTÔNOMO (ESTÁGIO: ${buildStage.toUpperCase()})`,
     ``,
     `1. ATIVAÇÃO ÚNICA DE SKILL & AÇÃO IMEDIATA:`,
-    `- Ative APENAS a skill oficial \`impeccable\` (via \`/impeccable\` ou \`skill({ id: "impeccable" })\`).`,
+    `- Ative APENAS a skill oficial \`impeccable\` (via \`/impeccable\` ou \`skill({ name: "impeccable" })\`).`,
     `- NÃO invoque skills inexistentes (\`anti-ai-design\`, \`frontend-design\`, \`conversion-copy\`) e NÃO execute comandos interativos como \`serve-question --wait\` ou \`concept-seed\`.`,
     `- Crie diretamente o arquivo \`index.html\` no diretório atual utilizando a ferramenta \`write\`, seguindo os tokens de \`DESIGN.md\`, \`PRODUCT.md\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\`.`,
     `- GRAVE DIRETO NO DESTINO FINAL: construa o \`index.html\` no próprio arquivo (write do bloco inicial + edições incrementais). NUNCA deixe a entrega espalhada em arquivos auxiliares sem consolidar no \`index.html\`.`,
@@ -384,12 +434,18 @@ const FORBIDDEN_OPENCODE_ENV_KEYS = new Set([
   "MMZAP_WORKER_SECRET",
 ]);
 
-export function buildOpenCodeSpawnEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const safeEnv: NodeJS.ProcessEnv = {
-    NODE_ENV: "production",
-    ROUTER_BASE_URL: sourceEnv.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1",
-    ROUTER_API_KEY: sourceEnv.ROUTER_API_KEY?.trim() || "sk-9router",
-  };
+export function buildOpenCodeSpawnEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  extraBridgeEnv?: { baseUrl: string; token: string },
+): NodeJS.ProcessEnv {
+  const safeEnv: NodeJS.ProcessEnv = { NODE_ENV: "production" };
+  if (extraBridgeEnv) {
+    safeEnv.OPENCODE_BRIDGE_BASE_URL = extraBridgeEnv.baseUrl;
+    safeEnv.OPENCODE_BRIDGE_TOKEN = extraBridgeEnv.token;
+  } else {
+    safeEnv.ROUTER_BASE_URL = sourceEnv.ROUTER_BASE_URL?.trim() || "http://127.0.0.1:20128/v1";
+    safeEnv.ROUTER_API_KEY = sourceEnv.ROUTER_API_KEY?.trim() || "sk-9router";
+  }
   for (const key of OPENCODE_ALLOWED_ENV_KEYS) {
     if (FORBIDDEN_OPENCODE_ENV_KEYS.has(key)) continue;
     const value = sourceEnv[key];
@@ -622,12 +678,21 @@ export async function runOpenCodeHeadless(
     businessData,
     contactSheets,
     signal,
-    model =
-      mode === "repair"
-        ? process.env.SITE_REPAIR_MODEL || "9router/cx/gpt-5.6-terra"
-        : process.env.OPENCODE_MODEL || "9router/combo-principal",
+    bridge,
     onLog,
   } = opts;
+  const bridgeModelRef = bridge
+    ? mode === "repair"
+      ? bridge.repairModelRef || bridge.buildModelRef
+      : bridge.buildModelRef
+    : "";
+  const model: string = bridge
+    ? bridgeModelRef
+    : opts.model ||
+      (mode === "repair"
+        ? process.env.SITE_REPAIR_MODEL || "9router/cx/gpt-5.6-terra"
+        : process.env.OPENCODE_MODEL || "9router/combo-principal");
+  const cliModelArg = bridge ? (mode === "repair" ? "painel-sdr/repair" : "painel-sdr/build") : model;
   const timeoutMs = resolveOpenCodeTimeoutMs(mode, opts.timeoutMs);
 
   const startTime = Date.now();
@@ -684,14 +749,23 @@ export async function runOpenCodeHeadless(
   // Negação determinística de leitura de imagens via schema singular `"permission"`
   // e configuração dinâmica de `provider["9router"]` respeitando `ROUTER_BASE_URL`.
   const workspaceConfigPath = path.join(workspaceDir, "opencode.json");
-  try {
-    await fs.access(workspaceConfigPath);
-  } catch {
+  if (bridge) {
+    // Com bridge: SEMPRE regrava (sem chave real em disco; token vai via env efêmero).
     await fs.writeFile(
       workspaceConfigPath,
-      JSON.stringify(buildWorkspaceOpencodeConfig(), null, 2),
+      JSON.stringify(buildWorkspaceOpencodeConfig({ bridge }), null, 2),
       "utf-8"
     );
+  } else {
+    try {
+      await fs.access(workspaceConfigPath);
+    } catch {
+      await fs.writeFile(
+        workspaceConfigPath,
+        JSON.stringify(buildWorkspaceOpencodeConfig(), null, 2),
+        "utf-8"
+      );
+    }
   }
 
   const { command, prefixArgs } = resolveOpenCodeInvocation();
@@ -725,8 +799,8 @@ export async function runOpenCodeHeadless(
     }
   }
 
-  if (model) {
-    args.push("-m", model);
+  if (cliModelArg) {
+    args.push("-m", cliModelArg);
   }
 
   // Invocação canônica segura com referência direta aos artefatos anexados (sem interpolar leadName em CLI args)
@@ -754,7 +828,10 @@ export async function runOpenCodeHeadless(
 
     const child = spawn(/*turbopackIgnore: true*/ command, [...prefixArgs, ...args], {
       cwd: workspaceDir,
-      env: buildOpenCodeSpawnEnv(),
+      env: buildOpenCodeSpawnEnv(
+        process.env,
+        bridge ? { baseUrl: bridge.baseUrl, token: bridge.token } : undefined,
+      ),
       shell: false,
       detached: isPosix,
       stdio: ["ignore", "pipe", "pipe"],
@@ -812,7 +889,7 @@ export async function runOpenCodeHeadless(
       stdout += text;
 
       // Monitora ativação da Skill Impeccable em tempo real via JSON streaming do OpenCode
-      if (!skillActivated && (text.includes('"tool":"skill"') || text.includes('"name":"impeccable"') || text.includes('"id":"impeccable"'))) {
+      if (!skillActivated && (/"tool"\s*:\s*"skill"/.test(text) || /"(?:name|id|skill)"\s*:\s*"impeccable"/.test(text))) {
         skillActivated = true;
         onLog?.("[OpenCode] 🎨 Skill /impeccable ativada com sucesso pelo agente.");
       }
@@ -997,7 +1074,10 @@ export async function runOpenCodeHeadless(
         stdout,
         stderr,
         durationMs: Date.now() - startTime,
-        skillActivated: skillActivated || stdout.includes('"id":"impeccable"') || stdout.includes('"tool":"skill"'),
+        skillActivated:
+          skillActivated ||
+          /"(?:name|id|skill)"\s*:\s*"impeccable"/.test(stdout) ||
+          /"tool"\s*:\s*"skill"/.test(stdout),
         error: success
           ? undefined
           : mode === "repair"

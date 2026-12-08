@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+﻿import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
@@ -341,59 +341,99 @@ export async function provisionLeadWorkspace(
 }
 
 /**
- * Garante que APENAS a skill `.opencode/skills/impeccable` esteja disponível no workspace isolado.
- * Nunca expõe as outras ~440 skills nem aponta para diretório vazio.
+ * Erro explícito quando a skill oficial `impeccable` não pode ser localizada/vinculada.
+ */
+export class ImpeccableSkillMissingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ImpeccableSkillMissingError";
+  }
+}
+
+async function dirHasEntries(dir: string): Promise<boolean> {
+  try {
+    const s = await fs.stat(/*turbopackIgnore: true*/ dir);
+    if (!s.isDirectory()) return false;
+    const entries = await fs.readdir(/*turbopackIgnore: true*/ dir).catch(() => [] as string[]);
+    return entries.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function linkOrCopyDir(sourceDir: string, targetDir: string): Promise<void> {
+  await fs.mkdir(path.dirname(targetDir), { recursive: true });
+  const isWin = process.platform === "win32";
+  try {
+    await fs.symlink(sourceDir, targetDir, isWin ? "junction" : "dir");
+  } catch {
+    await fs.cp(sourceDir, targetDir, { recursive: true });
+  }
+}
+
+/**
+ * Garante que APENAS a skill `.opencode/skills/impeccable` e o comando
+ * `.opencode/commands/impeccable.md` estejam disponíveis no workspace isolado.
+ * Nunca expõe as outras skills (nem `/sites/skills` customizadas).
+ * Lança `ImpeccableSkillMissingError` se a skill não existir em nenhum candidato.
  */
 export async function ensureWorkspaceOpencode(workspaceDir: string): Promise<void> {
   const targetSkillsDir = path.join(workspaceDir, ".opencode", "skills");
   const targetImpeccableDir = path.join(targetSkillsDir, "impeccable");
+  const targetCommandsDir = path.join(workspaceDir, ".opencode", "commands");
+  const targetCommandFile = path.join(targetCommandsDir, "impeccable.md");
 
-  try {
-    const existingStat = await fs.stat(targetImpeccableDir).catch(() => null);
+  // 1. Skill
+  const existingStat = await fs.stat(targetImpeccableDir).catch(() => null);
+  const skillAlreadyPresent = existingStat?.isDirectory() ? await dirHasEntries(targetImpeccableDir) : false;
+  let skillSourceRoot: string | null = null;
+
+  if (!skillAlreadyPresent) {
     if (existingStat?.isDirectory()) {
-      const entries = await fs.readdir(targetImpeccableDir).catch(() => []);
-      if (entries.length > 0) return; // já existe e não está vazio
       await fs.rm(targetImpeccableDir, { recursive: true, force: true }).catch(() => {});
     }
-
-    const candidates = [
+    const skillCandidates = [
       path.resolve(process.cwd(), ".opencode", "skills", "impeccable"),
       path.join(os.homedir(), ".config", "opencode", "skills", "impeccable"),
       "/home/nextjs/.config/opencode/skills/impeccable",
       "/app/.opencode/skills/impeccable",
       "/root/.config/opencode/skills/impeccable",
     ];
-
-    let sourceDir: string | null = null;
-    for (const c of candidates) {
-      try {
-        const s = await fs.stat(/*turbopackIgnore: true*/ c);
-        if (s.isDirectory()) {
-          const entries = await fs.readdir(/*turbopackIgnore: true*/ c).catch(() => []);
-          if (entries.length > 0) {
-            sourceDir = c;
-            break;
-          }
-        }
-      } catch {
-        // candidato ausente
+    for (const c of skillCandidates) {
+      if (await dirHasEntries(c)) {
+        skillSourceRoot = c;
+        break;
       }
     }
-
-    if (!sourceDir) return;
-
-    await fs.mkdir(targetSkillsDir, { recursive: true });
-    const isWin = process.platform === "win32";
-    try {
-      await fs.symlink(sourceDir, targetImpeccableDir, isWin ? "junction" : "dir");
-    } catch {
-      await fs.cp(sourceDir, targetImpeccableDir, { recursive: true });
+    if (!skillSourceRoot) {
+      throw new ImpeccableSkillMissingError(
+        "Skill oficial `.opencode/skills/impeccable` não encontrada em nenhum candidato (cwd, ~/.config/opencode, /app, /home/nextjs, /root). Instale a skill antes de provisionar o workspace.",
+      );
     }
-  } catch (err: unknown) {
-    console.warn("[workspace-provisioner] Não foi possível vincular .opencode/skills/impeccable:", getErrMessage(err));
+    await linkOrCopyDir(skillSourceRoot, targetImpeccableDir);
   }
-}
 
+  // 2. Comando /impeccable
+  const commandAlreadyPresent = await fs.stat(targetCommandFile).then((s) => s.isFile()).catch(() => false);
+  if (commandAlreadyPresent) return;
+
+  const commandCandidates = [
+    ...(skillSourceRoot ? [path.resolve(skillSourceRoot, "..", "..", "commands", "impeccable.md")] : []),
+    path.resolve(process.cwd(), ".opencode", "commands", "impeccable.md"),
+    path.join(os.homedir(), ".config", "opencode", "commands", "impeccable.md"),
+    "/home/nextjs/.config/opencode/commands/impeccable.md",
+    "/app/.opencode/commands/impeccable.md",
+    "/root/.config/opencode/commands/impeccable.md",
+  ];
+  for (const c of commandCandidates) {
+    const isFile = await fs.stat(/*turbopackIgnore: true*/ c).then((s) => s.isFile()).catch(() => false);
+    if (!isFile) continue;
+    await fs.mkdir(targetCommandsDir, { recursive: true });
+    await fs.copyFile(c, targetCommandFile);
+    return;
+  }
+  console.warn("[workspace-provisioner] Comando .opencode/commands/impeccable.md não encontrado; usando apenas a skill.");
+}
 /**
  * Gera o arquivo AGENTS.md oficial da arquitetura Impeccable (impeccable.style)
  * que atua como camada de governança estética e engenharia de interface acoplada
@@ -411,7 +451,7 @@ export function generateAgentsMdForWorkspace(nomeNegocio: string): string {
     "## Protocolo Obrigatório de Frontend (Impeccable Engine)",
     "1. **Ativação Obrigatória de Skill via Tool Calling**:",
     "   - Invoque a ferramenta 'skill' para carregar formalmente APENAS:",
-    "     * skill({ id: \"impeccable\" })",
+    "     * skill({ name: \"impeccable\" })",
     "   - PROIBIÇÃO HEADLESS: É terminantemente PROIBIDO executar comandos interativos como 'serve-question --wait', 'concept-seed' ou qualquer script que espere por interação humana no navegador.",
     "2. **Leitura Prévia**: Antes de criar ou editar qualquer arquivo `.tsx`, `.jsx`, `.html` ou `.css`, leia integralmente o arquivo `DESIGN.md`, `FOTOS-CATALOGO.json` e `INFORMACOES-DO-NEGOCIO.txt`.",
     "3. **Zero Valores Mágicos**: Consuma exclusivamente os tokens semânticos definidos em `:root` (`--surface-canvas`, `--surface-elevated`, `--surface-interactive`, `--surface-glass`, `--ink-primary`, `--ink-secondary`, `--ink-muted`, `--ink-on-accent`, `--accent-primary`, `--accent-hover`, `--accent-subtle`, `--border-hairline`, `--border-strong`).",

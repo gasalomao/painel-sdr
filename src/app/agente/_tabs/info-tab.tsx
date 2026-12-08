@@ -235,6 +235,7 @@ export type InfoTabProps = {
   sitePreviewEvalPrompt: string; setSitePreviewEvalPrompt: (v: string) => void;
   sitePreviewPingMessage: string; setSitePreviewPingMessage: (v: string) => void;
   sitePreviewEvalModel: string; setSitePreviewEvalModel: (v: string) => void;
+  sitePreviewBuildModel?: string; setSitePreviewBuildModel?: (v: string) => void;
 
   // Knowledge base CRUD
   showNovoK: boolean; setShowNovoK: (v: boolean) => void;
@@ -508,6 +509,17 @@ export function InfoTab(p: InfoTabProps) {
   const isRealAdmin = Boolean(p.isAdmin);
   const canEditModels = Boolean(p.canConfigureAiModels ?? isRealAdmin);
   const canUseSites = Boolean(p.canUseSites ?? isRealAdmin);
+  const compatiblePreviewBuildModels = useMemo(
+    () =>
+      p.modelOptions.filter(
+        (m) =>
+          m.id !== "gateway:deepseek-chat" &&
+          m.id !== "gateway:deepseek-reasoner" &&
+          !m.id.startsWith("gateway:deepseek-") &&
+          m.supportsTools !== false,
+      ),
+    [p.modelOptions],
+  );
   const promptVariables = getPromptVariables({
     isAdmin: p.isAdmin,
     includeSiteVars: canUseSites,
@@ -2058,6 +2070,41 @@ export function InfoTab(p: InfoTabProps) {
                       </p>
                     )}
                   </div>
+                )}
+
+                {canEditModels ? (
+                  <div className="rounded-xl border border-white/10 bg-black/20 p-3.5 space-y-1.5">
+                    <label
+                      htmlFor="site-preview-build-model"
+                      className="text-xs font-medium text-foreground block"
+                    >
+                      Modelo de geração da prévia (OpenCode + Impeccable)
+                    </label>
+                    <select
+                      id="site-preview-build-model"
+                      value={p.sitePreviewBuildModel ?? ""}
+                      onChange={(e) => p.setSitePreviewBuildModel?.(e.target.value)}
+                      className="w-full bg-black/40 border border-white/10 text-foreground h-10 rounded-lg text-xs px-2.5 focus:outline-none focus:ring-1 focus:ring-primary/50"
+                    >
+                      <option value="" className="bg-neutral-900">
+                        Usar configuração global de Sites IA
+                      </option>
+                      {p.sitePreviewBuildModel &&
+                        !compatiblePreviewBuildModels.some((m) => m.id === p.sitePreviewBuildModel) && (
+                          <option value={p.sitePreviewBuildModel} className="bg-neutral-900">
+                            {p.sitePreviewBuildModel} (salvo)
+                          </option>
+                        )}
+                      <ModelOptions models={compatiblePreviewBuildModels} />
+                    </select>
+                    <p className="text-xs text-muted-foreground">
+                      Override opcional por agente para o motor autônomo OpenCode + Skill Impeccable usando as contas configuradas em Configurações (sem 9Router).
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground pt-1">
+                    Modelo de geração da prévia: configuração global gerenciada pelo administrador.
+                  </p>
                 )}
               </div>
             )}

@@ -11,6 +11,8 @@ import { formatRelative } from "@/lib/sites/ui-helpers";
 import { siteDraftScope, useDraftUnloadWarning, useSiteDraft, useSiteIdentity } from "@/lib/sites/ui";
 import type { WebsiteModel, WebsiteSettings } from "@/lib/sites/types";
 import type { WebsitePromptVersion } from "@/lib/sites/prompts";
+import { useAiModels } from "@/hooks/use-ai-models";
+import { ModelOptions } from "@/components/ai-module-shared";
 import { ApiError, apiJson, errorMessage, jsonBody, selectClass } from "./api";
 
 type SettingsResponse = {
@@ -23,7 +25,15 @@ const LIMITS = [
   ["max_storage_mb", "Armazenamento (MB)", 102400], ["max_images_per_day", "Imagens por dia", 100],
   ["max_tokens_per_month", "Tokens por mês", 100000000],
 ] as const;
-const INTEGRATION_LABELS = { openrouter: "OpenRouter", worker: "Worker", e2b: "Sandbox E2B", cloudflare: "Cloudflare" } as Record<string, string>;
+const INTEGRATION_LABELS = {
+  openrouter: "OpenRouter",
+  gemini: "Google Gemini",
+  nvidia: "NVIDIA NIM",
+  gateway: "Gateway (Assinatura)",
+  worker: "Worker",
+  e2b: "Sandbox E2B",
+  cloudflare: "Cloudflare",
+} as Record<string, string>;
 
 type PreviewDomainStatus = "pending" | "verified" | "failed" | "disabled";
 type PreviewDomainItem = {
@@ -338,6 +348,7 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
   function setAllowlist(value: string | null): void { setSettingsDraft((prev) => ({ values: prev?.values ?? null, prompt: prev?.prompt ?? null, allowlist: value })); }
   const [models, setModels] = useState<WebsiteModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
+  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
   const [busy, setBusy] = useState(false);
   const dirty = Boolean(draft || prompt !== null || allowlist !== null);
   useDraftUnloadWarning(dirty);
@@ -403,6 +414,13 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
   const values = draft ?? data.settings;
   const promptValue = prompt ?? data.settings.creative_prompt;
   function change(patch: Partial<WebsiteSettings>): void { setDraft({ ...(draft ?? values), ...patch }); }
+  const compatibleAutonomousModels = aiModels.filter(
+    (m) =>
+      m.id !== "gateway:deepseek-chat" &&
+      m.id !== "gateway:deepseek-reasoner" &&
+      !m.id.startsWith("gateway:deepseek-") &&
+      m.supportsTools !== false,
+  );
 
   return <div className="space-y-8">
     {error && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm"><p>{error}</p><Button variant="outline" disabled={busy} onClick={() => void load()}>Atualizar integrações e modelos</Button></div>}
@@ -418,7 +436,16 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
             const openRouterFree = models.filter((m) => m.supportsTools && m.isFree && (!m.provider || m.provider === "openrouter"));
             const gatewayModels = models.filter((m) => m.supportsTools && (m.provider === "gateway" || m.id.startsWith("gateway:")));
             const geminiModels = models.filter((m) => m.supportsTools && (m.provider === "gemini" || m.id.startsWith("gemini:")));
-            const openRouterPaid = models.filter((m) => m.supportsTools && !m.isFree && !m.id.startsWith("gateway:") && !m.id.startsWith("gemini:"));
+            const nvidiaModels = models.filter((m) => m.supportsTools && (m.provider === "nvidia" || m.id.startsWith("nvidia:")));
+            const openRouterPaid = models.filter(
+              (m) =>
+                m.supportsTools &&
+                !m.isFree &&
+                !m.id.startsWith("gateway:") &&
+                !m.id.startsWith("gemini:") &&
+                !m.id.startsWith("nvidia:") &&
+                m.provider !== "nvidia",
+            );
 
             return (
               <label key={key} className="space-y-1 text-sm">
@@ -430,6 +457,13 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
                   <option value="">Seleção automática do servidor</option>
                   {values[key] && !models.some((model) => model.id === values[key]) && (
                     <option value={values[key]}>{values[key]} (fora do catálogo atual)</option>
+                  )}
+                  {nvidiaModels.length > 0 && (
+                    <optgroup label="NVIDIA NIM">
+                      {nvidiaModels.map((model) => (
+                        <option key={model.id} value={model.id}>{model.name}</option>
+                      ))}
+                    </optgroup>
                   )}
                   {openRouterFree.length > 0 && (
                     <optgroup label="⭐ OpenRouter (Gratuitos)">
@@ -464,7 +498,44 @@ function SettingsEditor({ draftScope }: { draftScope: string }): React.JSX.Eleme
             );
           })}
         </div>
-        <p className="text-xs text-muted-foreground">Catálogo atualizado em tempo real: modelos gratuitos do OpenRouter no topo, Gateway de assinatura e Google Gemini.</p>
+        <p className="text-xs text-muted-foreground">Catálogo atualizado em tempo real: modelos gratuitos do OpenRouter no topo, Gateway de assinatura, NVIDIA NIM e Google Gemini.</p>
+        <div className="space-y-4 border-t border-border pt-5">
+          <div className="space-y-1">
+            <h3 className="text-base font-semibold">Prévias Autônomas (OpenCode + Skill Impeccable)</h3>
+            <p className="text-xs text-muted-foreground">
+              Define os modelos do motor autônomo usando diretamente as APIs e contas conectadas em Configurações (OpenRouter, Gemini, NVIDIA, Gateway e Combos — sem 9Router). Modelos DeepSeek internos sem ferramentas/visão são ocultados automaticamente.
+            </p>
+          </div>
+          {aiModelsLoading && (
+            <p className="text-xs text-muted-foreground animate-pulse">Sincronizando modelos disponíveis da conta...</p>
+          )}
+          <div className="grid gap-4 sm:grid-cols-3">
+            {([
+              ["autonomous_build_model", "Modelo de Geração (OpenCode Build)", "Automático (modelo padrão do sistema)"],
+              ["autonomous_repair_model", "Modelo de Reparo (OpenCode Repair)", "Mesmo do Modelo de Geração"],
+              ["autonomous_qa_model", "Modelo de Auditoria Visual (QA)", "Mesmo do Modelo de Geração"],
+            ] as const).map(([key, label, emptyLabel]) => {
+              const val = values[key] ?? "";
+              const isSavedMissing = Boolean(val) && !compatibleAutonomousModels.some((m) => m.id === val);
+              return (
+                <label key={key} className="space-y-1 text-sm">
+                  <span>{label}</span>
+                  <select
+                    className={selectClass}
+                    value={val}
+                    onChange={(event) => change({ [key]: event.target.value })}
+                  >
+                    <option value="">{emptyLabel}</option>
+                    {isSavedMissing && (
+                      <option value={val}>{val} (modelo salvo)</option>
+                    )}
+                    <ModelOptions models={compatibleAutonomousModels} />
+                  </select>
+                </label>
+              );
+            })}
+          </div>
+        </div>
         <label className="block space-y-1 text-sm">Modelos permitidos (um ID por linha)<Textarea rows={4} value={allowlist ?? values.model_allowlist.join("\n")} onChange={(event) => setAllowlist(event.target.value)} /><span className="text-xs text-muted-foreground">Vazio mantém a política padrão do servidor. O catálogo atual já é filtrado por esta lista.</span></label>
         <label className="flex items-center gap-2 text-sm"><input className="size-4 accent-primary" type="checkbox" checked={values.image_generation_enabled} onChange={(event) => change({ image_generation_enabled: event.target.checked })} />Permitir geração de imagens</label>
         <label className="block space-y-1 text-sm">ID do modelo de imagens<Input maxLength={200} pattern="[a-zA-Z0-9][a-zA-Z0-9\/_.:+\-]{0,199}" value={values.image_model} onChange={(event) => change({ image_model: event.target.value })} /><span className="text-xs text-muted-foreground">O catálogo de código não informa modelos de geração de imagens. Use um ID confirmado pelo provedor.</span></label>

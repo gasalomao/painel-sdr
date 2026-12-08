@@ -158,6 +158,9 @@ export interface WebsiteSettings {
   quality_model: string;
   economy_model: string;
   image_model: string;
+  autonomous_build_model?: string;
+  autonomous_repair_model?: string;
+  autonomous_qa_model?: string;
   image_generation_enabled: boolean;
   base_domain: string;
 }

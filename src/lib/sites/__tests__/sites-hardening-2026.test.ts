@@ -89,7 +89,7 @@ describe("Site Studio Hardening & Bugfixes 2026", () => {
     expect(env.MMZAP_WORKER_SECRET).toBeUndefined();
   });
 
-  it("qa-inspector: bloqueia file://, respeita ROUTER_BASE_URL e falha fechado (score 0) quando Vision/Browser falham", async () => {
+  it("qa-inspector: bloqueia file://, nunca chama o gateway 9Router legado e falha fechado (score 0) quando Vision/Browser falham", async () => {
     const fileAudits = await auditViewports("file:///etc/passwd", ["desktop", "mobile"]);
     expect(fileAudits).toEqual([]);
 
@@ -105,7 +105,7 @@ describe("Site Studio Hardening & Bugfixes 2026", () => {
       leadName: "Clinica Teste",
       niche: "Saude",
     });
-    expect(calledUrls.some((u) => u.startsWith("http://router.example.test:20128/v1/chat/completions"))).toBe(true);
+    expect(calledUrls.some((u) => u.startsWith("http://router.example.test:20128"))).toBe(false);
     expect(vision.score).toBe(0);
 
     const noShot = await critiqueWithVision({});

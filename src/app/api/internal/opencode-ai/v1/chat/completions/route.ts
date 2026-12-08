@@ -1,0 +1,147 @@
+import { NextRequest, NextResponse } from "next/server";
+import { ProviderHttpError } from "@/lib/ai-provider";
+import { isModelCompatibleWithOpenCode } from "@/lib/sites/autonomous-models";
+import { executeOpenCodeBridgeChat } from "@/lib/sites/opencode-bridge";
+import { authenticateOpenCodeBridgeHeader } from "@/lib/sites/opencode-bridge-auth";
+
+export const runtime = "nodejs";
+export const maxDuration = 300;
+
+function resolveTargetModelRef(
+  requestedModel: string,
+  auth: Extract<ReturnType<typeof authenticateOpenCodeBridgeHeader>, { ok: true }>,
+): { ok: true; modelRef: string } | { ok: false; status: number; message: string } {
+  const clean = requestedModel.trim();
+  const lower = clean.toLowerCase();
+
+  if (lower.includes("ds_internal") || lower.includes("deepseek-chat") || lower.includes("deepseek-reasoner")) {
+    // Mantém permissão apenas para openrouter:deepseek/* ou nvidia:deepseek-ai/* quando autenticados via INTERNAL_SECRET,
+    // mas bloqueia gateway:deepseek-chat, gateway:deepseek-reasoner, ds_internal e aliases crus deepseek-chat.
+    if (!isModelCompatibleWithOpenCode(clean).ok) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Modelo "${clean}" bloqueado no OpenCode bridge.`,
+      };
+    }
+  }
+
+  if (auth.kind === "bridge_token") {
+    let mapped = "";
+    if (clean === "painel-sdr/build" || clean === "build") {
+      mapped = auth.payload.models.build;
+    } else if (clean === "painel-sdr/repair" || clean === "repair") {
+      mapped = auth.payload.models.repair;
+    } else if (clean === "painel-sdr/small" || clean === "small") {
+      mapped = auth.payload.models.small;
+    } else {
+      return {
+        ok: false,
+        status: 400,
+        message: `Modelo "${clean || "(vazio)"}" não autorizado para este token.`,
+      };
+    }
+
+    const compat = isModelCompatibleWithOpenCode(mapped);
+    if (!compat.ok) {
+      return {
+        ok: false,
+        status: 400,
+        message: compat.reason || `Modelo "${mapped}" incompatível com o OpenCode bridge.`,
+      };
+    }
+    return { ok: true, modelRef: mapped };
+  }
+
+  if (!clean) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Campo `model` obrigatório.",
+    };
+  }
+
+  const compat = isModelCompatibleWithOpenCode(clean);
+  if (!compat.ok) {
+    return {
+      ok: false,
+      status: 400,
+      message: compat.reason || `Modelo "${clean}" incompatível com o OpenCode bridge.`,
+    };
+  }
+
+  return { ok: true, modelRef: clean };
+}
+
+export async function POST(req: NextRequest): Promise<Response> {
+  const auth = authenticateOpenCodeBridgeHeader(req.headers.get("authorization"));
+  if (!auth.ok) {
+    return NextResponse.json(
+      { error: { message: "Não autorizado.", type: "authentication_error" } },
+      { status: 401 },
+    );
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return NextResponse.json(
+      { error: { message: "Body JSON inválido.", type: "invalid_request_error" } },
+      { status: 400 },
+    );
+  }
+
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return NextResponse.json(
+      { error: { message: "Body deve ser um objeto JSON.", type: "invalid_request_error" } },
+      { status: 400 },
+    );
+  }
+
+  const reqBody = rawBody as Record<string, unknown>;
+  const requestedModel = typeof reqBody.model === "string" ? reqBody.model : "";
+  const target = resolveTargetModelRef(requestedModel, auth);
+  if (!target.ok) {
+    return NextResponse.json(
+      { error: { message: target.message, type: "invalid_request_error" } },
+      { status: target.status },
+    );
+  }
+
+  try {
+    const result = await executeOpenCodeBridgeChat(reqBody, {
+      resolvedModelRef: target.modelRef,
+      signal: req.signal,
+    });
+
+    if (!result.ok) {
+      return NextResponse.json(
+        { error: { message: result.error, type: "upstream_error" } },
+        { status: result.status },
+      );
+    }
+
+    if (result.stream) {
+      return result.response;
+    }
+
+    return NextResponse.json(result.json, {
+      status: result.status,
+      headers: result.headers,
+    });
+  } catch (err) {
+    if (err instanceof ProviderHttpError) {
+      const status = err.status >= 400 && err.status < 600 ? err.status : 502;
+      return NextResponse.json(
+        { error: { message: err.message, type: "upstream_error" } },
+        { status },
+      );
+    }
+    const message = err instanceof Error ? err.message : "Erro interno no OpenCode bridge.";
+    return NextResponse.json(
+      { error: { message, type: "bridge_error" } },
+      { status: 502 },
+    );
+  }
+}

@@ -50,6 +50,9 @@ export async function proxy(req: NextRequest) {
     // userscript capturava mas o painel rejeitava a import).
     pathname.startsWith("/api/deepseek-chat/import-bookmarklet") ||
     pathname.startsWith("/api/deepseek-chat/userscript.user.js") ||
+    // OpenCode Bridge interno: chamado pelo subprocesso OpenCode CLI com
+    // Authorization: Bearer <ocb1-hmac-token | INTERNAL_SECRET>, autenticado no handler.
+    pathname.startsWith("/api/internal/opencode-ai/") ||
     // Site Studio: endpoint público de formulários dos sites publicados —
     // validação real (origem, schema, rate limit, idempotência) é do handler.
     pathname.startsWith("/api/sites/forms/") ||

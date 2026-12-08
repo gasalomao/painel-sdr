@@ -32,9 +32,11 @@ build
 .opencode/skills/*
 !.opencode/skills/impeccable
 !.opencode/skills/impeccable/**
+!.opencode/commands
+.opencode/commands/*
+!.opencode/commands/impeccable.md
 .opencode/node_modules/
-.opencode/skills/impeccable/scripts/bin/windows-x64/
-.opencode/skills/impeccable/scripts/bin/darwin-*/
+.opencode/skills/impeccable/scripts/bin/
 .autopilot/
 .whisper/
 .deepseek-chat/

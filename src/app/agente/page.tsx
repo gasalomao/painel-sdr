@@ -177,6 +177,7 @@ export default function AgentePage() {
   const [sitePreviewEvalPrompt, setSitePreviewEvalPrompt] = useState(DEFAULT_SITE_PREVIEW_EVAL_PROMPT);
   const [sitePreviewPingMessage, setSitePreviewPingMessage] = useState(DEFAULT_SITE_PREVIEW_PING_MESSAGE);
   const [sitePreviewEvalModel, setSitePreviewEvalModel] = useState("");
+  const [sitePreviewBuildModel, setSitePreviewBuildModel] = useState("");
   const [autonomousCloserMode, setAutonomousCloserMode] = useState<AutonomousCloserMode>("off");
   const [sitePreviewDeliveryTiming, setSitePreviewDeliveryTiming] =
     useState<SitePreviewDeliveryTiming>("same_day_afternoon");
@@ -484,6 +485,7 @@ export default function AgentePage() {
     site_preview_eval_prompt?: string | null;
     site_preview_ping_message?: string | null;
     site_preview_eval_model?: string | null;
+    site_preview_build_model?: string | null;
     autonomous_closer_mode?: string | null;
     site_preview_delivery_timing?: string | null;
     site_preview_delivery_mode?: string | null;
@@ -669,6 +671,7 @@ export default function AgentePage() {
       setSitePreviewEvalPrompt(opts.site_preview_eval_prompt || DEFAULT_SITE_PREVIEW_EVAL_PROMPT);
       setSitePreviewPingMessage(opts.site_preview_ping_message || DEFAULT_SITE_PREVIEW_PING_MESSAGE);
       setSitePreviewEvalModel(opts.site_preview_eval_model || "");
+      setSitePreviewBuildModel(opts.site_preview_build_model || "");
       setAutonomousCloserMode(
         opts.autonomous_closer_mode === "sites_method" || opts.autonomous_closer_mode === "proposal_generic"
           ? opts.autonomous_closer_mode
@@ -1286,6 +1289,7 @@ export default function AgentePage() {
             site_preview_eval_prompt: sitePreviewEvalPrompt,
             site_preview_ping_message: sitePreviewPingMessage,
             site_preview_eval_model: sitePreviewEvalModel,
+            site_preview_build_model: sitePreviewBuildModel,
             ...(isAdmin || canUseSitesCloser || canUseProposals
               ? { autonomous_closer_mode: autonomousCloserMode }
               : {}),
@@ -1495,6 +1499,7 @@ export default function AgentePage() {
               site_preview_eval_prompt: sitePreviewEvalPrompt,
               site_preview_ping_message: sitePreviewPingMessage,
               site_preview_eval_model: sitePreviewEvalModel,
+              site_preview_build_model: sitePreviewBuildModel,
               autonomous_closer_mode: "sites_method",
               site_preview_delivery_timing: sitePreviewDeliveryTiming,
               site_preview_delivery_mode: "ping_confirm",
@@ -2641,6 +2646,8 @@ export default function AgentePage() {
                 setSitePreviewPingMessage={setSitePreviewPingMessage}
                 sitePreviewEvalModel={sitePreviewEvalModel}
                 setSitePreviewEvalModel={setSitePreviewEvalModel}
+                sitePreviewBuildModel={sitePreviewBuildModel}
+                setSitePreviewBuildModel={setSitePreviewBuildModel}
               />
             )}
 

@@ -86,12 +86,12 @@ FROM runtime-base AS autonomous-site-worker
 WORKDIR /app
 
 ARG INSTALL_OPENCODE=true
-ARG OPENCODE_VERSION=2.4.1
+ARG OPENCODE_VERSION=2.4.4
 ARG OPENCODE_TARBALL_SHA512=
 ARG OPENCODE_STRICT_CHECKSUM=false
 
 RUN groupadd --system --gid 1002 worker && useradd --system --uid 1002 -g worker --create-home worker \
-    && mkdir -p /home/worker/.config/chromium /home/worker/.config/opencode/skills /app/.opencode/skills /app/storage/previews \
+    && mkdir -p /home/worker/.config/chromium /home/worker/.config/opencode/skills /home/worker/.config/opencode/commands /app/.opencode/skills /app/.opencode/commands /app/storage/previews \
     && chown -R worker:worker /home/worker /app/.opencode /app/storage
 
 COPY --from=builder --chown=worker:worker /app/package.json ./package.json
@@ -109,41 +109,39 @@ RUN mkdir -p /app/node_modules/.bin \
     && chmod +x /app/node_modules/.bin/tsx \
     && /app/node_modules/.bin/tsx --version
 
-# Copia SOMENTE a skill impeccable (nunca as outras ~440 skills) e template opencode.json
+# Copia SOMENTE a skill/comando impeccable (nunca as outras ~440 skills) e template opencode.json
 COPY --chown=worker:worker .opencode/skills/impeccable /app/.opencode/skills/impeccable
+COPY --chown=worker:worker .opencode/commands/impeccable.md /app/.opencode/commands/impeccable.md
 COPY --chown=worker:worker .opencode/opencode.json /app/.opencode/opencode.json
 
-# Template seguro do opencode.json com {env:ROUTER_BASE_URL} e schema singular permission bloqueando fotos/*
+# Template seguro do opencode.json apenas com $schema e permission (sem 9router hardcoded)
 RUN node -e '\
 const fs = require("node:fs"); \
 const cfgPath = "/app/.opencode/opencode.json"; \
-const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); \
-cfg.$schema = cfg.$schema || "https://opencode.ai/config.json"; \
-delete cfg.permissions; \
-cfg.permission = cfg.permission && typeof cfg.permission === "object" && !Array.isArray(cfg.permission) ? cfg.permission : {}; \
-cfg.permission.read = { \
-  ...(typeof cfg.permission.read === "object" && cfg.permission.read ? cfg.permission.read : {}), \
-  "fotos/*": "deny", \
-  "fotos/**": "deny", \
-  "*.jpg": "deny", \
-  "*.jpeg": "deny", \
-  "*.png": "deny", \
-  "*.webp": "deny", \
-  ".env": "deny", \
-  ".env.*": "deny" \
+const raw = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {}; \
+const basePerm = raw.permission && typeof raw.permission === "object" && !Array.isArray(raw.permission) ? raw.permission : {}; \
+const cfg = { \
+  $schema: raw.$schema || "https://opencode.ai/config.json", \
+  permission: { \
+    ...basePerm, \
+    read: { \
+      ...(typeof basePerm.read === "object" && basePerm.read ? basePerm.read : {}), \
+      "fotos/*": "deny", \
+      "fotos/**": "deny", \
+      "*.jpg": "deny", \
+      "*.jpeg": "deny", \
+      "*.png": "deny", \
+      "*.webp": "deny", \
+      ".env": "deny", \
+      ".env.*": "deny" \
+    } \
+  } \
 }; \
-cfg.provider = cfg.provider || {}; \
-cfg.provider["9router"] = cfg.provider["9router"] || { npm: "@ai-sdk/openai-compatible", name: "9Router Gateway" }; \
-cfg.provider["9router"].options = { \
-  ...(cfg.provider["9router"].options || {}), \
-  baseURL: "{env:ROUTER_BASE_URL}", \
-  apiKey: "{env:ROUTER_API_KEY}" \
-}; \
-if (cfg.mcp && cfg.mcp.servers) { delete cfg.mcp.servers.vercel; } \
 fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8"); \
 fs.copyFileSync(cfgPath, "/home/worker/.config/opencode/opencode.json"); \
 ' \
-    && ln -sfn /app/.opencode/skills/impeccable /home/worker/.config/opencode/skills/impeccable
+    && ln -sfn /app/.opencode/skills/impeccable /home/worker/.config/opencode/skills/impeccable \
+    && ln -sfn /app/.opencode/commands/impeccable.md /home/worker/.config/opencode/commands/impeccable.md
 
 # Verificação de integridade da engine Impeccable via sha256sum -c (engine-checksums.txt)
 RUN set -eu; \
@@ -161,6 +159,7 @@ RUN set -eu; \
       curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
     fi; \
     printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -; \
+    sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
     chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"; \
     rm -rf "$SCRIPTS_DIR/bin/windows-x64" "$SCRIPTS_DIR/bin/darwin-arm64" "$SCRIPTS_DIR/bin/darwin-x64"; \
     IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe
@@ -211,7 +210,7 @@ console.log("SRI/SHA-512 validado:", sri); \
 ENV NODE_ENV=production \
     HOME=/home/worker \
     OPENCODE_CONFIG=/app/.opencode/opencode.json \
-    ROUTER_BASE_URL=http://9router:20128/v1 \
+    INTERNAL_APP_URL=http://sdrapp:3000 \
     OPENCODE_MAX_CONCURRENCY=1 \
     BROWSER_MAX_CONCURRENCY=1 \
     AUTONOMOUS_SITE_WORKER_ENABLED=true \
@@ -226,16 +225,24 @@ FROM runtime-base AS runner
 WORKDIR /app
 
 ARG WHISPER_MODEL=ggml-small.bin
-ARG INSTALL_OPENCODE=false
+ARG INSTALL_OPENCODE=true
+ARG OPENCODE_VERSION=2.4.4
+ARG OPENCODE_TARBALL_SHA512=
+ARG OPENCODE_STRICT_CHECKSUM=false
 
 RUN groupadd --system --gid 1001 nodejs && useradd --system --uid 1001 -g nodejs --create-home nextjs \
-    && mkdir -p /home/nextjs/.config/chromium && chown -R nextjs:nodejs /home/nextjs
+    && mkdir -p /home/nextjs/.config/chromium /home/nextjs/.config/opencode/skills /home/nextjs/.config/opencode/commands /app/.opencode/skills /app/.opencode/commands /app/storage/previews \
+    && chown -R 1001:1001 /home/nextjs /app/.opencode /app/storage
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
-    ROUTER_BASE_URL=http://9router:20128/v1 \
+    INTERNAL_APP_URL=http://127.0.0.1:3000 \
+    NODE_OPTIONS=--max-old-space-size=1536 \
+    OPENCODE_CONFIG=/app/.opencode/opencode.json \
+    OPENCODE_MAX_CONCURRENCY=1 \
+    BROWSER_MAX_CONCURRENCY=1 \
     WHISPER_MODEL=${WHISPER_MODEL}
 
 # Whisper.cpp + dirs de runtime ficam ANTES do COPY --from=builder para preservar
@@ -258,23 +265,99 @@ RUN mkdir -p /app/.whisper/bin && \
       "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL}" && \
     chown -R nextjs:nodejs /app/.whisper
 
-# OpenCode CLI é opcional na imagem web (.opencode/ é ignorado no .dockerignore).
-# Passe --build-arg INSTALL_OPENCODE=true se este container executar o worker autônomo com skills montadas em volume.
-RUN if [ "$INSTALL_OPENCODE" = "true" ]; then \
-      rm -rf /tmp/oc && mkdir -p /tmp/oc && \
-      (curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.1.tgz" \
-        | tar -xz -C /tmp/oc && \
-        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
-        /usr/local/bin/opencode --version || \
-       (rm -rf /tmp/oc/* && \
-        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.4.1.tgz" \
-        | tar -xz -C /tmp/oc && \
-        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode && \
-        /usr/local/bin/opencode --version)) && \
-      rm -rf /tmp/oc && \
-      mkdir -p /home/nextjs/.config/opencode /app/.opencode && \
-      chown -R nextjs:nodejs /home/nextjs/.config/opencode /app/.opencode; \
-    fi
+# Skill/comando Impeccable + config OpenCode limpa (sem 9router hardcoded) para rodar em 1 container na VPS
+COPY --chown=1001:1001 .opencode/skills/impeccable /app/.opencode/skills/impeccable
+COPY --chown=1001:1001 .opencode/commands/impeccable.md /app/.opencode/commands/impeccable.md
+COPY --chown=1001:1001 .opencode/opencode.json /app/.opencode/opencode.json
+
+RUN node -e '\
+const fs = require("node:fs"); \
+const cfgPath = "/app/.opencode/opencode.json"; \
+const raw = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {}; \
+const basePerm = raw.permission && typeof raw.permission === "object" && !Array.isArray(raw.permission) ? raw.permission : {}; \
+const cfg = { \
+  $schema: raw.$schema || "https://opencode.ai/config.json", \
+  permission: { \
+    ...basePerm, \
+    read: { \
+      ...(typeof basePerm.read === "object" && basePerm.read ? basePerm.read : {}), \
+      "fotos/*": "deny", \
+      "fotos/**": "deny", \
+      "*.jpg": "deny", \
+      "*.jpeg": "deny", \
+      "*.png": "deny", \
+      "*.webp": "deny", \
+      ".env": "deny", \
+      ".env.*": "deny" \
+    } \
+  } \
+}; \
+fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8"); \
+fs.copyFileSync(cfgPath, "/home/nextjs/.config/opencode/opencode.json"); \
+' \
+    && ln -sfn /app/.opencode/skills/impeccable /home/nextjs/.config/opencode/skills/impeccable \
+    && ln -sfn /app/.opencode/commands/impeccable.md /home/nextjs/.config/opencode/commands/impeccable.md
+
+# OpenCode CLI + validação SHA-256 da engine Impeccable (habilitado por padrão para VPS 1-container; desative com INSTALL_OPENCODE=false)
+RUN set -eu; \
+    if [ "$INSTALL_OPENCODE" = "true" ]; then \
+      SCRIPTS_DIR="/app/.opencode/skills/impeccable/scripts"; \
+      VERSION_FILE="$SCRIPTS_DIR/VERSION"; \
+      CHECKSUMS_FILE="$SCRIPTS_DIR/engine-checksums.txt"; \
+      test -f "$VERSION_FILE"; \
+      test -f "$CHECKSUMS_FILE"; \
+      IMP_VER="$(tr -d '[:space:]' < "$VERSION_FILE")"; \
+      IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE")"; \
+      test -n "$IMP_SHA256"; \
+      IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
+      mkdir -p "$(dirname "$IMP_BIN")"; \
+      if [ ! -f "$IMP_BIN" ]; then \
+        curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
+      fi; \
+      printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -; \
+      sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
+      chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"; \
+      rm -rf "$SCRIPTS_DIR/bin/windows-x64" "$SCRIPTS_DIR/bin/darwin-arm64" "$SCRIPTS_DIR/bin/darwin-x64"; \
+      IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe; \
+      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$OPENCODE_TARBALL_SHA512" ]; then \
+        echo "ERRO: OPENCODE_TARBALL_SHA512 é obrigatório quando OPENCODE_STRICT_CHECKSUM=true." >&2; \
+        exit 1; \
+      fi; \
+      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
+      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
+      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      if [ -n "$OPENCODE_TARBALL_SHA512" ]; then \
+        node -e '\
+const fs = require("node:fs"); \
+const crypto = require("node:crypto"); \
+const expected = process.argv[1].trim(); \
+const buf = fs.readFileSync(process.argv[2]); \
+const digest = crypto.createHash("sha512").update(buf); \
+const sri = "sha512-" + digest.copy().digest("base64"); \
+const hex = digest.digest("hex"); \
+if (expected !== sri && expected !== hex) { \
+  console.error("ERRO: SHA-512 inválido para @opencode/cli-linux-x64! Esperado:", expected, "Obtido SRI:", sri); \
+  process.exit(1); \
+} \
+console.log("SRI/SHA-512 validado:", sri); \
+' "$OPENCODE_TARBALL_SHA512" "$TARBALL"; \
+      fi; \
+      tar -xzf "$TARBALL" -C /tmp/oc; \
+      install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
+      if ! /usr/local/bin/opencode --version; then \
+        if [ -n "$OPENCODE_TARBALL_SHA512" ] || [ "$OPENCODE_STRICT_CHECKSUM" = "true" ]; then \
+          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict/checksum." >&2; \
+          exit 1; \
+        fi; \
+        rm -rf /tmp/oc/*; \
+        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz" \
+          | tar -xz -C /tmp/oc; \
+        install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
+        /usr/local/bin/opencode --version; \
+      fi; \
+      rm -rf /tmp/oc; \
+    fi \
+    && chown -R 1001:1001 /home/nextjs /app/.opencode /app/storage
 
 COPY --link --from=builder --chown=1001:1001 /app/public           ./public
 COPY --link --from=builder --chown=1001:1001 /app/.next/standalone ./
