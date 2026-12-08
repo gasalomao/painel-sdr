@@ -29,9 +29,9 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
   "/automacao": { title: "Automação", description: "Captação → disparo → follow-up no piloto automático", icon: Cpu },
   "/calendario": { title: "Calendário", description: "Agendamentos dos leads — sincronizado com Google Calendar", icon: CalendarDays },
   "/prospeccao-sites": { title: "Prospecção Sites", description: "Empresas sem site — disparo personalizado", icon: Globe },
-  "/sites": { title: "Sites IA", description: "Criação e publicação de sites com IA", icon: LayoutTemplate },
-  "/sites/settings": { title: "Configurações · Sites IA", description: "Domínios, provedores e variáveis do Site Studio", icon: Settings2 },
-  "/sites/skills": { title: "Diretrizes de IA · Sites", description: "Regras e instruções para geração de sites", icon: Bot },
+  "/sites": { title: "Sites IA", description: "Central de prévias autônomas de sites com IA", icon: LayoutTemplate },
+  "/sites/settings": { title: "Configurações · Sites IA", description: "Motor, modelos de IA, domínios próprios e diretrizes de Sites IA", icon: Settings2 },
+  "/sites/skills": { title: "Diretrizes de IA · Sites", description: "Diretrizes de design aplicadas às prévias de Sites IA", icon: Bot },
   "/follow-up": { title: "Follow-up", description: "Campanhas e sequências de retorno", icon: Repeat },
   "/follow-up-control": { title: "Follow-up do Agente", description: "Sequência automática vinculada ao agente IA", icon: Bot },
   "/tokens": { title: "Tokens IA", description: "Consumo e custos de inteligência artificial", icon: Coins },
@@ -42,7 +42,7 @@ const pageTitles: Record<string, { title: string; description: string; icon: Rea
 
 const siteSubroutePage = {
   title: "Editor de Site IA",
-  description: "Prévia, edição e publicação do projeto",
+  description: "Prévia interativa e detalhes do site gerado com IA",
   icon: LayoutTemplate,
 };
 

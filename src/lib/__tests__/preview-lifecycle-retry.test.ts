@@ -352,11 +352,12 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       optimize: false,
     });
 
-    // Deduplicado por SHA-256: 5 URLs viraram 4 fotos únicas
+    // Deduplicado por SHA-256: 5 URLs viraram 4 fotos únicas (avatares primeiro desde dba9f86)
     expect(downloaded).toHaveLength(4);
-    expect(downloaded[0].width).toBe(1200);
-    expect(downloaded[0].height).toBe(900);
-    expect(downloaded[0].aspectRatio).toBe("4:3");
+    const mapsPhoto = downloaded.find((p) => p.origin === "google_maps");
+    expect(mapsPhoto?.width).toBe(1200);
+    expect(mapsPhoto?.height).toBe(900);
+    expect(mapsPhoto?.aspectRatio).toBe("4:3");
 
     const catalog = buildPhotosCatalog(downloaded, merged.nomeNegocio);
     expect(catalog.totalPhotos).toBe(4);
@@ -364,9 +365,9 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(catalog.sourcesSummary.instagram_post).toBe(1);
     expect(catalog.sourcesSummary.instagram_avatar).toBe(1);
     expect(catalog.sourcesSummary.whatsapp_profile).toBe(1);
-    expect(catalog.photos[1].category).toBe("produto_servico");
-    expect(catalog.photos[2].category).toBe("logo_perfil");
-    expect(catalog.photos[3].category).toBe("logo_perfil");
+    expect(catalog.photos.find((p) => p.origin === "instagram_post")?.category).toBe("produto_servico");
+    expect(catalog.photos.find((p) => p.origin === "instagram_avatar")?.category).toBe("logo_perfil");
+    expect(catalog.photos.find((p) => p.origin === "whatsapp_profile")?.category).toBe("logo_perfil");
 
     // 20 fotos -> ceil(20/16) = 2 sheets; 120 fotos -> cap em 6 sheets (<= teto 8 do 9Router)
     const manyPhotos = Array.from({ length: 100 }, (_, i) => ({

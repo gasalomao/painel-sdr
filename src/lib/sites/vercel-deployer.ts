@@ -4,6 +4,55 @@ import * as path from "node:path";
 
 export type VercelBuildStage = "preview" | "production";
 
+export type CollectFilesBuildStage = VercelBuildStage | "final";
+
+export interface CollectFilesForDeployOptions {
+  buildStage?: CollectFilesBuildStage;
+}
+
+export interface VercelApiOptions {
+  token?: string;
+  teamId?: string;
+  timeoutMs?: number;
+}
+
+export interface VercelListedFile {
+  path: string;
+  uid: string;
+  name: string;
+}
+
+export interface ListVercelDeploymentFilesResult {
+  ok: boolean;
+  status: number;
+  deploymentId: string | null;
+  files: VercelListedFile[];
+  notFound?: boolean;
+  error?: string;
+}
+
+export interface DownloadVercelDeploymentFileResult {
+  ok: boolean;
+  status: number;
+  buffer?: Buffer;
+  notFound?: boolean;
+  error?: string;
+}
+
+export interface DownloadedVercelDeploymentEntry {
+  file: string;
+  uid: string;
+  buffer: Buffer;
+}
+
+export interface DownloadVercelDeploymentFilesResult {
+  ok: boolean;
+  status: number;
+  entries: DownloadedVercelDeploymentEntry[];
+  notFound?: boolean;
+  error?: string;
+}
+
 export interface VercelDeployOptions {
   workspaceDir: string;
   projectName: string;
@@ -36,7 +85,7 @@ export interface VercelDeleteResult {
   error?: string;
 }
 
-interface CollectedFileEntry {
+export interface CollectedFileEntry {
   file: string;
   buffer: Buffer;
   sha: string;
@@ -74,7 +123,7 @@ const DEPLOY_TEXT_EXTENSIONS = new Set([
 
 const REFERENCE_SCAN_EXTENSIONS = new Set([".html", ".css", ".js", ".mjs"]);
 
-const DEPLOY_BLOCKED_FILENAMES = new Set([
+export const DEPLOY_BLOCKED_FILENAMES = new Set([
   "opencode.json",
   "informacoes-do-negocio.txt",
   "fotos-catalogo.json",
@@ -82,12 +131,46 @@ const DEPLOY_BLOCKED_FILENAMES = new Set([
   "agents.md",
   "product.md",
   "design.md",
+  "brand-identity.json",
+  "qa-correcao.txt",
 ]);
 
-const DEPLOY_BLOCKED_DIRS = new Set(["node_modules", "contact-sheets"]);
+export const DEPLOY_BLOCKED_DIRS = new Set(["node_modules", "contact-sheets"]);
 
 const UPLOAD_CONCURRENCY = 4;
+const VERCEL_DOWNLOAD_CONCURRENCY = 4;
+const DEFAULT_VERCEL_FETCH_TIMEOUT_MS = 20_000;
 const MAX_UPLOAD_RETRIES = 3;
+
+/**
+ * Valida se um caminho relativo (ex.: vindo de workspace ou da Vercel Files API)
+ * é seguro e elegível para deploy/empacotamento offline.
+ */
+export function isAllowedDeployRelativePath(
+  relPath: string,
+  opts?: { excludeVercelJson?: boolean }
+): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || normalized.includes("\0")) return false;
+  const segments = normalized.split("/");
+  if (segments.some((s) => !s || s === "." || s === ".." || s.startsWith("."))) {
+    return false;
+  }
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (DEPLOY_BLOCKED_DIRS.has(segments[i].toLowerCase())) {
+      return false;
+    }
+  }
+  const fileName = segments[segments.length - 1].toLowerCase();
+  if (DEPLOY_BLOCKED_FILENAMES.has(fileName)) {
+    return false;
+  }
+  if (opts?.excludeVercelJson && fileName === "vercel.json") {
+    return false;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  return DEPLOY_BINARY_EXTENSIONS.has(ext) || DEPLOY_TEXT_EXTENSIONS.has(ext);
+}
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err ?? "");
@@ -210,16 +293,24 @@ function buildPreviewNoindexVercelJson(existingJsonRaw?: string): string {
  * Lê recursivamente os arquivos do workspace, escaneia referências a `fotos/*`
  * em `.html`, `.css` e `.js`/`.mjs`, calcula SHA-1 + size e injeta `vercel.json`
  * com `X-Robots-Tag: noindex, nofollow` quando `buildStage === "preview"`.
+ * Quando `buildStage === "final"`, exclui `vercel.json` para empacotamento offline/produção limpa.
  */
-async function collectFilesForDeploy(
+export async function collectFilesForDeploy(
   workspaceDir: string,
-  buildStage?: VercelBuildStage
+  stageOrOpts?: CollectFilesBuildStage | CollectFilesForDeployOptions
 ): Promise<CollectedFileEntry[]> {
+  const buildStage: CollectFilesBuildStage | undefined =
+    typeof stageOrOpts === "string" ? stageOrOpts : stageOrOpts?.buildStage;
+  const excludeVercelJson = buildStage === "final";
+
   const rawFiles = await listAllowedWorkspaceFiles(workspaceDir, workspaceDir);
   const textCache = new Map<string, string>();
   const referenceChunks: string[] = [];
 
   for (const item of rawFiles) {
+    if (excludeVercelJson && path.basename(item.relPath).toLowerCase() === "vercel.json") {
+      continue;
+    }
     if (!item.isBinary) {
       const content = await fs.readFile(item.fullPath, "utf-8");
       textCache.set(item.relPath, content);
@@ -233,6 +324,9 @@ async function collectFilesForDeploy(
   const collected: CollectedFileEntry[] = [];
 
   for (const item of rawFiles) {
+    if (excludeVercelJson && path.basename(item.relPath).toLowerCase() === "vercel.json") {
+      continue;
+    }
     if (item.relPath.startsWith("fotos/") && referenceCorpus) {
       const fileName = path.basename(item.relPath);
       if (!referenceCorpus.includes(item.relPath) && !referenceCorpus.includes(fileName)) {
@@ -577,5 +671,366 @@ export async function deleteVercelDeploymentAndProject(
     deploymentDeleted,
     projectDeleted,
     ...(errors.length > 0 ? { error: errors.join(" | ") } : {}),
+  };
+}
+
+interface VercelRawFileTreeNode {
+  name?: unknown;
+  type?: unknown;
+  uid?: unknown;
+  children?: unknown;
+}
+
+function normalizeDeploymentIdOrUrl(deploymentIdOrUrl: string): string {
+  const trimmed = String(deploymentIdOrUrl || "").trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.hostname.toLowerCase();
+    } catch {
+      return trimmed.replace(/^https?:\/\//i, "").split("/")[0] || "";
+    }
+  }
+  return trimmed.replace(/^\/+|\/+$/g, "");
+}
+
+function flattenVercelFileTree(nodes: unknown, prefix = ""): VercelListedFile[] {
+  if (!Array.isArray(nodes)) return [];
+  const out: VercelListedFile[] = [];
+
+  for (const rawNode of nodes) {
+    if (!rawNode || typeof rawNode !== "object") continue;
+    const node = rawNode as VercelRawFileTreeNode;
+    const name = typeof node.name === "string" ? node.name.trim() : "";
+    const type = typeof node.type === "string" ? node.type : "";
+    if (!name || name === "." || name === "..") continue;
+
+    const fullPath = prefix ? `${prefix}/${name}` : name;
+    if (type === "directory" && Array.isArray(node.children)) {
+      out.push(...flattenVercelFileTree(node.children, fullPath));
+    } else if (type === "file" && typeof node.uid === "string" && node.uid.trim()) {
+      out.push({
+        path: fullPath.replace(/\\/g, "/"),
+        uid: node.uid.trim(),
+        name,
+      });
+    }
+  }
+
+  return out;
+}
+
+function normalizeVercelRootPrefix(files: VercelListedFile[]): VercelListedFile[] {
+  if (files.length === 0) return files;
+  const hasRootIndex = files.some((f) => f.path.toLowerCase() === "index.html");
+  if (hasRootIndex) return files;
+
+  const hasSrcIndex = files.some((f) => f.path.toLowerCase() === "src/index.html");
+  if (hasSrcIndex && files.every((f) => f.path.startsWith("src/"))) {
+    return files.map((f) => ({
+      ...f,
+      path: f.path.slice(4),
+    }));
+  }
+
+  return files;
+}
+
+/**
+ * Resolve o deployment na Vercel (`GET /v13/deployments/{idOrUrl}`) e lista todos os
+ * arquivos publicados (`GET /v6/deployments/{id}/files`) com timeout seguro.
+ */
+export async function listVercelDeploymentFiles(
+  deploymentIdOrUrl: string,
+  opts?: VercelApiOptions
+): Promise<ListVercelDeploymentFilesResult> {
+  const token = opts?.token || process.env.VERCEL_TOKEN;
+  const teamId = opts?.teamId || process.env.VERCEL_TEAM_ID;
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_VERCEL_FETCH_TIMEOUT_MS;
+
+  if (!token) {
+    return {
+      ok: false,
+      status: 500,
+      deploymentId: null,
+      files: [],
+      error: "VERCEL_TOKEN não configurado nas variáveis de ambiente.",
+    };
+  }
+
+  const normalized = normalizeDeploymentIdOrUrl(deploymentIdOrUrl);
+  if (!normalized) {
+    return {
+      ok: false,
+      status: 400,
+      deploymentId: null,
+      files: [],
+      error: "Identificador ou URL do deployment na Vercel ausente.",
+    };
+  }
+
+  const query = teamId ? `?teamId=${encodeURIComponent(teamId)}` : "";
+
+  try {
+    const depRes = await fetch(
+      `https://api.vercel.com/v13/deployments/${encodeURIComponent(normalized)}${query}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    );
+
+    if (depRes.status === 404 || depRes.status === 410) {
+      return {
+        ok: false,
+        status: depRes.status,
+        deploymentId: null,
+        files: [],
+        notFound: true,
+        error: `Deployment não encontrado na Vercel (HTTP ${depRes.status}).`,
+      };
+    }
+
+    if (!depRes.ok) {
+      const errText = await depRes.text().catch(() => "");
+      return {
+        ok: false,
+        status: depRes.status,
+        deploymentId: null,
+        files: [],
+        error: `GET /v13/deployments/${normalized} falhou (HTTP ${depRes.status}): ${errText.slice(0, 200)}`,
+      };
+    }
+
+    const depData = (await depRes.json()) as VercelDeploymentApiResponse;
+    const deploymentId =
+      typeof depData.id === "string" && depData.id.trim()
+        ? depData.id.trim()
+        : normalized.startsWith("dpl_")
+          ? normalized
+          : "";
+
+    if (!deploymentId) {
+      return {
+        ok: false,
+        status: 404,
+        deploymentId: null,
+        files: [],
+        notFound: true,
+        error: "Vercel não retornou deploymentId para este endereço.",
+      };
+    }
+
+    const filesRes = await fetch(
+      `https://api.vercel.com/v6/deployments/${encodeURIComponent(deploymentId)}/files${query}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    );
+
+    if (filesRes.status === 404 || filesRes.status === 410) {
+      return {
+        ok: false,
+        status: filesRes.status,
+        deploymentId,
+        files: [],
+        notFound: true,
+        error: `Arquivos do deployment não encontrados na Vercel (HTTP ${filesRes.status}).`,
+      };
+    }
+
+    if (!filesRes.ok) {
+      const errText = await filesRes.text().catch(() => "");
+      return {
+        ok: false,
+        status: filesRes.status,
+        deploymentId,
+        files: [],
+        error: `GET /v6/deployments/${deploymentId}/files falhou (HTTP ${filesRes.status}): ${errText.slice(0, 200)}`,
+      };
+    }
+
+    const treeJson = (await filesRes.json()) as unknown;
+    const files = normalizeVercelRootPrefix(flattenVercelFileTree(treeJson));
+
+    return {
+      ok: true,
+      status: 200,
+      deploymentId,
+      files,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: 502,
+      deploymentId: null,
+      files: [],
+      error: `Erro ao consultar arquivos na Vercel: ${getErrorMessage(err)}`,
+    };
+  }
+}
+
+/**
+ * Baixa um único arquivo do deployment na Vercel (`GET /v8/deployments/{id}/files/{uid}`),
+ * decodificando o payload base64 retornado pela API v8.
+ */
+export async function downloadVercelDeploymentFile(
+  deploymentId: string,
+  fileUid: string,
+  opts?: VercelApiOptions
+): Promise<DownloadVercelDeploymentFileResult> {
+  const token = opts?.token || process.env.VERCEL_TOKEN;
+  const teamId = opts?.teamId || process.env.VERCEL_TEAM_ID;
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_VERCEL_FETCH_TIMEOUT_MS;
+
+  if (!token) {
+    return {
+      ok: false,
+      status: 500,
+      error: "VERCEL_TOKEN não configurado nas variáveis de ambiente.",
+    };
+  }
+
+  const cleanDepId = String(deploymentId || "").trim();
+  const cleanUid = String(fileUid || "").trim();
+  if (!cleanDepId || !cleanUid) {
+    return {
+      ok: false,
+      status: 400,
+      error: "deploymentId e fileUid são obrigatórios.",
+    };
+  }
+
+  const query = teamId ? `?teamId=${encodeURIComponent(teamId)}` : "";
+
+  try {
+    const res = await fetch(
+      `https://api.vercel.com/v8/deployments/${encodeURIComponent(cleanDepId)}/files/${encodeURIComponent(cleanUid)}${query}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      }
+    );
+
+    if (res.status === 404 || res.status === 410) {
+      return {
+        ok: false,
+        status: res.status,
+        notFound: true,
+        error: `Arquivo ${cleanUid} expirado ou removido na Vercel (HTTP ${res.status}).`,
+      };
+    }
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      return {
+        ok: false,
+        status: res.status,
+        error: `GET /v8/deployments/${cleanDepId}/files/${cleanUid} falhou (HTTP ${res.status}): ${errText.slice(0, 200)}`,
+      };
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    const rawBuffer = Buffer.from(await res.arrayBuffer());
+
+    if (contentType.includes("application/json") || (rawBuffer.length > 0 && rawBuffer[0] === 0x7b)) {
+      try {
+        const parsed = JSON.parse(rawBuffer.toString("utf-8")) as { data?: unknown };
+        if (typeof parsed.data === "string") {
+          return {
+            ok: true,
+            status: 200,
+            buffer: Buffer.from(parsed.data, "base64"),
+          };
+        }
+      } catch {
+        // fallback para rawBuffer se não for JSON válido
+      }
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      buffer: rawBuffer,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: 502,
+      error: `Erro ao baixar arquivo ${cleanUid} da Vercel: ${getErrorMessage(err)}`,
+    };
+  }
+}
+
+/**
+ * Baixa múltiplos arquivos de um deployment na Vercel com concorrência limitada (máx. 4).
+ */
+export async function downloadVercelDeploymentFiles(
+  deploymentId: string,
+  files: VercelListedFile[],
+  opts?: VercelApiOptions & { concurrency?: number }
+): Promise<DownloadVercelDeploymentFilesResult> {
+  if (files.length === 0) {
+    return { ok: true, status: 200, entries: [] };
+  }
+
+  const concurrency = Math.min(
+    VERCEL_DOWNLOAD_CONCURRENCY,
+    Math.max(1, Math.floor(opts?.concurrency ?? VERCEL_DOWNLOAD_CONCURRENCY)),
+    files.length
+  );
+
+  const results: Array<DownloadedVercelDeploymentEntry | null> = new Array(files.length).fill(null);
+  let cursor = 0;
+  let fatalError: { status: number; notFound?: boolean; error: string } | null = null;
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (cursor < files.length && !fatalError) {
+      const idx = cursor++;
+      const item = files[idx];
+      if (!item) continue;
+
+      const downloaded = await downloadVercelDeploymentFile(deploymentId, item.uid, opts);
+      if (!downloaded.ok || !downloaded.buffer) {
+        if (!fatalError) {
+          fatalError = {
+            status: downloaded.status,
+            notFound: downloaded.notFound,
+            error: downloaded.error || `Falha ao baixar ${item.path}`,
+          };
+        }
+        return;
+      }
+
+      results[idx] = {
+        file: item.path,
+        uid: item.uid,
+        buffer: downloaded.buffer,
+      };
+    }
+  });
+
+  await Promise.all(workers);
+
+  if (fatalError !== null) {
+    const err = fatalError as { status: number; notFound?: boolean; error: string };
+    return {
+      ok: false,
+      status: err.status,
+      notFound: err.notFound,
+      entries: [],
+      error: err.error,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    entries: results.filter((entry): entry is DownloadedVercelDeploymentEntry => entry !== null),
   };
 }

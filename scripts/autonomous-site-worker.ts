@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import * as fsSync from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config } from "dotenv";
 import { resolveImpeccableBinary } from "../src/lib/sites/impeccable-detector";
+import type { WorkerPreflightSnapshot } from "../src/lib/sites/worker-telemetry";
 
 config({ path: ".env.local", quiet: true });
 config({ quiet: true });
@@ -365,6 +367,41 @@ export async function runWorkerPreflightCheck(
   };
 }
 
+export function toWorkerPreflightSnapshot(preflight: WorkerPreflightReport): WorkerPreflightSnapshot {
+  return {
+    ok: preflight.ok,
+    opencode: {
+      ok: preflight.opencode.ok,
+      version: preflight.opencode.version ?? null,
+      path: preflight.opencode.path ?? null,
+      error: preflight.opencode.error ?? null,
+    },
+    impeccable: {
+      ok: preflight.impeccable.ok,
+      engineVersion: preflight.impeccable.engineVersion ?? null,
+      path: preflight.impeccable.path ?? null,
+      error: preflight.impeccable.error ?? null,
+    },
+    chromium: {
+      ok: preflight.chromium.ok,
+      path: preflight.chromium.path ?? null,
+      error: preflight.chromium.error ?? null,
+    },
+    providers: {
+      configured: preflight.providers.configured,
+      compatible: preflight.providers.compatible,
+      buildModelRef: preflight.providers.buildModelRef || null,
+      repairModelRef: preflight.providers.repairModelRef || null,
+      qaModelRef: preflight.providers.qaModelRef || null,
+      providerLabel: preflight.providers.providerLabel || null,
+      reason: preflight.providers.reason ?? null,
+      error: preflight.providers.error ?? null,
+    },
+    vercelConfigured: Boolean(process.env.VERCEL_TOKEN?.trim()),
+    errors: preflight.errors,
+  };
+}
+
 async function main(): Promise<void> {
   if (process.env.AUTONOMOUS_SITE_WORKER_ENABLED !== "true") {
     throw new Error("AUTONOMOUS_SITE_WORKER_ENABLED deve ser 'true'.");
@@ -376,6 +413,26 @@ async function main(): Promise<void> {
   }
 
   const preflight = await runWorkerPreflightCheck();
+  const preflightSnapshot = toWorkerPreflightSnapshot(preflight);
+  const workerId = `${os.hostname()}-${process.pid}`;
+  const startedAt = new Date().toISOString();
+
+  try {
+    const { writeAutonomousWorkerHeartbeat } = await import("../src/lib/sites/worker-telemetry");
+    await writeAutonomousWorkerHeartbeat({
+      workerId,
+      startedAt,
+      currentLeadId: null,
+      vercelConfigured: Boolean(process.env.VERCEL_TOKEN?.trim()),
+      preflight: preflightSnapshot,
+    });
+  } catch (hbErr: unknown) {
+    console.warn(
+      "[autonomous-site-worker] Aviso ao gravar heartbeat inicial:",
+      hbErr instanceof Error ? hbErr.message : String(hbErr),
+    );
+  }
+
   if (!preflight.ok) {
     throw new Error(`Preflight fail-fast abortou o boot: ${preflight.errors.join(" | ")}`);
   }
@@ -387,7 +444,11 @@ async function main(): Promise<void> {
 
   try {
     const { startAutonomousSiteWorker } = await import("../src/lib/sites/autonomous-worker-engine");
-    await startAutonomousSiteWorker(controller.signal);
+    await startAutonomousSiteWorker(controller.signal, undefined, {
+      preflight: preflightSnapshot,
+      workerId,
+      heartbeatIntervalMs: 30_000,
+    });
   } finally {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);

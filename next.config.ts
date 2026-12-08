@@ -28,6 +28,18 @@ const nextConfig: NextConfig = {
   // Evita que o tracer standalone varra diretórios auxiliares/pesados do repositório
   // que não pertencem ao servidor Next (migrations ficam embutidas em setup-sql.ts,
   // docs/scripts/services/.whisper são fora do runtime traced). sandbox/ é mantido.
+  // O tracer do Turbopack segue puppeteer-extra -> merge-deep -> clone-deep@0.2.4
+  // mas deixa de fora o closure hoisted desse pacote legado (require lazy via
+  // lazy-cache). Sem isso o scraper quebra em runtime no container com
+  // "Cannot find module 'is-plain-object'". Globais abaixo são resolvidos a
+  // partir da raiz do projeto e incluídos em todos os traces de servidor.
+  outputFileTracingIncludes: {
+    "**": [
+      "./node_modules/merge-deep/**",
+      "./node_modules/is-plain-object/**",
+      "./node_modules/isobject/**",
+    ],
+  },
   outputFileTracingExcludes: {
     "**": [
       "./.git/**",

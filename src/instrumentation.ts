@@ -20,7 +20,6 @@ declare global {
   var appointmentTickN: number | undefined;
   var agentFollowupTicking: boolean | undefined;
   var backupTicking: boolean | undefined;
-  var sitesWorkerStarted: boolean | undefined;
   var autonomousSiteWorkerStarted: boolean | undefined;
   var warmupTickerId: NodeJS.Timeout | undefined;
   var warmupTicking: boolean | undefined;
@@ -484,28 +483,6 @@ export async function register() {
     };
     void tickBackup();
     globalThis.backupTickerId = setInterval(() => { void tickBackup(); }, 60_000);
-  }
-
-  // ============================================================
-  // SITE STUDIO — Worker de criação e edição de sites por IA
-  // ============================================================
-  // Em desenvolvimento ou quando explicitamente habilitado,
-  // processa a fila de runs do Site Studio automaticamente.
-  if (!globalThis.sitesWorkerStarted && (process.env.SITES_WORKER_ENABLED === "true" || process.env.NODE_ENV === "development")) {
-    globalThis.sitesWorkerStarted = true;
-    process.env.SITES_WORKER_ENABLED = "true";
-    const workerController = new AbortController();
-    workerControllers.push(workerController);
-    void (async () => {
-      try {
-        console.log("[SCHEDULER] 🌐 Iniciando Site Studio Worker in-process...");
-        const { startWebsiteWorker } = await import("@/lib/sites/worker");
-        await startWebsiteWorker(workerController.signal);
-      } catch (err: unknown) {
-        globalThis.sitesWorkerStarted = false;
-        console.error("[SCHEDULER] Site Studio Worker encerrou:", (err as Error)?.message || err);
-      }
-    })();
   }
 
   // ============================================================

@@ -90,7 +90,6 @@ type Lead = {
   resumo_avaliacoes?: string | null;
   previa_status?: string | null;
   link_previa?: string | null;
-  site_project_id?: string | null;
   previa_qa_score?: number | null;
   previa_error?: string | null;
   reuniao_horario_confirmado?: string | null;
@@ -661,8 +660,8 @@ export default function ProspeccaoSitesPage() {
     }
   };
 
-  // Geração de prévia removida desta tela: Prospecção de Sites é somente disparo.
-  // O site continua disponível pelo Site Studio (/sites) e por outros fluxos.
+  // Geração de prévia centralizada em Sites IA (/sites).
+  // Prospecção de Sites foca em captação e disparo; prévias manuais e automáticas ficam na Central Sites IA.
 
   // ----- Instâncias + Campaigns -----
   const [template, setTemplate] = useState(DEFAULT_TEMPLATE);
@@ -2737,14 +2736,21 @@ export default function ProspeccaoSitesPage() {
                                       Falhou
                                     </Badge>
                                   ) : (
-                                    <Badge
-                                      variant="outline"
-                                      className="text-[11px] text-white/40 border-white/10 bg-white/5 gap-1"
-                                      title="Este módulo apenas envia o disparo. A geração de site fica no Site Studio."
-                                    >
-                                      <Send className="w-3 h-3" />
-                                      Somente disparo
-                                    </Badge>
+                                    <div className="flex flex-col items-start gap-1">
+                                      <Badge
+                                        variant="outline"
+                                        className="text-xs text-white/60 border-white/15 bg-white/5 gap-1"
+                                        title="Este lead ainda não possui prévia gerada em Sites IA."
+                                      >
+                                        Sem prévia
+                                      </Badge>
+                                      <a
+                                        href={`/sites?tab=gerar&leadId=${l.id}`}
+                                        className="inline-flex items-center gap-1 text-xs text-[#6ee7b7] hover:underline"
+                                      >
+                                        <span>Gerar em Sites IA</span>
+                                      </a>
+                                    </div>
                                   )}
                                 </td>
                                 <td className="p-2">
@@ -2765,11 +2771,11 @@ export default function ProspeccaoSitesPage() {
                                 </td>
                                 <td className="p-2">
                                   <div className="flex items-center gap-1">
-                                    {(l.site_project_id || l.link_previa) && (
+                                    {l.link_previa && (
                                       <a
-                                        href={l.site_project_id ? `/sites/${l.site_project_id}` : `/sites?leadId=${l.id}`}
-                                        aria-label={`Editar ${l.nome_negocio || "site"} no Site Studio`}
-                                        title="Editar no Site Studio"
+                                        href={`/sites?leadId=${l.id}`}
+                                        aria-label={`Abrir prévia de ${l.nome_negocio || "site"} em Sites IA`}
+                                        title="Abrir em Sites IA"
                                         className={styles.rowLink}
                                       >
                                         <Paintbrush className="w-3.5 h-3.5 text-[#6ee7b7]" />
@@ -2971,14 +2977,14 @@ export default function ProspeccaoSitesPage() {
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5">
-                              {(lead.site_project_id || lead.link_previa) && (
+                              {lead.link_previa && (
                                 <a
-                                  href={lead.site_project_id ? `/sites/${lead.site_project_id}` : `/sites?leadId=${lead.id}`}
+                                  href={`/sites?leadId=${lead.id}`}
                                   className="inline-flex items-center gap-1 rounded-md border border-[#355844] bg-[#18281f] px-2 py-1 text-xs font-medium text-[#c5f0d8] hover:bg-[#243d30] transition-colors"
-                                  title="Editar no Site Studio"
+                                  title="Abrir em Sites IA"
                                 >
                                   <Paintbrush className="w-3 h-3 text-[#6ee7b7]" />
-                                  <span>Editar no Site Studio</span>
+                                  <span>Abrir em Sites IA</span>
                                 </a>
                               )}
                               <Button variant="ghost" size="sm" onClick={() => toggleSelect(lead)} aria-label={`Remover ${lead.nome_negocio || "lead"} da seleção`}>
@@ -4615,9 +4621,9 @@ export default function ProspeccaoSitesPage() {
                               : "bg-[#152d22] text-[#6ee7b7] border-[#264f3b]";
                         const instaValue = instaInputs[lead.id] ?? handle;
                         const previewUrlValue = previewUrlInputs[lead.id] ?? (lead.link_previa || "");
-                        const studioHref = lead.site_project_id
-                          ? `/sites/${lead.site_project_id}`
-                          : `/sites?leadId=${lead.id}`;
+                        const sitesHref = lead.link_previa
+                          ? `/sites?leadId=${lead.id}`
+                          : `/sites?tab=gerar&leadId=${lead.id}`;
 
                         return (
                           <div
@@ -4649,13 +4655,13 @@ export default function ProspeccaoSitesPage() {
                               </div>
 
                               <a
-                                href={studioHref}
+                                href={sitesHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1.5 rounded-md border border-[#2c4f3d] bg-[#173024] px-3 py-1.5 text-xs font-medium text-[#9ce9bc] hover:bg-[#1e3e2f]"
                               >
                                 <Paintbrush className="w-3.5 h-3.5" />
-                                Abrir no Site Studio
+                                Abrir em Sites IA
                                 <ExternalLink className="w-3 h-3" />
                               </a>
                             </div>

@@ -438,7 +438,7 @@ describe("Lote 3 — Regressão SQL, Agent Job Queue, Sites Reaper & Appointment
         "utf8",
       );
       const loopStart = engineSrc.indexOf("while (!signal?.aborted)");
-      const reaperCall = engineSrc.indexOf("await reapStaleSitePreviewLeases(supabaseAdmin)", loopStart);
+      const reaperCall = engineSrc.indexOf("await reapStaleSitePreviewLeases(", loopStart);
       const queueSelect = engineSrc.indexOf('.in("previa_status", ["PREVIA_SOLICITADA"', loopStart);
       expect(loopStart).toBeGreaterThan(-1);
       expect(reaperCall).toBeGreaterThan(loopStart);

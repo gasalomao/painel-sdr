@@ -3,13 +3,17 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { resolve } from "node:path";
-import { getStarterFiles } from "../sites/starter";
 
 type Row = Record<string, unknown>;
 const migration = readFileSync(resolve("migrations/016_website_studio.sql"), "utf8");
 const completionGuard = readFileSync(resolve("migrations/017_website_studio_completion_guard.sql"), "utf8");
 const canonical = readFileSync(resolve("migrations/SETUP_COMPLETO.sql"), "utf8");
-const files = getStarterFiles();
+const files: Record<string, string> = {
+  "package.json": '{"name":"site-studio-site","version":"1.0.0","private":true}',
+  "index.html": '<!doctype html><html><body><div id="root"></div></body></html>',
+  "src/main.tsx": "export default 1;",
+  "src/App.tsx": "export default function App() { return null; }",
+};
 const build = {
   status: "ready", success: true, logs: "ok", duration_ms: 1, errors: [], warnings: [],
   artifact: { "/index.html": { mime: "text/html", content: "PGh0bWw+PC9odG1sPg==" } },

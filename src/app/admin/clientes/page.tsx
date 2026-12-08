@@ -610,7 +610,7 @@ function ClientEditor({
                   <p className="m-0">
                     Salvar sincroniza automaticamente todos os módulos de IA de texto deste cliente (agentes, campanhas, follow-ups, automações e tarefas).{" "}
                     <strong className="font-medium text-[#edf2ee]">
-                      RAG/Embeddings, Transcrição de Áudio, Aquecedor e Site Studio
+                      RAG/Embeddings, Transcrição de Áudio, Aquecedor e Sites IA
                     </strong>{" "}
                     permanecem blindados.
                   </p>

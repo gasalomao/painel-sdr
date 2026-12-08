@@ -36,9 +36,6 @@ vi.mock("puppeteer-extra-plugin-stealth", () => ({
 import { buildOpenCodeSpawnEnv } from "../opencode-runner";
 import { auditViewports, critiqueWithVision, inspectAutonomousSitePreview } from "../qa-inspector";
 import { deployToVercel } from "../vercel-deployer";
-import { selectWebsiteModels } from "../models";
-import { DEFAULT_WEBSITE_SETTINGS } from "../prompts";
-import { getCleanStarterFiles } from "../starter";
 import {
   resolveInstanceForLead,
   sendPingActiveMessage,
@@ -210,28 +207,5 @@ describe("Site Studio Hardening & Bugfixes 2026", () => {
       { skipWhatsApp: true }
     );
     expect(sent).toBe(false);
-  });
-
-  it("models, prompts e starter: bloqueia fallback silencioso pago em manual, defaults conservadores (016) e escape HTML/TSX", () => {
-    const models = [
-      { id: "gateway:fast", name: "Gateway Fast", provider: "gateway" as const, isFree: false, supportsTools: true },
-      { id: "openrouter:paid/coder", name: "Paid Coder", provider: "openrouter" as const, isFree: false, supportsTools: true, pricing: { prompt: "0.001", completion: "0.002" } },
-      { id: "openrouter:free/coder:free", name: "Free Coder", provider: "openrouter" as const, isFree: true, supportsTools: true, pricing: { prompt: "0", completion: "0" } },
-    ];
-    const selected = selectWebsiteModels(models, DEFAULT_WEBSITE_SETTINGS, "manual", "gateway:fast");
-    expect(selected.map((m) => m.id)).not.toContain("openrouter:paid/coder");
-
-    expect(DEFAULT_WEBSITE_SETTINGS.max_sites).toBe(10);
-    expect(DEFAULT_WEBSITE_SETTINGS.max_runs_per_day).toBe(30);
-    expect(DEFAULT_WEBSITE_SETTINGS.max_builds_per_day).toBe(20);
-    expect(DEFAULT_WEBSITE_SETTINGS.max_deploys_per_day).toBe(10);
-    expect(DEFAULT_WEBSITE_SETTINGS.max_tokens_per_month).toBe(1_000_000);
-
-    const payload = `"><script>alert(1)</script>`;
-    const starterFiles = getCleanStarterFiles({ name: payload } as any);
-    expect(starterFiles["index.html"]).not.toContain("<script>alert(1)</script>");
-    expect(starterFiles["index.html"]).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
-    expect(starterFiles["src/App.tsx"]).not.toContain(`<h1>${payload}</h1>`);
-    expect(starterFiles["src/App.tsx"]).toContain(`{${JSON.stringify(payload)}}`);
   });
 });

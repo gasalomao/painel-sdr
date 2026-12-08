@@ -1,6 +1,7 @@
 "use client";
 
 import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
+import Link from "next/link";
 import styles from "../agente.module.css";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -2005,6 +2006,19 @@ export function InfoTab(p: InfoTabProps) {
 
                 {p.sitePreviewAutoDetect && (
                   <div className="space-y-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3.5">
+                    <div
+                      role="note"
+                      className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-200"
+                    >
+                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                      <p className="m-0">
+                        Campanhas de Prospecção Sites marcadas como <strong>Apenas disparo</strong> não disparam geração automática mesmo com esta opção ligada. Você pode liberar ou gerenciar cada automação em{" "}
+                        <Link href="/sites/settings#automacao" className="font-medium text-emerald-300 underline underline-offset-2">
+                          Sites IA → Configurações
+                        </Link>
+                        .
+                      </p>
+                    </div>
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <div className="flex items-center gap-2">
                         <label className="text-xs font-medium text-foreground">
@@ -2074,12 +2088,21 @@ export function InfoTab(p: InfoTabProps) {
 
                 {canEditModels ? (
                   <div className="rounded-xl border border-white/10 bg-black/20 p-3.5 space-y-1.5">
-                    <label
-                      htmlFor="site-preview-build-model"
-                      className="text-xs font-medium text-foreground block"
-                    >
-                      Modelo de geração da prévia (OpenCode + Impeccable)
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="site-preview-build-model"
+                        className="text-xs font-medium text-foreground block"
+                      >
+                        Modelo de geração da prévia (OpenCode + Impeccable)
+                      </label>
+                      <Link
+                        href="/sites/settings"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300 hover:underline"
+                      >
+                        <span>Gerenciar e testar em Sites IA</span>
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </Link>
+                    </div>
                     <select
                       id="site-preview-build-model"
                       value={p.sitePreviewBuildModel ?? ""}

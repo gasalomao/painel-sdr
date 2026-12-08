@@ -75,14 +75,6 @@ vi.mock("@/components/ui/scroll-area", () => ({
   }),
 }));
 
-vi.mock("@/components/sites/create-site-dialog", () => ({
-  CreateSiteDialog: () => null,
-}));
-
-vi.mock("@/components/sites/download-zip-button", () => ({
-  DownloadZipButton: () => <button type="button">Baixar ZIP</button>,
-}));
-
 import { ConfirmDialogHost } from "@/components/ui/confirm-dialog";
 import KanbanBoard from "@/app/leads/_components/KanbanBoard";
 import OrganizadorPage from "@/app/organizador/page";
@@ -91,9 +83,7 @@ import { ProposalGeneratorDrawer } from "@/components/proposals/proposal-generat
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
 import { AiThreadBanner } from "@/components/inbox/ai-thread-banner";
 import { MessageBubble } from "@/components/inbox/message-bubble";
-import { RealtimeFilesViewer } from "@/components/sites/realtime-files-viewer";
 import { MentorPreviewQueuePanel } from "@/components/mentor-preview-queue-panel";
-import SitesPage from "@/app/sites/page";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -141,10 +131,6 @@ describe("BUG-039 & BUG-050: Zero alert/confirm/prompt e zero console.log", () =
       "src/components/inbox/ai-thread-banner.tsx",
       "src/components/inbox/message-bubble.tsx",
       "src/components/inbox/message-thread.tsx",
-      "src/app/sites/[projectId]/page.tsx",
-      "src/components/sites/sites-settings.tsx",
-      "src/components/sites/site-project-panel.tsx",
-      "src/components/sites/site-files-panel.tsx",
     ];
 
     for (const relPath of dialogFiles) {
@@ -612,22 +598,7 @@ describe("BUG-046: ContactSidebar min local e clipboard com try/catch", () => {
   });
 });
 
-describe("BUG-047 & BUG-064: Sites & MentorPreviewQueuePanel", () => {
-  it("RealtimeFilesViewer usa layout empilhado responsivo no mobile", () => {
-    const { container } = render(
-      <RealtimeFilesViewer
-        files={{ "src/App.tsx": "export default function App() { return null; }" }}
-        projectName="Site Teste"
-      />,
-    );
-
-    const layoutWrapper = container.querySelector(".flex-col.md\\:flex-row");
-    expect(layoutWrapper).toBeTruthy();
-    const scrollArea = screen.getByTestId("scroll-area");
-    expect(scrollArea.className).toContain("w-full");
-    expect(scrollArea.className).toContain("md:w-48");
-  });
-
+describe("BUG-047 & BUG-064: MentorPreviewQueuePanel", () => {
   it("MentorPreviewQueuePanel usa cancelingId e toast.error quando cancelamento falha", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -666,33 +637,5 @@ describe("BUG-047 & BUG-064: Sites & MentorPreviewQueuePanel", () => {
     await waitFor(() => {
       expect(mocks.toast.error).toHaveBeenCalledWith("Erro ao cancelar na fila");
     });
-  });
-
-  it("SitesPage renderiza 'Sem cliente vinculado' quando client_context está ausente", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        jsonResponse({
-          projects: [
-            {
-              id: "proj-1",
-              client_id: "tenant-l4-crm",
-              name: "Projeto Sem Contexto",
-              slug: "projeto-sem-contexto",
-              status: "draft",
-              model_mode: "auto",
-              model_id: null,
-              published_url: null,
-              last_published_at: null,
-              updated_at: "2026-12-01T10:00:00Z",
-              client_context: undefined,
-            },
-          ],
-        }),
-      ),
-    );
-
-    render(<SitesPage />);
-    expect(await screen.findByText("Sem cliente vinculado")).toBeTruthy();
   });
 });

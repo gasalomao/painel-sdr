@@ -362,10 +362,13 @@ console.log("SRI/SHA-512 validado:", sri); \
 COPY --link --from=builder --chown=1001:1001 /app/public           ./public
 COPY --link --from=builder --chown=1001:1001 /app/.next/standalone ./
 COPY --link --from=builder --chown=1001:1001 /app/.next/static     ./.next/static
-COPY --link --from=builder --chown=1001:1001 /app/sandbox          ./sandbox
-# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo Site Studio/scraper
-COPY --link --from=builder --chown=1001:1001 /app/node_modules/typescript ./node_modules/typescript
+# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo scraper/QA
 COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
+
+# Falha o build (em vez de quebrar em produção) se o trace standalone deixar de
+# trazer o closure do scraper — ex.: "Cannot find module 'is-plain-object'".
+COPY --from=builder /app/scripts/verify-scraper-runtime.mjs ./scripts/verify-scraper-runtime.mjs
+RUN node scripts/verify-scraper-runtime.mjs /app
 
 USER nextjs
 EXPOSE 3000

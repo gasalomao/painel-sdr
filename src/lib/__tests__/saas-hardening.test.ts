@@ -27,7 +27,7 @@ const mocks = vi.hoisted(() => ({
   getAiKeys: vi.fn(async () => ({ gemini: "g-key", openrouter: "or-key", openrouterKeys: ["k1"], nvidia: null, nvidiaAccounts: [], gatewayBaseUrl: null })),
   resolveModelForClient: vi.fn(async () => "openrouter:google/gemini-2.5-flash"),
   summarizeReviewsForLead: vi.fn(async () => ({ lead_id: 1, summary: "ok" })),
-  executarCicloDePrevias: vi.fn(async () => ({ ok: true, geradas: 0 })),
+  processSingleLeadPreview: vi.fn(async () => true),
 }));
 
 const dbState = {
@@ -153,13 +153,11 @@ vi.mock("@/lib/reviews-ai", () => ({
   getCachedReviewsSummary: vi.fn(async () => null),
 }));
 
-vi.mock("@/lib/sites/preview-pipeline", () => ({
-  solicitarPreviaLead: vi.fn(async () => ({ ok: true })),
-  executarCicloDePrevias: mocks.executarCicloDePrevias,
-  processSingleLeadPreview: vi.fn(async () => true),
+vi.mock("@/lib/sites/autonomous-worker-engine", () => ({
+  processSingleLeadPreview: mocks.processSingleLeadPreview,
 }));
 
-vi.mock("@/lib/sites/preview-worker", () => ({
+vi.mock("@/lib/sites/preview-policy", () => ({
   isSitePreviewAllowedForLead: vi.fn(async () => true),
 }));
 
@@ -350,7 +348,7 @@ describe("Blindagem de rotas SaaS e isolamento por módulo", () => {
       body: JSON.stringify({ action: "executar_agora", leadId: 1 }),
     }));
     expect(res.status).toBe(403);
-    expect(mocks.executarCicloDePrevias).not.toHaveBeenCalled();
+    expect(mocks.processSingleLeadPreview).not.toHaveBeenCalled();
   });
 
   it("POST/GET /api/prospeccao-sites/reviews-ai bloqueia não-admin (403) e como admin força modelo do tenant + bloqueia IDOR", async () => {
