@@ -737,17 +737,18 @@ export function mergeMapsKitData(
     photoOriginByUrl[url] = origin;
   };
 
-  for (const url of mapsPhotoCandidates) {
-    pushPhotoCandidate(url, "google_maps", true);
-  }
-  for (const url of igPostCandidates) {
-    pushPhotoCandidate(url, "instagram_post", false);
-  }
+  // Avatares/perfil primeiro: nunca cortados pelo limite de 120 nem expulsos da contact sheet.
   for (const url of igAvatarCandidates) {
     pushPhotoCandidate(url, "instagram_avatar", false);
   }
   for (const url of waProfilePicCandidates) {
     pushPhotoCandidate(url, "whatsapp_profile", false);
+  }
+  for (const url of mapsPhotoCandidates) {
+    pushPhotoCandidate(url, "google_maps", true);
+  }
+  for (const url of igPostCandidates) {
+    pushPhotoCandidate(url, "instagram_post", false);
   }
 
   const totalFotosDeclarado =
@@ -1174,7 +1175,7 @@ export function formatLeadKitTxt(
   return lines.join("\r\n");
 }
 
-function findChromeExecutable(): string | undefined {
+export function findChromeExecutable(): string | undefined {
   if (process.env.PUPPETEER_EXECUTABLE_PATH && fs.existsSync(/*turbopackIgnore: true*/ process.env.PUPPETEER_EXECUTABLE_PATH)) {
     return process.env.PUPPETEER_EXECUTABLE_PATH;
   }
@@ -2462,7 +2463,7 @@ async function optimizeOversizedPhotosWithChromium(
       try {
         const dataUri = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
         const resized = (await page.evaluate(
-          async (src: string, maxDim: number) => {
+          async (src: string, maxDim: number, keepPng: boolean) => {
             const img = new Image();
             await new Promise<void>((resolve, reject) => {
               img.onload = () => resolve();
@@ -2478,12 +2479,23 @@ async function optimizeOversizedPhotosWithChromium(
             const ctx = canvas.getContext("2d");
             if (!ctx) return null;
             ctx.drawImage(img, 0, 0, targetW, targetH);
-            const outUrl = canvas.toDataURL("image/jpeg", 0.84);
-            return { outUrl, width: targetW, height: targetH };
+            let hasAlpha = false;
+            if (keepPng) {
+              const px = ctx.getImageData(0, 0, targetW, targetH).data;
+              for (let i = 3; i < px.length; i += 4) {
+                if (px[i] < 250) {
+                  hasAlpha = true;
+                  break;
+                }
+              }
+            }
+            const outUrl = hasAlpha ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.84);
+            return { outUrl, width: targetW, height: targetH, png: hasAlpha };
           },
           dataUri,
-          maxDimension
-        )) as { outUrl: string; width: number; height: number } | null;
+          maxDimension,
+          photo.mimeType === "image/png"
+        )) as { outUrl: string; width: number; height: number; png?: boolean } | null;
 
         if (resized?.outUrl) {
           const base64Part = resized.outUrl.split(",")[1] || "";
@@ -2492,7 +2504,7 @@ async function optimizeOversizedPhotosWithChromium(
             const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
             updated.push({
               ...photo,
-              mimeType: "image/jpeg",
+              mimeType: resized.png ? "image/png" : "image/jpeg",
               sizeBytes: optBuf.byteLength,
               data: optBuf,
               sha256: computeBufferSha256(optBuf),
@@ -2862,7 +2874,13 @@ export async function generateContactSheets(
                 photo.width && photo.height ? `${photo.width}x${photo.height}` : photo.aspectRatio || "auto";
               const originLabel = escapeSheetHtml(photo.origin || "google_maps");
               const fileLabel = escapeSheetHtml(photo.fileName);
-              return `<div class="cell"><img src="${safeSrc}" /><div class="meta"><span>${fileLabel}</span><span>${dimText} • ${originLabel}</span></div></div>`;
+              const isLogoCell =
+                photo.origin === "instagram_avatar" ||
+                photo.origin === "whatsapp_profile" ||
+                photo.mimeType === "image/png" ||
+                (typeof photo.aspectRatioNumber === "number" && photo.aspectRatioNumber >= 2.2);
+              const imgStyle = isLogoCell ? ` style="object-fit: contain; background: #18181b;"` : "";
+              return `<div class="cell"><img src="${safeSrc}"${imgStyle} /><div class="meta"><span>${fileLabel}</span><span>${dimText} • ${originLabel}</span></div></div>`;
             })
             .join("");
 

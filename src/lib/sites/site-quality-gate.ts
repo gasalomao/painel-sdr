@@ -10,6 +10,8 @@ export interface QualityViolation {
 export interface StaticScanOptions {
   /** Ativa a exigência de fotos reais de ./fotos/ (só quando o workspace tem fotos). */
   requirePhotos?: boolean;
+  /** Arquivo da logo confirmada (ex.: fotos/logo.png): não conta como foto real distinta. */
+  logoFileName?: string | null;
   /** Quantidade real de fotos disponíveis em ./fotos/ (para calibrar mínimo de diversidade). */
   availablePhotosCount?: number;
   /** Estágio de build: "preview" exige noindex, form travado e zero preço R$ de criação no rodapé. */
@@ -284,7 +286,13 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
 
   if (options.requirePhotos) {
     const allSources = [html, ...(options.extraSources ?? []).map((s) => s.content)];
-    const allMatches = allSources.flatMap((src) => src.match(PHOTO_REF) || []);
+    const trimmedLogo = options.logoFileName?.trim() || "";
+    const logoName = trimmedLogo
+      ? trimmedLogo.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop()?.toLowerCase() || null
+      : null;
+    const allMatches = allSources
+      .flatMap((src) => src.match(PHOTO_REF) || [])
+      .filter((ref) => !logoName || ref.split("/").pop()?.toLowerCase() !== logoName);
     const refs = new Set(allMatches.map((r) => r.toLowerCase()));
     const available = options.availablePhotosCount;
     const minRequired = typeof available === "number" && available > 0 && available < 3 ? available : 3;
@@ -402,13 +410,14 @@ export function buildQualityCorrectionPrompt(
     "- Pelo menos 2 blocos `@keyframes` nomeados e realmente usados.",
     "- Revelação por scroll com `IntersectionObserver` aplicando a classe `.is-visible` em `[data-reveal]`.",
     "- Curva padrão `cubic-bezier(0.16, 1, 0.3, 1)` nas transições de entrada.",
-    "- `@media (prefers-reduced-motion: reduce)` desativando animações e transições.",
+    "- `@media (prefers-reduced-motion: reduce)` cirúrgico: reduza/desligue movimento espacial e animações de entrada mantendo hover/cor (NÃO use `0.01ms !important` global).",
+    "- Mantenha `html.has-motion` (estados iniciais ocultos/clipados só sob essa classe, nunca escondendo conteúdo se o JS falhar).",
     "- Nada de pulso infinito em bolinhas de status.",
     "",
     "## Contrato de layout",
     "- `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }` — padding zero no reset.",
     "- Padding generoso apenas em containers/seções/cards; nunca em elementos de texto soltos.",
-    "- `html, body { overflow-x: hidden; width: 100%; }` e `img { max-width: 100%; height: auto; }`.",
+    "- `html, body { overflow-x: clip; width: 100%; }` (preserva `position: sticky`) e `img { max-width: 100%; height: auto; }`.",
     "- Botões com padding entre 0.75rem e 1.25rem vertical; nada de botões gigantes.",
     "- Nenhum elemento pode passar da largura da viewport em 375px.",
     "",

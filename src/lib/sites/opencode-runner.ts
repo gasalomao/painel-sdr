@@ -276,7 +276,7 @@ export function buildAutonomousSitePrompt(opts: {
     `1. ATIVAÇÃO ÚNICA DE SKILL & AÇÃO IMEDIATA:`,
     `- Ative APENAS a skill oficial \`impeccable\` (via \`/impeccable\` ou \`skill({ name: "impeccable" })\`).`,
     `- NÃO invoque skills inexistentes (\`anti-ai-design\`, \`frontend-design\`, \`conversion-copy\`) e NÃO execute comandos interativos como \`serve-question --wait\` ou \`concept-seed\`.`,
-    `- Crie diretamente o arquivo \`index.html\` no diretório atual utilizando a ferramenta \`write\`, seguindo os tokens de \`DESIGN.md\`, \`PRODUCT.md\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\`.`,
+    `- Crie diretamente o arquivo \`index.html\` no diretório atual utilizando a ferramenta \`write\`, seguindo os tokens de \`DESIGN.md\`, \`PRODUCT.md\`, \`BRAND-IDENTITY.json\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\`.`,
     `- GRAVE DIRETO NO DESTINO FINAL: construa o \`index.html\` no próprio arquivo (write do bloco inicial + edições incrementais). NUNCA deixe a entrega espalhada em arquivos auxiliares sem consolidar no \`index.html\`.`,
     ``,
     `2. SEGURANÇA ANTI-PROMPT-INJECTION (DADOS NÃO CONFIÁVEIS):`,
@@ -331,8 +331,19 @@ export function buildAutonomousSitePrompt(opts: {
     `7. MOVIMENTO E CONTRATO DE LAYOUT (1440x900 e 375x812):`,
     `- Pelo menos 2 blocos \`@keyframes\` nomeados e usados, revelação com \`IntersectionObserver\` aplicando \`.is-visible\` em \`[data-reveal]\`, easing \`cubic-bezier(0.16, 1, 0.3, 1)\` e \`@media (prefers-reduced-motion: reduce)\`.`,
     `- Reset universal EXATO: \`*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }\`.`,
-    `- \`html, body { overflow-x: hidden; width: 100%; }\` e \`img { max-width: 100%; height: auto; }\`.`,
+    `- \`html, body { overflow-x: clip; width: 100%; }\` (preserva \`position: sticky\`) e \`img { max-width: 100%; height: auto; }\`.`,
     `- Zero overflow horizontal em 375px.`,
+    `- COREOGRAFIA EDITORIAL DE SCROLL (não é AOS: NUNCA o mesmo \`translateY(24px)\` fade-up em 40 elementos):`,
+    `  * Script inline mínimo no \`<head>\`: \`document.documentElement.classList.add('has-motion')\`. Estados iniciais ocultos/clipados valem SÓ sob \`html.has-motion\` (se o JS falhar, nada fica escondido).`,
+    `  * 3 papéis semânticos: (a) \`[data-reveal="media"]\` — cortina editorial só nas fotos-chave: \`clip-path: inset(10% 0 0 0)\` → \`inset(0)\` com contra-zoom \`scale(1.06)\` → \`scale(1)\` em container \`overflow: hidden\`; (b) \`[data-reveal="heading"]\` / \`[data-reveal="line"]\` — títulos de seção e divisores hairline (\`transform: scaleX(0)\` → \`scaleX(1)\`, \`transform-origin: left\`, 100% GPU); (c) \`[data-reveal="stagger"]\` — só em grupos de irmãos reais (métricas, itens de galeria), atraso total <= 240ms.`,
+    `  * Resposta contínua ao scroll: (a) sentinela no topo + \`IntersectionObserver\` alternando \`.is-scrolled\` no header; (b) scroll-spy com \`IntersectionObserver\` atualizando \`aria-current="location"\` nos links do menu conforme as seções entram em foco; (c) progressivo \`@supports (animation-timeline: view())\` / \`scroll(root)\` para 1 momento focal de profundidade/progresso usando só \`transform\`/\`opacity\`, mantendo \`@keyframes\` + \`IntersectionObserver\` como base funcional.`,
+    `  * \`@media (prefers-reduced-motion: reduce)\` cirúrgico: desliga transform/clip/animation de entrada e mantém hover/cor; NÃO use \`0.01ms !important\` global.`,
+    `  * PROIBIDO: [pulsing-dot], marquee infinito, \`bounce\`, dark-glow, animar \`width\`/\`height\`/\`top\`/\`left\`, e \`will-change\` permanente.`,
+    ``,
+    `8. IDENTIDADE DE MARCA & LOGO (\`BRAND-IDENTITY.json\` + \`DESIGN.md\`):`,
+    `- Consulte \`BRAND-IDENTITY.json\`. Se \`logo.found === true\`, insira a logo real no header e no footer seguindo o \`treatment\` indicado (\`bare\`, \`light_multiply\`, \`badge_surface\` com a cor de superfície indicada). NUNCA repita a logo nos cards de serviços/galeria.`,
+    `- Se \`logo.found === false\`, crie monograma/wordmark tipográfico autoral e NUNCA use foto de fachada/ambiente como logo fake.`,
+    `- Respeite os tokens de \`:root\` derivados da marca/ambiente.`,
     ``,
     additionalPrompt ? `\nORIENTAÇÃO ESPECÍFICA:\n${additionalPrompt}` : "",
   ]
@@ -352,6 +363,8 @@ Você está reparando um \`index.html\` EXISTENTE.
 - Edite APENAS \`index.html\`. Nada mais.
 - NÃO rode a skill \`/impeccable\`, NÃO gere PRODUCT.md, NÃO redesenhe a página.
 - Não crie arquivos novos, não leia fotos, não refaça o briefing.
+- PRESERVE a coreografia editorial: \`html.has-motion\`, \`[data-reveal]\`, \`clip-path\`, \`.is-scrolled\`,
+  scroll-spy (\`aria-current\`) e a logo confirmada (\`BRAND-IDENTITY.json\`).
 - Mantenha o movimento existente: \`@keyframes\`, \`IntersectionObserver\`,
   \`cubic-bezier(0.16, 1, 0.3, 1)\` e \`prefers-reduced-motion\`.
 - Valide com o detector oficial antes de finalizar:
@@ -380,6 +393,7 @@ export function buildRepairPrompt(opts: {
     "- Não rode a skill `/impeccable` de design, não gere PRODUCT.md, não refaça o briefing.",
     "- Não leia nem anexe fotos; as imagens já estão referenciadas no HTML.",
     "- Não remova seções, conteúdo, links de WhatsApp, animações de scroll ou `@keyframes`.",
+    "- PRESERVE a coreografia editorial: `html.has-motion`, `[data-reveal]`, `clip-path`, `IntersectionObserver`, `.is-scrolled`, scroll-spy (`aria-current`) e a logo confirmada.",
     "- Mantenha o movimento obrigatório: `@keyframes`, revelação por `IntersectionObserver`,",
     "  `cubic-bezier(0.16, 1, 0.3, 1)` e `prefers-reduced-motion`.",
     "",
@@ -532,7 +546,7 @@ export async function resolveWorkspaceAttachments(
   explicitContactSheets: string[] = []
 ): Promise<WorkspaceAttachmentsResult> {
   const docFiles: string[] = [];
-  for (const candidate of ["AGENTS.md", "PRODUCT.md", "DESIGN.md", "INFORMACOES-DO-NEGOCIO.txt"]) {
+  for (const candidate of ["AGENTS.md", "PRODUCT.md", "DESIGN.md", "BRAND-IDENTITY.json", "INFORMACOES-DO-NEGOCIO.txt"]) {
     try {
       await fs.access(path.join(workspaceDir, candidate));
       docFiles.push(candidate);
@@ -600,6 +614,28 @@ export async function resolveWorkspaceAttachments(
   const contactSheets = Array.from(contactSheetSet).slice(0, MAX_ROUTER_IMAGES);
   const remainingSlots = Math.max(0, MAX_ROUTER_IMAGES - contactSheets.length);
   const individualPhotos: string[] = [];
+  const selectedLower = new Set<string>(contactSheets.map((f) => f.toLowerCase()));
+
+  if (remainingSlots > 0) {
+    try {
+      const rawBrand: unknown = JSON.parse(
+        await fs.readFile(path.join(workspaceDir, "BRAND-IDENTITY.json"), "utf-8")
+      );
+      if (rawBrand && typeof rawBrand === "object" && !Array.isArray(rawBrand)) {
+        const logo = (rawBrand as { logo?: { found?: unknown; relativePath?: unknown } }).logo;
+        if (logo && logo.found === true && typeof logo.relativePath === "string" && logo.relativePath.trim()) {
+          const logoRel = toWorkspaceRelativePosix(workspaceDir, logo.relativePath.trim());
+          if (logoRel && IMAGE_FILE_RE.test(logoRel) && !selectedLower.has(logoRel.toLowerCase())) {
+            const st = await fs.stat(path.join(workspaceDir, logoRel));
+            if (st.isFile()) {
+              individualPhotos.push(logoRel);
+              selectedLower.add(logoRel.toLowerCase());
+            }
+          }
+        }
+      }
+    } catch {}
+  }
 
   if (remainingSlots > 0) {
     try {
@@ -609,8 +645,9 @@ export async function resolveWorkspaceAttachments(
       for (const img of files) {
         if (individualPhotos.length >= remainingSlots) break;
         const rel = `fotos/${img}`;
-        if (!contactSheetSet.has(rel)) {
+        if (!selectedLower.has(rel.toLowerCase())) {
           individualPhotos.push(rel);
+          selectedLower.add(rel.toLowerCase());
         }
       }
     } catch {}
@@ -809,8 +846,11 @@ export async function runOpenCodeHeadless(
       `Execute o MODO REPARO descrito em PROMPT.md: corrija os anti-patterns listados editando apenas o index.html existente e valide com o detector oficial até zerar.`
     );
   } else {
+    const attachedDocsLabel = attachments.docFiles.includes("BRAND-IDENTITY.json")
+      ? "PROMPT.md, DESIGN.md, BRAND-IDENTITY.json e FOTOS-CATALOGO.json"
+      : "PROMPT.md, DESIGN.md e FOTOS-CATALOGO.json";
     args.push(
-      `Siga rigorosamente as instruções de PROMPT.md, DESIGN.md e FOTOS-CATALOGO.json anexados e crie o arquivo index.html autoral de alto padrão para a empresa descrita no briefing utilizando as fotos reais de ./fotos/.`,
+      `Siga rigorosamente as instruções de ${attachedDocsLabel} anexados e crie o arquivo index.html autoral de alto padrão para a empresa descrita no briefing utilizando as fotos reais de ./fotos/.`,
       `ORÇAMENTO DE IMAGENS: o gateway aceita no máximo ${MAX_ROUTER_IMAGES} imagens por prompt (${attachments.imageFiles.length} anexada(s): ${attachments.contactSheetsCount} folha(s) de contato + ${attachments.individualPhotosCount} foto(s) individual(is)). NÃO abra arquivos .jpg/.png/.webp com a ferramenta read (bloqueado por permissão). Use FOTOS-CATALOGO.json e as folhas de contato anexadas para mapear todas as fotos.`
     );
   }

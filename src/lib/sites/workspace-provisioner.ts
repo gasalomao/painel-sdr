@@ -1,4 +1,4 @@
-﻿import * as fs from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
@@ -20,6 +20,11 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { getPhotoJid } from "@/lib/whatsapp-photo-utils";
 import { readPhotoCache } from "@/lib/whatsapp-photos";
 import { getApprovedDesignGuidelines } from "./learned-guidelines";
+import {
+  analyzeBrandIdentity,
+  getCalibratedPresetPalette,
+  type BrandIdentityAnalysis,
+} from "./brand-analyzer";
 
 export interface ProvisionWorkspaceOptions {
   lead: Record<string, unknown>;
@@ -28,6 +33,8 @@ export interface ProvisionWorkspaceOptions {
   supabaseClient?: typeof supabaseAdmin;
   skipLiveScrape?: boolean;
   learnedDesignGuidelines?: string | null;
+  brandAnalysisModelRef?: string | null;
+  skipBrandVision?: boolean;
 }
 
 export interface ProvisionWorkspaceResult {
@@ -40,6 +47,8 @@ export interface ProvisionWorkspaceResult {
   insights: WhatsAppExtractedInsights;
   leadData: EnrichedLeadKitData;
   catalog?: PhotosCatalogDocument;
+  brandIdentity?: BrandIdentityAnalysis;
+  brandIdentityPath?: string;
 }
 
 function getErrMessage(err: unknown): string {
@@ -243,9 +252,26 @@ export async function provisionLeadWorkspace(
   const txtPath = path.join(baseDir, "INFORMACOES-DO-NEGOCIO.txt");
   await fs.writeFile(txtPath, txtContent, "utf-8");
 
-  // 5. Prepara PRODUCT.md para a skill Impeccable do OpenCode ler contexto nativamente
   const nomeNegocio = enrichedData.nomeNegocio || "Empresa Local";
   const ramoNegocio = enrichedData.ramoNegocio || "Serviços Especializados";
+  const leadRamoNegocio =
+    typeof lead.ramo_negocio === "string" && lead.ramo_negocio.trim()
+      ? lead.ramo_negocio.trim()
+      : ramoNegocio;
+
+  // 4.5 Analisa marca/logo real e deriva paleta OKLCH + WCAG AA antes de gerar AGENTS.md / DESIGN.md
+  const brandIdentity = await analyzeBrandIdentity({
+    photos: downloadedPhotos,
+    contactSheets,
+    modelRef: opts.brandAnalysisModelRef ?? null,
+    skipVision: opts.skipBrandVision ?? skipLiveScrape,
+    useChromium: !skipLiveScrape && process.env.NODE_ENV !== "test",
+    niche: leadRamoNegocio,
+  });
+  const brandIdentityPath = path.join(baseDir, "BRAND-IDENTITY.json");
+  await fs.writeFile(brandIdentityPath, JSON.stringify(brandIdentity, null, 2), "utf-8");
+
+  // 5. Prepara PRODUCT.md para a skill Impeccable do OpenCode ler contexto nativamente
   const productMdContent = [
     `# Product: ${nomeNegocio}`,
     "",
@@ -288,15 +314,11 @@ export async function provisionLeadWorkspace(
   await fs.writeFile(productMdPath, productMdContent, "utf-8");
 
   // 6. Prepara AGENTS.md com o Protocolo Obrigatório de Frontend (Impeccable Engine)
-  const agentsMdContent = generateAgentsMdForWorkspace(nomeNegocio);
+  const agentsMdContent = generateAgentsMdForWorkspace(nomeNegocio, brandIdentity);
   const agentsMdPath = path.join(baseDir, "AGENTS.md");
   await fs.writeFile(agentsMdPath, agentsMdContent, "utf-8");
 
-  // 7. Prepara DESIGN.md com arquitetura técnica oficial Impeccable (apenas skill impeccable + guidelines separadas)
-  const leadRamoNegocio =
-    typeof lead.ramo_negocio === "string" && lead.ramo_negocio.trim()
-      ? lead.ramo_negocio.trim()
-      : ramoNegocio;
+  // 7. Prepara DESIGN.md com arquitetura técnica oficial Impeccable (marca/paleta + scroll editorial)
   const learnedDesignGuidelines = await resolveApprovedTenantDesignGuidelines(
     clientId,
     leadRamoNegocio,
@@ -305,6 +327,7 @@ export async function provisionLeadWorkspace(
   );
   const designMdContent = generateDesignMdForLead(enrichedData, writtenPhotos, {
     learnedDesignGuidelines,
+    brandIdentity,
   });
   const designMdPath = path.join(baseDir, "DESIGN.md");
   await fs.writeFile(designMdPath, designMdContent, "utf-8");
@@ -337,6 +360,8 @@ export async function provisionLeadWorkspace(
     insights,
     leadData: enrichedData,
     catalog,
+    brandIdentity,
+    brandIdentityPath,
   };
 }
 
@@ -439,8 +464,14 @@ export async function ensureWorkspaceOpencode(workspaceDir: string): Promise<voi
  * que atua como camada de governança estética e engenharia de interface acoplada
  * diretamente ao contexto do OpenCode CLI e agentes de frontend.
  */
-export function generateAgentsMdForWorkspace(nomeNegocio: string): string {
+export function generateAgentsMdForWorkspace(
+  nomeNegocio: string,
+  brandIdentity?: BrandIdentityAnalysis
+): string {
   const safeBusinessName = sanitizeXmlBlockContent(nomeNegocio || "Empresa Local", "untrusted_business_data");
+  const logoSummary = brandIdentity?.logo.found
+    ? `Logo oficial confirmada em \`${brandIdentity.logo.relativePath || `fotos/${brandIdentity.logo.fileName}`}\` (tratamento: ${brandIdentity.logo.treatment}; usar APENAS no header/footer, nunca nos cards de serviço/galeria).`
+    : "Nenhuma logo limpa confirmada (`logo.found=false`): crie monograma/wordmark tipográfico autoral e NUNCA use foto de ambiente ou selfie como logo.";
   return [
     `# AGENTS.md — Protocolo de Engenharia & Design`,
     "",
@@ -453,8 +484,9 @@ export function generateAgentsMdForWorkspace(nomeNegocio: string): string {
     "   - Invoque a ferramenta 'skill' para carregar formalmente APENAS:",
     "     * skill({ name: \"impeccable\" })",
     "   - PROIBIÇÃO HEADLESS: É terminantemente PROIBIDO executar comandos interativos como 'serve-question --wait', 'concept-seed' ou qualquer script que espere por interação humana no navegador.",
-    "2. **Leitura Prévia**: Antes de criar ou editar qualquer arquivo `.tsx`, `.jsx`, `.html` ou `.css`, leia integralmente o arquivo `DESIGN.md`, `FOTOS-CATALOGO.json` e `INFORMACOES-DO-NEGOCIO.txt`.",
-    "3. **Zero Valores Mágicos**: Consuma exclusivamente os tokens semânticos definidos em `:root` (`--surface-canvas`, `--surface-elevated`, `--surface-interactive`, `--surface-glass`, `--ink-primary`, `--ink-secondary`, `--ink-muted`, `--ink-on-accent`, `--accent-primary`, `--accent-hover`, `--accent-subtle`, `--border-hairline`, `--border-strong`).",
+    "2. **Leitura Prévia**: Antes de criar ou editar qualquer arquivo `.tsx`, `.jsx`, `.html` ou `.css`, leia integralmente `DESIGN.md`, `BRAND-IDENTITY.json`, `FOTOS-CATALOGO.json` e `INFORMACOES-DO-NEGOCIO.txt`.",
+    `   - **Identidade de Marca**: ${logoSummary}`,
+    "3. **Zero Valores Mágicos**: Consuma exclusivamente os tokens semânticos definidos em `:root` do `DESIGN.md` (já calibrados em OKLCH + WCAG AA a partir da marca/ambiente).",
     "4. **Invocação Canônica do Impeccable**: Use o comando canônico `/impeccable` para ativar a skill no OpenCode CLI.",
     "5. **Zero Anti-Patterns do Craft Floor (Detector Oficial Impeccable)**:",
     "   - PROIBIDO [dark-glow]: Nenhum box-shadow ou text-shadow com glow/halo colorido (#dca64e, #f59e0b ou similar) ou blur colorido em fundo escuro. Use sombras de elevação neutras (ex: 0 10px 30px rgba(0,0,0,0.4)) e bordas hairlines.",
@@ -473,17 +505,18 @@ export function generateAgentsMdForWorkspace(nomeNegocio: string): string {
     "6. **Arquitetura Mandatória de 10 Seções (Padrão Fábrica de Divas #2115)**:",
     "   - Gere um 'index.html' autoral, rico e completo (tamanho alvo: 80 KB a 120 KB, mais de 1.800 linhas de código sólido e autossuficiente).",
     "   - Seções: 1. Top Utility Bar & Nav Header | 2. Hero de Alto Impacto | 3. Banner de Métricas Reais do Google Maps | 4. O Espaço / Ambiente Físico | 5. Especialidades & Serviços Detalhados | 6. Destaque de Assinatura | 7. Galeria / Portfólio de Resultados Reais | 8. Depoimentos e Avaliações Reais de Clientes | 9. Localização, Horários e Mapa Tático | 10. CTA Final de Fechamento & Rodapé Completo.",
-    "7. **Critério de Pronto (DoD)**: Só considere a tarefa concluída após o arquivo `index.html` ter sido gerado com 100% de conformidade com o craft floor (zero anti-patterns no detector), usando fotos reais de `./fotos/` e informações de `INFORMACOES-DO-NEGOCIO.txt`.",
-    "8. **Movimento Obrigatório (gate automático reprova se ausente)**:",
-    "   - No mínimo 2 blocos `@keyframes` nomeados e realmente usados.",
-    "   - Revelação por scroll com `new IntersectionObserver(...)` aplicando `.is-visible` em elementos `[data-reveal]` (opacity 0 -> 1, translateY(24px) -> 0).",
-    "   - Curva de movimento `cubic-bezier(0.16, 1, 0.3, 1)` nas transições de entrada.",
-    "   - Obrigatório `@media (prefers-reduced-motion: reduce)` desativando animações e transições.",
-    "   - Proibido pulso infinito em bolinhas de status.",
+    "7. **Critério de Pronto (DoD)**: Só considere a tarefa concluída após o arquivo `index.html` ter sido gerado com 100% de conformidade com o craft floor (zero anti-patterns no detector), usando fotos reais de `./fotos/`, logo/paleta de `BRAND-IDENTITY.json` + `DESIGN.md` e informações de `INFORMACOES-DO-NEGOCIO.txt`.",
+    "8. **Coreografia Editorial de Scroll (Impeccable — não genérica)**:",
+    "   - Script mínimo inline no `<head>`: `document.documentElement.classList.add('has-motion')` — só oculte estado pré-entrada sob `html.has-motion`.",
+    "   - No mínimo 2 blocos `@keyframes` nomeados e aplicados + `new IntersectionObserver(...)` marcando `.is-visible` + curva `cubic-bezier(0.16, 1, 0.3, 1)`.",
+    "   - Diferencie papéis em vez de repetir 40× `translateY(24px)`: `[data-reveal=\"media\"]` (cortina `clip-path: inset(10% 0 0 0)` → `inset(0)` + `scale(1.06 -> 1)` em wrapper `overflow: hidden`), `[data-reveal=\"heading\"]` / `[data-reveal=\"line\"]` (máscara limpa / `transform: scaleX(0 -> 1)`), `[data-reveal=\"stagger\"]` com atraso máximo `240ms`.",
+    "   - Adicione resposta contínua ao scroll: header com `.is-scrolled` (sentinela 1px via `IntersectionObserver`), scroll-spy (`aria-current=\"location\"`) e `@supports (animation-timeline: view())` progressivo.",
+    "   - `@media (prefers-reduced-motion: reduce)` cirúrgico zerando movimento/timelines sem `0.01ms !important` global.",
+    "   - Proibido pulso infinito, marquee infinito, bounce, animar width/height/top/left ou `will-change` fixo.",
     "9. **Contrato de Layout (medido em 1440x900 e 375x812)**:",
     "   - Reset universal EXATO: `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }` — padding do reset é SEMPRE 0.",
     "   - Padding generoso apenas em containers, seções e cards; nunca em `p`, `h1`-`h6`, `span` ou `li` soltos.",
-    "   - `html, body { overflow-x: hidden; width: 100%; }` e `img { max-width: 100%; height: auto; }`.",
+    "   - `html, body { overflow-x: clip; width: 100%; }` (preserva `position: sticky`) e `img { max-width: 100%; height: auto; }`.",
     "   - Botões com padding vertical entre 0.75rem e 1.25rem; controles nunca ficam gigantes.",
     "   - Zero overflow horizontal em 375px.",
   ].join("\n");
@@ -491,12 +524,13 @@ export function generateAgentsMdForWorkspace(nomeNegocio: string): string {
 
 export interface GenerateDesignMdOptions {
   learnedDesignGuidelines?: string | null;
+  brandIdentity?: BrandIdentityAnalysis;
 }
 
 /**
  * Gera o DESIGN.md técnico e visual para a skill Impeccable guiar a construção do site.
- * Focado em design autoral, Craft Floor estrito (anti-slop), separação de dados não-confiáveis
- * e análise das fotos reais (FOTOS-CATALOGO.json + contact sheets).
+ * Usa a análise real de marca/logo (`BRAND-IDENTITY.json`) e paleta calibrada OKLCH + WCAG AA,
+ * além de coreografia editorial de scroll fiel à `impeccable`.
  */
 export function generateDesignMdForLead(
   data: EnrichedLeadKitData,
@@ -504,89 +538,70 @@ export function generateDesignMdForLead(
   options?: GenerateDesignMdOptions
 ): string {
   const niche = (data.ramoNegocio || "").toLowerCase();
+  const brand = options?.brandIdentity;
+  const palette = brand?.palette ?? getCalibratedPresetPalette(data.ramoNegocio);
 
   let archetype = "Brutalismo Editorial de Alto Contraste / Luxo Contemporâneo";
-  let suggestedAtmosphere = "Atmosfera precisa, magnética, autoral e com contraste refinado.";
+  let suggestedAtmosphere = "Atmosfera precisa, magnética, autoral e com contraste refinado derivado da marca e ambiente reais.";
   let displayFont = "'Syne', sans-serif";
-  let sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
+  const sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
   const monoFont = "'JetBrains Mono', monospace";
-
-  // Tokens de cor calibrados com espaço OKLCH para cada atmosfera
-  let surfaceCanvas = "oklch(12% 0.01 260)";       // #08080A
-  let surfaceElevated = "oklch(16% 0.01 260)";     // #111115
-  let surfaceInteractive = "oklch(20% 0.015 260)"; // #1A1A20
-  let surfaceGlass = "oklch(16% 0.01 260 / 0.78)";
-  let inkPrimary = "oklch(96% 0.01 90)";           // #F5F3EF
-  let inkSecondary = "oklch(80% 0.01 260)";        // Alto contraste WCAG AA (>= 4.5:1)
-  let inkMuted = "oklch(68% 0.01 260)";            // Metadados legíveis e acessíveis (>= 4.5:1)
-  let inkOnAccent = "oklch(98% 0.005 90)";
-  let accentPrimary = "oklch(58% 0.22 28)";        // rubi / vermelho editorial
-  let accentHover = "oklch(64% 0.23 28)";
-  let accentSubtle = "oklch(58% 0.22 28 / 0.12)";
-  let borderHairline = "oklch(96% 0.01 90 / 0.10)";
-  let borderStrong = "oklch(96% 0.01 90 / 0.24)";
 
   if (niche.includes("bronze") || niche.includes("estét") || niche.includes("beleza") || niche.includes("spa") || niche.includes("manicure") || niche.includes("unha") || niche.includes("nail")) {
     archetype = "Estúdio & Spa Autoral / Luxo Sensorial Contemporâneo";
-    suggestedAtmosphere = "Iluminação calorosa e límpida, tons champagne, âmbar suave e contrastes nobres com superfícies de estúdio de beleza autoral.";
+    suggestedAtmosphere = palette.mode === "light"
+      ? "Luminosidade arquitetônica limpa, superfícies táteis claras e acentos derivados da identidade real do estúdio."
+      : "Iluminação calorosa e límpida, contrastes nobres e acentos calibrados com a identidade visual do estúdio.";
     displayFont = "'Syne', 'Outfit', sans-serif";
-    sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
-    surfaceCanvas = "oklch(14% 0.02 55)";
-    surfaceElevated = "oklch(18% 0.025 55)";
-    surfaceInteractive = "oklch(24% 0.03 55)";
-    surfaceGlass = "oklch(16% 0.02 55 / 0.82)";
-    inkPrimary = "oklch(97% 0.015 80)";
-    inkSecondary = "oklch(82% 0.02 70)";
-    inkMuted = "oklch(70% 0.015 65)";
-    inkOnAccent = "oklch(16% 0.02 55)";
-    accentPrimary = "oklch(72% 0.16 75)"; // ouro solar nobre / champagne
-    accentHover = "oklch(78% 0.17 75)";
-    accentSubtle = "oklch(72% 0.16 75 / 0.14)";
-    borderHairline = "oklch(72% 0.16 75 / 0.20)";
-    borderStrong = "oklch(72% 0.16 75 / 0.38)";
   } else if (niche.includes("barbear") || niche.includes("barber")) {
-    archetype = "Artesanal Urbano / Elegância Brutalista Clássica";
-    suggestedAtmosphere = "Preto fosco, textura de couro envelhecido, âmbar tostado e tipografia forte de alta precisão.";
+    archetype = "Artesanal Urbano / Elegância Editorial Clássica";
+    suggestedAtmosphere = palette.mode === "light"
+      ? "Editorial claro de precisão artesanal com tipografia forte e acentos da identidade real da barbearia."
+      : "Superfícies profundas foscas, tipografia forte de alta precisão e acentos da identidade real do espaço.";
     displayFont = "'Syne', 'Outfit', sans-serif";
-    sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
-    surfaceCanvas = "oklch(13% 0.01 60)";
-    surfaceElevated = "oklch(17% 0.015 60)";
-    inkPrimary = "oklch(96% 0.01 90)";
-    inkSecondary = "oklch(80% 0.015 60)";
-    inkMuted = "oklch(68% 0.015 60)";
-    accentPrimary = "oklch(66% 0.18 52)";
-    accentHover = "oklch(72% 0.19 52)";
-    accentSubtle = "oklch(66% 0.18 52 / 0.14)";
-    borderHairline = "oklch(96% 0.01 90 / 0.12)";
   } else if (niche.includes("odont") || niche.includes("clínic") || niche.includes("saúde") || niche.includes("médic")) {
     archetype = "Serenidade Clínica / Precisão e Confiança";
-    suggestedAtmosphere = "Superfícies limpas, azuis profundos, brancos arejados com toques terapêuticos e precisão visual inabalável.";
+    suggestedAtmosphere = palette.mode === "light"
+      ? "Clareza clínica luminosa, superfícies brancas/neutras nítidas e acentos calibrados pela marca."
+      : "Superfícies profundas serenas, alta legibilidade e acentos terapêuticos calibrados pela marca.";
     displayFont = "'Cabinet Grotesk', 'Syne', sans-serif";
-    sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
-    surfaceCanvas = "oklch(13% 0.02 245)";
-    surfaceElevated = "oklch(18% 0.025 245)";
-    inkPrimary = "oklch(97% 0.01 245)";
-    inkSecondary = "oklch(82% 0.02 245)";
-    inkMuted = "oklch(70% 0.02 245)";
-    accentPrimary = "oklch(65% 0.16 235)";
-    accentHover = "oklch(70% 0.17 235)";
-    accentSubtle = "oklch(65% 0.16 235 / 0.15)";
-    borderHairline = "oklch(65% 0.16 235 / 0.20)";
   } else if (niche.includes("restaur") || niche.includes("pizz") || niche.includes("padar") || niche.includes("café")) {
     archetype = "Gastronomia Sensorial / Calor Humano e Sabor";
-    suggestedAtmosphere = "Terracota, carvão profundo, mostarda tostada e contrastes táteis apetitosos.";
+    suggestedAtmosphere = palette.mode === "light"
+      ? "Editorial gastronômico luminoso e apetitoso ancorado nas cores reais da casa."
+      : "Carvão profundo, contrastes táteis e acentos quentes derivados da marca e ambiente.";
     displayFont = "'Syne', sans-serif";
-    sansFont = "'DM Sans', system-ui, -apple-system, sans-serif";
-    surfaceCanvas = "oklch(13% 0.02 35)";
-    surfaceElevated = "oklch(18% 0.025 35)";
-    inkPrimary = "oklch(97% 0.015 45)";
-    inkSecondary = "oklch(82% 0.02 40)";
-    inkMuted = "oklch(70% 0.02 35)";
-    accentPrimary = "oklch(62% 0.22 35)";
-    accentHover = "oklch(68% 0.23 35)";
-    accentSubtle = "oklch(62% 0.22 35 / 0.15)";
-    borderHairline = "oklch(62% 0.22 35 / 0.22)";
   }
+
+  const surfaceCanvas = palette["--surface-canvas"];
+  const surfaceElevated = palette["--surface-elevated"];
+  const surfaceInteractive = palette["--surface-interactive"];
+  const surfaceGlass = palette["--surface-glass"];
+  const inkPrimary = palette["--ink-primary"];
+  const inkSecondary = palette["--ink-secondary"];
+  const inkMuted = palette["--ink-muted"];
+  const inkOnAccent = palette["--ink-on-accent"];
+  const accentPrimary = palette["--accent-primary"];
+  const accentHover = palette["--accent-hover"];
+  const accentSubtle = palette["--accent-subtle"];
+  const borderHairline = palette["--border-hairline"];
+  const borderStrong = palette["--border-strong"];
+
+  const logoSection = brand?.logo.found
+    ? [
+        `- **Status da Logo**: CONFIRMADA (\`${brand.logo.relativePath || `fotos/${brand.logo.fileName}`}\`, confiança ${Math.round(brand.logo.confidence * 100)}%, tipo \`${brand.logo.kind}\`).`,
+        `- **Fundo / Tratamento**: fundo \`${brand.logo.backgroundType}\` → tratamento obrigatório **\`${brand.logo.treatment}\`**${brand.logo.cornerHex ? ` (cor de canto exata: \`${brand.logo.cornerHex}\`)` : ""}.`,
+        brand.logo.treatment === "light_multiply"
+          ? "- **Aplicação no Header/Footer**: Em fundo claro, aplique `mix-blend-mode: multiply` com dimensões proporcionais (`height: 36px..48px; width: auto; object-fit: contain`), sem bordas falsas. Se o `<footer>` tiver fundo escuro, envolva a logo ali em um selo limpo claro (`background: #ffffff; padding: 6px 10px; border-radius: 8px`) sem `mix-blend-mode: multiply` para manter alta visibilidade."
+          : brand.logo.treatment === "badge_surface"
+            ? `- **Aplicação no Header/Footer**: Insira dentro de um emblema intencional limpo (\`background: ${brand.logo.cornerHex || "#ffffff"}; padding: 6px 10px; border-radius: 8px; display: inline-flex; align-items: center\`) para integrar ao tema sem parecer recorte quadrado colado.`
+            : "- **Aplicação no Header/Footer**: Aplique diretamente com fundo transparente/integrado (`height: 36px..48px; width: auto; object-fit: contain`).",
+        "- **Uso exclusivo de marca**: Use a logo SOMENTE no header e no footer (nunca nos cards de serviços ou galeria de resultados).",
+      ]
+    : [
+        "- **Status da Logo**: Nenhuma logo gráfica limpa confirmada nas fotos (`logo.found = false`).",
+        "- **Aplicação no Header/Footer**: Crie monograma geométrico ou wordmark tipográfico autoral limpo com a fonte Display — é PROIBIDO colocar foto de fachada/sala/pessoa como logo fake no header.",
+      ];
 
   const safeNomeNegocio = sanitizeXmlBlockContent(data.nomeNegocio || "Empresa Local", "untrusted_business_data");
   const safeRamoNegocio = sanitizeXmlBlockContent(data.ramoNegocio || "Serviços Especializados", "untrusted_business_data");
@@ -624,6 +639,11 @@ export function generateDesignMdForLead(
     "- **Modo Impeccable**: persuade (conversão comercial direta com identidade visual de alta costura).",
     "- **Referências Visuais**: Editoriais impressos de arquitetura, Awwwards Site of the Day, interfaces suíças baseadas em grid exposto.",
     "- **Regra de Ouro**: Cada dobra deve ter exatamente um ponto focal dominante; o espaço negativo e as linhas de 1px estruturam a informação sem depender de cartões sombreados.",
+    "",
+    "## 1B. Identidade de Marca, Logo & Origem da Paleta",
+    `- **Modo do Tema**: \`${palette.mode}\` | **Origem da Paleta**: \`${palette.source}\` (semente \`${palette.seedHex}\` — ${palette.rationale})`,
+    `- **Auditoria Matemática WCAG 2.1**: primary=${palette.wcagAudit.primaryOnCanvas.toFixed(1)}:1, secondary=${palette.wcagAudit.secondaryOnCanvas.toFixed(1)}:1, muted=${palette.wcagAudit.mutedOnCanvas.toFixed(1)}:1, inkOnAccent=${palette.wcagAudit.inkOnAccent.toFixed(1)}:1`,
+    ...logoSection,
     "",
     "## 2. Sistema de Cores e Tokens Semânticos (CSS Variables)",
     "Nunca utilize cores hexadecimais diretamente nos componentes. Consuma exclusivamente os tokens abaixo em `:root`:",
@@ -679,12 +699,13 @@ export function generateDesignMdForLead(
     "- **Raios de Borda**: 0px para seções estruturais de grid exposto; 4px a 8px para botões e inputs técnicos.",
     "- **Divisores Hairline**: Substituição de caixas sombreadas por linhas divisórias de 1px solid `var(--border-hairline)`.",
     "",
-    "## 5. Física de Movimento e Interação",
-    "- **Curva Padrão (Out-Expo)**: `cubic-bezier(0.16, 1, 0.3, 1)` com duração de 500ms para revelações de layout.",
-    "- **Curva Microinteração**: `cubic-bezier(0.22, 1, 0.36, 1)` com duração de 200ms para estados de `:hover` e `:active`.",
-    "- **Animações Nomeadas**: No mínimo 2 blocos `@keyframes` nomeados e realmente aplicados (ex: `@keyframes reveal-up` e `@keyframes float-in`).",
-    "- **Regras de Scroll**: `new IntersectionObserver(...)` aplica a classe `.is-visible` em elementos `[data-reveal]`, que entram com `translateY(24px)` para 0 e `opacity: 0` para 1, escalonados em 60ms por item (`transition-delay: calc(var(--index) * 60ms)`).",
-    "- **Acessibilidade**: Obrigatório `@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }`.",
+    "## 5. Física de Movimento e Coreografia Editorial de Scroll",
+    "- **Opt-in Progressivo (`html.has-motion`)**: Insira no `<head>` `<script>document.documentElement.classList.add('has-motion');</script>`. Estados pré-revelação só valem sob `html.has-motion` para jamais esconder conteúdo se o JS falhar.",
+    "- **Curva Padrão (Out-Expo)**: `cubic-bezier(0.16, 1, 0.3, 1)` (450–700ms) para entradas e `cubic-bezier(0.22, 1, 0.36, 1)` (200ms) para hover/active.",
+    "- **Animações Nomeadas + Observer**: No mínimo 2 blocos `@keyframes` nomeados e usados + `new IntersectionObserver(...)` marcando `.is-visible` + `@supports (animation-timeline: view())` progressivo no momento focal.",
+    "- **Papéis Semânticos Distintos**: `[data-reveal=\"media\"]` (cortina `clip-path: inset(10% 0 0 0)` → `inset(0)` + `scale(1.06 -> 1)`), `[data-reveal=\"heading\"]` / `[data-reveal=\"line\"]` (máscara limpa / `transform: scaleX(0 -> 1)` em divisores/barras) e `[data-reveal=\"stagger\"]` (máx. 240ms só em grids/listas irmãos).",
+    "- **Resposta Contínua ao Scroll**: header `.is-scrolled` via sentinela 1px + scroll-spy nos links do menu (`aria-current=\"location\"`) + barra/profundidade GPU sob `@supports`.",
+    "- **Acessibilidade**: `@media (prefers-reduced-motion: reduce)` cirúrgico zerando `transform`, `clip-path`, timelines e atrasos de `[data-reveal]`/`@keyframes` sem usar `0.01ms !important` global.",
     "",
     "## 6. Restrições Absolutas do Craft Floor (Zero Anti-Patterns no Detector Oficial Impeccable)",
     "- **PROIBIDO [dark-glow]**: Nenhum box-shadow ou text-shadow com glow/halo colorido (#dca64e, #f59e0b ou similar) ou blur colorido em fundo escuro. Use sombras de elevação neutras (ex: 0 10px 30px rgba(0,0,0,0.4)) e bordas hairlines.",
@@ -715,7 +736,7 @@ export function generateDesignMdForLead(
     "- Cada tag `<img>` deve ter loading='lazy', width, height e alt descritivo semântico.",
     "- Harmonize as cores da interface com os tons vistos no ambiente físico das fotos.",
     "- Botões de ação com link wa.me contextualizado e botão flutuante fixo (sem pulso infinito).",
-    "- Zero horizontal overflow: `html, body { overflow-x: hidden; width: 100%; scroll-behavior: smooth; }` e `img { max-width: 100%; height: auto; }`.",
+    "- Zero horizontal overflow sem matar `position: sticky`: `html, body { overflow-x: clip; width: 100%; scroll-behavior: smooth; }` e `img { max-width: 100%; height: auto; }`.",
     "",
     "## 8. Detalhes de Superfície & Ergonomia",
     "- Estilize `::selection` com cores da marca (`background: var(--accent-subtle); color: var(--ink-primary);`).",

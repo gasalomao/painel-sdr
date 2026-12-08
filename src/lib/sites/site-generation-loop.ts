@@ -485,11 +485,22 @@ export async function evaluateSiteQuality(
 
   const extraSources = await readExtraStaticSources(workspaceDir);
   const requireMapLinks = options.requireMapLinks ?? (await detectBriefLocationData(workspaceDir));
+  let logoFileName: string | null = null;
+  try {
+    const rawBrand = await fs.readFile(path.join(workspaceDir, "BRAND-IDENTITY.json"), "utf-8");
+    const parsedBrand = JSON.parse(rawBrand) as { logo?: { found?: unknown; fileName?: unknown } };
+    if (parsedBrand?.logo?.found === true && typeof parsedBrand.logo.fileName === "string") {
+      logoFileName = parsedBrand.logo.fileName;
+    }
+  } catch {
+    // BRAND-IDENTITY.json é opcional
+  }
 
   const detector = await detectImpeccableAntiPatterns(htmlPath);
   const staticViolations = scanHtmlStatic(html, {
     requirePhotos: photosCount > 0,
     availablePhotosCount: photosCount,
+    logoFileName,
     buildStage: options.buildStage ?? "preview",
     requireInteractiveModules: true,
     requireMapLinks,

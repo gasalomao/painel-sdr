@@ -34,7 +34,7 @@ import {
   detectImpeccableAntiPatterns,
   runImpeccableDetector,
 } from "../sites/impeccable-detector";
-import { scanHtmlStatic } from "../sites/site-quality-gate";
+import { buildQualityCorrectionPrompt, scanHtmlStatic } from "../sites/site-quality-gate";
 import {
   ImpeccableSkillMissingError,
   ensureWorkspaceOpencode,
@@ -274,6 +274,86 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
       "contact-sheets/contact-sheet-04.png",
       "contact-sheets/contact-sheet-05.png",
     ]);
+  });
+
+  it("resolveWorkspaceAttachments promove logo confirmada de BRAND-IDENTITY.json como 1ª foto individual (após contactSheets)", async () => {
+    const mk = async (found: boolean) => {
+      const ws = await fs.mkdtemp(path.join(os.tmpdir(), "w3-brand-"));
+      createdDirs.push(ws);
+      await fs.mkdir(path.join(ws, "fotos"), { recursive: true });
+      await fs.mkdir(path.join(ws, "contact-sheets"), { recursive: true });
+      await fs.writeFile(
+        path.join(ws, "contact-sheets", "contact-sheet-01.png"),
+        Buffer.from([0x89, 0x50, 0x4e, 0x47])
+      );
+      await fs.writeFile(path.join(ws, "fotos", "foto-01.jpg"), Buffer.from([0xff, 0xd8]));
+      await fs.writeFile(path.join(ws, "fotos", "zz-logo.png"), Buffer.from([0x89, 0x50]));
+      await fs.writeFile(
+        path.join(ws, "BRAND-IDENTITY.json"),
+        JSON.stringify({ logo: { found, relativePath: "fotos/zz-logo.png" } }),
+        "utf-8"
+      );
+      return ws;
+    };
+    const on = await resolveWorkspaceAttachments(await mk(true));
+    expect(on.docFiles).toContain("BRAND-IDENTITY.json");
+    expect(on.contactSheetsCount).toBe(1);
+    expect(on.imageFiles[0]).toBe("contact-sheets/contact-sheet-01.png");
+    expect(on.imageFiles[1]).toBe("fotos/zz-logo.png");
+    expect(on.imageFiles[2]).toBe("fotos/foto-01.jpg");
+    expect(on.imageFiles.filter((f) => f === "fotos/zz-logo.png")).toHaveLength(1);
+
+    const off = await resolveWorkspaceAttachments(await mk(false));
+    expect(off.docFiles).toContain("BRAND-IDENTITY.json");
+    expect(off.imageFiles[0]).toBe("contact-sheets/contact-sheet-01.png");
+    expect(off.imageFiles[1]).toBe("fotos/foto-01.jpg");
+    expect(off.imageFiles[2]).toBe("fotos/zz-logo.png");
+  });
+
+  it("buildAutonomousSitePrompt inclui coreografia de scroll e identidade de marca", () => {
+    const prompt = buildAutonomousSitePrompt({
+      leadName: "Studio X",
+      niche: "Estética",
+      businessData: "Bio",
+      buildStage: "production",
+    });
+    expect(prompt).toContain("has-motion");
+    expect(prompt).toContain("overflow-x: clip");
+    expect(prompt).toContain('data-reveal="media"');
+    expect(prompt).toContain('data-reveal="heading"');
+    expect(prompt).toContain('data-reveal="stagger"');
+    expect(prompt).toContain("scroll-spy");
+    expect(prompt).toContain('aria-current="location"');
+    expect(prompt).toContain(".is-scrolled");
+    expect(prompt).toContain("BRAND-IDENTITY.json");
+    expect(prompt).toContain("badge_surface");
+  });
+
+  it("scanHtmlStatic ignora logoFileName na contagem de fotos distintas e aceita overflow-x: clip", () => {
+    const html = buildValidHybridPreviewHtml({
+      bodyExtra: `<img src="fotos/logo.png" alt="logo">`,
+    })
+      .replace("overflow-x: hidden;", "overflow-x: clip;")
+      .replace('src="fotos/foto-03.jpg"', 'src="fotos/logo.png"');
+    const base = { requirePhotos: true, availablePhotosCount: 5 };
+    // Sem logoFileName: foto-01.jpg, foto-02.jpg e logo.png somam 3 arquivos distintos => passa
+    expect(scanHtmlStatic(html, base).map((v) => v.code)).not.toContain("missing-real-photos");
+    // Com logoFileName: logo.png é excluído => sobram apenas 2 fotos reais => reprova
+    expect(scanHtmlStatic(html, { ...base, logoFileName: "fotos/logo.png" }).map((v) => v.code)).toContain(
+      "missing-real-photos"
+    );
+    expect(scanHtmlStatic(html, { ...base, logoFileName: "logo.png" }).map((v) => v.code)).toContain(
+      "missing-real-photos"
+    );
+
+    const correction = buildQualityCorrectionPrompt(
+      [{ code: "missing-real-photos", message: "Poucas fotos" }],
+      1,
+      2
+    );
+    expect(correction).toContain("overflow-x: clip");
+    expect(correction).toContain("html.has-motion");
+    expect(correction).toContain("prefers-reduced-motion");
   });
 
   it("resolveOpenCodeTimeoutMs usa 480s/240s configuráveis e killProcessTree encerra grupo de processos sem zumbis", () => {

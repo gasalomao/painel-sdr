@@ -1228,11 +1228,23 @@ export async function processSingleLeadPreview(
 
     await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
-    // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + WhatsApp + TXT)
-    const workspace = await provisionLeadWorkspace({ lead, supabaseClient: db });
+    // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + marca/logo + WhatsApp + TXT)
+    const brandAnalysisModelRef =
+      autonomousModels.qaModelRef ||
+      autonomousModels.smallModelRef ||
+      autonomousModels.buildModelRef ||
+      undefined;
+    const workspace = await provisionLeadWorkspace({
+      lead,
+      supabaseClient: db,
+      brandAnalysisModelRef,
+    });
     workspaceDir = workspace.workspaceDir;
-    console.log(`[autonomous-worker] #${leadId} Workspace montado: ${workspace.photosCount} fotos em ${workspace.workspaceDir}`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) baixadas + contexto do WhatsApp estruturado`, "info", undefined, db);
+    const brandNote = workspace.brandIdentity
+      ? `logo=${workspace.brandIdentity.logo.found ? `${workspace.brandIdentity.logo.fileName} (${workspace.brandIdentity.logo.treatment})` : "tipográfica"}, paleta=${workspace.brandIdentity.palette.source}/${workspace.brandIdentity.palette.mode} (${workspace.brandIdentity.palette.seedHex})`
+      : "paleta padrão";
+    console.log(`[autonomous-worker] #${leadId} Workspace montado: ${workspace.photosCount} fotos em ${workspace.workspaceDir} | ${brandNote}`);
+    await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) + marca analisada (${brandNote})`, "info", undefined, db);
 
     // 3. Executa OpenCode CLI headless com a Skill Impeccable (reaproveitando HTML em retry quando existir)
     const execHeartbeat = new Date().toISOString();
