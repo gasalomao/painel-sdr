@@ -55,6 +55,8 @@ export interface ProvisionWorkspaceOptions {
   ) => Promise<void> | void;
   themePreference?: WorkspaceThemePreference;
   extraNote?: string;
+  /** Sinal de abortamento externo para interromper coleta/análise se o job for cancelado. */
+  signal?: AbortSignal;
 }
 
 export interface ProvisionWorkspaceResult {
@@ -76,6 +78,46 @@ const MAX_LOGO_DATA_URL_BYTES = 35 * 1024;
 
 function getErrMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err ?? "");
+}
+
+function throwIfProvisionAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const err = new Error(
+    typeof reason === "string" && reason.trim()
+      ? reason.trim()
+      : "Provisionamento de workspace abortado.",
+  );
+  err.name = "AbortError";
+  throw err;
+}
+
+function countValidLeadPhotos(rawPhotos: unknown): number {
+  let list: unknown[] = [];
+  if (Array.isArray(rawPhotos)) {
+    list = rawPhotos;
+  } else if (typeof rawPhotos === "string" && rawPhotos.trim().startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(rawPhotos);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const seen = new Set<string>();
+  for (const item of list) {
+    const url =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item === "object" && typeof (item as { url?: unknown }).url === "string"
+          ? String((item as { url: string }).url).trim()
+          : "";
+    if (url && /^https?:\/\//i.test(url)) {
+      seen.add(url);
+    }
+  }
+  return seen.size;
 }
 
 function sanitizeXmlBlockContent(raw: string, tagName: string): string {
@@ -297,7 +339,9 @@ export async function provisionLeadWorkspace(
     maxPhotos = 120,
     customWorkspaceDir,
     skipLiveScrape = process.env.NODE_ENV === "test",
+    signal,
   } = opts;
+  throwIfProvisionAborted(signal);
   const leadId = lead.id ? String(lead.id) : `lead-${Date.now()}`;
   const dbClient = opts.supabaseClient || supabaseAdmin;
 
@@ -351,9 +395,15 @@ export async function provisionLeadWorkspace(
   }
 
   // 2. Extração completa de dados e fotos do Google Maps via Kit Site (RPC hspqX até 120 fotos).
-  // NUNCA pular apenas porque validPhotos.length >= 5; só pula se o kit completo já foi coletado.
+  // NUNCA pular apenas porque validPhotos.length >= 5; e NUNCA considerar colhido quando o DB tem 0–1 foto
+  // (exceto se o próprio Google Maps declarou total_photo_count === 1), evitando envenenamento permanente.
+  throwIfProvisionAborted(signal);
   let scraped = null;
-  const alreadyHarvested = Boolean(leadBd.maps_kit_harvested_at || leadBd._mapsKitEnrichedAt);
+  const dbPhotosCount = countValidLeadPhotos(lead.photos);
+  const declaredLeadTotalPhotos = Number(lead.total_photo_count);
+  const hasHarvestMarker = Boolean(leadBd.maps_kit_harvested_at || leadBd._mapsKitEnrichedAt);
+  const alreadyHarvested =
+    hasHarvestMarker && (dbPhotosCount >= 2 || declaredLeadTotalPhotos === 1);
 
   if (!skipLiveScrape && !alreadyHarvested && (lead.maps_url || lead.nome_negocio)) {
     try {
@@ -372,6 +422,8 @@ export async function provisionLeadWorkspace(
     }
   }
 
+  throwIfProvisionAborted(signal);
+
   const leadWithProfile: Record<string, unknown> = resolvedProfilePicUrl
     ? { ...lead, profilePicUrl: resolvedProfilePicUrl }
     : lead;
@@ -379,39 +431,73 @@ export async function provisionLeadWorkspace(
   // Mescla dados do Lead (Maps + Instagram + WhatsApp + CRM) com os dados capturados pelo Kit Site
   const enrichedData = mergeMapsKitData(leadWithProfile, scraped);
 
-  // Persiste marcador maps_kit_harvested_at e fotos atualizadas em leads_extraidos
-  // usando patchLeadBusinessDetails (leitura fresca) para evitar race condition em business_details
+  // Persiste marcador maps_kit_harvested_at SOMENTE quando o scrape trouxe acervo confiável
+  // (scraped.photos.length >= 2 || scraped.totalPhotoCount === 1). Se voltou 0–1 foto sem confirmação
+  // de que o lugar só possui 1 foto, atualiza `photos` apenas se melhorou e não trava futuras tentativas.
   if (scraped && lead.id && dbClient) {
     try {
-      const harvestedIso = new Date().toISOString();
-      const photosUpdateQuery = dbClient
-        .from("leads_extraidos")
-        .update({
-          photos: enrichedData.fotosUrls,
-          total_photo_count: enrichedData.totalFotosDeclarado || enrichedData.fotosUrls.length,
-        })
-        .eq("id", lead.id);
-      if (clientId) {
-        await photosUpdateQuery.eq("client_id", clientId);
-        await patchLeadBusinessDetails(
-          lead.id as string | number,
-          clientId,
-          (current) => ({
-            ...current,
-            maps_kit_harvested_at: harvestedIso,
-            _mapsKitEnrichedAt: harvestedIso,
-            ...(scraped.about ? { about: scraped.about } : {}),
-            ...(scraped.services?.length ? { services: scraped.services } : {}),
-          }),
-          { supabase: dbClient }
-        );
+      const scrapedPhotosCount = Array.isArray(scraped.photos) ? scraped.photos.length : 0;
+      const scrapedTotalPhotoCount =
+        typeof scraped.totalPhotoCount === "number" && Number.isFinite(scraped.totalPhotoCount)
+          ? scraped.totalPhotoCount
+          : null;
+      const isReliableHarvest = scrapedPhotosCount >= 2 || scrapedTotalPhotoCount === 1;
+      const improvedPhotos = enrichedData.fotosUrls.length > dbPhotosCount;
+
+      if (isReliableHarvest || improvedPhotos) {
+        const photosUpdateQuery = dbClient
+          .from("leads_extraidos")
+          .update({
+            photos: enrichedData.fotosUrls,
+            total_photo_count: enrichedData.totalFotosDeclarado || enrichedData.fotosUrls.length,
+          })
+          .eq("id", lead.id);
+        if (clientId) {
+          await photosUpdateQuery.eq("client_id", clientId);
+        } else {
+          await photosUpdateQuery;
+        }
+      }
+
+      if (isReliableHarvest) {
+        if (clientId) {
+          const harvestedIso = new Date().toISOString();
+          await patchLeadBusinessDetails(
+            lead.id as string | number,
+            clientId,
+            (current) => ({
+              ...current,
+              maps_kit_harvested_at: harvestedIso,
+              _mapsKitEnrichedAt: harvestedIso,
+              ...(scraped.about ? { about: scraped.about } : {}),
+              ...(scraped.services?.length ? { services: scraped.services } : {}),
+            }),
+            { supabase: dbClient }
+          );
+        }
       } else {
-        await photosUpdateQuery;
+        console.warn(
+          `[workspace-provisioner] ⚠️ Kit Site retornou apenas ${scrapedPhotosCount} foto(s) (totalPhotoCount=${scrapedTotalPhotoCount ?? "desconhecido"}) para lead #${leadId}; mantendo maps_kit_harvested_at sem marcação para permitir nova coleta futura.`
+        );
+        if (clientId && (scraped.about || scraped.services?.length)) {
+          await patchLeadBusinessDetails(
+            lead.id as string | number,
+            clientId,
+            (current) => ({
+              ...current,
+              ...(scraped.about ? { about: scraped.about } : {}),
+              ...(scraped.services?.length ? { services: scraped.services } : {}),
+            }),
+            { supabase: dbClient }
+          );
+        }
       }
     } catch (upErr: unknown) {
       console.warn("[workspace-provisioner] Aviso ao atualizar lead com fotos do kit:", getErrMessage(upErr));
     }
   }
+
+  throwIfProvisionAborted(signal);
 
   // 3. Download paralelo das fotos (Maps + IG + WA) com deduplicação SHA-256 e otimização web
   const downloadedPhotos = await downloadAllPlacePhotos(
@@ -502,6 +588,7 @@ export async function provisionLeadWorkspace(
       : ramoNegocio;
 
   // 4.5 Analisa marca/logo real e deriva paleta OKLCH + WCAG AA antes de gerar AGENTS.md / DESIGN.md
+  throwIfProvisionAborted(signal);
   await notifyStage("brand_palette", "running", "Analisando logo e calibrando paleta WCAG AA...");
   const useChromiumForBrand = !skipLiveScrape && process.env.NODE_ENV !== "test";
   const rawBrandIdentity = await analyzeBrandIdentity({
@@ -511,7 +598,9 @@ export async function provisionLeadWorkspace(
     skipVision: opts.skipBrandVision ?? skipLiveScrape,
     useChromium: useChromiumForBrand,
     niche: leadRamoNegocio,
+    signal,
   });
+  throwIfProvisionAborted(signal);
   const brandIdentity = applyThemePreferenceToBrandIdentity(
     rawBrandIdentity,
     opts.themePreference,
@@ -604,18 +693,20 @@ export async function provisionLeadWorkspace(
   await fs.writeFile(designMdPath, designMdContent, "utf-8");
 
   // 8. Garante que APENAS a skill impeccable do OpenCode esteja disponível dentro do workspace
+  throwIfProvisionAborted(signal);
   await ensureWorkspaceOpencode(baseDir);
 
-  // Atualiza banco com insights minerados
+  // Atualiza banco com insights minerados (nunca sobrescreve após abortamento/cancelamento)
+  throwIfProvisionAborted(signal);
   if (lead.id && dbClient) {
     try {
       const updateQuery = dbClient
         .from("leads_extraidos")
         .update({
           previa_whatsapp_insights: insights,
-          previa_status: "GERANDO_WORKSPACE",
         })
-        .eq("id", lead.id);
+        .eq("id", lead.id)
+        .eq("previa_status", "GERANDO_WORKSPACE");
       if (clientId) {
         await updateQuery.eq("client_id", clientId);
       } else {

@@ -26,8 +26,57 @@ export type UnifiedModel = {
   description?: string;
   provider: "gemini" | "openrouter" | "gateway" | "combo" | "nvidia";
   supportsTools: boolean;
+  supportsVision: boolean;
   isFreeEndpoint?: boolean;
 };
+
+const KNOWN_MULTIMODAL_MODEL_RE =
+  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1)(?:$|[\/\-_:.])/i;
+
+const KNOWN_NON_VISION_MODEL_RE =
+  /(?:baidu\/ernie-5\.5-flash-preview|\b(embedding|embed|rerank|aqa|tts|stt|whisper|deepseek-chat|deepseek-reasoner|ds_internal)\b)/i;
+
+function extractRawInputModalities(model: unknown): string[] | undefined {
+  if (!model || typeof model !== "object") return undefined;
+  const rec = model as {
+    inputModalities?: unknown;
+    architecture?: { input_modalities?: unknown };
+  };
+  const direct = rec.inputModalities;
+  if (Array.isArray(direct)) return direct.map(String);
+  const arch = rec.architecture?.input_modalities;
+  if (Array.isArray(arch)) return arch.map(String);
+  return undefined;
+}
+
+function resolveSupportsVision(
+  provider: UnifiedModel["provider"],
+  rawId: string,
+  inputModalities?: string[],
+): boolean {
+  const cleanId = (rawId || "").trim();
+  if (!cleanId) return false;
+  if (KNOWN_NON_VISION_MODEL_RE.test(cleanId)) return false;
+
+  if (Array.isArray(inputModalities) && inputModalities.length > 0) {
+    return inputModalities.some((mod) => mod.trim().toLowerCase() === "image");
+  }
+
+  if (provider === "gemini") {
+    return true;
+  }
+
+  if (provider === "combo") {
+    return true;
+  }
+
+  if (provider === "openrouter") {
+    return KNOWN_MULTIMODAL_MODEL_RE.test(cleanId);
+  }
+
+  // Gateway e NVIDIA nem sempre expõem `architecture.input_modalities` em `/models`
+  return KNOWN_MULTIMODAL_MODEL_RE.test(cleanId);
+}
 
 async function listGemini(apiKey: string): Promise<UnifiedModel[]> {
   try {
@@ -51,6 +100,7 @@ async function listGemini(apiKey: string): Promise<UnifiedModel[]> {
           description: m.description,
           provider: "gemini" as const,
           supportsTools: true,       // todos os Gemini generateContent suportam tools.
+          supportsVision: resolveSupportsVision("gemini", rawId),
         };
       });
   } catch {
@@ -133,45 +183,57 @@ export async function GET(req: NextRequest) {
               if (aFree !== bFree) return aFree ? -1 : 1;
               return a.name.localeCompare(b.name, "pt-BR");
             });
-            return sorted.map((m): UnifiedModel => ({
-              id: formatModelRef("openrouter", m.id),
-              rawId: m.id,
-              name: m.name,
-              description: m.description,
-              provider: "openrouter",
-              supportsTools: m.supportsTools,
-              isFreeEndpoint: m.isFree,
-            }));
+            return sorted.map((m): UnifiedModel => {
+              const modalities = extractRawInputModalities(m);
+              return {
+                id: formatModelRef("openrouter", m.id),
+                rawId: m.id,
+                name: m.name,
+                description: m.description,
+                provider: "openrouter",
+                supportsTools: m.supportsTools,
+                supportsVision: resolveSupportsVision("openrouter", m.id, modalities),
+                isFreeEndpoint: m.isFree,
+              };
+            });
           })
         : Promise.resolve([] as UnifiedModel[]),
       gatewayConfigured
         ? listAvailableGatewayModels().then((list) => {
             // Com mais de uma conta conectada, mostra de qual conexão é o modelo.
             const multi = new Set(list.map((m) => m.endpointId)).size > 1;
-            return list.map((m): UnifiedModel => ({
-              id: formatModelRef("gateway", m.id),
-              rawId: m.id,
-              name: m.name,
-              description: [
-                m.ownedBy ? `Conta/assinatura · ${m.ownedBy}` : "Conta/assinatura",
-                multi && m.endpointLabel ? m.endpointLabel : null,
-              ].filter(Boolean).join(" · "),
-              provider: "gateway",
-              supportsTools: m.supportsTools,
-            }));
+            return list.map((m): UnifiedModel => {
+              const modalities = extractRawInputModalities(m);
+              return {
+                id: formatModelRef("gateway", m.id),
+                rawId: m.id,
+                name: m.name,
+                description: [
+                  m.ownedBy ? `Conta/assinatura · ${m.ownedBy}` : "Conta/assinatura",
+                  multi && m.endpointLabel ? m.endpointLabel : null,
+                ].filter(Boolean).join(" · "),
+                provider: "gateway",
+                supportsTools: m.supportsTools,
+                supportsVision: resolveSupportsVision("gateway", m.id, modalities),
+              };
+            });
           })
         : Promise.resolve([] as UnifiedModel[]),
       nvidiaKey
         ? listAvailableNvidiaModels().then((list) =>
-            list.map((m): UnifiedModel => ({
-              id: formatModelRef("nvidia", m.id),
-              rawId: m.id,
-              name: m.name,
-              description: m.description || "NVIDIA NIM AI Foundation Endpoint",
-              provider: "nvidia",
-              supportsTools: m.supportsTools,
-              isFreeEndpoint: m.isFreeEndpoint,
-            }))
+            list.map((m): UnifiedModel => {
+              const modalities = extractRawInputModalities(m);
+              return {
+                id: formatModelRef("nvidia", m.id),
+                rawId: m.id,
+                name: m.name,
+                description: m.description || "NVIDIA NIM AI Foundation Endpoint",
+                provider: "nvidia",
+                supportsTools: m.supportsTools,
+                supportsVision: resolveSupportsVision("nvidia", m.id, modalities),
+                isFreeEndpoint: m.isFreeEndpoint,
+              };
+            })
           )
         : Promise.resolve([] as UnifiedModel[]),
     ]);
@@ -185,6 +247,7 @@ export async function GET(req: NextRequest) {
           "Avalia sozinho o catálogo ao vivo (OpenRouter + NVIDIA + Gateway) e escolhe o modelo gratuito mais inteligente e saudável",
         provider: "combo",
         supportsTools: true,
+        supportsVision: true,
         isFreeEndpoint: true,
       },
       {
@@ -195,6 +258,7 @@ export async function GET(req: NextRequest) {
           "Escolhe em tempo real o modelo gratuito instruct mais rápido e econômico, sem gasto oculto com thinking",
         provider: "combo",
         supportsTools: true,
+        supportsVision: true,
         isFreeEndpoint: true,
       },
     ];
@@ -208,6 +272,7 @@ export async function GET(req: NextRequest) {
         description: c.description || `${c.models.length} modelos em cascata resiliente`,
         provider: "combo" as const,
         supportsTools: true,
+        supportsVision: resolveSupportsVision("combo", c.id),
       })),
     ];
 

@@ -28,16 +28,47 @@ const nextConfig: NextConfig = {
   // Evita que o tracer standalone varra diretórios auxiliares/pesados do repositório
   // que não pertencem ao servidor Next (migrations ficam embutidas em setup-sql.ts,
   // docs/scripts/services/.whisper são fora do runtime traced). sandbox/ é mantido.
-  // O tracer do Turbopack segue puppeteer-extra -> merge-deep -> clone-deep@0.2.4
-  // mas deixa de fora o closure hoisted desse pacote legado (require lazy via
-  // lazy-cache). Sem isso o scraper quebra em runtime no container com
-  // "Cannot find module 'is-plain-object'". Globais abaixo são resolvidos a
-  // partir da raiz do projeto e incluídos em todos os traces de servidor.
+  // O tracer do Turbopack (@vercel/nft) segue apenas imports estáticos e deixa de fora:
+  // 1) o closure lazy-cache de merge-deep -> clone-deep / shallow-clone (is-plain-object, isobject, is-extendable, mixin-object...)
+  // 2) as evasions e plugins carregados dinamicamente por puppeteer-extra em `.launch()`
+  //    (puppeteer-extra-plugin-stealth/evasions/*, user-preferences, user-data-dir + nested fs-extra + rimraf/glob).
+  // Globais abaixo são resolvidos a partir da raiz do projeto e incluídos nos traces standalone.
   outputFileTracingIncludes: {
     "**": [
       "./node_modules/merge-deep/**",
       "./node_modules/is-plain-object/**",
       "./node_modules/isobject/**",
+      "./node_modules/is-extendable/**",
+      "./node_modules/mixin-object/**",
+      "./node_modules/arr-union/**",
+      "./node_modules/for-own/**",
+      "./node_modules/for-in/**",
+      "./node_modules/kind-of/**",
+      "./node_modules/is-buffer/**",
+      "./node_modules/lazy-cache/**",
+      "./node_modules/puppeteer-extra/**",
+      "./node_modules/puppeteer-extra-plugin/**",
+      "./node_modules/puppeteer-extra-plugin-stealth/**",
+      "./node_modules/puppeteer-extra-plugin-user-preferences/**",
+      "./node_modules/puppeteer-extra-plugin-user-data-dir/**",
+      "./node_modules/graceful-fs/**",
+      "./node_modules/jsonfile/**",
+      "./node_modules/universalify/**",
+      "./node_modules/rimraf/**",
+      "./node_modules/glob/**",
+      "./node_modules/fs.realpath/**",
+      "./node_modules/inflight/**",
+      "./node_modules/inherits/**",
+      "./node_modules/minimatch/**",
+      "./node_modules/brace-expansion/**",
+      "./node_modules/balanced-match/**",
+      "./node_modules/concat-map/**",
+      "./node_modules/once/**",
+      "./node_modules/wrappy/**",
+      "./node_modules/path-is-absolute/**",
+      "./node_modules/deepmerge/**",
+      "./node_modules/debug/**",
+      "./node_modules/ms/**",
     ],
   },
   outputFileTracingExcludes: {
@@ -78,7 +109,10 @@ const nextConfig: NextConfig = {
   serverExternalPackages: [
     "puppeteer-core",
     "puppeteer-extra",
+    "puppeteer-extra-plugin",
     "puppeteer-extra-plugin-stealth",
+    "puppeteer-extra-plugin-user-preferences",
+    "puppeteer-extra-plugin-user-data-dir",
   ],
   // Otimização de bundle e redução de pico de memória no build (especialmente em VPS Docker).
   experimental: {

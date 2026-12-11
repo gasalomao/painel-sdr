@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import net from "node:net";
 import zlib from "node:zlib";
 import JSZip from "jszip";
+import { isPrivateOrLocalHost } from "@/lib/url-guard";
 import {
   collectRecentInstagramPostsForKit,
   INSTAGRAM_RECENT_MAX_AGE_DAYS,
@@ -284,28 +285,49 @@ export function isGooglePlacePhotoUrl(rawUrl: string | null | undefined): boolea
 }
 
 /**
- * Chave canônica da foto (sem sufixos de redimensionamento `=w...` ou `=s...`)
- * para deduplicar a mesma imagem capturada em resoluções diferentes.
+ * Chave canônica da foto (sem sufixos de redimensionamento `=w...` ou `=s...` no pathname)
+ * para deduplicar a mesma imagem capturada em resoluções diferentes, SEM mutilar a URL original.
  */
 export function getGooglePhotoBaseKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   const normalized = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
-  if (normalized.includes("googleusercontent.com") || normalized.includes("ggpht.com")) {
-    return normalized.split("=")[0];
-  }
   try {
     const parsed = new URL(normalized);
+    const hostLower = parsed.hostname.toLowerCase();
+    if (hostLower.includes("googleusercontent.com") || hostLower.includes("ggpht.com")) {
+      const pathWithoutSize = parsed.pathname.split("=")[0];
+      return `${parsed.origin}${pathWithoutSize}`;
+    }
     parsed.searchParams.delete("w");
     parsed.searchParams.delete("h");
     return parsed.toString();
   } catch {
+    if (normalized.includes("googleusercontent.com") || normalized.includes("ggpht.com")) {
+      return normalized.split("?")[0].split("=")[0];
+    }
     return normalized;
   }
 }
 
 /**
+ * Indica se uma URL do Google Photos / Maps possui parâmetros de assinatura/redimensionamento
+ * (ex.: `=w...`, `=s...` ou query string) — útil para preferir a versão intacta sobre uma podada.
+ */
+function hasSignedOrSizedGoogleParams(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed.startsWith("//") ? `https:${trimmed}` : trimmed);
+    return parsed.pathname.includes("=") || Boolean(parsed.search);
+  } catch {
+    return trimmed.includes("=") || trimmed.includes("?");
+  }
+}
+
+/**
  * Gera URLs candidatas em alta resolução para uma foto do Google Maps,
- * em ordem de prioridade (alta resolução -> resolução média -> URL original).
+ * preservando URLs assinadas (`/gps-cs-s/` ou com query string) para nunca
+ * quebrar o download com HTTP 400/403.
  */
 export function toHighResGooglePhotoUrls(rawUrl: string): string[] {
   const rawTrimmed = rawUrl.trim();
@@ -313,16 +335,74 @@ export function toHighResGooglePhotoUrls(rawUrl: string): string[] {
   const trimmed = rawTrimmed.startsWith("//") ? `https:${rawTrimmed}` : rawTrimmed;
 
   if (trimmed.includes("googleusercontent.com") || trimmed.includes("ggpht.com")) {
-    const base = trimmed.split("=")[0];
+    let basePathUrl = trimmed.split("?")[0].split("=")[0];
+    let search = "";
+    let isSignedGpsUrl = /\/gps-cs-s\//i.test(trimmed);
+    let hasQuery = false;
+    let hasInlineSizeParam = false;
+    let declaredMaxDim = 0;
+    let hasExtraSignedFlags = false;
+
+    try {
+      const parsed = new URL(trimmed);
+      const eqIdx = parsed.pathname.indexOf("=");
+      const pathWithoutSize = eqIdx >= 0 ? parsed.pathname.slice(0, eqIdx) : parsed.pathname;
+      const sizeSuffix = eqIdx >= 0 ? parsed.pathname.slice(eqIdx + 1) : "";
+      basePathUrl = `${parsed.origin}${pathWithoutSize}`;
+      search = parsed.search;
+      hasQuery = Boolean(search);
+      isSignedGpsUrl = /\/gps-cs-s\//i.test(pathWithoutSize);
+      hasInlineSizeParam = eqIdx >= 0;
+      if (sizeSuffix) {
+        const dims = Array.from(sizeSuffix.matchAll(/(?:^|-)([whs])(\d{2,5})(?=-|$)/gi)).map((m) => Number(m[2]));
+        if (dims.length > 0) declaredMaxDim = Math.max(...dims);
+        hasExtraSignedFlags = /(?:^|-)(?:rp|mo|br\d+|pd|rj)(?=-|$)/i.test(sizeSuffix);
+      }
+    } catch {
+      hasInlineSizeParam = trimmed.includes("=");
+    }
+
+    const withSearch = (suffix: string) => `${basePathUrl}${suffix}${search}`;
+
+    if (isSignedGpsUrl) {
+      // URLs `/gps-cs-s/` são assinadas pelo Google Maps e frequentemente rejeitam
+      // reescritas arbitrárias com HTTP 400/403 (principalmente quando têm query ou flags).
+      // Mantemos a URL assinada intacta antes (quando já é alta/assinada por query/flags)
+      // ou imediatamente ao lado dos candidatos high-res.
+      const keepOriginalFirst = hasQuery || declaredMaxDim >= 800 || hasExtraSignedFlags;
+      const candidates = keepOriginalFirst
+        ? [
+            trimmed,
+            withSearch("=w1600-h1200-k-no"),
+            withSearch("=s1600-k-no"),
+            withSearch("=w1200-h900-k-no"),
+            withSearch("=s1200"),
+            withSearch("=w800-h600-k-no"),
+            withSearch("=s1024"),
+            withSearch(""),
+          ]
+        : [
+            withSearch("=w1600-h1200-k-no"),
+            withSearch("=s1600-k-no"),
+            ...(hasInlineSizeParam || hasQuery ? [trimmed] : []),
+            withSearch("=w1200-h900-k-no"),
+            withSearch("=s1200"),
+            withSearch("=w800-h600-k-no"),
+            withSearch("=s1024"),
+            withSearch(""),
+          ];
+      return Array.from(new Set(candidates));
+    }
+
     const candidates = [
-      `${base}=w1600-h1200-k-no`,
-      `${base}=s1600-k-no`,
-      `${base}=w1200-h900-k-no`,
-      `${base}=s1200`,
-      `${base}=w800-h600-k-no`,
-      ...(trimmed.includes("=") ? [trimmed] : []),
-      `${base}=s1024`,
-      base,
+      withSearch("=w1600-h1200-k-no"),
+      withSearch("=s1600-k-no"),
+      withSearch("=w1200-h900-k-no"),
+      withSearch("=s1200"),
+      withSearch("=w800-h600-k-no"),
+      ...(hasInlineSizeParam || hasQuery ? [trimmed] : []),
+      withSearch("=s1024"),
+      withSearch(""),
     ];
     return Array.from(new Set(candidates));
   }
@@ -722,17 +802,32 @@ export function mergeMapsKitData(
     asNonEmptyString(bd.whatsapp_profile_pic),
   ].filter(Boolean);
 
-  const seenPhotoKeys = new Set<string>();
+  const seenPhotoKeyToIndex = new Map<string, number>();
   const fotosUrls: string[] = [];
   const photoOriginByUrl: Record<string, PhotoOrigin> = {};
 
   const pushPhotoCandidate = (url: string, origin: PhotoOrigin, validateGoogleOnly: boolean) => {
-    if (fotosUrls.length >= 120) return;
     const valid = validateGoogleOnly ? isGooglePlacePhotoUrl(url) : isSafeExternalPhotoUrl(url);
     if (!valid) return;
     const key = validateGoogleOnly ? getGooglePhotoBaseKey(url) : url.split("#")[0];
-    if (seenPhotoKeys.has(key)) return;
-    seenPhotoKeys.add(key);
+    const existingIdx = seenPhotoKeyToIndex.get(key);
+    if (existingIdx !== undefined) {
+      // Se a versão anterior era uma URL podada sem `=`/`?` e a nova preserva assinatura/parâmetros, promove-a.
+      const prevUrl = fotosUrls[existingIdx];
+      if (
+        validateGoogleOnly &&
+        prevUrl &&
+        !hasSignedOrSizedGoogleParams(prevUrl) &&
+        hasSignedOrSizedGoogleParams(url)
+      ) {
+        fotosUrls[existingIdx] = url;
+        delete photoOriginByUrl[prevUrl];
+        photoOriginByUrl[url] = origin;
+      }
+      return;
+    }
+    if (fotosUrls.length >= 120) return;
+    seenPhotoKeyToIndex.set(key, fotosUrls.length);
     fotosUrls.push(url);
     photoOriginByUrl[url] = origin;
   };
@@ -1204,6 +1299,505 @@ export function findChromeExecutable(): string | undefined {
   return undefined;
 }
 
+const GOOGLE_MAPS_DIRECT_HOST_RE =
+  /^(?:maps\.app\.goo\.gl|maps\.google\.(?:com(?:\.[a-z]{2})?|[a-z]{2,3}))$/i;
+const GOOGLE_MAPS_ROOT_HOST_RE =
+  /^(?:(?:www\.)?google\.(?:com(?:\.[a-z]{2})?|[a-z]{2,3})|(?:www\.)?goo\.gl)$/i;
+const GOOGLE_CONSENT_HOST_RE = /^consent\.google\.(?:com(?:\.[a-z]{2})?|[a-z]{2,3})$/i;
+
+const GOOGLE_PHOTO_RAW_TEXT_RE =
+  /(?:https?:)?(?:\\\/\\\/|\/\/)(?:lh\d+|geo\d+)\.(?:googleusercontent|ggpht)\.com(?:\\\/|\/)(?:p|gps-cs-s|gps-cs|gps-proxy|ci|geougc|places)(?:\\\/|\/)[A-Za-z0-9_-]+(?:(?:\\\/|\/)[A-Za-z0-9_.-]+)*(?:(?:\\u003d|\\x3d|=)[A-Za-z0-9_.,-]+)*(?:(?:\\u003f|\\x3f|\?)(?:[A-Za-z0-9_.,~:@/%+-]|\\u0026|\\x26|&|\\u003d|\\x3d|=)+)?/gi;
+
+/**
+ * Valida se uma URL pertence estritamente a um host oficial do Google Maps
+ * (HTTPS obrigatório, sem credenciais/porta customizada, bloqueando IPs e hosts privados/locais).
+ */
+export function isSafeOfficialGoogleMapsUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port) return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (!host || isPrivateOrLocalHostname(host) || isPrivateOrLocalHost(host) || net.isIP(host) !== 0) {
+      return false;
+    }
+    if (GOOGLE_MAPS_DIRECT_HOST_RE.test(host)) return true;
+    if (GOOGLE_MAPS_ROOT_HOST_RE.test(host)) {
+      const pathname = parsed.pathname.toLowerCase();
+      return pathname === "/maps" || pathname.startsWith("/maps/");
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Identifica shortlinks oficiais do Google Maps (`maps.app.goo.gl/...` ou `goo.gl/maps/...`).
+ */
+export function isGoogleMapsShortlinkUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (host === "maps.app.goo.gl") return true;
+    if (host === "goo.gl" || host === "www.goo.gl") {
+      const pathname = parsed.pathname.toLowerCase();
+      return pathname === "/maps" || pathname.startsWith("/maps/");
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Anexa `hl=<lang>` com segurança via `new URL(...)` sem duplicar nem corromper query/fragmento.
+ */
+export function appendGoogleMapsLangParam(rawUrl: string, lang = "pt-BR"): string {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.searchParams.has("hl")) {
+      parsed.searchParams.set("hl", lang);
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Normaliza termo de busca fallback do Maps substituindo pipes (`|`) e separadores excessivos por espaço.
+ */
+export function normalizeMapsSearchQuery(
+  nomeNegocio?: string | null,
+  endereco?: string | null
+): string {
+  return [nomeNegocio, endereco]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ")
+    .replace(/\|+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface ExpandGoogleMapsShortlinkResult {
+  url: string;
+  expanded: boolean;
+  blocked: boolean;
+  hops: number;
+  reason?: string;
+}
+
+/**
+ * Expande shortlinks do Google Maps (`maps.app.goo.gl`, `goo.gl/maps`) manualmente
+ * com `redirect: "manual"` (máx. 5 saltos), validando CADA salto contra SSRF
+ * e hosts oficiais Google Maps antes de navegar no Chromium.
+ */
+export async function expandGoogleMapsShortlinkSafe(
+  rawUrl: string,
+  opts?: {
+    fetchImpl?: typeof fetch;
+    maxHops?: number;
+    timeoutMs?: number;
+  }
+): Promise<ExpandGoogleMapsShortlinkResult> {
+  const trimmed = (rawUrl || "").trim();
+  if (!isSafeOfficialGoogleMapsUrl(trimmed)) {
+    return {
+      url: trimmed,
+      expanded: false,
+      blocked: true,
+      hops: 0,
+      reason: "initial_url_not_allowed",
+    };
+  }
+
+  const initialSafeUrl = new URL(trimmed).toString();
+  if (!isGoogleMapsShortlinkUrl(initialSafeUrl)) {
+    return {
+      url: initialSafeUrl,
+      expanded: false,
+      blocked: false,
+      hops: 0,
+    };
+  }
+
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const maxHops = Math.max(1, Math.min(5, Math.floor(opts?.maxHops ?? 5)));
+  const timeoutMs = Math.max(1000, Math.min(20000, Math.floor(opts?.timeoutMs ?? 8000)));
+  const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+  let currentUrl = initialSafeUrl;
+  let hops = 0;
+
+  while (hops < maxHops) {
+    let response: Response;
+    try {
+      response = await fetchImpl(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept-Language": "pt-BR,pt;q=0.9",
+        },
+      });
+    } catch (err) {
+      return {
+        url: currentUrl,
+        expanded: currentUrl !== initialSafeUrl,
+        blocked: false,
+        hops,
+        reason: `fetch_failed:${(err as Error)?.message || "unknown"}`,
+      };
+    }
+
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      // ignora cancelamento do stream
+    }
+
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      break;
+    }
+
+    const locationHeader = response.headers.get("location");
+    if (!locationHeader) {
+      break;
+    }
+
+    let nextUrlObj: URL;
+    try {
+      nextUrlObj = new URL(locationHeader, currentUrl);
+    } catch {
+      return {
+        url: initialSafeUrl,
+        expanded: false,
+        blocked: true,
+        hops,
+        reason: "malformed_redirect_location",
+      };
+    }
+
+    const nextHost = nextUrlObj.hostname.toLowerCase().replace(/\.$/, "");
+    // Se o shortlink cair em consent.google.com?continue=<url_maps>, extrai o destino oficial com segurança
+    if (
+      nextUrlObj.protocol === "https:" &&
+      !nextUrlObj.username &&
+      !nextUrlObj.password &&
+      !nextUrlObj.port &&
+      GOOGLE_CONSENT_HOST_RE.test(nextHost)
+    ) {
+      const continueParam = nextUrlObj.searchParams.get("continue");
+      if (continueParam && isSafeOfficialGoogleMapsUrl(continueParam)) {
+        currentUrl = new URL(continueParam).toString();
+        hops += 1;
+        if (!isGoogleMapsShortlinkUrl(currentUrl)) break;
+        continue;
+      }
+      if (continueParam && !isSafeOfficialGoogleMapsUrl(continueParam)) {
+        return {
+          url: initialSafeUrl,
+          expanded: false,
+          blocked: true,
+          hops,
+          reason: "unsafe_consent_continue_target",
+        };
+      }
+      break;
+    }
+
+    const nextUrlStr = nextUrlObj.toString();
+    if (!isSafeOfficialGoogleMapsUrl(nextUrlStr)) {
+      console.warn("[MAPS-KIT] Redirect bloqueado na expansão de shortlink (anti-SSRF):", nextUrlStr);
+      return {
+        url: initialSafeUrl,
+        expanded: false,
+        blocked: true,
+        hops,
+        reason: "unsafe_redirect_target",
+      };
+    }
+
+    currentUrl = nextUrlStr;
+    hops += 1;
+
+    // Se já chegamos a uma URL canônica `/maps/place/` com coordenadas ou `!1s`, não precisa mais saltos
+    if (!isGoogleMapsShortlinkUrl(currentUrl) && currentUrl.includes("/maps/place/")) {
+      break;
+    }
+  }
+
+  return {
+    url: currentUrl,
+    expanded: currentUrl !== initialSafeUrl,
+    blocked: false,
+    hops,
+  };
+}
+
+/**
+ * Monta URL same-origin para chamadas `batchexecute` do Google Maps (eliminando falhas
+ * de CORS quando a ficha carrega em `www.google.com.br` ou `maps.google.com`),
+ * incluindo `bl` e `f.sid` de `window.WIZ_global_data` quando disponíveis.
+ */
+export function buildMapsBatchExecuteRpcUrl(
+  origin: string,
+  opts?: {
+    rpcId?: string;
+    hl?: string;
+    wizGlobalData?: Record<string, unknown> | null;
+  }
+): string {
+  const safeOrigin = (origin || "").trim() || "https://www.google.com";
+  const url = new URL("/maps/_/MapsWizUi/data/batchexecute", safeOrigin);
+  url.searchParams.set("rpcids", opts?.rpcId || "hspqX");
+  url.searchParams.set("hl", opts?.hl || "pt-BR");
+  url.searchParams.set("rt", "c");
+
+  const wiz = opts?.wizGlobalData;
+  if (wiz && typeof wiz === "object") {
+    const bl = wiz.cfb2h;
+    if (typeof bl === "string" && bl.trim()) {
+      url.searchParams.set("bl", bl.trim());
+    }
+    const fSid = wiz.FdrFJe;
+    if ((typeof fSid === "string" || typeof fSid === "number") && String(fSid).trim()) {
+      url.searchParams.set("f.sid", String(fSid).trim());
+    }
+  }
+
+  return url.toString();
+}
+
+/**
+ * Extrai URLs de fotos reais do Google Maps a partir de texto bruto (HTML, `<script>` ou XHR),
+ * cobrindo todos os prefixos modernos (`/p/`, `/gps-cs-s/`, `/gps-cs/`, `/gps-proxy/`, `/ci/`,
+ * `/geougc/`, `/places/`) e preservando parâmetros/assinaturas intactos.
+ */
+export function extractGooglePhotoUrlsFromRawText(rawText: string): string[] {
+  if (!rawText || (!rawText.includes("googleusercontent.com") && !rawText.includes("ggpht.com"))) {
+    return [];
+  }
+  const matches = rawText.match(GOOGLE_PHOTO_RAW_TEXT_RE);
+  if (!matches) return [];
+
+  const urls: string[] = [];
+  const keyToIndex = new Map<string, number>();
+
+  for (const rawMatch of matches) {
+    let cleaned = rawMatch
+      .replace(/\\u003d|\\x3d/gi, "=")
+      .replace(/\\u0026|\\x26/gi, "&")
+      .replace(/\\u003f|\\x3f/gi, "?")
+      .replace(/\\\//g, "/")
+      .replace(/^["']|["']$/g, "")
+      .trim();
+    if (cleaned.startsWith("//")) cleaned = `https:${cleaned}`;
+    if (!isGooglePlacePhotoUrl(cleaned)) continue;
+
+    const key = getGooglePhotoBaseKey(cleaned);
+    const existingIdx = keyToIndex.get(key);
+    if (existingIdx !== undefined) {
+      const prev = urls[existingIdx];
+      if (prev && !hasSignedOrSizedGoogleParams(prev) && hasSignedOrSizedGoogleParams(cleaned)) {
+        urls[existingIdx] = cleaned;
+      }
+      continue;
+    }
+    keyToIndex.set(key, urls.length);
+    urls.push(cleaned);
+  }
+
+  return urls;
+}
+
+/**
+ * Extrai `hexId` (`0x...:0x...`) e `kgId` (`/g/...`) priorizando estritamente a URL atual
+ * `/maps/place/...!1s0x...:0x...` e respostas `/maps/preview/place`, sem poluição de `/search?tbm=map`.
+ */
+export function extractPlaceIdentifiersFromSources(sources: {
+  currentUrl?: string | null;
+  previewPlaceHexId?: string | null;
+  previewPlaceKgId?: string | null;
+  canonicalUrl?: string | null;
+  html?: string | null;
+}): { hexId: string; kgId: string } {
+  const currentUrl = (sources.currentUrl || "").trim();
+  const canonicalUrl = (sources.canonicalUrl || "").trim();
+  const html = sources.html || "";
+
+  const decodeKg = (raw: string): string => {
+    let value = raw.trim();
+    try {
+      value = decodeURIComponent(value);
+      if (value.includes("%2F") || value.includes("%2f")) {
+        value = decodeURIComponent(value);
+      }
+    } catch {
+      // mantém valor bruto se decode falhar
+    }
+    return value;
+  };
+
+  const urlHexMatch =
+    currentUrl.match(/\/maps\/place\/[^?#]*!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i) ||
+    currentUrl.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i);
+  const canonicalHexMatch = canonicalUrl.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i);
+  const htmlHexMatch =
+    html.match(/!1s(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})/i) ||
+    html.match(/\b(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})\b/i);
+
+  const hexId =
+    urlHexMatch?.[1] ||
+    (sources.previewPlaceHexId || "").trim() ||
+    canonicalHexMatch?.[1] ||
+    htmlHexMatch?.[1] ||
+    "";
+
+  const urlKgMatch = currentUrl.match(/!16s([^!&?#]+)/i);
+  const canonicalKgMatch = canonicalUrl.match(/!16s([^!&?#]+)/i);
+  const htmlKgMatch = html.match(/(\/g\/[a-z0-9_]+)/i);
+
+  const kgId =
+    (urlKgMatch?.[1] ? decodeKg(urlKgMatch[1]) : "") ||
+    (sources.previewPlaceKgId || "").trim() ||
+    (canonicalKgMatch?.[1] ? decodeKg(canonicalKgMatch[1]) : "") ||
+    htmlKgMatch?.[1] ||
+    "";
+
+  return { hexId, kgId };
+}
+
+export interface ParsedHspqXBatchResponse {
+  urls: string[];
+  totalDeclared: number | null;
+  nextCursor: string | null;
+  hadError: boolean;
+  errorReason?: string;
+}
+
+/**
+ * Parser resiliente para respostas `batchexecute` (`rpcids=hspqX`, `rt=c`):
+ * trata prefixo XSSI `)]}'`, tamanhos de chunk, múltiplos envelopes `wrb.fr` e
+ * payloads nulos/erro sem quebrar silenciosamente, preservando URLs assinadas intactas.
+ */
+export function parseHspqXBatchExecuteResponse(rawText: string): ParsedHspqXBatchResponse {
+  if (!rawText || typeof rawText !== "string") {
+    return {
+      urls: [],
+      totalDeclared: null,
+      nextCursor: null,
+      hadError: true,
+      errorReason: "empty_response",
+    };
+  }
+
+  const stripped = rawText.replace(/^\uFEFF?\)\]\}'\s*/, "");
+  const lines = stripped.split(/\r?\n/);
+
+  const urls: string[] = [];
+  const keyToIndex = new Map<string, number>();
+  let totalDeclared: number | null = null;
+  let nextCursor: string | null = null;
+  let foundWrbFr = false;
+  let hadError = false;
+  let errorReason: string | undefined;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("[")) continue;
+
+    let parsedOuter: unknown;
+    try {
+      parsedOuter = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsedOuter)) continue;
+
+    for (const envelope of parsedOuter) {
+      if (!Array.isArray(envelope) || envelope[0] !== "wrb.fr") continue;
+      if (typeof envelope[1] === "string" && envelope[1] && envelope[1] !== "hspqX") continue;
+      foundWrbFr = true;
+
+      const innerRaw = envelope[2];
+      if (typeof innerRaw !== "string" || !innerRaw.trim()) {
+        hadError = true;
+        errorReason =
+          envelope[5] !== undefined && envelope[5] !== null
+            ? `rpc_error:${JSON.stringify(envelope[5]).slice(0, 180)}`
+            : "null_wrb_payload";
+        continue;
+      }
+
+      let parsedInner: unknown;
+      try {
+        parsedInner = JSON.parse(innerRaw);
+      } catch (err) {
+        hadError = true;
+        errorReason = `inner_json_parse_error:${(err as Error)?.message || "invalid"}`;
+        continue;
+      }
+
+      if (!Array.isArray(parsedInner)) {
+        hadError = true;
+        errorReason = "unexpected_inner_structure";
+        continue;
+      }
+
+      if (typeof parsedInner[1] === "number" && parsedInner[1] > 0 && !totalDeclared) {
+        totalDeclared = parsedInner[1];
+      }
+
+      const items = Array.isArray(parsedInner[0]) ? parsedInner[0] : [];
+      for (const item of items) {
+        const rawUrl =
+          Array.isArray(item) && Array.isArray(item[6]) && typeof item[6][0] === "string"
+            ? item[6][0]
+            : Array.isArray(item) && typeof item[6] === "string"
+              ? item[6]
+              : null;
+        if (!rawUrl || !rawUrl.trim()) continue;
+        const clean = rawUrl.trim().startsWith("//") ? `https:${rawUrl.trim()}` : rawUrl.trim();
+        if (!isGooglePlacePhotoUrl(clean)) continue;
+        const key = getGooglePhotoBaseKey(clean);
+        const existingIdx = keyToIndex.get(key);
+        if (existingIdx !== undefined) {
+          const prev = urls[existingIdx];
+          if (prev && !hasSignedOrSizedGoogleParams(prev) && hasSignedOrSizedGoogleParams(clean)) {
+            urls[existingIdx] = clean;
+          }
+          continue;
+        }
+        keyToIndex.set(key, urls.length);
+        urls.push(clean);
+      }
+
+      if (typeof parsedInner[5] === "string" && parsedInner[5].trim()) {
+        nextCursor = parsedInner[5].trim();
+      }
+    }
+  }
+
+  if (!foundWrbFr) {
+    hadError = true;
+    errorReason = errorReason || "missing_wrb_fr_envelope";
+  }
+
+  return { urls, totalDeclared, nextCursor, hadError, errorReason };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1262,19 +1856,31 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
 
     // Intercepta respostas de rede do Google Maps (imagens + metadados de fotos XHR + IDs da ficha)
     const networkPhotoUrls: string[] = [];
-    const networkPhotoKeys = new Set<string>();
-    let netHexId = "";
-    let netKgId = "";
+    const networkPhotoKeyToIndex = new Map<string, number>();
+    let previewPlaceHexId = "";
+    let previewPlaceKgId = "";
 
     const recordNetworkPhoto = (raw: string) => {
-      let cleaned = raw.replace(/\\u003d/gi, "=").replace(/\\\//g, "/").replace(/^["']|["']$/g, "").trim();
+      let cleaned = raw
+        .replace(/\\u003d|\\x3d/gi, "=")
+        .replace(/\\u0026|\\x26/gi, "&")
+        .replace(/\\u003f|\\x3f/gi, "?")
+        .replace(/\\\//g, "/")
+        .replace(/^["']|["']$/g, "")
+        .trim();
       if (cleaned.startsWith("//")) cleaned = `https:${cleaned}`;
       if (!isGooglePlacePhotoUrl(cleaned)) return;
       const key = getGooglePhotoBaseKey(cleaned);
-      if (!networkPhotoKeys.has(key)) {
-        networkPhotoKeys.add(key);
-        networkPhotoUrls.push(cleaned);
+      const existingIdx = networkPhotoKeyToIndex.get(key);
+      if (existingIdx !== undefined) {
+        const prev = networkPhotoUrls[existingIdx];
+        if (prev && !hasSignedOrSizedGoogleParams(prev) && hasSignedOrSizedGoogleParams(cleaned)) {
+          networkPhotoUrls[existingIdx] = cleaned;
+        }
+        return;
       }
+      networkPhotoKeyToIndex.set(key, networkPhotoUrls.length);
+      networkPhotoUrls.push(cleaned);
     };
 
     page.on("response", async (res: { url: () => string; text: () => Promise<string> }) => {
@@ -1287,31 +1893,28 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
           recordNetworkPhoto(resUrl);
           return;
         }
-        if (
-          resUrl.includes("/maps/preview/place") ||
+        const isPlaceDetailResponse =
+          resUrl.includes("/maps/preview/place") || resUrl.includes("/maps/place/");
+        const isPhotoOrMapsMetadataResponse =
+          isPlaceDetailResponse ||
           resUrl.includes("photometa") ||
           resUrl.includes("GeoPhotoService") ||
-          resUrl.includes("batchexecute") ||
-          resUrl.includes("/search?tbm=map") ||
-          resUrl.includes("/maps/place/")
-        ) {
+          resUrl.includes("batchexecute");
+
+        if (isPhotoOrMapsMetadataResponse) {
           const body = await res.text().catch(() => "");
           if (!body) return;
-          if (!netHexId) {
-            const hm = body.match(/\b(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})\b/i);
-            if (hm) netHexId = hm[1];
-          }
-          if (!netKgId) {
+          // Captura hexId/kgId APENAS de /maps/preview/place ou /maps/place/ (nunca de /search?tbm=map)
+          if (isPlaceDetailResponse) {
+            const hm =
+              body.match(/!1s(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})/i) ||
+              body.match(/\b(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})\b/i);
+            if (hm) previewPlaceHexId = hm[1];
             const km = body.match(/(\/g\/[a-z0-9_]+)/i);
-            if (km) netKgId = km[1];
+            if (km) previewPlaceKgId = km[1];
           }
-          const matches = body.match(
-            /(?:https?:)?(?:\\\/\\\/|\/\/)(?:lh\d+|geo\d+)\.(?:googleusercontent|ggpht)\.com(?:\\\/|\/)(?:p|gps-cs-s|gps-proxy)(?:\\\/|\/)[A-Za-z0-9_-]+(?:(?:\\u003d|=)[A-Za-z0-9_-]+)?/g
-          );
-          if (matches) {
-            for (const m of matches) {
-              recordNetworkPhoto(m);
-            }
+          for (const photoUrl of extractGooglePhotoUrlsFromRawText(body)) {
+            recordNetworkPhoto(photoUrl);
           }
         }
       } catch {
@@ -1333,40 +1936,115 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
     }
 
     const rawMapsUrl = (input.mapsUrl || "").trim();
-    const searchQuery = [input.nomeNegocio, input.endereco].filter(Boolean).join(" ").trim();
+    const searchQuery = normalizeMapsSearchQuery(input.nomeNegocio, input.endereco);
     let targetUrl = "";
     if (rawMapsUrl && /^https?:\/\//i.test(rawMapsUrl)) {
-      targetUrl = rawMapsUrl.includes("hl=")
-        ? rawMapsUrl
-        : `${rawMapsUrl}${rawMapsUrl.includes("?") ? "&" : "?"}hl=pt-BR`;
+      const normalizedInitialUrl = rawMapsUrl.replace(/^http:\/\//i, "https://");
+      const expandedRes = await expandGoogleMapsShortlinkSafe(normalizedInitialUrl);
+      if (!expandedRes.blocked && isSafeOfficialGoogleMapsUrl(expandedRes.url)) {
+        targetUrl = appendGoogleMapsLangParam(expandedRes.url, "pt-BR");
+      } else if (searchQuery) {
+        console.warn("[MAPS-KIT] URL Maps bloqueada/inválida; usando fallback por nome:", expandedRes.reason);
+        targetUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery).replace(/%20/g, "+")}?hl=pt-BR`;
+      } else {
+        return null;
+      }
     } else if (searchQuery) {
       targetUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery).replace(/%20/g, "+")}?hl=pt-BR`;
     } else {
       return null;
     }
 
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => null);
-    await page.waitForSelector('[role="feed"], h1.DUwDvf, button[data-item-id="address"]', { timeout: 20000 }).catch(() => null);
-    await sleep(1500);
+    const bypassGoogleConsentIfNeeded = async () => {
+      const currentHref = typeof page.url === "function" ? page.url() : "";
+      const hasConsent =
+        currentHref.includes("consent.google.") ||
+        (await page
+          .evaluate(() => {
+            if (window.location.href.includes("consent.google.")) return true;
+            const t = (document.body?.innerText || "").toLowerCase();
+            return (
+              t.includes("antes de continuar para o google") ||
+              t.includes("before you continue to google") ||
+              t.includes("antes de continuar") ||
+              t.includes("bevor sie zu google weitergehen") ||
+              t.includes("avant de continuer")
+            );
+          })
+          .catch(() => false));
 
-    // Aceita página de consentimento se aparecer
-    const hasConsent = await page.evaluate(() => {
-      if (window.location.href.includes("consent.google.com")) return true;
-      const t = (document.body?.innerText || "").toLowerCase();
-      return t.includes("antes de continuar para o google") || t.includes("before you continue to google");
-    });
-    if (hasConsent) {
-      await page.evaluate(() => {
-        const btns = Array.from(document.querySelectorAll("button"));
-        for (const b of btns) {
-          if (/aceitar tudo|accept all|concordo|i agree|aceitar/i.test(b.textContent || "")) {
-            (b as HTMLButtonElement).click();
-            break;
+      if (!hasConsent) return false;
+
+      await page
+        .evaluate(() => {
+          const acceptRe =
+            /aceitar tudo|accept all|concordo|i agree|agree|aceitar|aceito|alle akzeptieren|tout accepter|aceptar todo/i;
+          const buttons = Array.from(document.querySelectorAll("button"));
+          for (const b of buttons) {
+            const label = (b.textContent || (b as HTMLElement).innerText || b.getAttribute("aria-label") || "").trim();
+            if (acceptRe.test(label)) {
+              (b as HTMLButtonElement).click();
+              return true;
+            }
           }
-        }
-      });
-      await sleep(2500);
+          const inputs = Array.from(
+            document.querySelectorAll('input[type="submit"], input[type="button"]')
+          ) as HTMLInputElement[];
+          for (const inp of inputs) {
+            const label = (inp.value || inp.getAttribute("aria-label") || "").trim();
+            if (acceptRe.test(label)) {
+              inp.click();
+              return true;
+            }
+          }
+          const consentForm = document.querySelector(
+            'form[action*="consent.google.com/save"], form[action*="consent.google."]'
+          ) as HTMLFormElement | null;
+          if (consentForm) {
+            const submitInput = consentForm.querySelector('input[type="submit"], button[type="submit"]') as HTMLElement | null;
+            if (submitInput) {
+              submitInput.click();
+            } else {
+              consentForm.submit();
+            }
+            return true;
+          }
+          return false;
+        })
+        .catch(() => false);
+
+      await Promise.race([
+        page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 10000 }).catch(() => null),
+        sleep(3500),
+      ]);
+
+      const postConsentUrl = typeof page.url === "function" ? page.url() : "";
+      if (postConsentUrl.includes("consent.google.") || !postConsentUrl.includes("/maps")) {
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 35000 }).catch(() => null);
+      }
+      return true;
+    };
+
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => null);
+    // Checa consent.google.com imediatamente após goto (antes de gastar 20s esperando seletor do Maps)
+    await bypassGoogleConsentIfNeeded();
+
+    await page
+      .waitForSelector('[role="feed"], h1.DUwDvf, [data-item-id="address"], button[data-item-id="address"]', {
+        timeout: 20000,
+      })
+      .catch(() => null);
+
+    // Segunda checagem caso redirecionamento assíncrono tenha caído em consent.google.com
+    const bypassedLateConsent = await bypassGoogleConsentIfNeeded();
+    if (bypassedLateConsent) {
+      await page
+        .waitForSelector('[role="feed"], h1.DUwDvf, [data-item-id="address"], button[data-item-id="address"]', {
+          timeout: 18000,
+        })
+        .catch(() => null);
     }
+    await sleep(1200);
 
     // Se caiu numa lista de resultados ([role="feed"]), abre o primeiro resultado correspondente
     const isPlacePanelOpen = await page.evaluate(() => {
@@ -1378,21 +2056,28 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
     });
 
     if (!isPlacePanelOpen) {
+      const normalizedNameForMatch = normalizeMapsSearchQuery(input.nomeNegocio);
       const firstPlaceHref = await page.evaluate((expectedName: string) => {
         const cards = Array.from(document.querySelectorAll(".Nv2PK"));
-        const target = (expectedName || "")
-          .toLowerCase()
-          .normalize("NFD")
-          .replace(/\p{M}/gu, "")
-          .trim();
+        const normalizeText = (s: string) =>
+          (s || "")
+            .replace(/\|+/g, " ")
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/\p{M}/gu, "")
+            .replace(/\s+/g, " ")
+            .trim();
+        const target = normalizeText(expectedName);
+        const primarySegment = normalizeText((expectedName || "").split("|")[0] || "");
         if (target && cards.length > 0) {
           for (const c of cards) {
-            const title = (c.querySelector(".qBF1Pd")?.textContent || "")
-              .toLowerCase()
-              .normalize("NFD")
-              .replace(/\p{M}/gu, "")
-              .trim();
-            if (title && (title.includes(target) || target.includes(title))) {
+            const title = normalizeText(c.querySelector(".qBF1Pd")?.textContent || "");
+            if (
+              title &&
+              (title.includes(target) ||
+                target.includes(title) ||
+                (primarySegment.length >= 4 && (title.includes(primarySegment) || primarySegment.includes(title))))
+            ) {
               const matchedLink = c.querySelector('a[href*="/maps/place/"], a.hfpxzc') as HTMLAnchorElement | null;
               if (matchedLink?.href) return matchedLink.href;
             }
@@ -1402,7 +2087,7 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
         }
         const anyLink = document.querySelector('a[href*="/maps/place/"], a.hfpxzc') as HTMLAnchorElement | null;
         return anyLink?.href || "";
-      }, input.nomeNegocio || "");
+      }, normalizedNameForMatch);
 
       if (firstPlaceHref) {
         // Clica direto no card (SPA) e só usa goto como fallback se o painel não abrir
@@ -1417,15 +2102,40 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
         }, firstPlaceHref);
 
         if (clickedCard) {
-          await page.waitForSelector('h1.DUwDvf, [data-item-id="address"], [data-item-id^="phone"]', { timeout: 12000 }).catch(() => null);
-          await sleep(1800);
-        } else {
-          const placeUrlWithLang = firstPlaceHref.includes("hl=")
-            ? firstPlaceHref
-            : `${firstPlaceHref}${firstPlaceHref.includes("?") ? "&" : "?"}hl=pt-BR`;
+          await page
+            .waitForFunction(
+              () =>
+                window.location.href.includes("/maps/place/") ||
+                !!document.querySelector('[data-item-id="address"]') ||
+                !!document.querySelector('[data-item-id^="phone"]'),
+              { timeout: 15000 }
+            )
+            .catch(() => null);
+          await sleep(1600);
+        }
+
+        const openedAfterClick = await page
+          .evaluate(
+            () =>
+              window.location.href.includes("/maps/place/") ||
+              !!document.querySelector('[data-item-id="address"]')
+          )
+          .catch(() => false);
+
+        if (!openedAfterClick) {
+          const placeUrlWithLang = appendGoogleMapsLangParam(firstPlaceHref, "pt-BR");
           await page.goto(placeUrlWithLang, { waitUntil: "domcontentloaded", timeout: 35000 }).catch(() => null);
-          await page.waitForSelector('h1.DUwDvf, [data-item-id="address"], [data-item-id^="phone"]', { timeout: 12000 }).catch(() => null);
-          await sleep(1800);
+          await bypassGoogleConsentIfNeeded();
+          await page
+            .waitForFunction(
+              () =>
+                window.location.href.includes("/maps/place/") ||
+                !!document.querySelector('[data-item-id="address"]') ||
+                !!document.querySelector('[data-item-id^="phone"]'),
+              { timeout: 15000 }
+            )
+            .catch(() => null);
+          await sleep(1600);
         }
       }
     }
@@ -1441,8 +2151,28 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
 
     // FASE 1: Extração do painel principal (Visão Geral)
     const overviewData: ScrapedMapsKitData = await page.evaluate(() => {
-      const seen = new Set<string>();
+      const seenKeyToIndex = new Map<string, number>();
       const photos: string[] = [];
+
+      const getDedupKey = (u: string): string => {
+        if (u.includes("googleusercontent.com") || u.includes("ggpht.com")) {
+          return u.split("?")[0].split("=")[0];
+        }
+        return u;
+      };
+      const hasParams = (u: string): boolean => u.includes("=") || u.includes("?");
+      const pushDomPhoto = (clean: string) => {
+        const key = getDedupKey(clean);
+        const existingIdx = seenKeyToIndex.get(key);
+        if (existingIdx !== undefined) {
+          if (!hasParams(photos[existingIdx]) && hasParams(clean)) {
+            photos[existingIdx] = clean;
+          }
+          return;
+        }
+        seenKeyToIndex.set(key, photos.length);
+        photos.push(clean);
+      };
 
       for (const img of Array.from(document.querySelectorAll("img[src]"))) {
         let clean = ((img as HTMLImageElement).src || "").replace(/^["']|["']$/g, "").trim();
@@ -1452,11 +2182,7 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
           (clean.includes("googleusercontent.com") || clean.includes("ggpht.com") || clean.includes("googleapis.com/v1/thumbnail")) &&
           !/\/a-?\//i.test(clean)
         ) {
-          const base = clean.includes("googleusercontent.com") || clean.includes("ggpht.com") ? clean.split("=")[0] : clean;
-          if (!seen.has(base)) {
-            seen.add(base);
-            photos.push(clean);
-          }
+          pushDomPhoto(clean);
         }
       }
 
@@ -1471,29 +2197,30 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
             (clean.includes("googleusercontent.com") || clean.includes("ggpht.com")) &&
             !/\/a-?\//i.test(clean)
           ) {
-            const base = clean.split("=")[0];
-            if (!seen.has(base)) {
-              seen.add(base);
-              photos.push(clean);
-            }
+            pushDomPhoto(clean);
           }
         }
       }
 
-      // Também varre scripts inline da página em busca de fotos de alta resolução do lugar
+      // Também varre scripts inline da página em busca de fotos (preservando parâmetros/assinaturas intactos)
+      const scriptPhotoRe =
+        /(?:https?:)?(?:\\\/\\\/|\/\/)(?:lh\d+|geo\d+)\.(?:googleusercontent|ggpht)\.com(?:\\\/|\/)(?:p|gps-cs-s|gps-cs|gps-proxy|ci|geougc|places)(?:\\\/|\/)[A-Za-z0-9_-]+(?:(?:\\\/|\/)[A-Za-z0-9_.-]+)*(?:(?:\\u003d|\\x3d|=)[A-Za-z0-9_.,-]+)*(?:(?:\\u003f|\\x3f|\?)(?:[A-Za-z0-9_.,~:@/%+-]|\\u0026|\\x26|&|\\u003d|\\x3d|=)+)?/gi;
       for (const sc of Array.from(document.querySelectorAll("script"))) {
         const content = sc.textContent || "";
-        if (!content.includes("googleusercontent.com")) continue;
-        const matches = content.match(
-          /(?:https?:)?(?:\\\/\\\/|\/\/)(?:lh\d+|geo\d+)\.(?:googleusercontent|ggpht)\.com(?:\\\/|\/)(?:p|gps-cs-s|gps-proxy)(?:\\\/|\/)[A-Za-z0-9_-]+/g
-        );
+        if (!content.includes("googleusercontent.com") && !content.includes("ggpht.com")) continue;
+        const matches = content.match(scriptPhotoRe);
         if (matches) {
           for (const rawMatch of matches) {
-            let clean = rawMatch.replace(/\\\//g, "/").split("=")[0];
+            let clean = rawMatch
+              .replace(/\\u003d|\\x3d/gi, "=")
+              .replace(/\\u0026|\\x26/gi, "&")
+              .replace(/\\u003f|\\x3f/gi, "?")
+              .replace(/\\\//g, "/")
+              .replace(/^["']|["']$/g, "")
+              .trim();
             if (clean.startsWith("//")) clean = `https:${clean}`;
-            if (!seen.has(clean)) {
-              seen.add(clean);
-              photos.push(clean);
+            if (!/\/a-?\//i.test(clean)) {
+              pushDomPhoto(clean);
             }
           }
         }
@@ -1797,6 +2524,7 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
 
         const reviews: MapsKitReview[] = [];
         const reviewPhotos: string[] = [];
+        const seenReviewPhotoKeys = new Set<string>();
         const seen = new Set<string>();
         const cards = Array.from(document.querySelectorAll(".jftiEf, div[data-review-id]"));
         for (const card of cards) {
@@ -1820,15 +2548,22 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
 
           const respostaDono = (el.querySelector(".CDe7pd") as HTMLElement | null)?.innerText?.trim() || undefined;
           const fotosCard: string[] = [];
-          for (const btn of Array.from(el.querySelectorAll('button.Tya61d[style*="background-image"], img[src*="googleusercontent"]'))) {
+          const seenCardKeys = new Set<string>();
+          for (const btn of Array.from(el.querySelectorAll('button.Tya61d[style*="background-image"], img[src*="googleusercontent"], img[src*="ggpht"]'))) {
             const style = (btn as HTMLElement).getAttribute("style") || "";
             const m = style.match(/url\(([^)]+)\)/i);
             let raw = m ? m[1].replace(/^["']|["']$/g, "").trim() : ((btn as HTMLImageElement).src || "").trim();
             if (raw.startsWith("//")) raw = `https:${raw}`;
             if (raw && !/\/a-?\//i.test(raw)) {
-              const base = raw.split("=")[0];
-              if (!fotosCard.includes(base)) fotosCard.push(base);
-              if (!reviewPhotos.includes(base)) reviewPhotos.push(base);
+              const dedupKey = raw.split("?")[0].split("=")[0];
+              if (dedupKey && !seenCardKeys.has(dedupKey)) {
+                seenCardKeys.add(dedupKey);
+                fotosCard.push(raw);
+              }
+              if (dedupKey && !seenReviewPhotoKeys.has(dedupKey)) {
+                seenReviewPhotoKeys.add(dedupKey);
+                reviewPhotos.push(raw);
+              }
             }
           }
 
@@ -1849,142 +2584,182 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
 
     // FASE 4: Galeria de Fotos Completa do Estabelecimento
     // 4.1 Consulta direta e paginada ao serviço interno MapsPhotoService.ListEntityPhotos (rpcids=hspqX),
-    // que contorna o limite de 10 fotos da "Visualização limitada do Google Maps" e retorna todos os lotes.
+    // usando a mesma origem da página (`window.location.origin` + `X-Same-Domain: 1`) para evitar CORS
+    // em domínios `.com.br` / `maps.google.com` e contornar o limite da visualização limitada.
     const galleryPhotos: string[] = [];
+    const galleryPhotoKeyToIndex = new Map<string, number>();
     let rpcTotalPhotoCount: number | null = null;
 
-    const placeIdentifiers = await page.evaluate((fallbackHex: string, fallbackKg: string) => {
-      const u = window.location.href;
-      const html = document.documentElement.innerHTML;
-      const hm = u.match(/!1s(0x[0-9a-f]+:0x[0-9a-f]+)/i) || html.match(/\b(0x[0-9a-f]{8,16}:0x[0-9a-f]{8,16})\b/i);
-      const km = u.match(/!16s([^!&?]+)/i) || html.match(/(\/g\/[a-z0-9_]+)/i);
-      const hexId = hm ? hm[1] : fallbackHex;
-      let kgId = fallbackKg;
-      if (km && km[1]) {
-        try {
-          kgId = decodeURIComponent(km[1]);
-          if (kgId.includes("%2F")) kgId = decodeURIComponent(kgId);
-        } catch {
-          // Mantém fallbackKg
+    const recordGalleryPhoto = (rawUrl: string) => {
+      const cleaned = rawUrl.trim().startsWith("//") ? `https:${rawUrl.trim()}` : rawUrl.trim();
+      if (!isGooglePlacePhotoUrl(cleaned)) return;
+      const key = getGooglePhotoBaseKey(cleaned);
+      const existingIdx = galleryPhotoKeyToIndex.get(key);
+      if (existingIdx !== undefined) {
+        const prev = galleryPhotos[existingIdx];
+        if (prev && !hasSignedOrSizedGoogleParams(prev) && hasSignedOrSizedGoogleParams(cleaned)) {
+          galleryPhotos[existingIdx] = cleaned;
         }
+        return;
       }
-      return { hexId, kgId };
-    }, netHexId, netKgId);
+      galleryPhotoKeyToIndex.set(key, galleryPhotos.length);
+      galleryPhotos.push(cleaned);
+    };
+
+    const pageContextInfo = await page
+      .evaluate(() => {
+        const canonicalEl = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+        const ogUrlEl = document.querySelector('meta[property="og:url"]') as HTMLMetaElement | null;
+        const wizRaw = (window as unknown as { WIZ_global_data?: Record<string, unknown> }).WIZ_global_data;
+        const wizSubset: Record<string, unknown> = {};
+        if (wizRaw && typeof wizRaw === "object") {
+          if (typeof wizRaw.cfb2h === "string") wizSubset.cfb2h = wizRaw.cfb2h;
+          if (typeof wizRaw.FdrFJe === "string" || typeof wizRaw.FdrFJe === "number") {
+            wizSubset.FdrFJe = wizRaw.FdrFJe;
+          }
+        }
+        return {
+          origin: window.location.origin,
+          currentUrl: window.location.href,
+          canonicalUrl: canonicalEl?.href || ogUrlEl?.content || "",
+          html: document.documentElement.innerHTML,
+          wizGlobalData: wizSubset,
+        };
+      })
+      .catch(() => ({
+        origin: "https://www.google.com",
+        currentUrl: "",
+        canonicalUrl: "",
+        html: "",
+        wizGlobalData: {} as Record<string, unknown>,
+      }));
+
+    const placeIdentifiers = extractPlaceIdentifiersFromSources({
+      currentUrl: pageContextInfo.currentUrl,
+      previewPlaceHexId,
+      previewPlaceKgId,
+      canonicalUrl: pageContextInfo.canonicalUrl,
+      html: pageContextInfo.html,
+    });
 
     if (placeIdentifiers.hexId) {
-      const rpcPhotosResult = await page
-        .evaluate(
-          async (hexId: string, kgId: string) => {
-            const allRpcUrls: string[] = [];
-            const seenRpcBase = new Set<string>();
-            let totalDeclared: number | null = null;
-            let cursor: string | null = null;
+      const rpcUrl = buildMapsBatchExecuteRpcUrl(pageContextInfo.origin, {
+        rpcId: "hspqX",
+        hl: "pt-BR",
+        wizGlobalData: pageContextInfo.wizGlobalData,
+      });
 
-            for (let pageIdx = 0; pageIdx < 12; pageIdx++) {
-              const kgPart = kgId ? [[null, null, null, kgId]] : null;
-              const payload = [
-                2,
-                null,
-                [hexId, null, null, null, null, null, null, null, 0, null, null, null, null, null, kgPart],
-                null,
-                [
-                  null,
-                  [203, 100],
-                  [null, 20, cursor, null, 1],
-                  null,
-                  null,
-                  null,
-                  [[[1, 0, 3], [2, 1, 2], [2, 0, 3], [8, 0, 3], [10, 0, 3], [10, 1, 2], [10, 0, 4], [9, 1, 2]], 1],
-                  null,
-                  0,
-                  null,
-                  null,
-                  null,
-                  null,
-                  null,
-                  [[[[[[2]]], [195, 195], 20]]],
-                ],
-                ["S_LjasPVGrWf1sQPr_KN4Aw", null, null, null, null, null, 81, null, null, null, null, null, null, null, 16698],
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null,
-                [null, 1, null, 1],
-              ];
+      let cursor: string | null = null;
+      for (let pageIdx = 0; pageIdx < 12; pageIdx++) {
+        const kgPart = placeIdentifiers.kgId ? [[null, null, null, placeIdentifiers.kgId]] : null;
+        const payload = [
+          2,
+          null,
+          [placeIdentifiers.hexId, null, null, null, null, null, null, null, 0, null, null, null, null, null, kgPart],
+          null,
+          [
+            null,
+            [203, 100],
+            [null, 20, cursor, null, 1],
+            null,
+            null,
+            null,
+            [[[1, 0, 3], [2, 1, 2], [2, 0, 3], [8, 0, 3], [10, 0, 3], [10, 1, 2], [10, 0, 4], [9, 1, 2]], 1],
+            null,
+            0,
+            null,
+            null,
+            null,
+            null,
+            null,
+            [[[[[[2]]], [195, 195], 20]]],
+          ],
+          ["S_LjasPVGrWf1sQPr_KN4Aw", null, null, null, null, null, 81, null, null, null, null, null, null, null, 16698],
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          [null, 1, null, 1],
+        ];
 
-              const outer = [[["hspqX", JSON.stringify(payload), null, "generic"]]];
-              const body = new URLSearchParams();
-              body.set("f.req", JSON.stringify(outer));
+        const outer = [[["hspqX", JSON.stringify(payload), null, "generic"]]];
+        const reqBody = new URLSearchParams();
+        reqBody.set("f.req", JSON.stringify(outer));
 
-              const r = await fetch("https://www.google.com/maps/_/MapsWizUi/data/batchexecute?rpcids=hspqX&hl=pt-BR&rt=c", {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
-                body: body.toString(),
-              });
-              const t = await r.text();
-              const lines = t.split("\n");
-              let jsonLine = "";
-              for (const l of lines) {
-                if (l.startsWith('[["wrb.fr"')) {
-                  jsonLine = l;
-                  break;
-                }
+        const fetchResult = await page
+          .evaluate(
+            async (urlToCall: string, formBody: string) => {
+              try {
+                const parsedRpc = new URL(urlToCall, window.location.origin);
+                const sameOriginUrl = new URL(
+                  `${parsedRpc.pathname}${parsedRpc.search}`,
+                  window.location.origin
+                ).toString();
+                const res = await fetch(sameOriginUrl, {
+                  method: "POST",
+                  credentials: "include",
+                  headers: {
+                    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                    "X-Same-Domain": "1",
+                  },
+                  body: formBody,
+                });
+                const text = await res.text();
+                return { ok: res.ok, status: res.status, text, error: "" };
+              } catch (err) {
+                return { ok: false, status: 0, text: "", error: String((err as Error)?.message || err) };
               }
-              if (!jsonLine) break;
+            },
+            rpcUrl,
+            reqBody.toString()
+          )
+          .catch((err: unknown) => ({ ok: false, status: 0, text: "", error: String((err as Error)?.message || err) }));
 
-              const parsedOuter = JSON.parse(jsonLine);
-              const parsedInner = JSON.parse(parsedOuter[0][2]);
-              if (typeof parsedInner?.[1] === "number" && parsedInner[1] > 0 && !totalDeclared) {
-                totalDeclared = parsedInner[1];
-              }
-              const items = Array.isArray(parsedInner?.[0]) ? parsedInner[0] : [];
-              const beforeCount = seenRpcBase.size;
-              for (const item of items) {
-                const rawUrl = item?.[6]?.[0];
-                if (typeof rawUrl === "string" && rawUrl.trim()) {
-                  const clean = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
-                  const base = clean.split("=")[0];
-                  if (!seenRpcBase.has(base)) {
-                    seenRpcBase.add(base);
-                    allRpcUrls.push(clean);
-                  }
-                }
-              }
+        if (!fetchResult.ok || !fetchResult.text) {
+          console.warn(
+            `[MAPS-KIT] RPC hspqX falhou na página ${pageIdx + 1} (status=${fetchResult.status}): ${fetchResult.error || "resposta vazia"}`
+          );
+          break;
+        }
 
-              const nextCursor = typeof parsedInner?.[5] === "string" ? parsedInner[5] : null;
-              if (
-                items.length === 0 ||
-                seenRpcBase.size === beforeCount ||
-                !nextCursor ||
-                nextCursor === cursor ||
-                seenRpcBase.size >= 120
-              ) {
-                break;
-              }
-              cursor = nextCursor;
-            }
+        const parsedBatch = parseHspqXBatchExecuteResponse(fetchResult.text);
+        if (parsedBatch.hadError && parsedBatch.urls.length === 0) {
+          console.warn(
+            `[MAPS-KIT] Parser batchexecute hspqX sem itens na página ${pageIdx + 1}: ${parsedBatch.errorReason || "erro desconhecido"}`
+          );
+          break;
+        }
 
-            return { urls: allRpcUrls, totalDeclared };
-          },
-          placeIdentifiers.hexId,
-          placeIdentifiers.kgId
-        )
-        .catch(() => ({ urls: [] as string[], totalDeclared: null as number | null }));
+        if (parsedBatch.totalDeclared && !rpcTotalPhotoCount) {
+          rpcTotalPhotoCount = parsedBatch.totalDeclared;
+        }
 
-      for (const u of rpcPhotosResult.urls) {
-        if (!galleryPhotos.includes(u)) galleryPhotos.push(u);
-      }
-      if (rpcPhotosResult.totalDeclared) {
-        rpcTotalPhotoCount = rpcPhotosResult.totalDeclared;
+        const beforeCount = galleryPhotoKeyToIndex.size;
+        for (const u of parsedBatch.urls) {
+          recordGalleryPhoto(u);
+        }
+
+        if (
+          parsedBatch.urls.length === 0 ||
+          galleryPhotoKeyToIndex.size === beforeCount ||
+          !parsedBatch.nextCursor ||
+          parsedBatch.nextCursor === cursor ||
+          galleryPhotoKeyToIndex.size >= 120
+        ) {
+          break;
+        }
+        cursor = parsedBatch.nextCursor;
       }
     }
 
-    // 4.2 Volta para a aba "Visão geral" e clica no botão "Ver fotos" via mouse nativo para capturar fotos adicionais do DOM
+    // 4.2 Volta para a aba "Visão geral", abre a galeria ("Ver fotos" + aba "Todas") e rola
+    // o container de fotos em múltiplas passadas coletando `!6s...`, `img[src]`, `background-image`
+    // e respostas de rede até estabilizar.
     await page.evaluate(() => {
       const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
       for (const t of tabs) {
@@ -2001,11 +2776,11 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
     await sleep(700);
 
     const photoBtnBox = await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll("button"));
+      const btns = Array.from(document.querySelectorAll('button, [role="button"]')) as HTMLElement[];
       let target: HTMLElement | null = null;
       for (const b of btns) {
-        const txt = (b.innerText || "").trim();
-        if (/ver fotos/i.test(txt) || /\d+\s*fotos?/i.test(txt)) {
+        const txt = `${b.innerText || ""} ${b.getAttribute("aria-label") || ""}`.trim();
+        if (/ver fotos|todas as fotos|all photos|\d+\s*fotos?/i.test(txt)) {
           target = b;
           break;
         }
@@ -2022,58 +2797,164 @@ export async function scrapeGoogleMapsPlaceForKit(input: {
       return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
     });
 
-    if (photoBtnBox && typeof page.mouse?.click === "function") {
-      await page.mouse.click(photoBtnBox.x, photoBtnBox.y).catch(() => null);
-      await page.waitForSelector('a.MIgS0d, a.OKAoZd, div.U39Pmb, [data-photo-index]', { timeout: 5000 }).catch(() => null);
-      await sleep(1200);
+    if (photoBtnBox) {
+      if (typeof page.mouse?.click === "function") {
+        await page.mouse.click(photoBtnBox.x, photoBtnBox.y).catch(() => null);
+      } else {
+        await page
+          .evaluate(() => {
+            const btn = document.querySelector(
+              'button.zEjzpe, button.ofKBgf, button.aoRNLd, button[jsaction*="heroHeaderImage"]'
+            ) as HTMLElement | null;
+            btn?.click();
+          })
+          .catch(() => null);
+      }
 
-      const domGalleryUrls = await page.evaluate(() => {
-        const urls: string[] = [];
-        for (const a of Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[]) {
-          const m = a.href.match(/!6s(https?[^!]+)/i);
-          if (m && m[1]) {
-            try {
-              urls.push(decodeURIComponent(m[1]));
-            } catch {
-              // ignora falha de decode
+      await page
+        .waitForSelector('a.MIgS0d, a.OKAoZd, div.U39Pmb, [data-photo-index], [role="tab"]', { timeout: 6000 })
+        .catch(() => null);
+      await sleep(900);
+
+      // Clica explicitamente na aba/botão "Todas" / "Ver fotos" para garantir a grade completa (não só lightbox único)
+      const clickedAllPhotosTab = await page
+        .evaluate(() => {
+          const candidates = Array.from(
+            document.querySelectorAll('[role="tab"], button, [role="button"]')
+          ) as HTMLElement[];
+          for (const el of candidates) {
+            const label = (el.innerText || el.textContent || el.getAttribute("aria-label") || "").trim();
+            if (/^(?:todas|all|todas as fotos|all photos|ver todas as fotos|galeria)$/i.test(label)) {
+              el.click();
+              return true;
             }
           }
-        }
-        const uMatch = window.location.href.match(/!6s(https?[^!]+)/i);
-        if (uMatch && uMatch[1]) {
-          try {
-            urls.push(decodeURIComponent(uMatch[1]));
-          } catch {
-            // ignora falha de decode
-          }
-        }
-        for (const el of Array.from(document.querySelectorAll('[style*="background-image"]'))) {
-          const style = (el as HTMLElement).getAttribute("style") || "";
-          const m = style.match(/url\(([^)]+)\)/i);
-          if (m && m[1]) {
-            let clean = m[1].replace(/^["']|["']$/g, "").trim();
-            if (clean.startsWith("//")) clean = `https:${clean}`;
-            if (
-              clean.startsWith("http") &&
-              (clean.includes("googleusercontent.com") || clean.includes("ggpht.com")) &&
-              !/\/a-?\//i.test(clean)
-            ) {
-              urls.push(clean);
+          for (const el of candidates) {
+            const aria = (el.getAttribute("aria-label") || "").trim();
+            if (/todas as fotos|all photos|ver fotos/i.test(aria)) {
+              el.click();
+              return true;
             }
           }
-        }
-        for (const img of Array.from(document.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'))) {
-          let clean = ((img as HTMLImageElement).src || "").trim();
-          if (clean.startsWith("//")) clean = `https:${clean}`;
-          if (clean.startsWith("http") && !/\/a-?\//i.test(clean)) {
-            urls.push(clean);
-          }
-        }
-        return urls;
-      });
+          return false;
+        })
+        .catch(() => false);
 
-      for (const u of domGalleryUrls) {
-        if (!galleryPhotos.includes(u)) galleryPhotos.push(u);
+      if (clickedAllPhotosTab) {
+        await sleep(800);
+      }
+
+      const MAX_GALLERY_SCROLL_PASSES = 14;
+      let stablePasses = 0;
+      let prevTotalCollected = galleryPhotoKeyToIndex.size + networkPhotoKeyToIndex.size;
+
+      for (let pass = 0; pass < MAX_GALLERY_SCROLL_PASSES; pass++) {
+        const passSnapshot = await page
+          .evaluate(() => {
+            const urls: string[] = [];
+            for (const a of Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[]) {
+              const m = a.href.match(/!6s(https?[^!]+)/i);
+              if (m && m[1]) {
+                try {
+                  urls.push(decodeURIComponent(m[1]));
+                } catch {
+                  // ignora falha de decode
+                }
+              }
+            }
+            const uMatch = window.location.href.match(/!6s(https?[^!]+)/i);
+            if (uMatch && uMatch[1]) {
+              try {
+                urls.push(decodeURIComponent(uMatch[1]));
+              } catch {
+                // ignora falha de decode
+              }
+            }
+            for (const el of Array.from(document.querySelectorAll('[style*="background-image"]'))) {
+              const style = (el as HTMLElement).getAttribute("style") || "";
+              const m = style.match(/url\(([^)]+)\)/i);
+              if (m && m[1]) {
+                let clean = m[1].replace(/^["']|["']$/g, "").trim();
+                if (clean.startsWith("//")) clean = `https:${clean}`;
+                if (
+                  clean.startsWith("http") &&
+                  (clean.includes("googleusercontent.com") || clean.includes("ggpht.com")) &&
+                  !/\/a-?\//i.test(clean)
+                ) {
+                  urls.push(clean);
+                }
+              }
+            }
+            for (const img of Array.from(document.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'))) {
+              let clean = ((img as HTMLImageElement).src || "").trim();
+              if (clean.startsWith("//")) clean = `https:${clean}`;
+              if (clean.startsWith("http") && !/\/a-?\//i.test(clean)) {
+                urls.push(clean);
+              }
+            }
+
+            // Encontra o container scrollável real da galeria de fotos
+            const findGalleryScroller = (): HTMLElement | null => {
+              const explicit = document.querySelector(
+                'div.m6QErb.DxyBCb[aria-label*="Foto" i], div.m6QErb.DxyBCb[aria-label*="Photo" i]'
+              ) as HTMLElement | null;
+              if (explicit && explicit.scrollHeight > explicit.clientHeight + 20) return explicit;
+
+              const sampleTile = document.querySelector(
+                'a.MIgS0d, a.OKAoZd, div.U39Pmb, [data-photo-index]'
+              ) as HTMLElement | null;
+              let cursorEl: HTMLElement | null = sampleTile?.parentElement || null;
+              while (cursorEl && cursorEl !== document.body) {
+                if (cursorEl.scrollHeight > cursorEl.clientHeight + 40) return cursorEl;
+                cursorEl = cursorEl.parentElement;
+              }
+
+              const m6Candidates = Array.from(document.querySelectorAll("div.m6QErb.DxyBCb, div.m6QErb")) as HTMLElement[];
+              let best: HTMLElement | null = null;
+              for (const c of m6Candidates) {
+                if (c.scrollHeight > c.clientHeight + 40 && (!best || c.scrollHeight > best.scrollHeight)) {
+                  best = c;
+                }
+              }
+              return best;
+            };
+
+            const scroller = findGalleryScroller();
+            const beforeTop = scroller?.scrollTop ?? 0;
+            const maxScrollable = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+            if (scroller) {
+              const step = Math.max(1000, Math.round(scroller.clientHeight * 0.9));
+              scroller.scrollBy(0, step);
+              if (scroller.scrollTop === beforeTop && beforeTop < maxScrollable) {
+                scroller.scrollTop = Math.min(maxScrollable, beforeTop + step);
+              }
+              scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 1200 }));
+            }
+            const afterTop = scroller?.scrollTop ?? 0;
+            const atBottom = !scroller || afterTop >= Math.max(0, scroller.scrollHeight - scroller.clientHeight - 24);
+            return { urls, moved: afterTop > beforeTop, atBottom };
+          })
+          .catch(() => ({ urls: [] as string[], moved: false, atBottom: true }));
+
+        for (const u of passSnapshot.urls) {
+          recordGalleryPhoto(u);
+        }
+
+        const totalCollected = galleryPhotoKeyToIndex.size + networkPhotoKeyToIndex.size;
+        if (galleryPhotoKeyToIndex.size >= 120) break;
+
+        if (totalCollected > prevTotalCollected) {
+          stablePasses = 0;
+          prevTotalCollected = totalCollected;
+        } else {
+          stablePasses += 1;
+        }
+
+        if (stablePasses >= 3 || (passSnapshot.atBottom && stablePasses >= 2)) {
+          break;
+        }
+
+        await sleep(700);
       }
     }
 
@@ -3370,7 +4251,10 @@ export async function buildLeadMapsKitArchive(opts: {
     !Array.isArray(leadWithInstagram.business_details)
       ? (leadWithInstagram.business_details as Record<string, unknown>)
       : {};
-  const harvestedAt = scraped ? new Date().toISOString() : undefined;
+  const hasSubstantialPhotoHarvest = Boolean(
+    scraped && ((scraped.photos?.length ?? 0) >= 2 || scraped.totalPhotoCount === 1)
+  );
+  const harvestedAt = hasSubstantialPhotoHarvest ? new Date().toISOString() : undefined;
   const dbPatch: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
     photos: enrichedData.fotosUrls.length > 0 ? enrichedData.fotosUrls : lead.photos ?? null,

@@ -77,6 +77,9 @@ const mocks = vi.hoisted(() => ({
   patchLeadBusinessDetails: vi.fn(),
   resolveOrBackfillPreviewZipDownload: vi.fn(),
   deliverApprovedPreviewToLead: vi.fn(),
+  cancelSitePreviewJob: vi.fn(),
+  retryOrRegenerateSitePreview: vi.fn(),
+  deleteOrClearSitePreview: vi.fn(),
   executeOpenCodeBridgeChat: vi.fn(),
   invalidateAgentConfigCache: vi.fn(),
   getPreviewTrackRecord: vi.fn(),
@@ -142,6 +145,9 @@ vi.mock("@/lib/sites/preview-archive", () => ({
 
 vi.mock("@/lib/sites/autonomous-worker-engine", () => ({
   deliverApprovedPreviewToLead: mocks.deliverApprovedPreviewToLead,
+  cancelSitePreviewJob: mocks.cancelSitePreviewJob,
+  retryOrRegenerateSitePreview: mocks.retryOrRegenerateSitePreview,
+  deleteOrClearSitePreview: mocks.deleteOrClearSitePreview,
 }));
 
 vi.mock("@/lib/sites/opencode-bridge", () => ({
@@ -319,7 +325,11 @@ import { requireSitesAdmin } from "@/lib/sites/sites-auth";
 import { GET as getSettings, PATCH as patchSettings } from "../settings/route";
 import { POST as postTestModel } from "../test-model/route";
 import { GET as getPreviews } from "../previews/route";
-import { GET as getPreviewDetail } from "../previews/[leadId]/route";
+import {
+  GET as getPreviewDetail,
+  POST as postPreviewAction,
+  DELETE as deletePreview,
+} from "../previews/[leadId]/route";
 import { POST as postGeneratePreview } from "../previews/generate/route";
 import { POST as postDeliverPreview } from "../previews/[leadId]/deliver/route";
 import { GET as getPreviewZip } from "../previews/[leadId]/zip/route";
@@ -641,6 +651,38 @@ describe("Central Sites IA APIs", () => {
       mode: "ping",
       message: "Ping enviado com sucesso no WhatsApp.",
       instanceName: "sdr-principal",
+    });
+    mocks.cancelSitePreviewJob.mockResolvedValue({
+      ok: true,
+      status: 200,
+      previaStatus: "PREVIA_CANCELADA",
+      alreadyCancelled: false,
+      message: "Geração cancelada pelo operador.",
+    });
+    mocks.retryOrRegenerateSitePreview.mockResolvedValue({
+      ok: true,
+      status: 200,
+      leadId: 101,
+      runId: "11111111-1111-4111-8111-111111111111",
+      previaStatus: "PREVIA_SOLICITADA",
+      testMode: true,
+      hasWhatsApp: true,
+      overrideModel: "gemini-2.5-pro",
+      requestedAt: "2026-12-10T10:00:00.000Z",
+      message: "Nova tentativa enfileirada com sucesso.",
+    });
+    mocks.deleteOrClearSitePreview.mockResolvedValue({
+      ok: true,
+      status: 200,
+      deletedRow: false,
+      cleanedExternal: {
+        storageRemovedCount: 1,
+        vercelTakenDown: true,
+        trackingRemoved: true,
+        scheduledDeliveriesCancelled: 0,
+        localBackupRemoved: true,
+      },
+      message: "Prévia removida mantendo o lead intacto no CRM.",
     });
     mocks.executeOpenCodeBridgeChat.mockResolvedValue({
       ok: true,
@@ -1353,6 +1395,343 @@ describe("Central Sites IA APIs", () => {
       const body = await res.json();
       expect(body.ok).toBe(true);
       expect(body.testMode).toBe(true);
+    });
+  });
+
+  describe("Controles de prévia: previewRetryAfter, PREVIA_CANCELADA, POST cancel/retry, DELETE CRM-safe e runId", () => {
+    it("GET /api/sites/previews expõe previewRetryAfter, isSyntheticLocal, activeModels.compatible e trata PREVIA_CANCELADA sem cair em ready", async () => {
+      mocks.tables.leads_extraidos.push(
+        {
+          id: 104,
+          client_id: CLIENT_A,
+          nome_negocio: "Clínica Retry",
+          ramo_negocio: "Odontologia",
+          telefone: "11988881111",
+          remoteJid: "5511988881111@s.whatsapp.net",
+          previa_status: "PREVIA_RETRY_PENDENTE",
+          previa_tentativas: 2,
+          previa_error: "Timeout OpenCode",
+          business_details: {
+            preview_retry_after: "2026-12-10T12:15:00.000Z",
+            preview_job: { origin: "manual", testMode: true },
+          },
+          updated_at: "2026-12-10T12:10:00.000Z",
+          created_at: "2026-12-10T12:00:00.000Z",
+        },
+        {
+          id: 105,
+          client_id: CLIENT_A,
+          nome_negocio: "Teste Cancelado",
+          ramo_negocio: "Estética",
+          telefone: null,
+          remoteJid: "test-preview-105@local",
+          previa_status: "PREVIA_CANCELADA",
+          previa_tentativas: 1,
+          previa_error: "Geração cancelada pelo operador.",
+          business_details: {
+            preview_retry_after: null,
+            preview_job: { origin: "manual", testMode: true, cancelRequested: true },
+          },
+          updated_at: "2026-12-10T12:11:00.000Z",
+          created_at: "2026-12-10T12:05:00.000Z",
+        },
+      );
+
+      const res = await getPreviews(makeReq("/api/sites/previews"));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+
+      expect(data.counts).toMatchObject({
+        all: 4,
+        active: 2,
+        ready: 1,
+        failed: 1,
+        cancelled: 1,
+      });
+      expect(data.activeModels.compatible).toBe(true);
+
+      const retryItem = data.items.find((i: { id: number }) => i.id === 104);
+      const cancelledItem = data.items.find((i: { id: number }) => i.id === 105);
+      expect(retryItem.previewRetryAfter).toBe("2026-12-10T12:15:00.000Z");
+      expect(retryItem.isSyntheticLocal).toBe(false);
+      expect(cancelledItem.isSyntheticLocal).toBe(true);
+      expect(cancelledItem.previewRetryAfter).toBeNull();
+
+      // Filtro status=failed inclui PREVIA_CANCELADA e exclui PREVIA_PRONTA
+      const failedRes = await getPreviews(makeReq("/api/sites/previews?status=failed"));
+      const failedData = await failedRes.json();
+      expect(failedData.items.map((i: { id: number }) => i.id)).toEqual([105]);
+
+      // Detalhe /[leadId] também expõe previewRetryAfter e isSyntheticLocal
+      const detailRes = await getPreviewDetail(makeReq("/api/sites/previews/104"), {
+        params: Promise.resolve({ leadId: "104" }),
+      });
+      const detailData = await detailRes.json();
+      expect(detailData.preview.previewRetryAfter).toBe("2026-12-10T12:15:00.000Z");
+      expect(detailData.preview.isSyntheticLocal).toBe(false);
+    });
+
+    it("GET /api/sites/previews sinaliza activeModels.compatible=false quando modelo ativo é ernie-5.5", async () => {
+      mocks.tables.website_settings[0].value = {
+        autonomous_build_model: "openrouter:baidu/ernie-5.5-flash-preview:free",
+      };
+      const res = await getPreviews(makeReq("/api/sites/previews"));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.activeModels.compatible).toBe(false);
+      expect(data.activeModels.reason).toBeTruthy();
+      expect(data.setupReady.hasModel).toBe(false);
+    });
+
+    it("POST /api/sites/previews/generate grava runId UUID, cancelRequested=false, preview_retry_after=null e previa_tentativas=0", async () => {
+      const res = await postGeneratePreview(
+        makeReq("/api/sites/previews/generate", {
+          method: "POST",
+          body: { mode: "existing_lead", leadId: 101 },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.runId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+
+      const lead = mocks.tables.leads_extraidos.find((l) => l.id === 101);
+      const bd = (lead?.business_details ?? {}) as Row;
+      const job = (bd.preview_job ?? {}) as Row;
+      expect(job.runId).toBe(data.runId);
+      expect(job.cancelRequested).toBe(false);
+      expect(job.createdForPreview).toBe(false);
+      expect(bd.preview_retry_after).toBeNull();
+      expect(lead?.previa_tentativas).toBe(0);
+
+      // Em mode=maps_url também gera runId + cancelRequested=false + preview_retry_after=null
+      const mapsRes = await postGeneratePreview(
+        makeReq("/api/sites/previews/generate", {
+          method: "POST",
+          body: {
+            mode: "maps_url",
+            mapsUrl: "https://maps.app.goo.gl/TestRunId123",
+          },
+        }),
+      );
+      expect(mapsRes.status).toBe(201);
+      const mapsData = await mapsRes.json();
+      const created = mocks.tables.leads_extraidos.find((l) => l.id === mapsData.leadId);
+      const createdBd = (created?.business_details ?? {}) as Row;
+      const createdJob = (createdBd.preview_job ?? {}) as Row;
+      expect(createdJob.runId).toBe(mapsData.runId);
+      expect(createdJob.cancelRequested).toBe(false);
+      expect(createdJob.createdForPreview).toBe(true);
+      expect(createdBd.preview_retry_after).toBeNull();
+      expect(created?.previa_tentativas).toBe(0);
+
+      // Rejeita ernie-5.5 no overrideModel
+      const badModelRes = await postGeneratePreview(
+        makeReq("/api/sites/previews/generate", {
+          method: "POST",
+          body: {
+            mode: "existing_lead",
+            leadId: 101,
+            overrideModel: "openrouter:baidu/ernie-5.5-flash-preview:free",
+          },
+        }),
+      );
+      expect(badModelRes.status).toBe(400);
+    });
+
+    it("POST /api/sites/previews/[leadId] executa cancel e retry validando CSRF e overrideModel", async () => {
+      // CSRF cross-site bloqueado
+      const csrfRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          headers: { "sec-fetch-site": "cross-site", origin: ORIGIN },
+          body: { action: "cancel" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(csrfRes.status).toBe(403);
+
+      // Cancel válido
+      const cancelRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: { action: "cancel" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(cancelRes.status).toBe(200);
+      expect(mocks.cancelSitePreviewJob).toHaveBeenCalledWith({
+        clientId: CLIENT_A,
+        leadId: 101,
+      });
+      const cancelData = await cancelRes.json();
+      expect(cancelData).toMatchObject({
+        ok: true,
+        action: "cancel",
+        leadId: 101,
+        previaStatus: "PREVIA_CANCELADA",
+      });
+
+      // Retry com sintaxe inválida -> 400
+      const badSyntaxRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: { action: "retry", overrideModel: "modelo com espaços!!" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(badSyntaxRes.status).toBe(400);
+      expect(mocks.retryOrRegenerateSitePreview).not.toHaveBeenCalled();
+
+      // Retry com gateway:deepseek-chat -> 400
+      const badDeepSeekRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: { action: "retry", overrideModel: "gateway:deepseek-chat" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(badDeepSeekRes.status).toBe(400);
+
+      // Retry com ernie-5.5 -> 400
+      const badErnieRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: { action: "retry", overrideModel: "openrouter:baidu/ernie-5.5-flash-preview:free" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(badErnieRes.status).toBe(400);
+
+      // Retry válido com overrideModel
+      const retryRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: {
+            action: "retry",
+            overrideModel: "gemini-2.5-pro",
+            testMode: true,
+            themePreference: "light",
+            extraNote: "Destacar agendamento rápido",
+          },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(retryRes.status).toBe(200);
+      expect(mocks.retryOrRegenerateSitePreview).toHaveBeenCalledWith({
+        clientId: CLIENT_A,
+        leadId: 101,
+        overrideModel: "gemini-2.5-pro",
+        testMode: true,
+        themePreference: "light",
+        extraNote: "Destacar agendamento rápido",
+      });
+      const retryData = await retryRes.json();
+      expect(retryData).toMatchObject({
+        ok: true,
+        action: "retry",
+        leadId: 101,
+        previaStatus: "PREVIA_SOLICITADA",
+        overrideModel: "gemini-2.5-pro",
+      });
+
+      // Ação desconhecida -> 400
+      const badActionRes = await postPreviewAction(
+        makeReq("/api/sites/previews/101", {
+          method: "POST",
+          body: { action: "destroy" },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(badActionRes.status).toBe(400);
+    });
+
+    it("DELETE /api/sites/previews/[leadId] executa exclusão CRM-safe, propaga 409 PROTECTED_LEAD e aceita confirmProtected", async () => {
+      // CSRF cross-site bloqueado
+      const csrfRes = await deletePreview(
+        makeReq("/api/sites/previews/101", {
+          method: "DELETE",
+          headers: { "sec-fetch-site": "cross-site", origin: ORIGIN },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(csrfRes.status).toBe(403);
+
+      // Exclusão CRM-safe padrão (confirmProtected = false)
+      const okRes = await deletePreview(
+        makeReq("/api/sites/previews/101", { method: "DELETE" }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(okRes.status).toBe(200);
+      expect(mocks.deleteOrClearSitePreview).toHaveBeenCalledWith({
+        clientId: CLIENT_A,
+        leadId: 101,
+        confirmProtected: false,
+      });
+      const okData = await okRes.json();
+      expect(okData).toMatchObject({
+        ok: true,
+        leadId: 101,
+        deletedRow: false,
+        cleanedExternal: expect.objectContaining({
+          storageRemovedCount: 1,
+          vercelTakenDown: true,
+        }),
+      });
+
+      // Lead protegido -> 409 PROTECTED_LEAD
+      mocks.deleteOrClearSitePreview.mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        deletedRow: false,
+        cleanedExternal: {
+          storageRemovedCount: 0,
+          vercelTakenDown: false,
+          trackingRemoved: false,
+          scheduledDeliveriesCancelled: 0,
+          localBackupRemoved: false,
+        },
+        code: "PROTECTED_LEAD",
+        error: "Lead com reunião agendada/fechado. Confirme para limpar a prévia.",
+      });
+      const protectedRes = await deletePreview(
+        makeReq("/api/sites/previews/101", { method: "DELETE" }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(protectedRes.status).toBe(409);
+      const protectedData = await protectedRes.json();
+      expect(protectedData).toMatchObject({
+        ok: false,
+        code: "PROTECTED_LEAD",
+      });
+
+      // Confirmação explícita via query (?confirmProtected=true)
+      const confirmedQueryRes = await deletePreview(
+        makeReq("/api/sites/previews/101?confirmProtected=true", { method: "DELETE" }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(confirmedQueryRes.status).toBe(200);
+      expect(mocks.deleteOrClearSitePreview).toHaveBeenLastCalledWith({
+        clientId: CLIENT_A,
+        leadId: 101,
+        confirmProtected: true,
+      });
+
+      // Confirmação explícita via JSON body
+      const confirmedBodyRes = await deletePreview(
+        makeReq("/api/sites/previews/101", {
+          method: "DELETE",
+          body: { confirmProtected: true },
+        }),
+        { params: Promise.resolve({ leadId: "101" }) },
+      );
+      expect(confirmedBodyRes.status).toBe(200);
+      expect(mocks.deleteOrClearSitePreview).toHaveBeenLastCalledWith({
+        clientId: CLIENT_A,
+        leadId: 101,
+        confirmProtected: true,
+      });
     });
   });
 });

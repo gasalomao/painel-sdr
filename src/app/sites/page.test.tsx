@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const navState = vi.hoisted(() => ({
   push: vi.fn(),
@@ -20,8 +20,40 @@ vi.mock("sonner", () => ({
 vi.mock("@/hooks/use-ai-models", () => ({
   useAiModels: () => ({
     models: [
-      { id: "openrouter:anthropic/claude-sonnet-4", name: "Claude Sonnet 4", provider: "openrouter", supportsTools: true },
-      { id: "gateway:deepseek-chat", name: "DeepSeek Chat", provider: "gateway", supportsTools: true },
+      {
+        id: "openrouter:anthropic/claude-sonnet-4",
+        name: "Claude Sonnet 4",
+        provider: "openrouter",
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: "gemini-2.5-pro",
+        name: "Gemini 2.5 Pro",
+        provider: "gemini",
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: "openrouter:baidu/ernie-5.5-flash-preview:free",
+        name: "Ernie Preview",
+        provider: "openrouter",
+        supportsTools: true,
+        supportsVision: true,
+      },
+      {
+        id: "openrouter:meta/text-only-model",
+        name: "Text Only",
+        provider: "openrouter",
+        supportsTools: true,
+        supportsVision: false,
+      },
+      {
+        id: "gateway:deepseek-chat",
+        name: "DeepSeek Chat",
+        provider: "gateway",
+        supportsTools: true,
+      },
     ],
     loading: false,
     error: null,
@@ -29,6 +61,12 @@ vi.mock("@/hooks/use-ai-models", () => ({
 }));
 
 import SitesPage from "./page";
+import { SitesSettingsHub } from "@/components/sites/previews/sites-settings-hub";
+import {
+  filterCompatibleAutonomousModels,
+  normalizeCounts,
+  type PreviewListItem,
+} from "@/components/sites/previews/types";
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -329,5 +367,432 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     const testSwitch = screen.getByRole("switch", { name: /Modo teste \(não enviar no WhatsApp\)/i });
     expect(testSwitch).toBeChecked();
     expect(testSwitch).toBeDisabled();
+  });
+
+  it("exibe alerta de modelo incompatível, badges corretos para PREVIA_FALHA_DEFINITIVA/PREVIA_CANCELADA e filtra modelos sem visão/quebrados", async () => {
+    const failedDefItem: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 61,
+      nomeNegocio: "Odonto Falha Definitiva",
+      previaStatus: "PREVIA_FALHA_DEFINITIVA",
+      error: "OpenCode falhou após 3 tentativas",
+      targetUrl: null,
+      linkPrevia: null,
+    };
+    const cancelledItem: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 62,
+      nomeNegocio: "Studio Cancelado",
+      previaStatus: "PREVIA_CANCELADA",
+      isSyntheticLocal: true,
+      error: "Geração cancelada pelo operador.",
+      targetUrl: null,
+      linkPrevia: null,
+    };
+
+    // normalizeCounts fallback conta todos os FAILED_PREVIEW_STATUSES (incl. PREVIA_FALHA_DEFINITIVA e PREVIA_CANCELADA)
+    const fallbackCounts = normalizeCounts(undefined, [failedDefItem, cancelledItem]);
+    expect(fallbackCounts.failed).toBe(2);
+    expect(fallbackCounts.ready).toBe(0);
+
+    // filterCompatibleAutonomousModels remove ernie-5.5, deepseek-chat e supportsVision === false
+    const filtered = filterCompatibleAutonomousModels([
+      { id: "openrouter:anthropic/claude-sonnet-4", name: "Claude", supportsTools: true, supportsVision: true },
+      { id: "openrouter:baidu/ernie-5.5-flash-preview:free", name: "Ernie", supportsTools: true, supportsVision: true },
+      { id: "openrouter:meta/text-only-model", name: "Text", supportsTools: true, supportsVision: false },
+      { id: "gateway:deepseek-chat", name: "DS", supportsTools: true },
+    ]);
+    expect(filtered.map((m) => m.id)).toEqual(["openrouter:anthropic/claude-sonnet-4"]);
+
+    fetchMock.mockResolvedValue(
+      Response.json({
+        ok: true,
+        items: [failedDefItem, cancelledItem],
+        total: 2,
+        counts: { all: 2, active: 0, ready: 0, awaitingDelivery: 0, failed: 2, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: {
+          build: "openrouter:baidu/ernie-5.5-flash-preview:free",
+          compatible: false,
+          reason: "Modelo incompatível com visão",
+        },
+        setupReady: { hasAiProvider: true, hasModel: false, hasVercelToken: true },
+      }),
+    );
+
+    render(<SitesPage />);
+
+    expect(await screen.findByText("Modelo incompatível")).toBeInTheDocument();
+    const chooseLink = screen.getByRole("link", { name: /Escolher modelo compatível/i });
+    expect(chooseLink).toHaveAttribute("href", "/sites/settings#motor");
+
+    const defBadge = screen.getByText("Falha definitiva");
+    expect(defBadge.className).toContain("statusFailed");
+    expect(defBadge.className).not.toContain("statusReady");
+
+    const cancelBadge = screen.getByText("Cancelada");
+    expect(cancelBadge.className).toContain("statusCancelled");
+    expect(cancelBadge.className).not.toContain("statusReady");
+  });
+
+  it("permite Parar, Trocar modelo/Regerar e Excluir (CRM-safe + confirmação 409 protegido) em PREVIA_RETRY_PENDENTE no Hub", async () => {
+    const retryAfterIso = new Date(Date.now() + 4 * 60 * 1000).toISOString();
+    const retryItem = {
+      ...samplePreviewItem,
+      id: 51,
+      nomeNegocio: "Clínica Dra. Catarina",
+      previaStatus: "PREVIA_RETRY_PENDENTE",
+      previewRetryAfter: retryAfterIso,
+      isSyntheticLocal: false,
+      attempts: 1,
+      error: "OpenCode falhou: modelo sem visão",
+      targetUrl: null,
+      linkPrevia: null,
+    };
+
+    let deleteCalls = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/51" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        if (body.action === "cancel") {
+          return Response.json({ ok: true, action: "cancel", leadId: 51, message: "Geração parada." });
+        }
+        return Response.json({ ok: true, action: "retry", leadId: 51, message: "Regeração iniciada." });
+      }
+      if (url.startsWith("/api/sites/previews/51") && init?.method === "DELETE") {
+        deleteCalls += 1;
+        if (deleteCalls === 1) {
+          return Response.json(
+            {
+              ok: false,
+              code: "PROTECTED_LEAD",
+              error: "Lead possui reunião agendada. Confirme para limpar apenas a prévia.",
+            },
+            { status: 409 },
+          );
+        }
+        return Response.json({ ok: true, leadId: 51, deletedRow: false });
+      }
+      return Response.json({
+        ok: true,
+        items: [retryItem],
+        total: 1,
+        counts: { all: 1, active: 1, ready: 0, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+
+    // Bloco "Em andamento agora" exibe status de retry + contagem regressiva
+    expect(await screen.findByText(/Em andamento agora \(1\)/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Próxima tentativa em ~4 min/i).length).toBeGreaterThanOrEqual(1);
+
+    // 1. Parar geração
+    const stopButtons = screen.getAllByRole("button", { name: /Parar geração de Clínica Dra\. Catarina/i });
+    fireEvent.click(stopButtons[0]);
+    await waitFor(() => {
+      const cancelCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/51" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "cancel",
+      );
+      expect(cancelCall).toBeDefined();
+    });
+
+    // 2. Trocar modelo e regerar direto inline
+    const swapButtons = screen.getAllByRole("button", {
+      name: /Trocar modelo(?: e regerar)?(?: de)? Clínica Dra\. Catarina/i,
+    });
+    fireEvent.click(swapButtons[0]);
+
+    const modelSelect = await screen.findByLabelText(/Modelo para regeração de Clínica Dra\. Catarina/i);
+    // Verifica que modelos quebrados/sem visão não aparecem
+    expect(modelSelect.innerHTML).not.toContain("ernie-5.5");
+    expect(modelSelect.innerHTML).not.toContain("text-only-model");
+    expect(modelSelect.innerHTML).not.toContain("deepseek-chat");
+
+    fireEvent.change(modelSelect, { target: { value: "gemini-2.5-pro" } });
+    fireEvent.click(screen.getByRole("button", { name: /Regerar agora/i }));
+
+    await waitFor(() => {
+      const retryCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/51" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "retry",
+      );
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toMatchObject({
+        action: "retry",
+        overrideModel: "gemini-2.5-pro",
+      });
+    });
+
+    // 3. Excluir prévia (CRM-safe + confirmação explícita após 409 PROTECTED_LEAD)
+    const deleteButtons = screen.getAllByRole("button", {
+      name: /Excluir prévia de Clínica Dra\. Catarina/i,
+    });
+    fireEvent.click(deleteButtons[0]);
+
+    expect(
+      await screen.findByText(/Remove a prévia, ZIP e URL da Vercel mantendo o cliente intacto no CRM/i),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Confirmar exclusão$/i }));
+
+    // Após 409 PROTECTED_LEAD, oferece confirmação explícita
+    const confirmProtectedBtn = await screen.findByRole("button", {
+      name: /Confirmar exclusão \(lead protegido\)/i,
+    });
+    fireEvent.click(confirmProtectedBtn);
+
+    await waitFor(() => {
+      const confirmedDelete = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          String(url) === "/api/sites/previews/51?confirmProtected=true" &&
+          init?.method === "DELETE",
+      );
+      expect(confirmedDelete).toBeDefined();
+    });
+  });
+
+  it("permite trocar modelo e excluir direto no Monitor ao vivo do Gerador quando falha com PREVIA_FALHA_DEFINITIVA", async () => {
+    navState.search = "tab=gerar";
+    let detailStatus = "PREVIA_FALHA_DEFINITIVA";
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("mode=search-leads")) {
+        return Response.json({
+          ok: true,
+          leads: [
+            {
+              id: 77,
+              nomeNegocio: "Barbearia Dom Pedro",
+              ramoNegocio: "Barbearia",
+              telefone: "5511988887777",
+              hasWhatsApp: true,
+            },
+          ],
+        });
+      }
+      if (url === "/api/sites/previews/generate" && init?.method === "POST") {
+        return Response.json({ ok: true, leadId: 77, testMode: true });
+      }
+      if (url === "/api/sites/previews/77" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        detailStatus = body.action === "cancel" ? "PREVIA_CANCELADA" : "EXECUTANDO_OPENCODE";
+        return Response.json({ ok: true, action: body.action, leadId: 77 });
+      }
+      if (url === "/api/sites/previews/77") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            id: 77,
+            nomeNegocio: "Barbearia Dom Pedro",
+            previaStatus: detailStatus,
+            isSyntheticLocal: false,
+            error: detailStatus === "PREVIA_FALHA_DEFINITIVA" ? "Modelo falhou 3x" : null,
+            testMode: true,
+          },
+        });
+      }
+      return Response.json({ ok: true, items: [], total: 0 });
+    });
+
+    render(<SitesPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Barbearia Dom Pedro/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Gerar prévia de teste/i }));
+
+    // Em PREVIA_FALHA_DEFINITIVA exibe seletor inline de troca de modelo e botão de tentar novamente
+    const monitorSelect = await screen.findByLabelText(/^Trocar modelo$/i);
+    fireEvent.change(monitorSelect, { target: { value: "gemini-2.5-pro" } });
+    fireEvent.click(screen.getByRole("button", { name: /Tentar novamente com este modelo/i }));
+
+    await waitFor(() => {
+      const retryCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/77" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "retry",
+      );
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toMatchObject({
+        action: "retry",
+        overrideModel: "gemini-2.5-pro",
+      });
+    });
+
+    // Agora em EXECUTANDO_OPENCODE exibe botão "Parar geração"
+    const stopBtn = await screen.findByRole("button", { name: /Parar geração/i });
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => {
+      const cancelCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/77" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "cancel",
+      );
+      expect(cancelCall).toBeDefined();
+    });
+  });
+
+  it("na Gaveta de Inspeção exibe Parar geração quando ativo, seletor de modelo ao regerar e Excluir prévia CRM-safe", async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/42" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        return Response.json({ ok: true, action: body.action, leadId: 42 });
+      }
+      if (url.startsWith("/api/sites/previews/42") && init?.method === "DELETE") {
+        return Response.json({ ok: true, leadId: 42, deletedRow: false });
+      }
+      if (url === "/api/sites/previews/42") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            previaStatus: "EXECUTANDO_OPENCODE",
+            isSyntheticLocal: false,
+            targetUrl: null,
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [
+          {
+            ...samplePreviewItem,
+            previaStatus: "EXECUTANDO_OPENCODE",
+            isSyntheticLocal: false,
+            targetUrl: null,
+          },
+        ],
+        total: 1,
+        counts: { all: 1, active: 1, ready: 0, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Visualizar/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    // 1. Parar geração dentro da Gaveta
+    const stopDrawerBtn = await drawer.findByRole("button", { name: /^Parar geração$/i });
+    fireEvent.click(stopDrawerBtn);
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/42" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "cancel",
+      );
+      expect(call).toBeDefined();
+    });
+
+    // 2. Regerar prévia com troca de modelo na hora
+    fireEvent.click(drawer.getByRole("button", { name: /^Regerar prévia$/i }));
+    const drawerModelSelect = await drawer.findByLabelText(/Modelo para esta regeração/i);
+    fireEvent.change(drawerModelSelect, { target: { value: "gemini-2.5-pro" } });
+    fireEvent.click(drawer.getByRole("button", { name: /Regerar \(Modo teste\)/i }));
+
+    await waitFor(() => {
+      const retryCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/previews/42" &&
+          init?.method === "POST" &&
+          JSON.parse(String(init.body)).action === "retry",
+      );
+      expect(retryCall).toBeDefined();
+      expect(JSON.parse(String(retryCall?.[1]?.body))).toMatchObject({
+        action: "retry",
+        overrideModel: "gemini-2.5-pro",
+        testMode: true,
+      });
+    });
+
+    // 3. Excluir prévia CRM-safe na Gaveta
+    fireEvent.click(drawer.getByRole("button", { name: /^Excluir prévia$/i }));
+    expect(
+      await drawer.findByText(/Remove a prévia, ZIP e URL da Vercel mantendo o cliente intacto no CRM/i),
+    ).toBeInTheDocument();
+    fireEvent.click(drawer.getByRole("button", { name: /^Confirmar exclusão$/i }));
+
+    await waitFor(() => {
+      const delCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/sites/previews/42" && init?.method === "DELETE",
+      );
+      expect(delCall).toBeDefined();
+    });
+  });
+
+  it("em SitesSettingsHub exibe aviso claro quando Automático herda fallback incompatível e oculta modelos sem visão/quebrados", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/sites/settings") {
+        return Response.json({
+          ok: true,
+          models: {
+            autonomous_build_model: "",
+            autonomous_repair_model: "",
+            autonomous_qa_model: "",
+          },
+          resolvedModels: {
+            build: "openrouter:baidu/ernie-5.5-flash-preview:free",
+            repair: "openrouter:baidu/ernie-5.5-flash-preview:free",
+            qa: "openrouter:baidu/ernie-5.5-flash-preview:free",
+            providerLabel: "OpenRouter",
+            compatible: false,
+            reason: "Modelo padrão global não suporta visão multimodal.",
+          },
+          previewKit: { ttlHours: 72, watermarkEnabled: true, customBaseUrl: "" },
+          workerHealth: { state: "online", hints: [] },
+          integrations: {
+            aiProviders: { configured: true, labels: ["OpenRouter"] },
+            vercel: { configured: true },
+            opencode: { ok: true, version: "2.4.4" },
+            impeccable: { ok: true },
+            chromium: { ok: true },
+          },
+          agents: [],
+          automations: [],
+        });
+      }
+      if (url.startsWith("/api/sites/preview-domains")) {
+        return Response.json({ ok: true, domains: [] });
+      }
+      if (url.startsWith("/api/sites/guidelines")) {
+        return Response.json({ ok: true, guidelines: [] });
+      }
+      return Response.json({ ok: true });
+    });
+
+    render(<SitesSettingsHub />);
+
+    expect(
+      await screen.findByText(/herdando um fallback incompatível ou desatualizado/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/apenas modelos com suporte a ferramentas \(tool calling\) e visão multimodal/i),
+    ).toBeInTheDocument();
+
+    const buildSelect = screen.getByLabelText(/Geração \/ Build \(OpenCode\)/i);
+    expect(buildSelect.innerHTML).toContain("openrouter:anthropic/claude-sonnet-4");
+    expect(buildSelect.innerHTML).toContain("gemini-2.5-pro");
+    expect(buildSelect.innerHTML).not.toContain("ernie-5.5");
+    expect(buildSelect.innerHTML).not.toContain("text-only-model");
+    expect(buildSelect.innerHTML).not.toContain("deepseek-chat");
   });
 });

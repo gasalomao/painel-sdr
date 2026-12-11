@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -20,17 +21,29 @@ import {
   Send,
   ShieldCheck,
   Smartphone,
+  Square,
   Tablet,
+  Trash2,
   X,
 } from "lucide-react";
 import styles from "@/app/sites/sites.module.css";
 import { Button } from "@/components/ui/button";
+import { useAiModels } from "@/hooks/use-ai-models";
+import { ModelOptions } from "@/components/ai-module-shared";
 import {
+  ACTIVE_PREVIEW_STATUSES,
+  AWAITING_DELIVERY_PREVIEW_STATUSES,
+  FAILED_PREVIEW_STATUSES,
+  READY_PREVIEW_STATUSES,
+  SitesApiError,
   extractErrorMessage,
+  filterCompatibleAutonomousModels,
   formatBytesPt,
   formatDurationMs,
   formatRelativePt,
   formatRemainingTtl,
+  formatRetryCountdownPt,
+  isCancelledPreviewStatus,
   jsonInit,
   logoTreatmentLabel,
   previewStatusLabel,
@@ -87,7 +100,15 @@ export function PreviewInspectorDrawer({
   const [delivering, setDelivering] = useState(false);
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [selectedOverrideModel, setSelectedOverrideModel] = useState("");
+  const [stopping, setStopping] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [protectedDeletePrompt, setProtectedDeletePrompt] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
+  const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
 
   const loadDetail = useCallback(async (id: number, signal?: AbortSignal) => {
     setLoading(true);
@@ -120,6 +141,9 @@ export function PreviewInspectorDrawer({
       setError("");
       setFullscreen(false);
       setRegenConfirmOpen(false);
+      setSelectedOverrideModel("");
+      setDeleteConfirmOpen(false);
+      setProtectedDeletePrompt(null);
       void loadDetail(leadId, controller.signal);
     });
     return () => controller.abort();
@@ -203,18 +227,45 @@ export function PreviewInspectorDrawer({
     }
   }
 
+  async function handleStopGeneration(): Promise<void> {
+    if (leadId === null || stopping) return;
+    setStopping(true);
+    try {
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${leadId}`,
+        jsonInit({ action: "cancel" }, "POST"),
+      );
+      toast.success(res.message || "Geração cancelada.");
+      await loadDetail(leadId);
+      onMutated?.();
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível parar a geração."));
+    } finally {
+      setStopping(false);
+    }
+  }
+
   async function handleRegenerate(testMode: boolean): Promise<void> {
     if (leadId === null || regenerating) return;
     setRegenerating(true);
     try {
-      await sitesApiRequest<{ ok: boolean; leadId: number }>(
-        "/api/sites/previews/generate",
-        jsonInit({ mode: "existing_lead", leadId, testMode }, "POST"),
+      const chosenModel = selectedOverrideModel.trim();
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${leadId}`,
+        jsonInit(
+          {
+            action: "retry",
+            ...(chosenModel ? { overrideModel: chosenModel } : {}),
+            testMode,
+          },
+          "POST",
+        ),
       );
       toast.success(
-        testMode
-          ? "Regeração em Modo Teste enfileirada (sem envio no WhatsApp)."
-          : "Regeração enfileirada com entrega no WhatsApp ao aprovar.",
+        res.message ||
+          (testMode
+            ? "Regeração em Modo Teste enfileirada (sem envio no WhatsApp)."
+            : "Regeração enfileirada com entrega no WhatsApp ao aprovar."),
       );
       setRegenConfirmOpen(false);
       await loadDetail(leadId);
@@ -223,6 +274,37 @@ export function PreviewInspectorDrawer({
       toast.error(extractErrorMessage(err, "Não foi possível enfileirar a regeração."));
     } finally {
       setRegenerating(false);
+    }
+  }
+
+  async function handleDeletePreview(confirmProtected = false): Promise<void> {
+    if (leadId === null || deleting) return;
+    setDeleting(true);
+    try {
+      const query = confirmProtected ? "?confirmProtected=true" : "";
+      const res = await sitesApiRequest<{ ok: boolean; deletedRow?: boolean; message?: string }>(
+        `/api/sites/previews/${leadId}${query}`,
+        jsonInit({ confirmProtected }, "DELETE"),
+      );
+      toast.success(
+        res.message ||
+          (res.deletedRow
+            ? "Prévia de teste excluída com sucesso."
+            : "Prévia removida mantendo o cliente intacto no CRM."),
+      );
+      setDeleteConfirmOpen(false);
+      setProtectedDeletePrompt(null);
+      onMutated?.();
+      onClose();
+    } catch (err) {
+      if (err instanceof SitesApiError && (err.status === 409 || err.code === "PROTECTED_LEAD")) {
+        setProtectedDeletePrompt(err.message);
+        setDeleteConfirmOpen(true);
+      } else {
+        toast.error(extractErrorMessage(err, "Não foi possível excluir a prévia."));
+      }
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -255,6 +337,28 @@ export function PreviewInspectorDrawer({
     detail?.whatsapp?.sentAt ||
     null;
   const wasDelivered = Boolean(detail?.whatsapp?.delivered || deliveredAt);
+  const detailStatus = detail?.previaStatus ?? null;
+  const isDetailActive = Boolean(detailStatus && ACTIVE_PREVIEW_STATUSES.has(detailStatus));
+  const isDetailRetryPending = detailStatus === "PREVIA_RETRY_PENDENTE";
+  const isDetailCancelled = isCancelledPreviewStatus(detailStatus);
+  const isDetailFailed = Boolean(detailStatus && FAILED_PREVIEW_STATUSES.has(detailStatus) && !isDetailCancelled);
+  const isDetailAwaiting = Boolean(detailStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(detailStatus));
+  const isDetailReady = Boolean(detailStatus && READY_PREVIEW_STATUSES.has(detailStatus));
+  const showRecoveryPanel = isDetailFailed || isDetailCancelled || isDetailRetryPending;
+
+  const detailStatusClass = isDetailCancelled
+    ? styles.statusCancelled
+    : isDetailFailed
+      ? styles.statusFailed
+      : isDetailRetryPending || isDetailAwaiting
+        ? styles.statusWait
+        : isDetailActive
+          ? styles.statusRunning
+          : isDetailReady
+            ? detail?.testMode
+              ? styles.statusTest
+              : styles.statusReady
+            : styles.statusCancelled;
 
   return (
     <div
@@ -279,17 +383,7 @@ export function PreviewInspectorDrawer({
               <span className={styles.originTag}>{detail.ramoNegocio}</span>
             )}
             {detail?.previaStatus && (
-              <span
-                className={`${styles.statusPill} ${
-                  detail.previaStatus === "PREVIA_FALHOU"
-                    ? styles.statusFailed
-                    : detail.testMode
-                      ? styles.statusTest
-                      : detail.previaStatus === "PREVIA_PRONTA" || detail.previaStatus === "PREVIA_ENVIADA"
-                        ? styles.statusReady
-                        : styles.statusRunning
-                }`}
-              >
+              <span className={`${styles.statusPill} ${detailStatusClass}`}>
                 {previewStatusLabel(detail.previaStatus, detail.testMode)}
               </span>
             )}
@@ -702,6 +796,100 @@ export function PreviewInspectorDrawer({
                   )}
 
                   <div className={styles.drawerActionStack}>
+                    {isDetailActive && (
+                      <div className={styles.inlinePanel}>
+                        {isDetailRetryPending && (
+                          <span className={styles.retryCountdown}>
+                            <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+                            <span>{formatRetryCountdownPt(detail?.previewRetryAfter)}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className={`${styles.actionBtn} ${styles.actionBtnWarn} w-full`}
+                          disabled={stopping}
+                          onClick={() => void handleStopGeneration()}
+                        >
+                          {stopping ? (
+                            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Square className="size-4" aria-hidden="true" />
+                          )}
+                          <span>{stopping ? "Parando geração..." : "Parar geração"}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {showRecoveryPanel && (
+                      <div
+                        className={`${styles.inlinePanel} ${
+                          isDetailFailed
+                            ? styles.inlinePanelDanger
+                            : isDetailRetryPending
+                              ? styles.inlinePanelWarn
+                              : ""
+                        }`}
+                        role="region"
+                        aria-label="Recuperar ou trocar modelo da prévia"
+                      >
+                        <div className={styles.inlinePanelHead}>
+                          <strong>
+                            {isDetailCancelled
+                              ? "Geração cancelada"
+                              : isDetailRetryPending
+                                ? "Aguardando nova tentativa"
+                                : "Falha na geração"}
+                          </strong>
+                          <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
+                            {detail?.error ||
+                              (isDetailCancelled
+                                ? "Você pode trocar o modelo abaixo e regerar agora."
+                                : "Escolha um modelo compatível e tente novamente.")}
+                          </p>
+                        </div>
+
+                        <div className={styles.field}>
+                          <label htmlFor="drawer-recovery-model">Modelo para regeração</label>
+                          <select
+                            id="drawer-recovery-model"
+                            value={selectedOverrideModel}
+                            onChange={(event) => setSelectedOverrideModel(event.target.value)}
+                            disabled={regenerating}
+                            className="px-3"
+                          >
+                            <option value="">Manter padrão global</option>
+                            <ModelOptions models={compatibleModels} />
+                          </select>
+                          {aiModelsLoading && (
+                            <p className={styles.fieldHint}>Carregando modelos compatíveis...</p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col gap-2">
+                          <Button
+                            type="button"
+                            disabled={regenerating}
+                            onClick={() => void handleRegenerate(true)}
+                          >
+                            {regenerating ? (
+                              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <RotateCcw className="size-4" aria-hidden="true" />
+                            )}
+                            <span>{regenerating ? "Enfileirando..." : "Regerar (Modo teste)"}</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            disabled={regenerating || !hasWhatsApp}
+                            onClick={() => void handleRegenerate(false)}
+                          >
+                            Regerar e enviar WhatsApp
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
                     <Button
                       type="button"
                       disabled={downloadingZip}
@@ -774,13 +962,26 @@ export function PreviewInspectorDrawer({
                         <p className="m-0 font-medium text-[#fef0c7]">
                           Como deseja regerar esta prévia?
                         </p>
+                        <div className={styles.field}>
+                          <label htmlFor="drawer-regen-model">Modelo para esta regeração</label>
+                          <select
+                            id="drawer-regen-model"
+                            value={selectedOverrideModel}
+                            onChange={(event) => setSelectedOverrideModel(event.target.value)}
+                            disabled={regenerating}
+                            className="px-3"
+                          >
+                            <option value="">Manter padrão global</option>
+                            <ModelOptions models={compatibleModels} />
+                          </select>
+                        </div>
                         <div className="flex flex-col gap-2">
                           <Button
                             type="button"
                             disabled={regenerating}
                             onClick={() => void handleRegenerate(true)}
                           >
-                            {regenerating ? "Enfileirando..." : "Regerar em Modo Teste (sem WhatsApp)"}
+                            {regenerating ? "Enfileirando..." : "Regerar (Modo teste)"}
                           </Button>
                           <Button
                             type="button"
@@ -788,13 +989,81 @@ export function PreviewInspectorDrawer({
                             disabled={regenerating || !hasWhatsApp}
                             onClick={() => void handleRegenerate(false)}
                           >
-                            Regerar e enviar ao cliente no WhatsApp
+                            Regerar e enviar WhatsApp
                           </Button>
                           <button
                             type="button"
                             className={styles.actionBtn}
                             disabled={regenerating}
                             onClick={() => setRegenConfirmOpen(false)}
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className={`${styles.actionBtn} ${styles.actionBtnDanger} w-full`}
+                      disabled={deleting}
+                      onClick={() => {
+                        setProtectedDeletePrompt(null);
+                        setDeleteConfirmOpen((prev) => !prev);
+                      }}
+                    >
+                      <Trash2 className="size-4" aria-hidden="true" />
+                      <span>Excluir prévia</span>
+                    </button>
+
+                    {deleteConfirmOpen && (
+                      <div
+                        className={`${styles.inlinePanel} ${
+                          protectedDeletePrompt ? styles.inlinePanelWarn : styles.inlinePanelDanger
+                        }`}
+                        role="region"
+                        aria-label="Confirmar exclusão da prévia"
+                      >
+                        <p className="m-0 text-xs font-medium text-[#fef0c7]">
+                          {protectedDeletePrompt
+                            ? "Lead protegido — confirme para prosseguir"
+                            : "Confirmar exclusão desta prévia?"}
+                        </p>
+                        <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
+                          {protectedDeletePrompt
+                            ? protectedDeletePrompt
+                            : detail?.isSyntheticLocal
+                              ? "Apaga a prévia de teste, ZIP e URL da Vercel."
+                              : "Remove a prévia, ZIP e URL da Vercel mantendo o cliente intacto no CRM."}
+                        </p>
+                        <div className="flex flex-col gap-2">
+                          <button
+                            type="button"
+                            className={`${styles.actionBtn} ${styles.actionBtnDanger} w-full`}
+                            disabled={deleting}
+                            onClick={() => void handleDeletePreview(Boolean(protectedDeletePrompt))}
+                          >
+                            {deleting ? (
+                              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Trash2 className="size-4" aria-hidden="true" />
+                            )}
+                            <span>
+                              {deleting
+                                ? "Excluindo..."
+                                : protectedDeletePrompt
+                                  ? "Confirmar exclusão (lead protegido)"
+                                  : "Confirmar exclusão"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.actionBtn}
+                            disabled={deleting}
+                            onClick={() => {
+                              setDeleteConfirmOpen(false);
+                              setProtectedDeletePrompt(null);
+                            }}
                           >
                             Cancelar
                           </button>

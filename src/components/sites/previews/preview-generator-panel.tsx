@@ -14,10 +14,13 @@ import {
   Eye,
   Loader2,
   MapPin,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import styles from "@/app/sites/sites.module.css";
@@ -26,11 +29,17 @@ import { useAiModels } from "@/hooks/use-ai-models";
 import { ModelOptions } from "@/components/ai-module-shared";
 import { PreviewInspectorDrawer } from "./preview-inspector-drawer";
 import {
+  AWAITING_DELIVERY_PREVIEW_STATUSES,
+  FAILED_PREVIEW_STATUSES,
   PREVIEW_STAGE_ORDER,
+  READY_PREVIEW_STATUSES,
+  SitesApiError,
   extractErrorMessage,
   filterCompatibleAutonomousModels,
   formatDurationMs,
+  formatRetryCountdownPt,
   isActivePreviewStatus,
+  isCancelledPreviewStatus,
   jsonInit,
   normalizeSearchLead,
   normalizeStageMap,
@@ -84,6 +93,12 @@ export function PreviewGeneratorPanel({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [delivering, setDelivering] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [monitorRetryModel, setMonitorRetryModel] = useState("");
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [protectedDeletePrompt, setProtectedDeletePrompt] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const { models: aiModels, loading: aiModelsLoading } = useAiModels();
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
@@ -274,6 +289,9 @@ export function PreviewGeneratorPanel({
 
       setLivePreview(null);
       setMonitorError("");
+      setMonitorRetryModel(overrideModel.trim());
+      setDeleteConfirmOpen(false);
+      setProtectedDeletePrompt(null);
       setTrackedLeadId(res.leadId);
       toast.success(
         effectiveTestMode
@@ -323,14 +341,108 @@ export function PreviewGeneratorPanel({
     }
   }
 
+  async function handleMonitorStop(): Promise<void> {
+    if (!trackedLeadId || stopping) return;
+    setStopping(true);
+    try {
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${trackedLeadId}`,
+        jsonInit({ action: "cancel" }, "POST"),
+      );
+      toast.success(res.message || "Geração cancelada.");
+      await fetchTrackedPreview(trackedLeadId);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível parar a geração."));
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function handleMonitorRetryWithModel(): Promise<void> {
+    if (!trackedLeadId || retrying) return;
+    setRetrying(true);
+    try {
+      const chosenModel = monitorRetryModel.trim();
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${trackedLeadId}`,
+        jsonInit(
+          {
+            action: "retry",
+            ...(chosenModel ? { overrideModel: chosenModel } : {}),
+            testMode: livePreview?.testMode ?? effectiveTestMode,
+          },
+          "POST",
+        ),
+      );
+      toast.success(
+        res.message ||
+          (chosenModel
+            ? `Nova tentativa enfileirada com ${chosenModel}.`
+            : "Nova tentativa enfileirada."),
+      );
+      setDeleteConfirmOpen(false);
+      setProtectedDeletePrompt(null);
+      await fetchTrackedPreview(trackedLeadId);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível tentar novamente."));
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  async function handleMonitorDelete(confirmProtected = false): Promise<void> {
+    if (!trackedLeadId || deleting) return;
+    setDeleting(true);
+    try {
+      const query = confirmProtected ? "?confirmProtected=true" : "";
+      const res = await sitesApiRequest<{ ok: boolean; deletedRow?: boolean; message?: string }>(
+        `/api/sites/previews/${trackedLeadId}${query}`,
+        jsonInit({ confirmProtected }, "DELETE"),
+      );
+      toast.success(
+        res.message ||
+          (res.deletedRow
+            ? "Prévia de teste apagada com sucesso."
+            : "Prévia removida mantendo o cliente intacto no CRM."),
+      );
+      setDeleteConfirmOpen(false);
+      setProtectedDeletePrompt(null);
+      setLivePreview(null);
+      setTrackedLeadId(null);
+      setMonitorError("");
+    } catch (err) {
+      if (err instanceof SitesApiError && (err.status === 409 || err.code === "PROTECTED_LEAD")) {
+        setProtectedDeletePrompt(err.message);
+        setDeleteConfirmOpen(true);
+      } else {
+        toast.error(extractErrorMessage(err, "Não foi possível excluir a prévia."));
+      }
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   const stageMap = normalizeStageMap(livePreview?.stages);
-  const liveReady =
-    livePreview &&
-    (livePreview.previaStatus === "PREVIA_PRONTA" ||
-      livePreview.previaStatus === "PREVIA_ENVIADA" ||
-      livePreview.previaStatus === "AGUARDANDO_CONFIRMACAO" ||
-      livePreview.previaStatus === "AGUARDANDO_ENTREGA");
-  const liveFailed = livePreview?.previaStatus === "PREVIA_FALHOU";
+  const liveStatus = livePreview?.previaStatus ?? null;
+  const liveCancelled = isCancelledPreviewStatus(liveStatus);
+  const liveRetryPending = liveStatus === "PREVIA_RETRY_PENDENTE";
+  const liveFailed = Boolean(liveStatus && FAILED_PREVIEW_STATUSES.has(liveStatus) && !liveCancelled);
+  const liveAwaiting = Boolean(liveStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(liveStatus));
+  const liveReady = Boolean(
+    liveStatus && (READY_PREVIEW_STATUSES.has(liveStatus) || liveAwaiting),
+  );
+  const showMonitorRecovery = liveFailed || liveCancelled || liveRetryPending;
+  const liveStatusClass = liveCancelled
+    ? styles.statusCancelled
+    : liveFailed
+      ? styles.statusFailed
+      : liveRetryPending || liveAwaiting
+        ? styles.statusWait
+        : liveReady
+          ? livePreview?.testMode
+            ? styles.statusTest
+            : styles.statusReady
+          : styles.statusRunning;
 
   const canSubmit =
     !submitting &&
@@ -674,23 +786,41 @@ export function PreviewGeneratorPanel({
           ) : (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span
-                  className={`${styles.statusPill} ${
-                    liveFailed
-                      ? styles.statusFailed
-                      : liveReady
-                        ? styles.statusReady
-                        : styles.statusRunning
-                  }`}
-                >
-                  {previewStatusLabel(livePreview?.previaStatus || "PREVIA_SOLICITADA", livePreview?.testMode)}
-                </span>
-                {typeof livePreview?.qa?.score === "number" && (
-                  <span className={`${styles.qaScore} ${livePreview.qa.score >= 80 ? styles.qaHigh : styles.qaMid}`}>
-                    QA {livePreview.qa.score}
-                    <span className={styles.qaDenom}>/100</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`${styles.statusPill} ${liveStatusClass}`}>
+                    {previewStatusLabel(livePreview?.previaStatus || "PREVIA_SOLICITADA", livePreview?.testMode)}
                   </span>
-                )}
+                  {liveRetryPending && (
+                    <span className={styles.retryCountdown}>
+                      <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{formatRetryCountdownPt(livePreview?.previewRetryAfter)}</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {typeof livePreview?.qa?.score === "number" && (
+                    <span className={`${styles.qaScore} ${livePreview.qa.score >= 80 ? styles.qaHigh : styles.qaMid}`}>
+                      QA {livePreview.qa.score}
+                      <span className={styles.qaDenom}>/100</span>
+                    </span>
+                  )}
+                  {(liveIsActive || !livePreview) && (
+                    <button
+                      type="button"
+                      className={`${styles.actionBtn} ${styles.actionBtnWarn}`}
+                      disabled={stopping}
+                      onClick={() => void handleMonitorStop()}
+                    >
+                      {stopping ? (
+                        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Square className="size-3.5" aria-hidden="true" />
+                      )}
+                      <span>{stopping ? "Parando..." : "Parar geração"}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {monitorError && (
@@ -753,17 +883,141 @@ export function PreviewGeneratorPanel({
                 })}
               </ol>
 
-              {liveFailed && (
-                <div role="alert" className={styles.errorBanner}>
-                  <div className={styles.errorBannerCopy}>
-                    <XCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                    <span>
-                      {livePreview?.error || "A geração não passou na validação. Revise o modelo ou tente novamente."}
-                    </span>
+              {showMonitorRecovery && (
+                <div
+                  role={liveFailed ? "alert" : "region"}
+                  aria-label="Ações de recuperação da prévia"
+                  className={`${styles.inlinePanel} ${
+                    liveFailed
+                      ? styles.inlinePanelDanger
+                      : liveRetryPending
+                        ? styles.inlinePanelWarn
+                        : ""
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 text-xs leading-relaxed">
+                    {liveFailed ? (
+                      <XCircle className="mt-0.5 size-4 shrink-0 text-[#fda4af]" aria-hidden="true" />
+                    ) : (
+                      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[#fcd34d]" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <strong className="block text-[#edf2ee]">
+                        {liveCancelled
+                          ? "Geração cancelada pelo operador"
+                          : liveRetryPending
+                            ? "Aguardando nova tentativa automática"
+                            : "A geração falhou"}
+                      </strong>
+                      <span className="block text-[#f3e4bd]">
+                        {livePreview?.error ||
+                          (liveCancelled
+                            ? "Troque o modelo abaixo se quiser tentar novamente agora."
+                            : "A geração não passou na validação. Troque o modelo abaixo ou exclua a prévia.")}
+                      </span>
+                    </div>
                   </div>
-                  <Link href="/sites/settings#motor" className={styles.actionBtn}>
-                    Trocar modelo
-                  </Link>
+
+                  <div className={styles.field}>
+                    <label htmlFor="monitor-retry-model">Trocar modelo</label>
+                    <select
+                      id="monitor-retry-model"
+                      value={monitorRetryModel}
+                      onChange={(event) => setMonitorRetryModel(event.target.value)}
+                      disabled={retrying}
+                      className="px-3"
+                    >
+                      <option value="">Manter padrão global</option>
+                      {monitorRetryModel && !compatibleModels.some((m) => m.id === monitorRetryModel) && (
+                        <option value={monitorRetryModel}>{monitorRetryModel}</option>
+                      )}
+                      <ModelOptions models={compatibleModels} />
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      disabled={retrying}
+                      onClick={() => void handleMonitorRetryWithModel()}
+                    >
+                      {retrying ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RotateCcw className="size-4" aria-hidden="true" />
+                      )}
+                      <span>
+                        {retrying ? "Enfileirando..." : "Tentar novamente com este modelo"}
+                      </span>
+                    </Button>
+
+                    <button
+                      type="button"
+                      className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
+                      disabled={deleting}
+                      onClick={() => {
+                        setProtectedDeletePrompt(null);
+                        setDeleteConfirmOpen((prev) => !prev);
+                      }}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>Excluir prévia</span>
+                    </button>
+
+                    <Link href="/sites/settings#motor" className={styles.actionBtn}>
+                      Padrão global
+                    </Link>
+                  </div>
+
+                  {deleteConfirmOpen && (
+                    <div
+                      className={`${styles.inlinePanel} ${
+                        protectedDeletePrompt ? styles.inlinePanelWarn : styles.inlinePanelDanger
+                      }`}
+                      role="region"
+                      aria-label="Confirmar exclusão no monitor"
+                    >
+                      <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
+                        {protectedDeletePrompt
+                          ? protectedDeletePrompt
+                          : livePreview?.isSyntheticLocal
+                            ? "Apaga a prévia de teste, ZIP e URL da Vercel."
+                            : "Remove a prévia, ZIP e URL da Vercel mantendo o cliente intacto no CRM."}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
+                          disabled={deleting}
+                          onClick={() => void handleMonitorDelete(Boolean(protectedDeletePrompt))}
+                        >
+                          {deleting ? (
+                            <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {deleting
+                              ? "Excluindo..."
+                              : protectedDeletePrompt
+                                ? "Confirmar exclusão (lead protegido)"
+                                : "Confirmar exclusão"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.actionBtn}
+                          disabled={deleting}
+                          onClick={() => {
+                            setDeleteConfirmOpen(false);
+                            setProtectedDeletePrompt(null);
+                          }}
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

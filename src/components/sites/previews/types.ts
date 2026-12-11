@@ -1,5 +1,29 @@
 import type { AiModel } from "@/hooks/use-ai-models";
 
+export type AutonomousAiModel = AiModel & {
+  supportsVision?: boolean;
+};
+
+export type PreviewStatus =
+  | "PREVIA_SOLICITADA"
+  | "GERANDO_WORKSPACE"
+  | "EXECUTANDO_OPENCODE"
+  | "FAZENDO_DEPLOY"
+  | "INSPECIONANDO_QA"
+  | "PREVIA_RETRY_PENDENTE"
+  | "PREVIA_PRONTA"
+  | "PREVIA_AGUARDANDO_ENTREGA"
+  | "AGUARDANDO_CONFIRMACAO"
+  | "AGUARDANDO_ENTREGA"
+  | "PREVIA_ENVIADA"
+  | "PREVIA_ENTREGUE"
+  | "PREVIA_ACEITA_X1"
+  | "REUNIAO_AGENDADA"
+  | "PREVIA_FALHOU"
+  | "PREVIA_FALHA_DEFINITIVA"
+  | "PREVIA_EXPIRADA"
+  | "PREVIA_CANCELADA";
+
 export type PreviewStageKey =
   | "maps_photos"
   | "brand_palette"
@@ -117,7 +141,9 @@ export interface PreviewListItem {
   nomeNegocio: string;
   ramoNegocio: string | null;
   telefone: string | null;
-  previaStatus: string | null;
+  previaStatus: PreviewStatus | string | null;
+  previewRetryAfter?: string | null;
+  isSyntheticLocal?: boolean;
   linkPrevia: string | null;
   targetUrl: string | null;
   qaScore: number | null;
@@ -180,7 +206,11 @@ export interface PreviewDetail {
   telefone?: string | null;
   endereco?: string | null;
   mapsUrl?: string | null;
-  previaStatus: string | null;
+  previaStatus: PreviewStatus | string | null;
+  previewRetryAfter?: string | null;
+  isSyntheticLocal?: boolean;
+  runId?: string | null;
+  cancelRequested?: boolean;
   targetUrl: string | null;
   trackedUrl: string | null;
   ttlExpiresAt: string | null;
@@ -239,6 +269,7 @@ export interface PreviewsListResponse {
     awaiting_delivery?: number;
     awaitingDelivery?: number;
     failed?: number;
+    cancelled?: number;
     test?: number;
   };
   workerHealth?: WorkerHealthSummary | null;
@@ -250,6 +281,8 @@ export interface PreviewsListResponse {
     repairModelRef?: string | null;
     qaModelRef?: string | null;
     providerLabel?: string | null;
+    compatible?: boolean;
+    reason?: string | null;
   } | null;
   setupReady?: SetupReadiness | null;
 }
@@ -388,7 +421,10 @@ export const FAILED_PREVIEW_STATUSES = new Set<string>([
   "PREVIA_FALHOU",
   "PREVIA_FALHA_DEFINITIVA",
   "PREVIA_EXPIRADA",
+  "PREVIA_CANCELADA",
 ]);
+
+export const CANCELLED_PREVIEW_STATUSES = new Set<string>(["PREVIA_CANCELADA"]);
 
 export const PREVIEW_STAGE_ORDER: ReadonlyArray<{ key: PreviewStageKey; label: string }> = [
   { key: "maps_photos", label: "Fotos Maps" },
@@ -403,6 +439,7 @@ export class SitesApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
+    public readonly code?: string,
   ) {
     super(message);
     this.name = "SitesApiError";
@@ -424,12 +461,19 @@ export async function sitesApiRequest<T>(url: string, init?: RequestInit): Promi
       record && typeof record.error === "string" && record.error.trim()
         ? record.error.trim()
         : `Falha na requisição (${response.status}).`;
-    throw new SitesApiError(serverMsg, response.status);
+    const serverCode =
+      record && typeof record.code === "string" && record.code.trim()
+        ? record.code.trim()
+        : undefined;
+    throw new SitesApiError(serverMsg, response.status, serverCode);
   }
   return raw as T;
 }
 
-export function jsonInit(body: unknown, method: "POST" | "PATCH" | "PUT" = "POST"): RequestInit {
+export function jsonInit(
+  body: unknown,
+  method: "POST" | "PATCH" | "PUT" | "DELETE" = "POST",
+): RequestInit {
   return {
     method,
     headers: { "Content-Type": "application/json" },
@@ -439,6 +483,14 @@ export function jsonInit(body: unknown, method: "POST" | "PATCH" | "PUT" = "POST
 
 export function isActivePreviewStatus(status: string | null | undefined): boolean {
   return Boolean(status && ACTIVE_PREVIEW_STATUSES.has(status));
+}
+
+export function isFailedPreviewStatus(status: string | null | undefined): boolean {
+  return Boolean(status && FAILED_PREVIEW_STATUSES.has(status));
+}
+
+export function isCancelledPreviewStatus(status: string | null | undefined): boolean {
+  return Boolean(status && CANCELLED_PREVIEW_STATUSES.has(status));
 }
 
 export function previewStatusLabel(status: string | null | undefined, testMode?: boolean): string {
@@ -469,10 +521,13 @@ export function previewStatusLabel(status: string | null | undefined, testMode?:
     case "REUNIAO_AGENDADA":
       return "Reunião agendada";
     case "PREVIA_FALHOU":
-    case "PREVIA_FALHA_DEFINITIVA":
       return "Com falha";
+    case "PREVIA_FALHA_DEFINITIVA":
+      return "Falha definitiva";
     case "PREVIA_EXPIRADA":
       return "Expirada";
+    case "PREVIA_CANCELADA":
+      return "Cancelada";
     default:
       return status || "Sem status";
   }
@@ -524,11 +579,15 @@ export function normalizeCounts(
     return {
       all: items.length,
       active: items.filter((item) => isActivePreviewStatus(item.previaStatus)).length,
-      ready: items.filter((item) => item.previaStatus === "PREVIA_PRONTA" || item.previaStatus === "PREVIA_ENVIADA").length,
-      awaitingDelivery: items.filter(
-        (item) => item.previaStatus === "AGUARDANDO_CONFIRMACAO" || item.previaStatus === "AGUARDANDO_ENTREGA",
+      ready: items.filter((item) =>
+        Boolean(item.previaStatus && READY_PREVIEW_STATUSES.has(item.previaStatus)),
       ).length,
-      failed: items.filter((item) => item.previaStatus === "PREVIA_FALHOU").length,
+      awaitingDelivery: items.filter((item) =>
+        Boolean(item.previaStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(item.previaStatus)),
+      ).length,
+      failed: items.filter((item) =>
+        Boolean(item.previaStatus && FAILED_PREVIEW_STATUSES.has(item.previaStatus)),
+      ).length,
       test: items.filter((item) => item.testMode).length,
     };
   }
@@ -598,15 +657,44 @@ export function normalizeSearchLead(raw: Record<string, unknown>): LeadSearchIte
   };
 }
 
-export function filterCompatibleAutonomousModels(models: AiModel[]): AiModel[] {
+export function isKnownBrokenAutonomousModel(modelRef: string | null | undefined): boolean {
+  const lower = (modelRef || "").trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower === "gateway:deepseek-chat" ||
+    lower === "gateway:deepseek-reasoner" ||
+    lower.startsWith("gateway:deepseek-") ||
+    lower.includes("ds_internal") ||
+    lower.includes("baidu/ernie-5.5-flash-preview") ||
+    lower.includes("ernie-5.5")
+  );
+}
+
+export function filterCompatibleAutonomousModels(
+  models: ReadonlyArray<AutonomousAiModel>,
+): AutonomousAiModel[] {
   return models.filter(
     (m) =>
-      m.id !== "gateway:deepseek-chat" &&
-      m.id !== "gateway:deepseek-reasoner" &&
-      !m.id.startsWith("gateway:deepseek-") &&
-      !m.id.toLowerCase().includes("ds_internal") &&
-      m.supportsTools !== false,
+      !isKnownBrokenAutonomousModel(m.id) &&
+      !isKnownBrokenAutonomousModel(m.rawId) &&
+      m.supportsTools !== false &&
+      m.supportsVision !== false,
   );
+}
+
+export function formatRetryCountdownPt(
+  iso: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!iso) return "Aguardando nova tentativa";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "Aguardando nova tentativa";
+  const diffMs = ts - nowMs;
+  if (diffMs <= 30_000) return "Próxima tentativa em instantes";
+  const mins = Math.max(1, Math.round(diffMs / 60_000));
+  if (mins < 60) return `Próxima tentativa em ~${mins} min`;
+  const hours = Math.round(mins / 60);
+  return `Próxima tentativa em ~${hours}h`;
 }
 
 export function formatRelativePt(iso: string | null | undefined): string {

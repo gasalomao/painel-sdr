@@ -1,6 +1,10 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
-import { isModelCompatibleWithOpenCode } from "@/lib/sites/autonomous-models";
+import {
+  isKnownBrokenOrTextOnlyAutonomousModel,
+  isModelCompatibleWithOpenCode,
+} from "@/lib/sites/autonomous-models";
 import { patchLeadBusinessDetails } from "@/lib/sites/worker-telemetry";
 import {
   asRecord,
@@ -43,15 +47,21 @@ function inferBusinessNameFromMapsUrl(mapsUrl: string): string {
 }
 
 function buildPreviewJobPayload(params: {
+  runId: string;
   testMode: boolean;
+  createdForPreview: boolean;
   overrideModel: string;
   extraNote: string;
   themePreference: ThemePreference;
   nowIso: string;
 }): Record<string, unknown> {
   return {
+    runId: params.runId,
+    cancelRequested: false,
+    cancelledAt: null,
     priority: "immediate",
     origin: "manual",
+    createdForPreview: params.createdForPreview,
     manualOverride: true,
     testMode: params.testMode,
     ...(params.overrideModel ? { overrideModel: params.overrideModel } : {}),
@@ -101,6 +111,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (overrideModel) {
       if (!isValidModelRefSyntax(overrideModel)) {
         return jsonNoStore({ ok: false, error: "Referência de overrideModel inválida." }, 400);
+      }
+      if (
+        isKnownBrokenOrTextOnlyAutonomousModel(overrideModel) ||
+        /baidu\/ernie-5\.5-flash-preview|ernie-5\.5/i.test(overrideModel)
+      ) {
+        return jsonNoStore(
+          {
+            ok: false,
+            error: `Modelo "${overrideModel}" não é compatível com o OpenCode (sem suporte confiável a visão/ferramentas).`,
+          },
+          400,
+        );
       }
       const compat = isModelCompatibleWithOpenCode(overrideModel);
       if (!compat.ok) {
@@ -167,8 +189,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     });
     const effectiveTestMode = leadHasWhatsApp ? requestedTestMode : true;
 
+    const runId = crypto.randomUUID();
     const previewJob = buildPreviewJobPayload({
+      runId,
       testMode: effectiveTestMode,
+      createdForPreview: false,
       overrideModel,
       extraNote,
       themePreference,
@@ -201,6 +226,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return jsonNoStore({
       ok: true,
       leadId,
+      runId,
       mode,
       testMode: effectiveTestMode,
       hasWhatsApp: leadHasWhatsApp,
@@ -245,8 +271,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const leadHasWhatsApp = Boolean(normalizedJid);
   const effectiveTestMode = leadHasWhatsApp ? requestedTestMode : true;
 
+  const runId = crypto.randomUUID();
   const previewJob = buildPreviewJobPayload({
+    runId,
     testMode: effectiveTestMode,
+    createdForPreview: true,
     overrideModel,
     extraNote,
     themePreference,
@@ -269,6 +298,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       previa_error: null,
       previa_tentativas: 0,
       business_details: {
+        preview_retry_after: null,
         preview_job: previewJob,
       },
       updated_at: nowIso,
@@ -292,6 +322,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     {
       ok: true,
       leadId: createdLeadId,
+      runId,
       mode,
       testMode: effectiveTestMode,
       hasWhatsApp: leadHasWhatsApp,

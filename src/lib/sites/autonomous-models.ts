@@ -33,6 +33,12 @@ function nonEmptyString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+const KNOWN_BROKEN_OR_TEXT_ONLY_PATTERNS = [
+  /baidu\/ernie-5\.5-flash-preview/i,
+  /\bernie-5\.5-flash-preview\b/i,
+  /\b(embed|embedding|rerank|whisper|tts|stt|moderation|guard|shield)\b/i,
+] as const;
+
 function isDisallowedGatewayDeepSeek(modelRef: string): boolean {
   const trimmed = modelRef.trim();
   const lower = trimmed.toLowerCase();
@@ -60,8 +66,26 @@ function isDisallowedGatewayDeepSeek(modelRef: string): boolean {
 }
 
 /**
+ * Sinaliza modelos sabidamente quebrados ou text-only incompatíveis com o fluxo
+ * autônomo do OpenCode (visão + tool calling), incluindo `baidu/ernie-5.5-flash-preview`
+ * e endpoints DeepSeek internos/gateway.
+ */
+export function isKnownBrokenOrTextOnlyAutonomousModel(modelRef: string): boolean {
+  const trimmed = (modelRef || "").trim();
+  if (!trimmed) return false;
+  if (isDisallowedGatewayDeepSeek(trimmed)) return true;
+
+  const parsed = parseModelRef(trimmed);
+  const modelPart = parsed.model.trim();
+  return KNOWN_BROKEN_OR_TEXT_ONLY_PATTERNS.some(
+    (re) => re.test(trimmed) || (modelPart.length > 0 && re.test(modelPart)),
+  );
+}
+
+/**
  * Verifica se um `modelRef` é compatível com o fluxo OpenCode (tool calling + multimodalidade).
- * Bloqueia explicitamente `gateway:deepseek-chat`, `gateway:deepseek-reasoner` e `ds_internal`.
+ * Bloqueia explicitamente `gateway:deepseek-chat`, `gateway:deepseek-reasoner`, `ds_internal`
+ * e modelos sabidamente quebrados/text-only como `baidu/ernie-5.5-flash-preview`.
  */
 export function isModelCompatibleWithOpenCode(modelRef: string): { ok: boolean; reason?: string } {
   const trimmed = (modelRef || "").trim();
@@ -69,7 +93,7 @@ export function isModelCompatibleWithOpenCode(modelRef: string): { ok: boolean; 
     return { ok: false, reason: "Nenhum modelo de IA configurado para o OpenCode." };
   }
 
-  if (isDisallowedGatewayDeepSeek(trimmed)) {
+  if (isKnownBrokenOrTextOnlyAutonomousModel(trimmed)) {
     return {
       ok: false,
       reason: `Modelo "${trimmed}" não é compatível com o OpenCode (sem suporte confiável a tool calling/visão).`,
@@ -141,7 +165,7 @@ function pickFirstConfiguredProviderModel(keys: AiKeys): string {
   }
   const hasNvidia = keys.nvidiaAccounts.length > 0 || Boolean(keys.nvidia?.trim());
   if (hasNvidia) {
-    return "nvidia:meta/llama-3.3-70b-instruct";
+    return "nvidia:meta/llama-3.2-11b-vision-instruct";
   }
   const hasCompatibleGateway = keys.gatewayEndpoints.some(
     (ep) =>
@@ -174,33 +198,103 @@ export async function resolveAutonomousPreviewModels(
       ? envOpenCodeModel
       : "";
 
+  const explicitOverrideBuild = nonEmptyString(opts?.overrideBuildModel);
+  const agentBuild = nonEmptyString(agentOptions?.site_preview_build_model);
+  const settingsBuild = nonEmptyString(websiteSettings?.autonomous_build_model);
+
   const rawDefaultModel =
     nonEmptyString(keys.defaultAiModel) ||
     nonEmptyString((keys as AiKeys & { defaultModel?: string | null }).defaultModel);
+  const isDefaultBrokenOrIncompatible = Boolean(
+    rawDefaultModel &&
+      (isKnownBrokenOrTextOnlyAutonomousModel(rawDefaultModel) ||
+        !isModelCompatibleWithOpenCode(rawDefaultModel).ok),
+  );
   const compatibleDefaultModel =
-    rawDefaultModel && isModelCompatibleWithOpenCode(rawDefaultModel).ok
-      ? rawDefaultModel
-      : "";
+    rawDefaultModel && !isDefaultBrokenOrIncompatible ? rawDefaultModel : "";
+
+  const providerFallback = pickFirstConfiguredProviderModel(keys);
+  const hasExplicitBuild = Boolean(
+    explicitOverrideBuild || agentBuild || settingsBuild || usableEnvModel,
+  );
+  const adjustmentReasons: string[] = [];
 
   const buildModelRef =
-    nonEmptyString(opts?.overrideBuildModel) ||
-    nonEmptyString(agentOptions?.site_preview_build_model) ||
-    nonEmptyString(websiteSettings?.autonomous_build_model) ||
+    explicitOverrideBuild ||
+    agentBuild ||
+    settingsBuild ||
     usableEnvModel ||
     compatibleDefaultModel ||
-    pickFirstConfiguredProviderModel(keys);
+    providerFallback;
 
-  const repairModelRef =
-    nonEmptyString(opts?.overrideRepairModel) ||
-    nonEmptyString(agentOptions?.site_preview_repair_model) ||
-    nonEmptyString(websiteSettings?.autonomous_repair_model) ||
-    buildModelRef;
+  if (!hasExplicitBuild && isDefaultBrokenOrIncompatible && providerFallback) {
+    adjustmentReasons.push(
+      `Modelo padrão "${rawDefaultModel}" ignorado por ser incompatível com visão/tool calling no OpenCode; ajustado automaticamente para "${providerFallback}".`,
+    );
+  }
 
-  const qaModelRef =
-    nonEmptyString(opts?.overrideQaModel) ||
-    nonEmptyString(agentOptions?.site_preview_qa_model) ||
-    nonEmptyString(websiteSettings?.autonomous_qa_model) ||
-    buildModelRef;
+  const buildCompat = isModelCompatibleWithOpenCode(buildModelRef);
+
+  const explicitOverrideRepair = nonEmptyString(opts?.overrideRepairModel);
+  const agentRepair = nonEmptyString(agentOptions?.site_preview_repair_model);
+  const settingsRepair = nonEmptyString(websiteSettings?.autonomous_repair_model);
+
+  let repairModelRef: string;
+  if (explicitOverrideRepair) {
+    repairModelRef = explicitOverrideRepair;
+  } else if (explicitOverrideBuild) {
+    // Quando o operador trocou o modelo manualmente na tentativa, o reparo acompanha o override escolhido.
+    repairModelRef = buildModelRef;
+  } else if (agentRepair) {
+    if (isModelCompatibleWithOpenCode(agentRepair).ok || !buildCompat.ok) {
+      repairModelRef = agentRepair;
+    } else {
+      repairModelRef = buildModelRef;
+      adjustmentReasons.push(
+        `Modelo de reparo do agente "${agentRepair}" incompatível; usando "${buildModelRef}".`,
+      );
+    }
+  } else if (settingsRepair) {
+    if (isModelCompatibleWithOpenCode(settingsRepair).ok || !buildCompat.ok) {
+      repairModelRef = settingsRepair;
+    } else {
+      repairModelRef = buildModelRef;
+      adjustmentReasons.push(
+        `Modelo de reparo configurado "${settingsRepair}" incompatível; usando "${buildModelRef}".`,
+      );
+    }
+  } else {
+    repairModelRef = buildModelRef;
+  }
+
+  const explicitOverrideQa = nonEmptyString(opts?.overrideQaModel);
+  const agentQa = nonEmptyString(agentOptions?.site_preview_qa_model);
+  const settingsQa = nonEmptyString(websiteSettings?.autonomous_qa_model);
+
+  let qaModelRef: string;
+  if (explicitOverrideQa) {
+    qaModelRef = explicitOverrideQa;
+  } else if (agentQa) {
+    if (isModelCompatibleWithOpenCode(agentQa).ok || !buildCompat.ok) {
+      qaModelRef = agentQa;
+    } else {
+      qaModelRef = buildModelRef;
+      adjustmentReasons.push(
+        `Modelo de QA do agente "${agentQa}" incompatível; usando "${buildModelRef}".`,
+      );
+    }
+  } else if (settingsQa) {
+    if (isModelCompatibleWithOpenCode(settingsQa).ok || !buildCompat.ok) {
+      qaModelRef = settingsQa;
+    } else {
+      qaModelRef = buildModelRef;
+      adjustmentReasons.push(
+        `Modelo de QA configurado "${settingsQa}" incompatível; usando "${buildModelRef}".`,
+      );
+    }
+  } else {
+    qaModelRef = buildModelRef;
+  }
 
   let smallModelRef = buildModelRef;
   if (
@@ -211,7 +305,6 @@ export async function resolveAutonomousPreviewModels(
     smallModelRef = "gemini-2.5-flash";
   }
 
-  const buildCompat = isModelCompatibleWithOpenCode(buildModelRef);
   const repairCompat = isModelCompatibleWithOpenCode(repairModelRef);
   const qaCompat = isModelCompatibleWithOpenCode(qaModelRef);
 
@@ -223,6 +316,9 @@ export async function resolveAutonomousPreviewModels(
         ? qaCompat
         : null;
 
+  const resolvedReason =
+    firstFailure?.reason || (adjustmentReasons.length > 0 ? adjustmentReasons.join(" ") : undefined);
+
   return {
     buildModelRef,
     repairModelRef,
@@ -230,6 +326,6 @@ export async function resolveAutonomousPreviewModels(
     smallModelRef,
     providerLabel: formatAutonomousProviderLabel(buildModelRef),
     compatible: firstFailure === null,
-    ...(firstFailure?.reason ? { reason: firstFailure.reason } : {}),
+    ...(resolvedReason ? { reason: resolvedReason } : {}),
   };
 }

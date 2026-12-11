@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { EMPTY_KEYS, getAiKeys, type AiKeys } from "@/lib/ai-keys";
 import { isSafePreviewTargetUrl } from "@/lib/preview-tracking";
-import { resolveAutonomousPreviewModels } from "@/lib/sites/autonomous-models";
+import {
+  isKnownBrokenOrTextOnlyAutonomousModel,
+  resolveAutonomousPreviewModels,
+} from "@/lib/sites/autonomous-models";
 import {
   readAutonomousWorkerHealth,
   type PreviewArchiveMetadata,
@@ -30,6 +33,7 @@ type PreviewStatusFilter =
   | "ready"
   | "awaiting_delivery"
   | "failed"
+  | "cancelled"
   | "test";
 
 type PreviewOriginFilter = "all" | "whatsapp" | "manual";
@@ -56,7 +60,10 @@ const FAILED_PREVIA_STATUSES = new Set([
   "PREVIA_FALHOU",
   "PREVIA_FALHA_DEFINITIVA",
   "PREVIA_EXPIRADA",
+  "PREVIA_CANCELADA",
 ]);
+
+const CANCELLED_PREVIA_STATUSES = new Set(["PREVIA_CANCELADA"]);
 
 const VALID_STAGE_KEYS = new Set<PreviewStageKey>([
   "maps_photos",
@@ -73,6 +80,7 @@ const VALID_STATUS_FILTERS = new Set<PreviewStatusFilter>([
   "ready",
   "awaiting_delivery",
   "failed",
+  "cancelled",
   "test",
 ]);
 
@@ -91,7 +99,9 @@ interface PreviewListItem {
   ramoNegocio: string;
   telefone: string | null;
   hasWhatsApp: boolean;
+  isSyntheticLocal: boolean;
   previaStatus: string | null;
+  previewRetryAfter: string | null;
   linkPrevia: string | null;
   targetUrl: string | null;
   qaScore: number | null;
@@ -267,7 +277,9 @@ function mapLeadRowToPreviewListItem(
     ramoNegocio: nonEmptyString(row.ramo_negocio),
     telefone: nonEmptyString(row.telefone) || null,
     hasWhatsApp: hasRealWhatsApp({ telefone: row.telefone, remoteJid: row.remoteJid }),
+    isSyntheticLocal: nonEmptyString(row.remoteJid).toLowerCase().endsWith("@local"),
     previaStatus: nonEmptyString(row.previa_status) || null,
+    previewRetryAfter: nonEmptyString(bd.preview_retry_after) || null,
     linkPrevia,
     targetUrl,
     qaScore,
@@ -452,6 +464,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     ready: 0,
     awaiting_delivery: 0,
     failed: 0,
+    cancelled: 0,
     test: 0,
   };
 
@@ -461,6 +474,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     if (READY_PREVIA_STATUSES.has(st)) counts.ready += 1;
     if (AWAITING_DELIVERY_STATUSES.has(st)) counts.awaiting_delivery += 1;
     if (FAILED_PREVIA_STATUSES.has(st)) counts.failed += 1;
+    if (CANCELLED_PREVIA_STATUSES.has(st)) counts.cancelled += 1;
     if (item.testMode) counts.test += 1;
   }
 
@@ -470,6 +484,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     if (statusFilter === "ready" && !READY_PREVIA_STATUSES.has(st)) return false;
     if (statusFilter === "awaiting_delivery" && !AWAITING_DELIVERY_STATUSES.has(st)) return false;
     if (statusFilter === "failed" && !FAILED_PREVIA_STATUSES.has(st)) return false;
+    if (statusFilter === "cancelled" && !CANCELLED_PREVIA_STATUSES.has(st)) return false;
     if (statusFilter === "test" && !item.testMode) return false;
 
     if (originFilter !== "all" && item.origin !== originFilter) return false;
@@ -487,8 +502,22 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const total = filtered.length;
   const items = filtered.slice(offset, offset + limit);
 
+  const buildModelRef = resolvedModels.buildModelRef || "";
+  const isKnownBrokenBuild =
+    !buildModelRef.trim() ||
+    isKnownBrokenOrTextOnlyAutonomousModel(buildModelRef) ||
+    /baidu\/ernie-5\.5-flash-preview|ernie-5\.5/i.test(buildModelRef);
+  const activeModelsCompatible = resolvedModels.compatible && !isKnownBrokenBuild;
+  const activeModelsReason =
+    resolvedModels.reason ||
+    (!buildModelRef.trim()
+      ? "Nenhum modelo compatível configurado para o OpenCode."
+      : isKnownBrokenBuild
+        ? `Modelo "${buildModelRef}" não é compatível com ferramentas e visão no OpenCode.`
+        : undefined);
+
   const hasAiProvider = hasAnyConfiguredAiProvider(aiKeys);
-  const hasModel = Boolean(resolvedModels.buildModelRef && resolvedModels.compatible);
+  const hasModel = Boolean(buildModelRef && activeModelsCompatible);
   const hasVercelToken = Boolean(process.env.VERCEL_TOKEN?.trim());
 
   return jsonNoStore({
@@ -500,12 +529,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     counts,
     workerHealth,
     activeModels: {
-      build: resolvedModels.buildModelRef,
+      build: buildModelRef,
       repair: resolvedModels.repairModelRef,
       qa: resolvedModels.qaModelRef,
       providerLabel: resolvedModels.providerLabel,
-      compatible: resolvedModels.compatible,
-      ...(resolvedModels.reason ? { reason: resolvedModels.reason } : {}),
+      compatible: activeModelsCompatible,
+      ...(activeModelsReason ? { reason: activeModelsReason } : {}),
     },
     setupReady: {
       hasAiProvider,

@@ -477,6 +477,29 @@
   font-size: 12px;
 }
 
+.modelAlertChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--state-warn-border);
+  border-radius: 6px;
+  background: var(--state-warn-bg);
+  color: var(--state-warn-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.retryCountdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--state-warn-ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .healthMetrics {
   display: flex;
   flex-wrap: wrap;
@@ -916,6 +939,12 @@
   color: #d8d0f8;
 }
 
+.statusCancelled {
+  background: #202722;
+  border-color: #3c4840;
+  color: #c4d0c7;
+}
+
 .brandCell {
   display: flex;
   flex-direction: column;
@@ -1025,6 +1054,85 @@
   background: #254635;
   border-color: #498766;
   color: #d1fae5;
+}
+
+.actionBtnWarn {
+  background: var(--state-warn-bg);
+  border-color: var(--state-warn-border);
+  color: var(--state-warn-ink);
+}
+
+.actionBtnWarn:hover:not(:disabled) {
+  background: #3a301b;
+  border-color: #78612f;
+  color: #fef0c7;
+}
+
+.actionBtnDanger {
+  background: var(--state-err-bg);
+  border-color: var(--state-err-border);
+  color: #fecdd3;
+}
+
+.actionBtnDanger:hover:not(:disabled) {
+  background: #3d2126;
+  border-color: #84414c;
+  color: #ffe4e6;
+}
+
+.inlineActionRow td {
+  padding: 0 14px 14px;
+  border-top: 0;
+  background: var(--color-card);
+}
+
+.previewsTable tbody tr.inlineActionRow:hover {
+  background: var(--color-card);
+}
+
+.inlinePanel {
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inlinePanelWarn {
+  border-color: var(--state-warn-border);
+  background: var(--state-warn-bg);
+}
+
+.inlinePanelDanger {
+  border-color: var(--state-err-border);
+  background: var(--state-err-bg);
+}
+
+.inlinePanelHead {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.inlinePanelHead strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.inlinePanelControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.inlinePanelControls select {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 8px 12px;
 }
 
 /* ==================== Alerts, Skeletons & Empty States ==================== */

@@ -945,6 +945,7 @@ describe("workspace-provisioner: onStage, themePreference, extraNote, brandSumma
 
     hoisted.scrapeGoogleMapsPlaceForKit.mockResolvedValue({
       photos: ["https://lh3.googleusercontent.com/p/AF1QipLogoTest"],
+      totalPhotoCount: 1,
       about: "Clínica moderna",
     });
 

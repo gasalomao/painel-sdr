@@ -42,8 +42,12 @@ export interface GenerateSiteOptions {
   /** Tentativas extras de correção. Default: 3 (env SITE_QA_MAX_LOOPS). */
   maxLoops?: number;
   timeoutMs?: number;
+  /** Sinal de abortamento externo para interromper OpenCode e encerrar o loop imediatamente. */
+  signal?: AbortSignal;
   onLog?: (line: string) => void;
 }
+
+export type GenerateSiteWithAutoCorrectionOptions = GenerateSiteOptions;
 
 export interface SiteQualityEvaluation {
   violations: QualityViolation[];
@@ -331,6 +335,7 @@ export function createQaBrowserSession(
       const entryName = path.basename(resolvedEntry);
 
       const server = http.createServer((req, res) => {
+        res.setHeader("Connection", "close");
         try {
           const rawUrl = (req.url || "/").split("?")[0] || "/";
           const decoded = decodeURIComponent(rawUrl);
@@ -403,6 +408,8 @@ export function createQaBrowserSession(
           }
         });
       } finally {
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     },
@@ -535,6 +542,23 @@ export async function evaluateSiteQuality(
   };
 }
 
+function makeAbortedOpenCodeRun(reason?: unknown): OpenCodeRunResult {
+  const detail =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason.trim()
+        ? reason.trim()
+        : "Execução do OpenCode abortada via AbortSignal.";
+  return {
+    success: false,
+    generatedFiles: [],
+    stdout: "",
+    stderr: `[Aborted] ${detail}`,
+    durationMs: 0,
+    error: detail,
+  };
+}
+
 /**
  * Gera o site e, se o gate reprovar, reexecuta o OpenCode com a lista de
  * violações antes de liberar o deploy. Deploy só acontece com `success: true`.
@@ -545,6 +569,15 @@ export async function generateSiteWithAutoCorrection(
   const envLoops = Number.parseInt(process.env.SITE_QA_MAX_LOOPS || "", 10);
   const maxLoops = Math.max(0, opts.maxLoops ?? (Number.isFinite(envLoops) ? envLoops : 3));
   const buildStage = opts.buildStage ?? "preview";
+
+  if (opts.signal?.aborted) {
+    return {
+      success: false,
+      attempts: 0,
+      violations: [],
+      run: makeAbortedOpenCodeRun(opts.signal.reason),
+    };
+  }
 
   const totalUsage: OpenCodeTokenUsage & { model?: string } = {
     promptTokens: 0,
@@ -575,6 +608,7 @@ export async function generateSiteWithAutoCorrection(
       timeoutMs: opts.timeoutMs,
       additionalPrompt,
       bridge: opts.bridge,
+      signal: opts.signal,
       onLog: opts.onLog,
     });
 
@@ -583,12 +617,12 @@ export async function generateSiteWithAutoCorrection(
   accumulateUsage(run);
   let everSkillActivated = run.skillActivated === true;
 
-  if (!run.success) {
+  if (opts.signal?.aborted || !run.success) {
     return {
       success: false,
       attempts,
       violations: [],
-      run,
+      run: opts.signal?.aborted && run.success ? makeAbortedOpenCodeRun(opts.signal.reason) : run,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
     };
   }
@@ -614,11 +648,32 @@ export async function generateSiteWithAutoCorrection(
 
   const browserSession = createQaBrowserSession();
   try {
+    if (opts.signal?.aborted) {
+      return {
+        success: false,
+        attempts,
+        violations: [],
+        run: makeAbortedOpenCodeRun(opts.signal.reason),
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      };
+    }
+
     let evaluation = withSkillViolationIfMissing(
       await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
     );
 
     while (evaluation.violations.length > 0 && attempts <= maxLoops) {
+      if (opts.signal?.aborted) {
+        return {
+          success: false,
+          attempts,
+          violations: evaluation.violations,
+          detector: evaluation.detector,
+          run: makeAbortedOpenCodeRun(opts.signal.reason),
+          usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        };
+      }
+
       opts.onLog?.(
         `[Quality Gate] 🔁 Tentativa ${attempts}/${maxLoops} de correção — ${evaluation.violations.length} violação(ões): ${evaluation.violations.map((v) => v.code).join(", ")}`
       );
@@ -633,10 +688,21 @@ export async function generateSiteWithAutoCorrection(
       everSkillActivated = everSkillActivated || run.skillActivated === true;
       attempts += 1;
 
-      if (!run.success) break;
+      if (opts.signal?.aborted || !run.success) break;
       evaluation = withSkillViolationIfMissing(
         await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
       );
+    }
+
+    if (opts.signal?.aborted) {
+      return {
+        success: false,
+        attempts,
+        violations: evaluation.violations,
+        detector: evaluation.detector,
+        run: run.success ? makeAbortedOpenCodeRun(opts.signal.reason) : run,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      };
     }
 
     if (evaluation.violations.length === 0) {
@@ -672,6 +738,7 @@ export interface CorrectSiteQualityOptions {
   browserSession?: QaBrowserSession;
   maxLoops?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
   onLog?: (line: string) => void;
 }
 
@@ -725,6 +792,15 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
   const buildStage = opts.buildStage ?? "preview";
   const externalDefects = normalizeExternalDefects(opts.defects);
 
+  if (opts.signal?.aborted) {
+    return {
+      success: false,
+      attempts: 0,
+      violations: externalDefects,
+      run: makeAbortedOpenCodeRun(opts.signal.reason),
+    };
+  }
+
   const totalUsage: OpenCodeTokenUsage & { model?: string } = {
     promptTokens: 0,
     completionTokens: 0,
@@ -742,6 +818,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     let run: OpenCodeRunResult | undefined;
 
     while (activeViolations.length > 0 && attempts < maxLoops) {
+      if (opts.signal?.aborted) break;
       attempts += 1;
       opts.onLog?.(
         `[Quality Gate] 🔧 Correção ${attempts}/${maxLoops} — ${activeViolations.length} violação(ões): ${activeViolations.map((v) => v.code).join(", ")}`
@@ -758,6 +835,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         timeoutMs: opts.timeoutMs,
         additionalPrompt: repairPrompt,
         bridge: opts.bridge,
+        signal: opts.signal,
         onLog: opts.onLog,
       });
 
@@ -770,9 +848,20 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (run.usage.costUsd ?? 0);
       }
 
-      if (!run.success) break;
+      if (opts.signal?.aborted || !run.success) break;
       evaluation = await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession });
       activeViolations = evaluation.violations;
+    }
+
+    if (opts.signal?.aborted) {
+      return {
+        success: false,
+        attempts,
+        violations: activeViolations,
+        detector: evaluation.detector,
+        run: run && !run.success ? run : makeAbortedOpenCodeRun(opts.signal.reason),
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      };
     }
 
     if (activeViolations.length === 0) {

@@ -229,6 +229,7 @@ ARG INSTALL_OPENCODE=true
 ARG OPENCODE_VERSION=2.4.4
 ARG OPENCODE_TARBALL_SHA512=
 ARG OPENCODE_STRICT_CHECKSUM=false
+ARG VERIFY_SCRAPER_SKIP_LAUNCH=0
 
 RUN groupadd --system --gid 1001 nodejs && useradd --system --uid 1001 -g nodejs --create-home nextjs \
     && mkdir -p /home/nextjs/.config/chromium /home/nextjs/.config/opencode/skills /home/nextjs/.config/opencode/commands /app/.opencode/skills /app/.opencode/commands /app/storage/previews \
@@ -362,13 +363,50 @@ console.log("SRI/SHA-512 validado:", sri); \
 COPY --link --from=builder --chown=1001:1001 /app/public           ./public
 COPY --link --from=builder --chown=1001:1001 /app/.next/standalone ./
 COPY --link --from=builder --chown=1001:1001 /app/.next/static     ./.next/static
-# Mantém .next/standalone limpo; garante pacotes de runtime usados dinamicamente pelo scraper/QA
+# Mantém .next/standalone limpo; defesa em profundidade para pacotes carregados
+# dinamicamente pelo scraper/QA (evasions do stealth em `.launch()`, user-preferences,
+# user-data-dir com fs-extra nested, rimraf/glob e closure lazy-cache do merge-deep),
+# garantindo 100% mesmo em edge cases do instrumentation.js.nft.json no Next 16.
 COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-core ./node_modules/puppeteer-core
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-extra ./node_modules/puppeteer-extra
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-extra-plugin ./node_modules/puppeteer-extra-plugin
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-extra-plugin-stealth ./node_modules/puppeteer-extra-plugin-stealth
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-extra-plugin-user-preferences ./node_modules/puppeteer-extra-plugin-user-preferences
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/puppeteer-extra-plugin-user-data-dir ./node_modules/puppeteer-extra-plugin-user-data-dir
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/merge-deep ./node_modules/merge-deep
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/is-plain-object ./node_modules/is-plain-object
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/isobject ./node_modules/isobject
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/is-extendable ./node_modules/is-extendable
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/mixin-object ./node_modules/mixin-object
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/arr-union ./node_modules/arr-union
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/for-own ./node_modules/for-own
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/for-in ./node_modules/for-in
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/kind-of ./node_modules/kind-of
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/is-buffer ./node_modules/is-buffer
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/lazy-cache ./node_modules/lazy-cache
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/graceful-fs ./node_modules/graceful-fs
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/jsonfile ./node_modules/jsonfile
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/universalify ./node_modules/universalify
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/rimraf ./node_modules/rimraf
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/glob ./node_modules/glob
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/fs.realpath ./node_modules/fs.realpath
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/inflight ./node_modules/inflight
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/inherits ./node_modules/inherits
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/minimatch ./node_modules/minimatch
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/brace-expansion ./node_modules/brace-expansion
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/balanced-match ./node_modules/balanced-match
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/concat-map ./node_modules/concat-map
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/once ./node_modules/once
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/wrappy ./node_modules/wrappy
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/path-is-absolute ./node_modules/path-is-absolute
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/deepmerge ./node_modules/deepmerge
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/debug ./node_modules/debug
+COPY --link --from=builder --chown=1001:1001 /app/node_modules/ms ./node_modules/ms
 
 # Falha o build (em vez de quebrar em produção) se o trace standalone deixar de
 # trazer o closure do scraper — ex.: "Cannot find module 'is-plain-object'".
 COPY --from=builder /app/scripts/verify-scraper-runtime.mjs ./scripts/verify-scraper-runtime.mjs
-RUN node scripts/verify-scraper-runtime.mjs /app
+RUN VERIFY_SCRAPER_SKIP_LAUNCH=${VERIFY_SCRAPER_SKIP_LAUNCH} node scripts/verify-scraper-runtime.mjs /app
 
 USER nextjs
 EXPOSE 3000

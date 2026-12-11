@@ -74,7 +74,7 @@ export interface PreviewBrandSummary {
 
 export interface PreviewHistoryEntry {
   attempt: number;
-  status: "ready" | "awaiting_delivery" | "retry_pending" | "failed";
+  status: "ready" | "awaiting_delivery" | "retry_pending" | "failed" | "cancelled";
   startedAt?: string;
   finishedAt: string;
   durationMs?: number;
@@ -145,10 +145,12 @@ export interface UpdatePreviewJobStagePatch {
   durationMs?: number;
   nowMs?: number;
   extraJobFields?: Record<string, unknown>;
+  expectedRunId?: string;
 }
 
 export interface TelemetryDbOptions {
   supabase?: typeof supabaseAdmin;
+  expectedRunId?: string;
 }
 
 export interface ReadWorkerHealthOptions extends TelemetryDbOptions {
@@ -211,7 +213,8 @@ function sanitizeHistoryEntry(entry: PreviewHistoryEntry): PreviewHistoryEntry {
       cleaned.status === "ready" ||
       cleaned.status === "awaiting_delivery" ||
       cleaned.status === "retry_pending" ||
-      cleaned.status === "failed"
+      cleaned.status === "failed" ||
+      cleaned.status === "cancelled"
         ? cleaned.status
         : "failed",
     ...(typeof cleaned.startedAt === "string" ? { startedAt: cleaned.startedAt } : {}),
@@ -281,12 +284,15 @@ export async function patchLeadBusinessDetails(
       .eq("client_id", cleanClientId)
       .maybeSingle();
 
-    if (readErr) {
+    if (readErr || !row) {
       return null;
     }
 
     const currentRecord = asPlainRecord((row as { business_details?: unknown } | null)?.business_details);
     const mutated = mutator(currentRecord);
+    if (mutated === currentRecord) {
+      return currentRecord;
+    }
     const nextRecord = asPlainRecord(mutated);
 
     const { error: updateErr } = await db
@@ -322,6 +328,12 @@ export async function updatePreviewJobStage(
     clientId,
     (bd) => {
       const prevJob = asPlainRecord(bd.preview_job);
+      const expectedRunId = (patch.expectedRunId ?? opts?.expectedRunId ?? "").trim();
+      if (expectedRunId) {
+        if (prevJob.cancelRequested === true || String(prevJob.runId || "").trim() !== expectedRunId) {
+          return bd;
+        }
+      }
       const prevStages = asPlainRecord(prevJob.stages);
       const existingStage = asPlainRecord(prevStages[stageKey]) as Partial<PreviewStageEntry>;
 
@@ -410,6 +422,13 @@ export async function appendPreviewHistory(
     leadId,
     clientId,
     (bd) => {
+      const expectedRunId = (opts?.expectedRunId ?? "").trim();
+      if (expectedRunId) {
+        const prevJob = asPlainRecord(bd.preview_job);
+        if (prevJob.cancelRequested === true || String(prevJob.runId || "").trim() !== expectedRunId) {
+          return bd;
+        }
+      }
       const existingRaw = Array.isArray(bd.preview_history) ? bd.preview_history : [];
       const sanitizedExisting: PreviewHistoryEntry[] = [];
       for (const item of existingRaw) {

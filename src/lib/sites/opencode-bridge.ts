@@ -29,6 +29,7 @@ import {
 import { listEndpointsForModel } from "@/lib/gateway-model-discovery";
 import {
   formatAutonomousProviderLabel,
+  isKnownBrokenOrTextOnlyAutonomousModel,
   isModelCompatibleWithOpenCode,
 } from "@/lib/sites/autonomous-models";
 
@@ -119,7 +120,11 @@ function isDeepSeekInternalEndpoint(endpointId: string | undefined, baseUrl: str
   );
 }
 
+const KNOWN_VISION_MODEL_RE =
+  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1)(?:$|[\/\-_:.])/i;
+
 function isStepIncompatible(stepRef: string): boolean {
+  if (isKnownBrokenOrTextOnlyAutonomousModel(stepRef)) return true;
   if (!isModelCompatibleWithOpenCode(stepRef).ok) return true;
   const parsed = parseModelRef(stepRef);
   const modelLower = parsed.model.trim().toLowerCase();
@@ -132,6 +137,64 @@ function isStepIncompatible(stepRef: string): boolean {
   return false;
 }
 
+function requestRequiresVision(reqBody: Record<string, unknown>): boolean {
+  if (Array.isArray(reqBody.attachments) && reqBody.attachments.length > 0) {
+    return true;
+  }
+  const messages = reqBody.messages;
+  if (!Array.isArray(messages)) return false;
+
+  for (const rawMsg of messages) {
+    if (!rawMsg || typeof rawMsg !== "object") continue;
+    const msg = rawMsg as Record<string, unknown>;
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      return true;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    for (const rawPart of msg.content) {
+      if (!rawPart || typeof rawPart !== "object") continue;
+      const part = rawPart as Record<string, unknown>;
+      const typeLower = typeof part.type === "string" ? part.type.trim().toLowerCase() : "";
+      if (
+        typeLower === "image_url" ||
+        typeLower === "image" ||
+        typeLower === "input_image" ||
+        part.image_url !== undefined
+      ) {
+        return true;
+      }
+      if (typeLower === "file") {
+        const fileObj =
+          part.file && typeof part.file === "object"
+            ? (part.file as Record<string, unknown>)
+            : null;
+        const mime = String(
+          part.mime_type ?? part.media_type ?? fileObj?.mime_type ?? fileObj?.media_type ?? "",
+        ).toLowerCase();
+        const filename = String(part.filename ?? fileObj?.filename ?? "").toLowerCase();
+        if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(filename)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function candidateSupportsVision(candidate: {
+  provider: string;
+  rawId: string;
+  inputModalities?: string[];
+}): boolean {
+  if (Array.isArray(candidate.inputModalities)) {
+    return candidate.inputModalities.some((m) => m.trim().toLowerCase() === "image");
+  }
+  if (candidate.provider === "openrouter") {
+    return false;
+  }
+  return KNOWN_VISION_MODEL_RE.test(candidate.rawId);
+}
+
 function hasUsableGatewayEndpoint(keys: AiKeys): boolean {
   return keys.gatewayEndpoints.some(
     (ep) => Boolean(normalizeGatewayBaseUrl(ep.baseUrl)) && !isDeepSeekInternalEndpoint(ep.id, ep.baseUrl),
@@ -142,6 +205,7 @@ async function expandAutoFreeModelRef(
   modelRef: string,
   keys: AiKeys,
   requireTools: boolean,
+  requireVision: boolean,
 ): Promise<string[]> {
   const parsed = parseModelRef(modelRef);
   const profile = profileFromAutoModelRef(parsed.model, requireTools ? "agent" : "general");
@@ -152,33 +216,40 @@ async function expandAutoFreeModelRef(
   const ranked = await rankFreeModelsFromCatalogs({
     profile,
     requireTools,
-    maxResults: 8,
+    maxResults: 12,
     hasOpenRouter,
     hasNvidia,
     hasGateway,
   });
 
-  return ranked.map((candidate) => candidate.modelRef);
+  const filtered = ranked.filter((candidate) => {
+    if (isStepIncompatible(candidate.modelRef)) return false;
+    if (requireVision && !candidateSupportsVision(candidate)) return false;
+    return true;
+  });
+
+  return filtered.slice(0, 8).map((candidate) => candidate.modelRef);
 }
 
 async function expandResolvedModelSteps(
   resolvedModelRef: string,
   keys: AiKeys,
   requireTools: boolean,
+  requireVision: boolean,
 ): Promise<string[]> {
   const parsed = parseModelRef(resolvedModelRef);
   let rawSteps: string[];
 
   if (parsed.provider === "combo") {
     if (isAutoFreeModelRef(parsed.model)) {
-      rawSteps = await expandAutoFreeModelRef(resolvedModelRef, keys, requireTools);
+      rawSteps = await expandAutoFreeModelRef(resolvedModelRef, keys, requireTools, requireVision);
     } else {
       const comboSteps = resolveComboSteps(parsed.model, keys.aiCombos);
       rawSteps = [];
       for (const step of comboSteps) {
         const stepParsed = parseModelRef(step);
         if (stepParsed.provider === "combo" && isAutoFreeModelRef(stepParsed.model)) {
-          rawSteps.push(...(await expandAutoFreeModelRef(step, keys, requireTools)));
+          rawSteps.push(...(await expandAutoFreeModelRef(step, keys, requireTools, requireVision)));
         } else {
           rawSteps.push(step);
         }
@@ -400,6 +471,20 @@ function extractUpstreamErrorMessage(rawText: string, status: number): string {
   return trimmed.slice(0, 500);
 }
 
+function isModelIncompatibilityHttp400(status: number, message: string): boolean {
+  if (status !== 400) return false;
+  const msg = (message || "").toLowerCase();
+  return (
+    /does not support image|image input|images?\s+(?:are|is)\s+not supported|multimodal.*not supported|vision.*not supported/i.test(
+      msg,
+    ) ||
+    /no endpoints found|no available providers|not a valid model/i.test(msg) ||
+    /support tool use|does not support tools|tools?\s+(?:are|is)\s+not supported|tool calling.*not supported|function calling.*not supported/i.test(
+      msg,
+    )
+  );
+}
+
 function isBridgeFailoverableStatus(status: number, message: string): boolean {
   if (
     status === 401 ||
@@ -410,6 +495,9 @@ function isBridgeFailoverableStatus(status: number, message: string): boolean {
     status === 429 ||
     status >= 500
   ) {
+    return true;
+  }
+  if (isModelIncompatibilityHttp400(status, message)) {
     return true;
   }
   return isFailoverableStatus(status, message) || isModelLevelFatalError(status, message);
@@ -634,9 +722,11 @@ function handleHttpFailure(
   status: number,
   message: string,
 ): CandidateAttemptFailure {
+  const modelIncompat = isModelIncompatibilityHttp400(status, message);
   const modelFatal =
     status === 404 ||
-    (isModelLevelFatalError(status, message) && !/support tool use/i.test(message));
+    modelIncompat ||
+    isModelLevelFatalError(status, message);
 
   if ((status === 401 || status === 403) && !modelFatal) {
     markEndpointDead(candidate.endpointId);
@@ -668,7 +758,13 @@ export async function executeOpenCodeBridgeChat(
 
   const keys = await getAiKeys().catch(() => ({ ...EMPTY_KEYS }));
   const requireTools = Array.isArray(reqBody.tools) && reqBody.tools.length > 0;
-  const steps = await expandResolvedModelSteps(opts.resolvedModelRef, keys, requireTools);
+  const requireVision = requestRequiresVision(reqBody);
+  const steps = await expandResolvedModelSteps(
+    opts.resolvedModelRef,
+    keys,
+    requireTools,
+    requireVision,
+  );
 
   if (steps.length === 0) {
     return {

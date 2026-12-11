@@ -4,6 +4,15 @@ import {
   getPreviewTrackRecord,
   isSafePreviewTargetUrl,
 } from "@/lib/preview-tracking";
+import {
+  isKnownBrokenOrTextOnlyAutonomousModel,
+  isModelCompatibleWithOpenCode,
+} from "@/lib/sites/autonomous-models";
+import {
+  cancelSitePreviewJob,
+  deleteOrClearSitePreview,
+  retryOrRegenerateSitePreview,
+} from "@/lib/sites/autonomous-worker-engine";
 import type {
   PreviewArchiveMetadata,
   PreviewBrandSummary,
@@ -15,9 +24,11 @@ import {
   asNullableRecord,
   asRecord,
   hasRealWhatsApp,
+  isValidModelRefSyntax,
   jsonNoStore,
   nonEmptyString,
   parsePositiveLeadId,
+  readJsonObject,
   requireSitesAdmin,
 } from "@/lib/sites/sites-auth";
 
@@ -25,6 +36,29 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 type RouteContext = { params: Promise<{ leadId: string }> };
+type ThemePreference = "auto" | "light" | "dark";
+
+const VALID_THEME_PREFERENCES = new Set<ThemePreference>(["auto", "light", "dark"]);
+const MAX_DELETE_BODY_BYTES = 8 * 1024;
+
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim();
+}
+
+function isKnownBrokenAutonomousModelRef(modelRef: string): boolean {
+  return (
+    isKnownBrokenOrTextOnlyAutonomousModel(modelRef) ||
+    /baidu\/ernie-5\.5-flash-preview|ernie-5\.5/i.test(modelRef)
+  );
+}
+
+function resolveHttpStatus(status: unknown, ok: boolean): number {
+  return typeof status === "number" && status >= 200 && status < 600
+    ? status
+    : ok
+      ? 200
+      : 400;
+}
 
 const VALID_STAGE_KEYS = new Set<PreviewStageKey>([
   "maps_photos",
@@ -349,6 +383,10 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       endereco: nonEmptyString(row.endereco) || null,
       mapsUrl: nonEmptyString(row.maps_url) || null,
       previaStatus: nonEmptyString(row.previa_status) || null,
+      previewRetryAfter: nonEmptyString(bd.preview_retry_after) || null,
+      isSyntheticLocal: nonEmptyString(row.remoteJid).toLowerCase().endsWith("@local"),
+      runId: nonEmptyString(job.runId) || null,
+      cancelRequested: Boolean(job.cancelRequested),
       attempts,
       requestedAt: nonEmptyString(row.previa_solicitada_em) || nonEmptyString(job.requestedAt) || null,
       readyAt: nonEmptyString(row.previa_pronta_em) || nonEmptyString(job.completed_at) || null,
@@ -391,4 +429,229 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       error: nonEmptyString(row.previa_error) || nonEmptyString(job.last_error) || null,
     },
   });
+}
+
+export async function POST(req: NextRequest, context: RouteContext): Promise<NextResponse> {
+  const auth = await requireSitesAdmin(req, { mutation: true });
+  if (!auth.ok) return auth.response;
+
+  const { leadId: rawLeadId } = await context.params;
+  const leadId = parsePositiveLeadId(rawLeadId);
+  if (!leadId) {
+    return jsonNoStore({ ok: false, error: "Identificador de lead inválido." }, 400);
+  }
+
+  const parsedBody = await readJsonObject(req, 32 * 1024);
+  if (!parsedBody.ok) return parsedBody.response;
+
+  const body = parsedBody.body;
+  const action = nonEmptyString(body.action).toLowerCase();
+
+  if (action === "cancel") {
+    try {
+      const result = await cancelSitePreviewJob({
+        clientId: auth.ctx.clientId,
+        leadId,
+      });
+      const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
+      return jsonNoStore(
+        {
+          ok: Boolean(result.ok),
+          action: "cancel",
+          leadId,
+          ...(result.previaStatus !== undefined ? { previaStatus: result.previaStatus } : {}),
+          ...(typeof result.alreadyCancelled === "boolean"
+            ? { alreadyCancelled: result.alreadyCancelled }
+            : {}),
+          ...(result.message ? { message: result.message } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+        httpStatus,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Erro ao cancelar geração da prévia.";
+      return jsonNoStore({ ok: false, action: "cancel", leadId, error: msg }, 500);
+    }
+  }
+
+  if (action === "retry") {
+    let overrideModel: string | undefined;
+    if (body.overrideModel !== undefined && body.overrideModel !== null) {
+      if (typeof body.overrideModel !== "string") {
+        return jsonNoStore({ ok: false, error: "overrideModel deve ser uma string." }, 400);
+      }
+      const trimmedModel = body.overrideModel.trim();
+      if (trimmedModel) {
+        if (!isValidModelRefSyntax(trimmedModel)) {
+          return jsonNoStore({ ok: false, error: "Referência de overrideModel inválida." }, 400);
+        }
+        if (isKnownBrokenAutonomousModelRef(trimmedModel)) {
+          return jsonNoStore(
+            {
+              ok: false,
+              error: `Modelo "${trimmedModel}" não é compatível com o OpenCode (sem suporte confiável a visão/ferramentas).`,
+            },
+            400,
+          );
+        }
+        const compat = isModelCompatibleWithOpenCode(trimmedModel);
+        if (!compat.ok) {
+          return jsonNoStore(
+            {
+              ok: false,
+              error: compat.reason || `Modelo "${trimmedModel}" não é compatível com o OpenCode.`,
+            },
+            400,
+          );
+        }
+        overrideModel = trimmedModel;
+      }
+    }
+
+    let testMode: boolean | undefined;
+    if (body.testMode !== undefined && body.testMode !== null) {
+      if (typeof body.testMode !== "boolean") {
+        return jsonNoStore({ ok: false, error: "testMode deve ser booleano." }, 400);
+      }
+      testMode = body.testMode;
+    }
+
+    let themePreference: ThemePreference | undefined;
+    if (
+      body.themePreference !== undefined &&
+      body.themePreference !== null &&
+      body.themePreference !== ""
+    ) {
+      if (
+        typeof body.themePreference !== "string" ||
+        !VALID_THEME_PREFERENCES.has(body.themePreference.trim() as ThemePreference)
+      ) {
+        return jsonNoStore(
+          { ok: false, error: "themePreference inválido. Use 'auto', 'light' ou 'dark'." },
+          400,
+        );
+      }
+      themePreference = body.themePreference.trim() as ThemePreference;
+    }
+
+    let extraNote: string | undefined;
+    if (body.extraNote !== undefined && body.extraNote !== null) {
+      if (typeof body.extraNote !== "string") {
+        return jsonNoStore({ ok: false, error: "extraNote deve ser uma string." }, 400);
+      }
+      const cleaned = stripControlChars(body.extraNote).slice(0, 1000);
+      if (cleaned) extraNote = cleaned;
+    }
+
+    try {
+      const result = await retryOrRegenerateSitePreview({
+        clientId: auth.ctx.clientId,
+        leadId,
+        ...(overrideModel ? { overrideModel } : {}),
+        ...(typeof testMode === "boolean" ? { testMode } : {}),
+        ...(themePreference ? { themePreference } : {}),
+        ...(extraNote ? { extraNote } : {}),
+      });
+      const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
+      return jsonNoStore(
+        {
+          ok: Boolean(result.ok),
+          action: "retry",
+          leadId,
+          ...(result.runId ? { runId: result.runId } : {}),
+          ...(result.previaStatus ? { previaStatus: result.previaStatus } : {}),
+          ...(typeof result.testMode === "boolean" ? { testMode: result.testMode } : {}),
+          ...(typeof result.hasWhatsApp === "boolean" ? { hasWhatsApp: result.hasWhatsApp } : {}),
+          ...(result.overrideModel !== undefined ? { overrideModel: result.overrideModel } : {}),
+          ...(result.requestedAt ? { requestedAt: result.requestedAt } : {}),
+          ...(result.message ? { message: result.message } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+        httpStatus,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Erro ao regerar prévia.";
+      return jsonNoStore({ ok: false, action: "retry", leadId, error: msg }, 500);
+    }
+  }
+
+  return jsonNoStore(
+    { ok: false, error: "Ação inválida. Use 'cancel' ou 'retry'." },
+    400,
+  );
+}
+
+export async function DELETE(req: NextRequest, context: RouteContext): Promise<NextResponse> {
+  const auth = await requireSitesAdmin(req, { mutation: true });
+  if (!auth.ok) return auth.response;
+
+  const { leadId: rawLeadId } = await context.params;
+  const leadId = parsePositiveLeadId(rawLeadId);
+  if (!leadId) {
+    return jsonNoStore({ ok: false, error: "Identificador de lead inválido." }, 400);
+  }
+
+  let confirmProtected = false;
+  const queryConfirm = req.nextUrl.searchParams.get("confirmProtected");
+  if (queryConfirm !== null) {
+    const normalized = queryConfirm.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1") {
+      confirmProtected = true;
+    } else if (normalized === "false" || normalized === "0" || normalized === "") {
+      confirmProtected = false;
+    } else {
+      return jsonNoStore(
+        { ok: false, error: "Parâmetro confirmProtected inválido. Use 'true' ou 'false'." },
+        400,
+      );
+    }
+  }
+
+  const rawText = await req.text().catch(() => "");
+  if (Buffer.byteLength(rawText, "utf8") > MAX_DELETE_BODY_BYTES) {
+    return jsonNoStore({ ok: false, error: "Corpo da requisição excede o limite permitido." }, 413);
+  }
+
+  if (rawText.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return jsonNoStore({ ok: false, error: "Corpo JSON inválido." }, 400);
+    }
+    const obj = asNullableRecord(parsed);
+    if (!obj) {
+      return jsonNoStore({ ok: false, error: "Corpo deve ser um objeto JSON." }, 400);
+    }
+    if (obj.confirmProtected !== undefined && obj.confirmProtected !== null) {
+      if (typeof obj.confirmProtected !== "boolean") {
+        return jsonNoStore({ ok: false, error: "confirmProtected deve ser booleano." }, 400);
+      }
+      confirmProtected = obj.confirmProtected;
+    }
+  }
+
+  try {
+    const result = await deleteOrClearSitePreview({
+      clientId: auth.ctx.clientId,
+      leadId,
+      confirmProtected,
+    });
+    const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
+    return jsonNoStore(
+      {
+        ok: Boolean(result.ok),
+        leadId,
+        deletedRow: Boolean(result.deletedRow),
+        cleanedExternal: result.cleanedExternal ?? null,
+        ...(result.code ? { code: result.code } : {}),
+        ...(result.message ? { message: result.message } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      },
+      httpStatus,
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Erro ao excluir prévia.";
+    return jsonNoStore({ ok: false, leadId, error: msg }, 500);
+  }
 }

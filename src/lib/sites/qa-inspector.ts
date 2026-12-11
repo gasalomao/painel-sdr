@@ -255,8 +255,10 @@ const QA_STATIC_MIME_TYPES: Record<string, string> = {
 export async function auditViewports(
   target: string,
   viewports: QaViewport[],
-  screenshotFor?: QaViewport
+  screenshotFor?: QaViewport,
+  signal?: AbortSignal,
 ): Promise<ViewportAudit[]> {
+  signal?.throwIfAborted();
   if (!/^https?:\/\//i.test(target)) {
     console.warn("[qa-inspector] Alvo rejeitado: apenas URLs http(s) são permitidas.");
     return [];
@@ -270,8 +272,20 @@ export async function auditViewports(
 
   let browser: any = null;
   const audits: ViewportAudit[] = [];
+  const onAbort = () => {
+    const activeBrowser = browser;
+    if (!activeBrowser) return;
+    activeBrowser.close().catch(() => {});
+    try {
+      activeBrowser.process?.()?.kill("SIGKILL");
+    } catch {}
+  };
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   try {
+    signal?.throwIfAborted();
     const puppeteerExtra = (await import("puppeteer-extra")).default;
     const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
     puppeteerExtra.use(StealthPlugin());
@@ -286,10 +300,12 @@ export async function auditViewports(
         "--disable-gpu",
       ],
     });
+    signal?.throwIfAborted();
 
     const page = await browser.newPage();
 
     for (const viewport of viewports) {
+      signal?.throwIfAborted();
       const spec = QA_VIEWPORTS[viewport];
       await page.setViewport({
         width: spec.width,
@@ -300,6 +316,7 @@ export async function auditViewports(
       });
 
       await page.goto(target, { waitUntil: "networkidle2", timeout: 25_000 });
+      signal?.throwIfAborted();
       const result = await evaluateGeometry(page, spec);
 
       let screenshotBase64: string | undefined;
@@ -316,9 +333,15 @@ export async function auditViewports(
       });
     }
   } catch (err: any) {
+    if (signal?.aborted) {
+      throw err;
+    }
     console.warn("[qa-inspector] Falha na inspeção geométrica:", err?.message);
     return [];
   } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
     if (browser) await browser.close().catch(() => {});
   }
 
@@ -329,12 +352,17 @@ export async function auditViewports(
  * Gate pré-deploy: serve o diretório local sobre um servidor HTTP efêmero em 127.0.0.1
  * (nunca file:// com --allow-file-access-from-files) e inspeciona Desktop e Mobile.
  */
-export async function inspectLocalHtmlGeometry(htmlPath: string): Promise<ViewportAudit[]> {
+export async function inspectLocalHtmlGeometry(
+  htmlPath: string,
+  signal?: AbortSignal,
+): Promise<ViewportAudit[]> {
+  signal?.throwIfAborted();
   const resolvedEntry = path.resolve(htmlPath);
   const baseDir = path.dirname(resolvedEntry);
   const entryName = path.basename(resolvedEntry);
 
   const server = http.createServer((req, res) => {
+    res.setHeader("Connection", "close");
     try {
       const rawUrl = (req.url || "/").split("?")[0] || "/";
       const decoded = decodeURIComponent(rawUrl);
@@ -373,8 +401,10 @@ export async function inspectLocalHtmlGeometry(htmlPath: string): Promise<Viewpo
     const port = typeof address === "object" && address ? address.port : 0;
     if (!port) return [];
     const targetUrl = `http://127.0.0.1:${port}/${encodeURIComponent(entryName)}`;
-    return await auditViewports(targetUrl, ["desktop", "mobile"]);
+    return await auditViewports(targetUrl, ["desktop", "mobile"], undefined, signal);
   } finally {
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -382,24 +412,37 @@ export async function inspectLocalHtmlGeometry(htmlPath: string): Promise<Viewpo
 /**
  * Camada 1: Healthcheck HTTP (Status 200 e resposta rápida).
  */
-export async function checkHttpHealth(url: string): Promise<{ status: number; responseTimeMs: number; ok: boolean }> {
+export async function checkHttpHealth(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ status: number; responseTimeMs: number; ok: boolean }> {
   const start = Date.now();
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort(signal?.reason);
+  if (signal) {
+    signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(url, { signal: controller.signal, headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteQA/1.0)" } });
-    clearTimeout(timeout);
     return {
       status: res.status,
       responseTimeMs: Date.now() - start,
       ok: res.status >= 200 && res.status < 400,
     };
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     return {
       status: 0,
       responseTimeMs: Date.now() - start,
       ok: false,
     };
+  } finally {
+    clearTimeout(timeout);
+    if (signal) {
+      signal.removeEventListener("abort", onOuterAbort);
+    }
   }
 }
 
@@ -412,6 +455,7 @@ export async function critiqueWithVision(opts: {
   leadName?: string;
   niche?: string;
   qaModelRef?: string;
+  signal?: AbortSignal;
 }): Promise<{
   score: number;
   strengths: string[];
@@ -425,7 +469,8 @@ export async function critiqueWithVision(opts: {
     totalTokens: number;
   };
 }> {
-  const { screenshotBase64, leadName = "Empresa", niche = "Serviços Locais" } = opts;
+  const { screenshotBase64, leadName = "Empresa", niche = "Serviços Locais", signal } = opts;
+  signal?.throwIfAborted();
 
   if (!screenshotBase64) {
     return {
@@ -475,7 +520,7 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
           stream: false,
           temperature: 0.2,
         },
-        { resolvedModelRef: qaModelRef },
+        { resolvedModelRef: qaModelRef, signal },
       );
 
       if (bridgeRes.ok && !bridgeRes.stream) {
@@ -518,9 +563,11 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
         }
       }
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // segue para fallback
   }
+  signal?.throwIfAborted();
   // 2. Fallback: Gemini Oficial
   try {
     const keys = await getAiKeys();
@@ -566,6 +613,7 @@ Responda ESTRITAMENTE em formato JSON com o seguinte formato:
       }
     }
   } catch (err: any) {
+    if (signal?.aborted) throw err;
     console.warn("[qa-inspector] Vision critique fallback falhou:", err?.message);
   }
 
@@ -588,16 +636,22 @@ export async function inspectAutonomousSitePreview(opts: {
   leadName?: string;
   niche?: string;
   qaModelRef?: string;
+  signal?: AbortSignal;
 }): Promise<TripleQAReport> {
-  const { url, leadName, niche, qaModelRef } = opts;
+  const { url, leadName, niche, qaModelRef, signal } = opts;
+  signal?.throwIfAborted();
 
   // 1. Healthcheck HTTP
-  const httpResult = await checkHttpHealth(url);
+  const httpResult = await checkHttpHealth(url, signal);
+  signal?.throwIfAborted();
 
   // 2. Sintaxe CSS do HTML publicado
   let css: { valid: boolean; errors: string[] } = { valid: false, errors: ["HTML inacessível para validação CSS"] };
   try {
-    const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteQA/1.0)" } });
+    const res = await fetch(url, {
+      signal,
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteQA/1.0)" },
+    });
     if (res.ok) {
       const html = await res.text();
       const validation = validateHtmlCss(html);
@@ -605,12 +659,15 @@ export async function inspectAutonomousSitePreview(opts: {
     } else {
       css = { valid: false, errors: [`HTTP ${res.status} ao buscar HTML`] };
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // mantém fail-closed
   }
 
+  signal?.throwIfAborted();
   // 3. Geometria real em Desktop 1440x900 e Mobile 375x812
-  const audits = await auditViewports(url, ["desktop", "mobile"], "mobile");
+  const audits = await auditViewports(url, ["desktop", "mobile"], "mobile", signal);
+  signal?.throwIfAborted();
   const desktop = audits.find((a) => a.viewport === "desktop") || failedAudit("desktop", "Inspeção Chromium indisponível ou falhou no viewport desktop.");
   const mobile = audits.find((a) => a.viewport === "mobile") || failedAudit("mobile", "Inspeção Chromium indisponível ou falhou no viewport mobile.");
 
@@ -620,6 +677,7 @@ export async function inspectAutonomousSitePreview(opts: {
     leadName,
     niche,
     qaModelRef,
+    signal,
   });
 
   const browserFailed = audits.length < 2;

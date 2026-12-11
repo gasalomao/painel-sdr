@@ -2114,15 +2114,23 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   if (attributes.length >= 50) break;
                 }
 
-                // ---- Fotos (aumenta pra 50 e captura categorias) ----
+                // ---- Fotos (aumenta pra 50 preservando URLs assinadas intactas; dedup só por chave normalizada) ----
                 const photoSeen = new Set<string>();
                 const photos: string[] = [];
+                const getPhotoDedupKey = (rawUrl: string): string => {
+                  const trimmed = rawUrl.trim();
+                  const normalized = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+                  return normalized.split("?")[0].split("=")[0];
+                };
                 const imgEls = Array.from(document.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'));
                 for (const img of imgEls) {
-                  const src = (img as HTMLImageElement).src.split("=")[0];
-                  if (src && !photoSeen.has(src)) {
-                    photoSeen.add(src);
-                    photos.push(src);
+                  const rawSrc = ((img as HTMLImageElement).src || "").trim();
+                  const cleanSrc = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
+                  if (!cleanSrc || /\/a-?\//i.test(cleanSrc)) continue;
+                  const dedupKey = getPhotoDedupKey(cleanSrc);
+                  if (dedupKey && !photoSeen.has(dedupKey)) {
+                    photoSeen.add(dedupKey);
+                    photos.push(cleanSrc);
                     if (photos.length >= 50) break;
                   }
                 }
@@ -2403,15 +2411,23 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                   const dateMatch =
                     dateElText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i) ||
                     normalizedText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i);
-                  // Foto do reviewer (avatar)
-                  const authorImg = r.querySelector('img[src*="googleusercontent"], img[src*="ggpht"]') as HTMLImageElement;
-                  const fotoAutor = authorImg ? (authorImg.src.split("=")[0]) : "";
+                  // Foto do reviewer (avatar) e fotos anexadas preservando URLs assinadas intactas
+                  const authorImg = r.querySelector('img[src*="googleusercontent"], img[src*="ggpht"]') as HTMLImageElement | null;
+                  const fotoAutor = (authorImg?.src || "").trim();
+                  const fotoAutorKey = fotoAutor ? getPhotoDedupKey(fotoAutor) : "";
                   // Fotos anexadas à review (não contar o avatar)
                   const fotos: string[] = [];
+                  const reviewFotoKeys = new Set<string>();
                   const reviewImgs = Array.from(r.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'));
                   for (const img of reviewImgs) {
-                    const src = (img as HTMLImageElement).src.split("=")[0];
-                    if (src && src !== fotoAutor && !fotos.includes(src) && fotos.length < 8) fotos.push(src);
+                    const rawSrc = ((img as HTMLImageElement).src || "").trim();
+                    const cleanSrc = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
+                    if (!cleanSrc || /\/a-?\//i.test(cleanSrc)) continue;
+                    const dedupKey = getPhotoDedupKey(cleanSrc);
+                    if (dedupKey && dedupKey !== fotoAutorKey && !reviewFotoKeys.has(dedupKey) && fotos.length < 8) {
+                      reviewFotoKeys.add(dedupKey);
+                      fotos.push(cleanSrc);
+                    }
                   }
                   // Resposta do dono (bloco separado dentro da review)
                   let respostaDono = "";
@@ -2915,12 +2931,21 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                           dateElText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i) ||
                           normalizedText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i);
                         const authorImage = element.querySelector('img[src*="googleusercontent"], img[src*="ggpht"]') as HTMLImageElement | null;
-                        const fotoAutor = authorImage?.src.split("=")[0] || "";
-                        const fotos = Array.from(element.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'))
-                          .map((image) => (image as HTMLImageElement).src.split("=")[0])
-                          .filter((src) => src && src !== fotoAutor)
-                          .filter((src, index, list) => list.indexOf(src) === index)
-                          .slice(0, 8);
+                        const rawAuthorSrc = (authorImage?.src || "").trim();
+                        const fotoAutor = rawAuthorSrc.startsWith("//") ? `https:${rawAuthorSrc}` : rawAuthorSrc;
+                        const fotoAutorKey = fotoAutor ? fotoAutor.split("?")[0].split("=")[0] : "";
+                        const seenReviewFotos = new Set<string>();
+                        const fotos: string[] = [];
+                        for (const image of Array.from(element.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'))) {
+                          const rawSrc = ((image as HTMLImageElement).src || "").trim();
+                          const cleanSrc = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
+                          if (!cleanSrc || /\/a-?\//i.test(cleanSrc)) continue;
+                          const dedupKey = cleanSrc.split("?")[0].split("=")[0];
+                          if (dedupKey && dedupKey !== fotoAutorKey && !seenReviewFotos.has(dedupKey) && fotos.length < 8) {
+                            seenReviewFotos.add(dedupKey);
+                            fotos.push(cleanSrc);
+                          }
+                        }
                         const ownerReply = Array.from(element.querySelectorAll('[jslog*="owner"], div[data-owner-response], [class*="owner"]'))
                           .map((reply) => (reply as HTMLElement).innerText.trim())
                           .find((reply) => reply.length > 0) || "";
@@ -3006,15 +3031,24 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
                       const dateMatch =
                         dateElText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i) ||
                         normalizedText.match(/((?:h[áa]\s+(?:\d+|um|uma)\s+(?:anos?|meses|m[êe]s|semanas?|dias?|horas?|minutos?)|(?:\d+|um|uma|a|one)\s+(?:dias?|semanas?|meses|m[êe]s|anos?|day|week|month|year)s?\s+(?:atr[áa]s|ago)))/i);
-                      // Foto do reviewer (avatar)
-                      const authorImg = r.querySelector('img[src*="googleusercontent"], img[src*="ggpht"]') as HTMLImageElement;
-                      const fotoAutor = authorImg ? (authorImg.src.split("=")[0]) : "";
+                      // Foto do reviewer (avatar) e fotos anexadas preservando URLs assinadas intactas
+                      const authorImg = r.querySelector('img[src*="googleusercontent"], img[src*="ggpht"]') as HTMLImageElement | null;
+                      const rawAuthorSrc = (authorImg?.src || "").trim();
+                      const fotoAutor = rawAuthorSrc.startsWith("//") ? `https:${rawAuthorSrc}` : rawAuthorSrc;
+                      const fotoAutorKey = fotoAutor ? fotoAutor.split("?")[0].split("=")[0] : "";
                       // Fotos anexadas à review (não contar o avatar)
                       const fotos: string[] = [];
+                      const seenReviewFotos = new Set<string>();
                       const reviewImgs = Array.from(r.querySelectorAll('img[src*="googleusercontent"], img[src*="ggpht"]'));
                       for (const img of reviewImgs) {
-                        const src = (img as HTMLImageElement).src.split("=")[0];
-                        if (src && src !== fotoAutor && !fotos.includes(src) && fotos.length < 8) fotos.push(src);
+                        const rawSrc = ((img as HTMLImageElement).src || "").trim();
+                        const cleanSrc = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
+                        if (!cleanSrc || /\/a-?\//i.test(cleanSrc)) continue;
+                        const dedupKey = cleanSrc.split("?")[0].split("=")[0];
+                        if (dedupKey && dedupKey !== fotoAutorKey && !seenReviewFotos.has(dedupKey) && fotos.length < 8) {
+                          seenReviewFotos.add(dedupKey);
+                          fotos.push(cleanSrc);
+                        }
                       }
                       // Resposta do dono
                       let respostaDono = "";

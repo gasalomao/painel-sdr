@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +15,7 @@ import {
   resolveInternalBridgeBaseUrl,
   type ResolvedAutonomousModels,
 } from "./autonomous-models";
-import { uploadPreviewZipArchive } from "./preview-archive";
+import { PREVIEW_ZIP_BUCKET, uploadPreviewZipArchive } from "./preview-archive";
 import {
   appendPreviewHistory,
   patchLeadBusinessDetails,
@@ -440,16 +441,18 @@ export async function sendPingActiveMessage(
 
   const skipSend = opts?.skipWhatsApp || process.env.SKIP_PREVIEW_PING === "true";
 
-  // Claim atômico de idempotência antes de disparar
+  // Claim atômico de idempotência antes de disparar (restrito a prévias aprovadas/aguardando entrega)
   const claimIso = new Date().toISOString();
-  const { data: claimed, error: claimErr } = await supabase
+  let claimQuery = supabase
     .from("leads_extraidos")
     .update({ previa_ping_enviado_em: claimIso })
     .eq("id", leadId)
     .eq("client_id", clientId)
-    .is("previa_ping_enviado_em", null)
-    .select("id")
-    .maybeSingle();
+    .is("previa_ping_enviado_em", null);
+  if (typeof (claimQuery as { in?: unknown }).in === "function") {
+    claimQuery = claimQuery.in("previa_status", ["PREVIA_PRONTA", "PREVIA_AGUARDANDO_ENTREGA"]);
+  }
+  const { data: claimed, error: claimErr } = await claimQuery.select("id").maybeSingle();
 
   if (claimErr || !claimed) {
     return false;
@@ -693,7 +696,74 @@ export interface PreviewDeploymentMetadata {
 export interface ProcessSingleLeadPreviewOptions {
   supabase?: typeof supabaseAdmin;
   nowMs?: number;
+  /** Intervalo do ticker de guarda de cancelamento/lease em ms (padrão: 2500). */
+  guardIntervalMs?: number;
   onStageChange?: (stage: PreviewStageKey, leadId: string | number, leadName: string) => Promise<void> | void;
+}
+
+export interface CancelSitePreviewJobParams {
+  clientId: string;
+  leadId: string | number;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface CancelSitePreviewJobResult {
+  ok: boolean;
+  status: number;
+  previaStatus?: string | null;
+  alreadyCancelled?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface RetryOrRegenerateSitePreviewParams {
+  clientId: string;
+  leadId: string | number;
+  overrideModel?: string | null;
+  testMode?: boolean;
+  themePreference?: "auto" | "light" | "dark";
+  extraNote?: string | null;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface RetryOrRegenerateSitePreviewResult {
+  ok: boolean;
+  status: number;
+  leadId?: string | number;
+  runId?: string;
+  previaStatus?: string;
+  testMode?: boolean;
+  hasWhatsApp?: boolean;
+  overrideModel?: string | null;
+  requestedAt?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface DeleteOrClearSitePreviewParams {
+  clientId: string;
+  leadId: string | number;
+  confirmProtected?: boolean;
+  deleteSyntheticLead?: boolean;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface DeleteOrClearSitePreviewCleanedExternal {
+  storageRemovedCount: number;
+  vercelTakenDown: boolean;
+  trackingRemoved: boolean;
+  scheduledDeliveriesCancelled: number;
+  localBackupRemoved: boolean;
+}
+
+export interface DeleteOrClearSitePreviewResult {
+  ok: boolean;
+  status: number;
+  deletedRow: boolean;
+  cleanedExternal: DeleteOrClearSitePreviewCleanedExternal;
+  code?: "PROTECTED_LEAD" | "NOT_FOUND" | "INVALID_PARAMS" | "DB_ERROR";
+  message?: string;
+  error?: string;
 }
 
 export type DeliverApprovedPreviewMode = "auto" | "direct" | "ping";
@@ -748,10 +818,116 @@ const IN_FLIGHT_PREVIEW_STATUSES = [
   "INSPECIONANDO_QA",
 ] as const;
 
+function isCurrentJobRunOwned(current: Record<string, unknown>, expectedRunId: string): boolean {
+  const currentJob = asBusinessDetails(current.preview_job);
+  return (
+    currentJob.cancelRequested !== true &&
+    String(currentJob.runId || "").trim() === expectedRunId
+  );
+}
+
+const CANCELLABLE_PREVIEW_STATUSES = new Set<string>([
+  "PREVIA_SOLICITADA",
+  "GERANDO_WORKSPACE",
+  "EXECUTANDO_OPENCODE",
+  "FAZENDO_DEPLOY",
+  "INSPECIONANDO_QA",
+  "PREVIA_RETRY_PENDENTE",
+]);
+
+const DEFAULT_GUARD_WATCHER_INTERVAL_MS = 2500;
 const DEFAULT_PREVIEW_TTL_MS = 72 * 60 * 60 * 1000;
 const PREVIEW_JOB_LEASE_MS = 25 * 60 * 1000;
 const TMP_WORKSPACE_GC_TTL_MS = 6 * 60 * 60 * 1000;
 const STORAGE_PREVIEW_GC_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+class PreviewJobCancelledError extends Error {
+  constructor(message = "Geração cancelada ou substituída por novo run.") {
+    super(message);
+    this.name = "PreviewJobCancelledError";
+  }
+}
+
+function hasRealWhatsAppForLead(lead: { telefone?: unknown; remoteJid?: unknown }): boolean {
+  const remoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid.trim() : "";
+  if (remoteJid) {
+    if (remoteJid.toLowerCase().endsWith("@local")) return false;
+    if (/^ig(?:-pending)?:/i.test(remoteJid)) return false;
+  }
+  const phone = typeof lead.telefone === "string" ? lead.telefone.trim() : "";
+  const phoneDigits = phone.replace(/\D/g, "");
+  if (phoneDigits.length >= 10) return true;
+  return Boolean(remoteJid);
+}
+
+function isSafeTenantStoragePath(clientId: string, candidatePath: string): boolean {
+  const cleanClient = clientId.trim();
+  const cleanPath = candidatePath.trim();
+  if (!cleanClient || !cleanPath) return false;
+  if (cleanPath.includes("\0") || cleanPath.includes("\\")) return false;
+  if (!cleanPath.startsWith(`${cleanClient}/`)) return false;
+  const segments = cleanPath.split("/");
+  return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+/**
+ * Confirma no banco se o `expectedRunId` de um job de prévia ainda é o run ativo:
+ * - registro existe em `leads_extraidos` para `(id, client_id)`;
+ * - `previa_status` não é `null` nem `"PREVIA_CANCELADA"`;
+ * - `business_details.preview_job.cancelRequested !== true`;
+ * - `business_details.preview_job.runId === expectedRunId`.
+ */
+export async function isJobRunStillActive(
+  leadId: string | number,
+  clientId: string,
+  expectedRunId: string,
+  supabase: typeof supabaseAdmin = supabaseAdmin
+): Promise<boolean> {
+  const cleanClientId = typeof clientId === "string" ? clientId.trim() : "";
+  const cleanRunId = typeof expectedRunId === "string" ? expectedRunId.trim() : "";
+  if (
+    !supabase ||
+    !cleanClientId ||
+    !cleanRunId ||
+    leadId === undefined ||
+    leadId === null ||
+    String(leadId).trim() === ""
+  ) {
+    return false;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from("leads_extraidos")
+      .select("id, previa_status, business_details")
+      .eq("id", leadId)
+      .eq("client_id", cleanClientId)
+      .maybeSingle();
+
+    if (error || !data) {
+      return false;
+    }
+
+    const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+    if (!row) return false;
+
+    const status = typeof row.previa_status === "string" ? row.previa_status.trim() : "";
+    if (!status || status === "PREVIA_CANCELADA") {
+      return false;
+    }
+
+    const bd = asBusinessDetails(row.business_details);
+    const job = asBusinessDetails(bd.preview_job);
+    if (job.cancelRequested === true) {
+      return false;
+    }
+
+    const currentRunId = typeof job.runId === "string" ? job.runId.trim() : "";
+    return currentRunId === cleanRunId;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Calcula o backoff de retry (tentativa 1 -> 5m, tentativa 2 -> 15m).
@@ -1124,6 +1300,9 @@ export async function processSingleLeadPreview(
 
   const prevBusinessDetails = asBusinessDetails(lead.business_details);
   const prevPreviewJob = asBusinessDetails(prevBusinessDetails.preview_job);
+  if (lead.previa_status === "PREVIA_CANCELADA" || prevPreviewJob.cancelRequested === true) {
+    return false;
+  }
   const policyRemoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid : "";
   const isManualOverride = prevPreviewJob.manualOverride === true;
   const isTestMode = prevPreviewJob.testMode === true || isSyntheticLocalJid(policyRemoteJid);
@@ -1201,31 +1380,42 @@ export async function processSingleLeadPreview(
   const currentAttempts = Number(lead.previa_tentativas || 0);
   if (currentAttempts >= 3) {
     const maxErr = "Limite máximo de 3 tentativas atingido.";
-    await db
+    const { data: casMaxRow } = await db
       .from("leads_extraidos")
       .update({
         previa_status: "PREVIA_FALHA_DEFINITIVA",
         previa_error: maxErr,
       })
       .eq("id", leadId)
-      .eq("client_id", policyClientId);
-    await notifyAdminPreviewPermanentFailure({
-      supabase: db,
-      lead,
-      clientId: policyClientId,
-      leadId: leadId as string | number,
-      errorMessage: maxErr,
-      qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
-    });
+      .eq("client_id", policyClientId)
+      .in("previa_status", ["PREVIA_SOLICITADA", "PREVIA_RETRY_PENDENTE"])
+      .select("id")
+      .maybeSingle();
+    if (casMaxRow) {
+      await notifyAdminPreviewPermanentFailure({
+        supabase: db,
+        lead,
+        clientId: policyClientId,
+        leadId: leadId as string | number,
+        errorMessage: maxErr,
+        qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
+      });
+    }
     return false;
   }
 
-  // Claim atômico do lead na fila antes de iniciar geração + lease_until / heartbeat_at
+  // Claim atômico do lead na fila antes de iniciar geração + runId + lease_until / heartbeat_at
   const attemptNumber = currentAttempts + 1;
   const claimNowIso = new Date(nowMs).toISOString();
   const leaseUntilIso = new Date(nowMs + PREVIEW_JOB_LEASE_MS).toISOString();
+  const activeRunId =
+    typeof prevPreviewJob.runId === "string" && prevPreviewJob.runId.trim()
+      ? prevPreviewJob.runId.trim()
+      : crypto.randomUUID();
   const claimedPreviewJob: Record<string, unknown> = {
     ...prevPreviewJob,
+    runId: activeRunId,
+    cancelRequested: false,
     attempt: attemptNumber,
     origin: jobOrigin,
     testMode: isTestMode,
@@ -1260,8 +1450,84 @@ export async function processSingleLeadPreview(
   const nome = typeof lead.nome_negocio === "string" ? lead.nome_negocio : "Empresa";
   const niche = typeof lead.ramo_negocio === "string" ? lead.ramo_negocio : "Serviços Locais";
   const leadIdKey = leadId as string | number;
-  console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3)`);
-  await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`, "info", undefined, db);
+  const jobAbortController = new AbortController();
+
+  const ensureRunActive = async (checkpointLabel?: string): Promise<void> => {
+    if (jobAbortController.signal.aborted) {
+      throw new PreviewJobCancelledError(
+        checkpointLabel ? `Geração cancelada/substituída antes de ${checkpointLabel}.` : undefined
+      );
+    }
+    const stillActive = await isJobRunStillActive(leadIdKey, policyClientId, activeRunId, db);
+    if (!stillActive) {
+      const cancelErr = new PreviewJobCancelledError(
+        checkpointLabel ? `Geração cancelada/substituída antes de ${checkpointLabel}.` : undefined
+      );
+      if (!jobAbortController.signal.aborted) {
+        jobAbortController.abort(cancelErr);
+      }
+      throw cancelErr;
+    }
+  };
+
+  const guardIntervalMs =
+    typeof opts?.guardIntervalMs === "number" && Number.isFinite(opts.guardIntervalMs) && opts.guardIntervalMs >= 10
+      ? Math.round(opts.guardIntervalMs)
+      : DEFAULT_GUARD_WATCHER_INTERVAL_MS;
+  const leaseRenewalStepMs = Math.min(15_000, guardIntervalMs * 2);
+  let guardTickRunning = false;
+  let lastLeaseRenewMs = Date.now();
+
+  const runGuardTick = async (): Promise<void> => {
+    if (jobAbortController.signal.aborted || guardTickRunning) return;
+    guardTickRunning = true;
+    try {
+      const stillActive = await isJobRunStillActive(leadIdKey, policyClientId, activeRunId, db);
+      if (!stillActive) {
+        if (!jobAbortController.signal.aborted) {
+          jobAbortController.abort(
+            new PreviewJobCancelledError("Geração cancelada, removida ou substituída durante execução.")
+          );
+        }
+        return;
+      }
+      const tickNowMs = Date.now();
+      if (tickNowMs - lastLeaseRenewMs >= leaseRenewalStepMs) {
+        lastLeaseRenewMs = tickNowMs;
+        const tickIso = new Date(tickNowMs).toISOString();
+        const renewedLeaseIso = new Date(tickNowMs + PREVIEW_JOB_LEASE_MS).toISOString();
+        await patchLeadBusinessDetails(
+          leadIdKey,
+          policyClientId,
+          (current) => {
+            const currentJob = asBusinessDetails(current.preview_job);
+            if (
+              currentJob.cancelRequested === true ||
+              String(currentJob.runId || "").trim() !== activeRunId
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              preview_job: {
+                ...currentJob,
+                heartbeat_at: tickIso,
+                lease_until: renewedLeaseIso,
+              },
+            };
+          },
+          { supabase: db }
+        ).catch(() => null);
+      }
+    } finally {
+      guardTickRunning = false;
+    }
+  };
+
+  const guardWatcher = setInterval(() => {
+    void runGuardTick();
+  }, guardIntervalMs);
+  guardWatcher.unref?.();
 
   let activeStage: PreviewStageKey = "maps_photos";
   const reportStage = async (
@@ -1271,81 +1537,95 @@ export async function processSingleLeadPreview(
     meta?: Record<string, unknown>,
     extraJobFields?: Record<string, unknown>
   ): Promise<void> => {
+    if (jobAbortController.signal.aborted) return;
     activeStage = stage;
     await updatePreviewJobStage(
       leadIdKey,
       policyClientId,
       stage,
-      { status, detail, meta, extraJobFields },
-      { supabase: db }
+      { status, detail, meta, extraJobFields, expectedRunId: activeRunId },
+      { supabase: db, expectedRunId: activeRunId }
     ).catch(() => null);
-    if (opts?.onStageChange) {
+    if (opts?.onStageChange && !jobAbortController.signal.aborted) {
       await Promise.resolve(opts.onStageChange(stage, leadIdKey, nome)).catch(() => null);
     }
   };
 
-  // Resolve opções do agente + modelos autônomos (build/repair/qa) + token efêmero do bridge OpenCode
-  let earlyInstanceName: string | null = null;
-  let earlyAgentOptions: ResolvedPreviewAgentOptions | null = null;
-  try {
-    const rawTargetJid = resolveLeadRemoteJid(lead);
-    const lookupJid = rawTargetJid && !isSyntheticLocalJid(rawTargetJid) ? rawTargetJid : null;
-    earlyInstanceName = await resolveInstanceForLead(lookupJid, policyClientId, db);
-    earlyAgentOptions = await resolvePreviewAgentOptions(db, policyClientId, earlyInstanceName);
-  } catch {
-    earlyAgentOptions = null;
-  }
-  const autonomousModels: ResolvedAutonomousModels = await resolveAutonomousPreviewModels({
-    clientId: policyClientId,
-    agentOptions: earlyAgentOptions?.rawOptions ?? null,
-    ...(compatibleOverrideModel ? { overrideBuildModel: compatibleOverrideModel } : {}),
-  });
-  let bridgeConfig: OpenCodeBridgeConfig | undefined;
-  if (autonomousModels.compatible) {
-    bridgeConfig = {
-      baseUrl: resolveInternalBridgeBaseUrl(),
-      token: signOpenCodeBridgeToken(
-        {
-          jobId: `${String(leadId)}-${attemptNumber}`,
-          clientId: policyClientId,
-          models: {
-            build: autonomousModels.buildModelRef,
-            repair: autonomousModels.repairModelRef,
-            small: autonomousModels.smallModelRef,
-          },
-        },
-        90 * 60_000,
-      ),
-      buildModelRef: autonomousModels.buildModelRef,
-      repairModelRef: autonomousModels.repairModelRef,
-      smallModelRef: autonomousModels.smallModelRef,
-      providerLabel: autonomousModels.providerLabel,
-    };
-  } else {
-    console.warn(
-      `[autonomous-worker] #${leadId} Modelos autônomos incompatíveis com OpenCode: ${autonomousModels.reason || "sem modelo configurado"}`,
-    );
-  }
-
-  await patchLeadBusinessDetails(
-    leadIdKey,
-    policyClientId,
-    (current) => ({
-      ...current,
-      preview_job: {
-        ...asBusinessDetails(current.preview_job),
-        modelUsed: autonomousModels.buildModelRef || null,
-      },
-    }),
-    { supabase: db }
-  ).catch(() => null);
-
   let workspaceDir: string | null = null;
   let lastQaReport: TripleQAReport | null = null;
   let hasRecoverableHtml = false;
+  let resolvedBuildModelForHistory: string | null = compatibleOverrideModel || null;
   const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
+    console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3, runId=${activeRunId})`);
+    await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`, "info", { runId: activeRunId }, db);
+    // Resolve opções do agente + modelos autônomos (build/repair/qa) + token efêmero do bridge OpenCode
+    let earlyInstanceName: string | null = null;
+    let earlyAgentOptions: ResolvedPreviewAgentOptions | null = null;
+    try {
+      const rawTargetJid = resolveLeadRemoteJid(lead);
+      const lookupJid = rawTargetJid && !isSyntheticLocalJid(rawTargetJid) ? rawTargetJid : null;
+      earlyInstanceName = await resolveInstanceForLead(lookupJid, policyClientId, db);
+      earlyAgentOptions = await resolvePreviewAgentOptions(db, policyClientId, earlyInstanceName);
+    } catch {
+      earlyAgentOptions = null;
+    }
+    const autonomousModels: ResolvedAutonomousModels = await resolveAutonomousPreviewModels({
+      clientId: policyClientId,
+      agentOptions: earlyAgentOptions?.rawOptions ?? null,
+      ...(compatibleOverrideModel ? { overrideBuildModel: compatibleOverrideModel } : {}),
+    });
+    resolvedBuildModelForHistory = autonomousModels.buildModelRef || null;
+
+    let bridgeConfig: OpenCodeBridgeConfig | undefined;
+    if (autonomousModels.compatible) {
+      bridgeConfig = {
+        baseUrl: resolveInternalBridgeBaseUrl(),
+        token: signOpenCodeBridgeToken(
+          {
+            jobId: `${String(leadId)}-${attemptNumber}`,
+            clientId: policyClientId,
+            models: {
+              build: autonomousModels.buildModelRef,
+              repair: autonomousModels.repairModelRef,
+              small: autonomousModels.smallModelRef,
+            },
+          },
+          90 * 60_000,
+        ),
+        buildModelRef: autonomousModels.buildModelRef,
+        repairModelRef: autonomousModels.repairModelRef,
+        smallModelRef: autonomousModels.smallModelRef,
+        providerLabel: autonomousModels.providerLabel,
+      };
+    } else {
+      console.warn(
+        `[autonomous-worker] #${leadId} Modelos autônomos incompatíveis com OpenCode: ${autonomousModels.reason || "sem modelo configurado"}`,
+      );
+    }
+
+    await ensureRunActive("início do workspace");
+
+    await patchLeadBusinessDetails(
+      leadIdKey,
+      policyClientId,
+      (current) => {
+        const currentJob = asBusinessDetails(current.preview_job);
+        if (currentJob.cancelRequested === true || String(currentJob.runId || "").trim() !== activeRunId) {
+          return current;
+        }
+        return {
+          ...current,
+          preview_job: {
+            ...currentJob,
+            modelUsed: autonomousModels.buildModelRef || null,
+          },
+        };
+      },
+      { supabase: db }
+    ).catch(() => null);
+
     if (!bridgeConfig && !process.env.ROUTER_BASE_URL?.trim()) {
       throw new Error(
         autonomousModels.reason ||
@@ -1367,20 +1647,26 @@ export async function processSingleLeadPreview(
       brandAnalysisModelRef,
       themePreference: requestedThemePreference,
       extraNote: requestedExtraNote,
+      signal: jobAbortController.signal,
       onStage: async (stage, status, detail, meta) => {
         await reportStage(stage, status, detail, meta);
       },
     });
     workspaceDir = workspace.workspaceDir;
 
+    await ensureRunActive("EXECUTANDO_OPENCODE");
+
     if (workspace.brandSummary) {
       await patchLeadBusinessDetails(
         leadIdKey,
         policyClientId,
-        (current) => ({
-          ...current,
-          preview_brand: workspace.brandSummary,
-        }),
+        (current) => {
+          if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+          return {
+            ...current,
+            preview_brand: workspace.brandSummary,
+          };
+        },
         { supabase: db }
       ).catch(() => null);
     }
@@ -1392,6 +1678,7 @@ export async function processSingleLeadPreview(
     await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) + marca analisada (${brandNote})`, "info", undefined, db);
 
     // 3. Executa OpenCode CLI headless com a Skill Impeccable (reaproveitando HTML em retry quando existir)
+    await ensureRunActive("EXECUTANDO_OPENCODE");
     const execHeartbeat = new Date().toISOString();
     await reportStage(
       "opencode",
@@ -1403,11 +1690,17 @@ export async function processSingleLeadPreview(
         lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
       }
     );
-    await db
+    const { data: opencodeCasRow } = await db
       .from("leads_extraidos")
       .update({ previa_status: "EXECUTANDO_OPENCODE" })
       .eq("id", leadId)
-      .eq("client_id", policyClientId);
+      .eq("client_id", policyClientId)
+      .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+      .select("id")
+      .maybeSingle();
+    if (!opencodeCasRow) {
+      throw new PreviewJobCancelledError("Geração cancelada/substituída antes de EXECUTANDO_OPENCODE.");
+    }
 
     let reusedHtmlPassed = false;
     let opencodeAttempts = 1;
@@ -1425,19 +1718,25 @@ export async function processSingleLeadPreview(
             niche,
             maxLoops: 2,
             bridge: bridgeConfig,
+            signal: jobAbortController.signal,
           });
+          await ensureRunActive("pós-reparo de backup");
           if (repairAttempt.success) {
             reusedHtmlPassed = true;
             hasRecoverableHtml = true;
             opencodeAttempts = repairAttempt.attempts || 1;
           }
-        } catch {
+        } catch (reuseErr: unknown) {
+          if (reuseErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
+            throw reuseErr;
+          }
           // fallback para geração completa abaixo
         }
       }
     }
 
     if (!reusedHtmlPassed) {
+      await ensureRunActive("geração OpenCode");
       console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
       await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + gate de layout (Desktop 1440x900 / Mobile 375x812)...`, "info", undefined, db);
       const generation = await generateSiteWithAutoCorrection({
@@ -1446,6 +1745,7 @@ export async function processSingleLeadPreview(
         niche,
         timeoutMs: 1_500_000,
         bridge: bridgeConfig,
+        signal: jobAbortController.signal,
         onLog: (line) => {
           const trimmed = line.trim();
           if (
@@ -1491,6 +1791,8 @@ export async function processSingleLeadPreview(
         });
       }
 
+      await ensureRunActive("validação pós-OpenCode");
+
       if (!runResult.success) {
         throw new Error(`OpenCode falhou: ${runResult.error || "index.html não gerado"}`);
       }
@@ -1534,6 +1836,8 @@ export async function processSingleLeadPreview(
       }
     }
 
+    await ensureRunActive("FAZENDO_DEPLOY");
+
     await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
       attempts: opencodeAttempts,
       durationMs: opencodeDurationMs,
@@ -1551,6 +1855,7 @@ export async function processSingleLeadPreview(
     }
 
     // 4. Deploy na Vercel API (fluxo 2 passos SHA-1 + noindex em preview)
+    await ensureRunActive("deployToVercel");
     await reportStage(
       "vercel_deploy",
       "running",
@@ -1561,11 +1866,17 @@ export async function processSingleLeadPreview(
         lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
       }
     );
-    await db
+    const { data: deployCasRow } = await db
       .from("leads_extraidos")
       .update({ previa_status: "FAZENDO_DEPLOY" })
       .eq("id", leadId)
-      .eq("client_id", policyClientId);
+      .eq("client_id", policyClientId)
+      .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+      .select("id")
+      .maybeSingle();
+    if (!deployCasRow) {
+      throw new PreviewJobCancelledError("Geração cancelada/substituída antes de FAZENDO_DEPLOY.");
+    }
 
     console.log(`[autonomous-worker] #${leadId} Realizando deploy na Vercel...`);
     await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info", undefined, db);
@@ -1576,6 +1887,8 @@ export async function processSingleLeadPreview(
       leadId: String(leadId),
       buildStage: "preview",
     });
+
+    await ensureRunActive("INSPECIONANDO_QA");
 
     if (!deployResult.success || !deployResult.url) {
       throw new Error(`Deploy Vercel falhou: ${deployResult.error || "URL não retornada"}`);
@@ -1591,6 +1904,7 @@ export async function processSingleLeadPreview(
     await logAutonomousSiteEvent(lead, `[Site IA] 🌐 Site no ar na Vercel: ${deployResult.url}`, "success", { url: deployResult.url }, db);
 
     // 5. Auditoria Tripla de Qualidade pós-deploy (P0 #3: NUNCA gravar link_previa antes de passar no QA)
+    await ensureRunActive("INSPECIONANDO_QA");
     const qaHeartbeatIso = new Date().toISOString();
     const qaLeaseUntilIso = new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString();
     await reportStage(
@@ -1605,11 +1919,17 @@ export async function processSingleLeadPreview(
         lease_until: qaLeaseUntilIso,
       }
     );
-    await db
+    const { data: qaCasRow } = await db
       .from("leads_extraidos")
       .update({ previa_status: "INSPECIONANDO_QA" })
       .eq("id", leadId)
-      .eq("client_id", policyClientId);
+      .eq("client_id", policyClientId)
+      .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+      .select("id")
+      .maybeSingle();
+    if (!qaCasRow) {
+      throw new PreviewJobCancelledError("Geração cancelada/substituída antes de INSPECIONANDO_QA.");
+    }
 
     console.log(`[autonomous-worker] #${leadId} Executando Auditoria Tripla de Qualidade (HTTP + Puppeteer + Vision)...`);
     await logAutonomousSiteEvent(lead, `[Site IA] 🔍 Auditoria Tripla de Qualidade (HTTP + DOM + Puppeteer)...`, "info", undefined, db);
@@ -1618,6 +1938,7 @@ export async function processSingleLeadPreview(
       leadName: nome,
       niche,
       qaModelRef: autonomousModels.qaModelRef,
+      signal: jobAbortController.signal,
     });
     lastQaReport = qaReport;
 
@@ -1643,6 +1964,7 @@ export async function processSingleLeadPreview(
     };
 
     await recordQaVisionUsage(qaReport);
+    await ensureRunActive("pós-QA");
 
     // Se falhou no QA/Vision após gerar HTML, tenta reaproveitar HTML via correctSiteQuality antes de descartar
     if (!qaReport.passed) {
@@ -1655,6 +1977,7 @@ export async function processSingleLeadPreview(
         )
         .catch(() => { });
 
+      await ensureRunActive("reparo pós-QA");
       const repaired = await correctSiteQuality({
         workspaceDir: workspace.workspaceDir,
         leadName: nome,
@@ -1662,8 +1985,15 @@ export async function processSingleLeadPreview(
         maxLoops: 1,
         defects: [qaIssues, ...(qaReport.critique.weaknesses || []).slice(0, 4)].filter(Boolean),
         bridge: bridgeConfig,
-      }).catch(() => ({ success: false, attempts: 0, violations: [] }));
+        signal: jobAbortController.signal,
+      }).catch((repErr: unknown) => {
+        if (repErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
+          throw repErr;
+        }
+        return { success: false, attempts: 0, violations: [] };
+      });
 
+      await ensureRunActive("redeploy pós-QA");
       if (repaired.success) {
         await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => { });
         const redeploy = await deployToVercel({
@@ -1673,6 +2003,7 @@ export async function processSingleLeadPreview(
           leadId: String(leadId),
           buildStage: "preview",
         });
+        await ensureRunActive("re-inspeção pós-QA");
         if (redeploy.success && redeploy.url) {
           const redeployUrl = redeploy.url;
           deployResult = { ...redeploy, url: redeployUrl };
@@ -1681,9 +2012,11 @@ export async function processSingleLeadPreview(
             leadName: nome,
             niche,
             qaModelRef: autonomousModels.qaModelRef,
+            signal: jobAbortController.signal,
           });
           lastQaReport = qaReport;
           await recordQaVisionUsage(qaReport);
+          await ensureRunActive("pós re-inspeção QA");
         }
       }
     }
@@ -1692,6 +2025,7 @@ export async function processSingleLeadPreview(
 
     // 6. Conclusão do Pipeline
     if (qaReport.passed) {
+      await ensureRunActive("uploadPreviewZipArchive");
       await reportStage("qa_audit", "done", `QA aprovado com nota ${qaReport.score}/100`, {
         score: qaReport.score,
         passed: true,
@@ -1711,6 +2045,7 @@ export async function processSingleLeadPreview(
       const resolvedTargetUrl = deployResult.targetUrl || deployResult.url || "";
 
       // Empacota e envia ZIP offline ANTES do `finally` limpar `workspaceDir` (fail-open!)
+      await ensureRunActive("uploadPreviewZipArchive");
       let previewArchive: PreviewArchiveMetadata | null = null;
       try {
         const prevArchiveObj = asBusinessDetails(prevBusinessDetails.preview_archive);
@@ -1735,6 +2070,8 @@ export async function processSingleLeadPreview(
           getErrorMessage(zipErr)
         );
       }
+
+      await ensureRunActive("gravação final da prévia");
 
       const trackedLink = await resolveTrackedPreviewLinkForLead({
         supabase: db,
@@ -1765,27 +2102,52 @@ export async function processSingleLeadPreview(
 
       const runDurationMs = Math.max(0, readyNow.getTime() - nowMs);
 
+      await ensureRunActive("PREVIA_PRONTA / PREVIA_AGUARDANDO_ENTREGA");
+
       // MODO TESTE: NUNCA dispara Ping nem Link no WhatsApp!
       if (isTestMode) {
         await patchLeadBusinessDetails(
           leadIdKey,
           policyClientId,
-          (current) => ({
-            ...current,
-            preview_retry_after: null,
-            preview_deployment: previewDeployment,
-            ...(previewArchive ? { preview_archive: previewArchive } : {}),
-            ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
-            preview_job: {
-              ...asBusinessDetails(current.preview_job),
-              completed_at: readyAtIso,
-              heartbeat_at: readyAtIso,
-              testMode: true,
-              modelUsed: autonomousModels.buildModelRef || null,
-            },
-          }),
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            return {
+              ...current,
+              preview_retry_after: null,
+              preview_deployment: previewDeployment,
+              ...(previewArchive ? { preview_archive: previewArchive } : {}),
+              ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
+              preview_job: {
+                ...asBusinessDetails(current.preview_job),
+                completed_at: readyAtIso,
+                heartbeat_at: readyAtIso,
+                testMode: true,
+                modelUsed: autonomousModels.buildModelRef || null,
+              },
+            };
+          },
           { supabase: db }
         ).catch(() => null);
+
+        await ensureRunActive("PREVIA_PRONTA (modo teste)");
+        const { data: readyTestCasRow } = await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_PRONTA",
+            link_previa: finalPreviewLink,
+            previa_pronta_em: readyAtIso,
+            previa_qa_score: qaReport.score,
+            previa_qa_report: qaReport,
+            previa_error: null,
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        if (!readyTestCasRow) {
+          throw new PreviewJobCancelledError("Geração cancelada/substituída antes de PREVIA_PRONTA (modo teste).");
+        }
 
         await reportStage(
           "whatsapp_delivery",
@@ -1813,21 +2175,8 @@ export async function processSingleLeadPreview(
             testMode: true,
             qaSummary: qaReport.critique.summary || null,
           },
-          { supabase: db }
+          { supabase: db, expectedRunId: activeRunId }
         ).catch(() => null);
-
-        await db
-          .from("leads_extraidos")
-          .update({
-            previa_status: "PREVIA_PRONTA",
-            link_previa: finalPreviewLink,
-            previa_pronta_em: readyAtIso,
-            previa_qa_score: qaReport.score,
-            previa_qa_report: qaReport,
-            previa_error: null,
-          })
-          .eq("id", leadId)
-          .eq("client_id", policyClientId);
 
         console.log(`[autonomous-worker] 🧪 #${leadId} Prévia de TESTE aprovada (QA ${qaReport.score}/100) — WhatsApp pulado.`);
         await logAutonomousSiteEvent(
@@ -1853,30 +2202,56 @@ export async function processSingleLeadPreview(
       const persistedBd = await patchLeadBusinessDetails(
         leadIdKey,
         policyClientId,
-        (current) => ({
-          ...current,
-          preview_retry_after: null,
-          preview_deployment: previewDeployment,
-          ...(previewArchive ? { preview_archive: previewArchive } : {}),
-          ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
-          preview_delivery: {
-            timing: agentOptions.deliveryTiming,
-            mode: agentOptions.deliveryMode,
-            scheduledFor: schedule.scheduledForIso,
-            deliverySlot: schedule.deliverySlot,
-            keepAiActive: agentOptions.closerMode === "sites_method",
-          },
-          preview_job: {
-            ...asBusinessDetails(current.preview_job),
-            completed_at: readyAtIso,
-            heartbeat_at: readyAtIso,
-            modelUsed: autonomousModels.buildModelRef || null,
-          },
-        }),
+        (current) => {
+          if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+          return {
+            ...current,
+            preview_retry_after: null,
+            preview_deployment: previewDeployment,
+            ...(previewArchive ? { preview_archive: previewArchive } : {}),
+            ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
+            preview_delivery: {
+              timing: agentOptions.deliveryTiming,
+              mode: agentOptions.deliveryMode,
+              scheduledFor: schedule.scheduledForIso,
+              deliverySlot: schedule.deliverySlot,
+              keepAiActive: agentOptions.closerMode === "sites_method",
+            },
+            preview_job: {
+              ...asBusinessDetails(current.preview_job),
+              completed_at: readyAtIso,
+              heartbeat_at: readyAtIso,
+              modelUsed: autonomousModels.buildModelRef || null,
+            },
+          };
+        },
         { supabase: db }
       ).catch(() => null);
 
       if (!shouldDeliverImmediately && targetRemoteJid && instanceName) {
+        await ensureRunActive("agendamento WhatsApp / PREVIA_AGUARDANDO_ENTREGA");
+        // CAS atômico ANTES de enfileirar entrega WhatsApp — garante que um cancelamento concorrente nunca vaze disparo agendado.
+        const { data: awaitingCasRow } = await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_AGUARDANDO_ENTREGA",
+            link_previa: finalPreviewLink,
+            previa_pronta_em: readyAtIso,
+            previa_qa_score: qaReport.score,
+            previa_qa_report: qaReport,
+            previa_error: null,
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        if (!awaitingCasRow) {
+          throw new PreviewJobCancelledError(
+            "Geração cancelada/substituída antes de PREVIA_AGUARDANDO_ENTREGA."
+          );
+        }
+
         const scheduledMessageText =
           agentOptions.deliveryMode === "ping_confirm"
             ? renderTemplate(
@@ -1931,21 +2306,8 @@ export async function processSingleLeadPreview(
             testMode: false,
             qaSummary: qaReport.critique.summary || null,
           },
-          { supabase: db }
+          { supabase: db, expectedRunId: activeRunId }
         ).catch(() => null);
-
-        await db
-          .from("leads_extraidos")
-          .update({
-            previa_status: "PREVIA_AGUARDANDO_ENTREGA",
-            link_previa: finalPreviewLink,
-            previa_pronta_em: readyAtIso,
-            previa_qa_score: qaReport.score,
-            previa_qa_report: qaReport,
-            previa_error: null,
-          })
-          .eq("id", leadId)
-          .eq("client_id", policyClientId);
 
         console.log(`[autonomous-worker] 🕒 #${leadId} Prévia APROVADA e agendada (${agentOptions.deliveryTiming} -> ${schedule.scheduledForIso}). Link: ${finalPreviewLink}`);
         await logAutonomousSiteEvent(
@@ -1958,7 +2320,8 @@ export async function processSingleLeadPreview(
         return true;
       }
 
-      await db
+      await ensureRunActive("PREVIA_PRONTA");
+      const { data: readyProdCasRow } = await db
         .from("leads_extraidos")
         .update({
           previa_status: "PREVIA_PRONTA",
@@ -1969,7 +2332,13 @@ export async function processSingleLeadPreview(
           previa_error: null,
         })
         .eq("id", leadId)
-        .eq("client_id", policyClientId);
+        .eq("client_id", policyClientId)
+        .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+        .select("id")
+        .maybeSingle();
+      if (!readyProdCasRow) {
+        throw new PreviewJobCancelledError("Geração cancelada/substituída antes de PREVIA_PRONTA.");
+      }
 
       // P0 #4: passa o lead atualizado (com link_previa e previa_status novos) para sendPingActiveMessage
       const updatedLead: Record<string, unknown> = {
@@ -2016,6 +2385,7 @@ export async function processSingleLeadPreview(
           { mode: "no_whatsapp", sent: false }
         );
       } else {
+        await ensureRunActive("envio WhatsApp");
         await reportStage("whatsapp_delivery", "running", "Enviando notificação da prévia no WhatsApp...");
         const pingSent = await sendPingActiveMessage(updatedLead, db);
         await reportStage(
@@ -2047,7 +2417,7 @@ export async function processSingleLeadPreview(
           testMode: false,
           qaSummary: qaReport.critique.summary || null,
         },
-        { supabase: db }
+        { supabase: db, expectedRunId: activeRunId }
       ).catch(() => null);
 
       return true;
@@ -2057,6 +2427,63 @@ export async function processSingleLeadPreview(
     }
   } catch (err: unknown) {
     const errMessage = getErrorMessage(err) || "Erro desconhecido";
+    const wasCancelledOrReplaced =
+      err instanceof PreviewJobCancelledError ||
+      jobAbortController.signal.aborted ||
+      !(await isJobRunStillActive(leadIdKey, policyClientId, activeRunId, db));
+
+    if (wasCancelledOrReplaced) {
+      console.log(
+        `[autonomous-worker] ⏹️ #${leadId} Execução (runId=${activeRunId}) interrompida pois foi cancelada, removida ou substituída.`
+      );
+      try {
+        const { data: latestRow } = await db
+          .from("leads_extraidos")
+          .select("id, previa_status")
+          .eq("id", leadId)
+          .eq("client_id", policyClientId)
+          .maybeSingle();
+        const latest = (Array.isArray(latestRow) ? latestRow[0] : latestRow) as {
+          id?: unknown;
+          previa_status?: unknown;
+        } | null;
+
+        // Só anexa histórico "cancelled" se o lead ainda existir e estiver em PREVIA_CANCELADA
+        if (latest && String(latest.previa_status || "").trim() === "PREVIA_CANCELADA") {
+          const cancelNowMs = opts?.nowMs ?? Date.now();
+          const cancelNowIso = new Date(cancelNowMs).toISOString();
+          await appendPreviewHistory(
+            leadIdKey,
+            policyClientId,
+            {
+              attempt: attemptNumber,
+              status: "cancelled",
+              startedAt: claimNowIso,
+              finishedAt: cancelNowIso,
+              durationMs: Math.max(0, cancelNowMs - nowMs),
+              qaScore: lastQaReport?.score ?? null,
+              modelUsed: resolvedBuildModelForHistory,
+              error: "Geração cancelada pelo operador.",
+              origin: jobOrigin,
+              testMode: isTestMode,
+            },
+            { supabase: db }
+          ).catch(() => null);
+
+          await logAutonomousSiteEvent(
+            lead,
+            `[Site IA] ⏹️ Execução cancelada pelo operador (tentativa ${attemptNumber}/3, runId=${activeRunId}).`,
+            "warning",
+            { runId: activeRunId, cancelled: true },
+            db
+          );
+        }
+      } catch {
+        // non-fatal
+      }
+      return false;
+    }
+
     console.error(`[autonomous-worker] Erro no processamento do lead #${leadId} (tentativa ${attemptNumber}/3):`, errMessage);
     await logAutonomousSiteEvent(lead, `[Site IA] ❌ Erro (tentativa ${attemptNumber}/3): ${errMessage}`, "error", undefined, db);
 
@@ -2067,6 +2494,7 @@ export async function processSingleLeadPreview(
 
     await reportStage(activeStage, "error", errMessage);
 
+    let failureCasWon = false;
     if (isRetryableAttempt) {
       const backoffMs = computePreviewRetryBackoffMs(attemptNumber);
       const retryAfterIso = new Date(failureNowMs + backoffMs).toISOString();
@@ -2074,21 +2502,24 @@ export async function processSingleLeadPreview(
         await patchLeadBusinessDetails(
           leadIdKey,
           policyClientId,
-          (current) => ({
-            ...current,
-            preview_retry_after: retryAfterIso,
-            preview_job: {
-              ...asBusinessDetails(current.preview_job),
-              attempt: attemptNumber,
-              heartbeat_at: nowFailureIso,
-              lease_until: asBusinessDetails(current.preview_job).lease_until ?? leaseUntilIso,
-              last_error: errMessage,
-              has_recoverable_html: hasRecoverableHtml,
-            },
-          }),
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            return {
+              ...current,
+              preview_retry_after: retryAfterIso,
+              preview_job: {
+                ...asBusinessDetails(current.preview_job),
+                attempt: attemptNumber,
+                heartbeat_at: nowFailureIso,
+                lease_until: asBusinessDetails(current.preview_job).lease_until ?? leaseUntilIso,
+                last_error: errMessage,
+                has_recoverable_html: hasRecoverableHtml,
+              },
+            };
+          },
           { supabase: db }
         );
-        await db
+        const { data: retryCasRow } = await db
           .from("leads_extraidos")
           .update({
             previa_status: "PREVIA_RETRY_PENDENTE",
@@ -2096,7 +2527,11 @@ export async function processSingleLeadPreview(
             previa_error: errMessage,
           })
           .eq("id", leadId)
-          .eq("client_id", policyClientId);
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        failureCasWon = Boolean(retryCasRow);
       } catch {
         // non-fatal
       }
@@ -2105,21 +2540,24 @@ export async function processSingleLeadPreview(
         await patchLeadBusinessDetails(
           leadIdKey,
           policyClientId,
-          (current) => ({
-            ...current,
-            preview_retry_after: null,
-            preview_job: {
-              ...asBusinessDetails(current.preview_job),
-              attempt: attemptNumber,
-              heartbeat_at: nowFailureIso,
-              failed_at: nowFailureIso,
-              last_error: errMessage,
-              has_recoverable_html: hasRecoverableHtml,
-            },
-          }),
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            return {
+              ...current,
+              preview_retry_after: null,
+              preview_job: {
+                ...asBusinessDetails(current.preview_job),
+                attempt: attemptNumber,
+                heartbeat_at: nowFailureIso,
+                failed_at: nowFailureIso,
+                last_error: errMessage,
+                has_recoverable_html: hasRecoverableHtml,
+              },
+            };
+          },
           { supabase: db }
         );
-        await db
+        const { data: failCasRow } = await db
           .from("leads_extraidos")
           .update({
             previa_status: "PREVIA_FALHA_DEFINITIVA",
@@ -2127,19 +2565,29 @@ export async function processSingleLeadPreview(
             previa_error: errMessage,
           })
           .eq("id", leadId)
-          .eq("client_id", policyClientId);
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        failureCasWon = Boolean(failCasRow);
       } catch {
         // non-fatal
       }
 
-      await notifyAdminPreviewPermanentFailure({
-        supabase: db,
-        lead,
-        clientId: policyClientId,
-        leadId: leadIdKey,
-        errorMessage: errMessage,
-        qaScore: lastQaReport?.score ?? null,
-      });
+      if (failureCasWon) {
+        await notifyAdminPreviewPermanentFailure({
+          supabase: db,
+          lead,
+          clientId: policyClientId,
+          leadId: leadIdKey,
+          errorMessage: errMessage,
+          qaScore: lastQaReport?.score ?? null,
+        });
+      }
+    }
+
+    if (!failureCasWon) {
+      return false;
     }
 
     await appendPreviewHistory(
@@ -2152,16 +2600,17 @@ export async function processSingleLeadPreview(
         finishedAt: nowFailureIso,
         durationMs: runDurationMs,
         qaScore: lastQaReport?.score ?? null,
-        modelUsed: autonomousModels.buildModelRef || null,
+        modelUsed: resolvedBuildModelForHistory,
         error: errMessage,
         origin: jobOrigin,
         testMode: isTestMode,
       },
-      { supabase: db }
+      { supabase: db, expectedRunId: activeRunId }
     ).catch(() => null);
 
     return false;
   } finally {
+    clearInterval(guardWatcher);
     // Limpeza de disco do workspace temporário
     if (workspaceDir) {
       try {
@@ -2172,6 +2621,727 @@ export async function processSingleLeadPreview(
       }
     }
   }
+}
+
+/**
+ * Cancela com segurança um job de prévia em fila, em execução ou aguardando retry,
+ * sinalizando `cancelRequested: true` + `previa_status: "PREVIA_CANCELADA"` para que
+ * o guard watcher aborte imediatamente o processo OpenCode em voo sem sobrescrever o status.
+ */
+export async function cancelSitePreviewJob(
+  params: CancelSitePreviewJobParams
+): Promise<CancelSitePreviewJobResult> {
+  const db = params.supabase ?? supabaseAdmin;
+  const cleanClientId = typeof params.clientId === "string" ? params.clientId.trim() : "";
+  const hasLeadId =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim().length > 0;
+
+  if (!db || !cleanClientId || !hasLeadId) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Parâmetros obrigatórios (clientId/leadId) ausentes para cancelamento.",
+    };
+  }
+
+  const { data: leadRow, error: fetchErr } = await db
+    .from("leads_extraidos")
+    .select("id, client_id, nome_negocio, previa_status, business_details")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+
+  const lead = (Array.isArray(leadRow) ? leadRow[0] : leadRow) as Record<string, unknown> | null;
+  if (fetchErr || !lead || String(lead.client_id || "").trim() !== cleanClientId) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Prévia não encontrada para este tenant.",
+    };
+  }
+
+  const currentStatus = typeof lead.previa_status === "string" ? lead.previa_status.trim() : "";
+  if (currentStatus === "PREVIA_CANCELADA") {
+    return {
+      ok: true,
+      status: 200,
+      previaStatus: "PREVIA_CANCELADA",
+      alreadyCancelled: true,
+      message: "Geração já está cancelada.",
+    };
+  }
+
+  if (!CANCELLABLE_PREVIEW_STATUSES.has(currentStatus)) {
+    return {
+      ok: false,
+      status: 409,
+      previaStatus: currentStatus || null,
+      error: "Esta prévia não está em andamento nem aguardando nova tentativa.",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+
+  await patchLeadBusinessDetails(
+    params.leadId,
+    cleanClientId,
+    (current) => ({
+      ...current,
+      preview_retry_after: null,
+      preview_job: {
+        ...asBusinessDetails(current.preview_job),
+        cancelRequested: true,
+        cancelledAt: nowIso,
+        lease_until: null,
+        heartbeat_at: nowIso,
+      },
+    }),
+    { supabase: db }
+  );
+
+  const { error: updateErr } = await db
+    .from("leads_extraidos")
+    .update({
+      previa_status: "PREVIA_CANCELADA",
+      previa_error: "Geração cancelada pelo operador.",
+      updated_at: nowIso,
+    })
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  if (updateErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: "Não foi possível registrar o cancelamento da prévia.",
+    };
+  }
+
+  await logAutonomousSiteEvent(
+    lead,
+    `[Site IA] ⏹️ Cancelamento solicitado pelo operador (status anterior: ${currentStatus}).`,
+    "warning",
+    { previousStatus: currentStatus, cancelledAt: nowIso },
+    db
+  );
+
+  return {
+    ok: true,
+    status: 200,
+    previaStatus: "PREVIA_CANCELADA",
+    alreadyCancelled: false,
+    message: "Geração cancelada com sucesso.",
+  };
+}
+
+/**
+ * Reenfileira imediatamente uma prévia com novo `runId` (invalidando qualquer execução
+ * anterior em voo), zerando tentativas/erros e permitindo trocar o modelo, tema, modo teste
+ * e observação complementar.
+ */
+export async function retryOrRegenerateSitePreview(
+  params: RetryOrRegenerateSitePreviewParams
+): Promise<RetryOrRegenerateSitePreviewResult> {
+  const db = params.supabase ?? supabaseAdmin;
+  const cleanClientId = typeof params.clientId === "string" ? params.clientId.trim() : "";
+  const hasLeadId =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim().length > 0;
+
+  if (!db || !cleanClientId || !hasLeadId) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Parâmetros obrigatórios (clientId/leadId) ausentes para regeração.",
+    };
+  }
+
+  const rawOverrideModel = typeof params.overrideModel === "string" ? params.overrideModel.trim() : "";
+  if (rawOverrideModel) {
+    const compat = isModelCompatibleWithOpenCode(rawOverrideModel);
+    if (!compat.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: compat.reason || `Modelo "${rawOverrideModel}" não é compatível com o OpenCode.`,
+      };
+    }
+  }
+
+  if (
+    params.themePreference !== undefined &&
+    params.themePreference !== "auto" &&
+    params.themePreference !== "light" &&
+    params.themePreference !== "dark"
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: "themePreference inválido. Use 'auto', 'light' ou 'dark'.",
+    };
+  }
+
+  const { data: leadRow, error: fetchErr } = await db
+    .from("leads_extraidos")
+    .select("*")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+
+  const lead = (Array.isArray(leadRow) ? leadRow[0] : leadRow) as Record<string, unknown> | null;
+  if (fetchErr || !lead || String(lead.client_id || "").trim() !== cleanClientId) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Prévia não encontrada para este tenant.",
+    };
+  }
+
+  const existingBd = asBusinessDetails(lead.business_details);
+  const existingJob = asBusinessDetails(existingBd.preview_job);
+
+  const leadHasWhatsApp = hasRealWhatsAppForLead({
+    telefone: lead.telefone,
+    remoteJid: lead.remoteJid,
+  });
+  const requestedTestMode =
+    typeof params.testMode === "boolean"
+      ? params.testMode
+      : existingJob.testMode === false
+        ? false
+        : true;
+  const effectiveTestMode = leadHasWhatsApp ? requestedTestMode : true;
+
+  const existingTheme =
+    existingJob.themePreference === "light" || existingJob.themePreference === "dark"
+      ? existingJob.themePreference
+      : "auto";
+  const nextThemePreference: "auto" | "light" | "dark" =
+    params.themePreference ?? existingTheme;
+
+  let nextOverrideModel = "";
+  if (params.overrideModel !== undefined) {
+    nextOverrideModel = rawOverrideModel;
+  } else if (typeof existingJob.overrideModel === "string") {
+    const prevModel = existingJob.overrideModel.trim();
+    if (prevModel && isModelCompatibleWithOpenCode(prevModel).ok) {
+      nextOverrideModel = prevModel;
+    }
+  }
+
+  const hasExplicitExtraNote = params.extraNote !== undefined;
+  const nextExtraNote = hasExplicitExtraNote
+    ? typeof params.extraNote === "string"
+      ? params.extraNote.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim().slice(0, 1000)
+      : ""
+    : typeof existingJob.extraNote === "string"
+      ? existingJob.extraNote.trim().slice(0, 1000)
+      : "";
+
+  const newRunId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+
+  // Persiste o novo runId e preview_job ANTES de voltar previa_status para PREVIA_SOLICITADA
+  await patchLeadBusinessDetails(
+    params.leadId,
+    cleanClientId,
+    (current) => {
+      const currentJob = asBusinessDetails(current.preview_job);
+      const nextJob: Record<string, unknown> = {
+        ...currentJob,
+        runId: newRunId,
+        cancelRequested: false,
+        cancelledAt: null,
+        priority: "immediate",
+        origin: currentJob.origin === "whatsapp" ? "whatsapp" : "manual",
+        manualOverride: true,
+        testMode: effectiveTestMode,
+        themePreference: nextThemePreference,
+        requestedAt: nowIso,
+        has_recoverable_html: false,
+        last_error: null,
+        lease_until: null,
+        current_stage: null,
+        stages: {},
+      };
+      if (nextOverrideModel) {
+        nextJob.overrideModel = nextOverrideModel;
+        nextJob.modelUsed = nextOverrideModel;
+      } else {
+        delete nextJob.overrideModel;
+        delete nextJob.modelUsed;
+      }
+      if (nextExtraNote) {
+        nextJob.extraNote = nextExtraNote;
+      } else if (hasExplicitExtraNote) {
+        delete nextJob.extraNote;
+      }
+      return {
+        ...current,
+        preview_retry_after: null,
+        preview_job: nextJob,
+      };
+    },
+    { supabase: db }
+  );
+
+  const { error: updateErr } = await db
+    .from("leads_extraidos")
+    .update({
+      previa_status: "PREVIA_SOLICITADA",
+      previa_solicitada_em: nowIso,
+      previa_tentativas: 0,
+      previa_error: null,
+      updated_at: nowIso,
+    })
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  if (updateErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: "Não foi possível reenfileirar a prévia.",
+    };
+  }
+
+  await logAutonomousSiteEvent(
+    lead,
+    nextOverrideModel
+      ? `[Site IA] 🔁 Nova geração imediata solicitada com modelo ${nextOverrideModel} (runId=${newRunId}).`
+      : `[Site IA] 🔁 Nova geração imediata solicitada (runId=${newRunId}).`,
+    "info",
+    { runId: newRunId, overrideModel: nextOverrideModel || null, testMode: effectiveTestMode },
+    db
+  );
+
+  return {
+    ok: true,
+    status: 200,
+    leadId: params.leadId,
+    runId: newRunId,
+    previaStatus: "PREVIA_SOLICITADA",
+    testMode: effectiveTestMode,
+    hasWhatsApp: leadHasWhatsApp,
+    overrideModel: nextOverrideModel || null,
+    requestedAt: nowIso,
+    message: nextOverrideModel
+      ? `Prévia reenfileirada imediatamente com o modelo ${nextOverrideModel}.`
+      : "Prévia reenfileirada imediatamente na fila do worker.",
+  };
+}
+
+/**
+ * Remove uma prévia e seus artefatos externos (ZIP no Storage, deployment/projeto na Vercel,
+ * link rastreado `preview_track:*`, entregas pendentes e backup local) de forma CRM-safe:
+ * - Protege leads `fechado`, `cliente`, `reuniao_agendada` (ou `reuniao_agendada_em != null`) retornando 409 `PROTECTED_LEAD` sem `confirmProtected: true`.
+ * - Apaga o registro em `leads_extraidos` SOMENTE para leads sintéticos (`@local` ou `origin === "manual"` sem telefone/WhatsApp real, salvo `deleteSyntheticLead === false`).
+ * - Para leads reais do CRM/WhatsApp/Captador, preserva o lead e limpa apenas colunas `previa_*` + chaves `preview_*` em `business_details`.
+ */
+export async function deleteOrClearSitePreview(
+  params: DeleteOrClearSitePreviewParams
+): Promise<DeleteOrClearSitePreviewResult> {
+  const emptyCleaned: DeleteOrClearSitePreviewCleanedExternal = {
+    storageRemovedCount: 0,
+    vercelTakenDown: false,
+    trackingRemoved: false,
+    scheduledDeliveriesCancelled: 0,
+    localBackupRemoved: false,
+  };
+
+  const db = params.supabase ?? supabaseAdmin;
+  const cleanClientId = typeof params.clientId === "string" ? params.clientId.trim() : "";
+  const hasLeadId =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim().length > 0;
+
+  if (!db || !cleanClientId || !hasLeadId) {
+    return {
+      ok: false,
+      status: 400,
+      deletedRow: false,
+      cleanedExternal: emptyCleaned,
+      code: "INVALID_PARAMS",
+      error: "Parâmetros obrigatórios (clientId/leadId) ausentes para exclusão.",
+    };
+  }
+
+  const { data: leadRow, error: fetchErr } = await db
+    .from("leads_extraidos")
+    .select("*")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+
+  const lead = (Array.isArray(leadRow) ? leadRow[0] : leadRow) as Record<string, unknown> | null;
+  if (fetchErr || !lead || String(lead.client_id || "").trim() !== cleanClientId) {
+    return {
+      ok: false,
+      status: 404,
+      deletedRow: false,
+      cleanedExternal: emptyCleaned,
+      code: "NOT_FOUND",
+      error: "Prévia não encontrada para este tenant.",
+    };
+  }
+
+  if (isProtectedPreviewLeadRow(lead) && params.confirmProtected !== true) {
+    return {
+      ok: false,
+      status: 409,
+      deletedRow: false,
+      cleanedExternal: emptyCleaned,
+      code: "PROTECTED_LEAD",
+      error:
+        "Lead protegido (fechado, cliente ou com reunião agendada). Confirme explicitamente para remover a prévia.",
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const bd = asBusinessDetails(lead.business_details);
+  const previewJob = asBusinessDetails(bd.preview_job);
+  const deployment = asBusinessDetails(bd.preview_deployment);
+  const archive = asBusinessDetails(bd.preview_archive);
+
+  // 1. Cancela antes qualquer runId ativo para abortar worker em voo
+  await patchLeadBusinessDetails(
+    params.leadId,
+    cleanClientId,
+    (current) => ({
+      ...current,
+      preview_retry_after: null,
+      preview_job: {
+        ...asBusinessDetails(current.preview_job),
+        runId: null,
+        cancelRequested: true,
+        cancelledAt: nowIso,
+        lease_until: null,
+      },
+    }),
+    { supabase: db }
+  ).catch(() => null);
+
+  await db
+    .from("leads_extraidos")
+    .update({ previa_status: "PREVIA_CANCELADA" })
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  const cleanedExternal: DeleteOrClearSitePreviewCleanedExternal = { ...emptyCleaned };
+
+  // 2. Remove ZIPs em site-previews-zips sob ${clientId}/lead-${leadId} + preview_archive.path
+  try {
+    const storagePaths = new Set<string>();
+    const prefix = `${cleanClientId}/lead-${String(params.leadId)}`;
+    const storageApi = (db as unknown as {
+      storage?: {
+        from?: (bucket: string) => {
+          list?: (p: string) => Promise<{ data?: Array<{ name?: string }> | null }>;
+          remove?: (paths: string[]) => Promise<unknown>;
+        };
+      };
+    }).storage;
+
+    if (storageApi && typeof storageApi.from === "function") {
+      const bucketClient = storageApi.from(PREVIEW_ZIP_BUCKET);
+      if (bucketClient && typeof bucketClient.list === "function") {
+        const listed = await bucketClient.list(prefix).catch(() => null);
+        if (Array.isArray(listed?.data)) {
+          for (const item of listed.data) {
+            const name = typeof item?.name === "string" ? item.name.trim() : "";
+            if (!name) continue;
+            const fullPath = `${prefix}/${name}`;
+            if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
+              storagePaths.add(fullPath);
+            }
+          }
+        }
+      }
+
+      const archivePath = typeof archive.path === "string" ? archive.path.trim() : "";
+      if (archivePath && isSafeTenantStoragePath(cleanClientId, archivePath)) {
+        storagePaths.add(archivePath);
+      }
+
+      if (storagePaths.size > 0 && bucketClient && typeof bucketClient.remove === "function") {
+        const pathsArr = Array.from(storagePaths);
+        await bucketClient.remove(pathsArr);
+        cleanedExternal.storageRemovedCount = pathsArr.length;
+      }
+    }
+  } catch {
+    // best-effort
+  }
+
+  // 3. Executa takedown na Vercel se deploymentId/projectName existir
+  try {
+    const deploymentId =
+      typeof deployment.deploymentId === "string" && deployment.deploymentId.trim()
+        ? deployment.deploymentId.trim()
+        : null;
+    const projectName =
+      typeof deployment.projectName === "string" && deployment.projectName.trim()
+        ? deployment.projectName.trim()
+        : null;
+    if ((deploymentId || projectName) && !deployment.takedownAt) {
+      const delRes = await deleteVercelDeploymentAndProject(deploymentId, projectName).catch(() => null);
+      if (delRes && (delRes.success || delRes.deploymentDeleted || delRes.projectDeleted)) {
+        cleanedExternal.vercelTakenDown = true;
+      }
+    }
+  } catch {
+    // best-effort
+  }
+
+  // 4. Remove app_settings preview_track:${token}
+  const linkStr = typeof lead.link_previa === "string" ? lead.link_previa.trim() : "";
+  const trackedUrlStr = typeof deployment.trackedUrl === "string" ? deployment.trackedUrl.trim() : "";
+  const targetUrlStr = typeof deployment.targetUrl === "string" ? deployment.targetUrl.trim() : "";
+  const tokenFromDeployment =
+    typeof deployment.token === "string" && deployment.token.trim() ? deployment.token.trim() : null;
+  const tokenFromLink =
+    linkStr.match(/\/p\/([A-Za-z0-9_-]+)/)?.[1] ??
+    trackedUrlStr.match(/\/p\/([A-Za-z0-9_-]+)/)?.[1] ??
+    null;
+  const token = tokenFromDeployment || tokenFromLink;
+
+  if (token) {
+    try {
+      const trackKey = `${PREVIEW_TRACK_PREFIX}${token}`;
+      const { data: trackRow } = await db
+        .from("app_settings")
+        .select("value")
+        .eq("key", trackKey)
+        .maybeSingle();
+      const rawTrack = (Array.isArray(trackRow) ? trackRow[0] : trackRow) as { value?: unknown } | null;
+      let ownsTrackRecord = false;
+      if (rawTrack?.value && typeof rawTrack.value === "string") {
+        try {
+          const parsedTrack = JSON.parse(rawTrack.value) as { clientId?: unknown } | null;
+          ownsTrackRecord =
+            Boolean(parsedTrack && typeof parsedTrack === "object") &&
+            String(parsedTrack?.clientId || "").trim() === cleanClientId;
+        } catch {
+          ownsTrackRecord = false;
+        }
+      }
+      if (ownsTrackRecord) {
+        const appSettingsTable = db.from("app_settings") as unknown as {
+          delete?: () => { eq: (col: string, val: string) => Promise<{ error?: unknown }> };
+        };
+        if (typeof appSettingsTable.delete === "function") {
+          const { error: delTrackErr } = await appSettingsTable.delete().eq("key", trackKey);
+          if (!delTrackErr) {
+            cleanedExternal.trackingRemoved = true;
+          }
+        }
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  // 5. Cancela entregas pendentes em scheduled_preview_deliveries e fallback app_settings
+  const rawRemoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid.trim() : "";
+  const resolvedJid = resolveLeadRemoteJid(lead);
+  const candidateJids = new Set<string>([rawRemoteJid, resolvedJid || ""].filter(Boolean));
+  const candidatePreviewUrls = new Set<string>([linkStr, trackedUrlStr, targetUrlStr].filter(Boolean));
+
+  try {
+    const { data: pendingRows, error: pendingErr } = await db
+      .from("scheduled_preview_deliveries")
+      .select("id, remote_jid, preview_url")
+      .eq("client_id", cleanClientId)
+      .eq("status", "pending");
+
+    if (!pendingErr && Array.isArray(pendingRows) && pendingRows.length > 0) {
+      const matchingIds = pendingRows
+        .filter((row) => {
+          const rec = asBusinessDetails(row);
+          const rJid = typeof rec.remote_jid === "string" ? rec.remote_jid.trim() : "";
+          const rUrl = typeof rec.preview_url === "string" ? rec.preview_url.trim() : "";
+          return (rJid && candidateJids.has(rJid)) || (rUrl && candidatePreviewUrls.has(rUrl));
+        })
+        .map((row) => (row as { id?: unknown }).id)
+        .filter((id): id is string | number => id !== undefined && id !== null);
+
+      if (matchingIds.length > 0) {
+        const { error: cancelDelErr } = await db
+          .from("scheduled_preview_deliveries")
+          .update({ status: "cancelled", updated_at: nowIso })
+          .eq("client_id", cleanClientId)
+          .in("id", matchingIds)
+          .eq("status", "pending");
+        if (!cancelDelErr) {
+          cleanedExternal.scheduledDeliveriesCancelled += matchingIds.length;
+        }
+      }
+    }
+  } catch {
+    // best-effort (tabela pode não existir ou estar em fallback)
+  }
+
+  try {
+    const fallbackQueueKey = `scheduled_preview_deliveries_${cleanClientId}`;
+    const { data: fbRow } = await db
+      .from("app_settings")
+      .select("value")
+      .eq("key", fallbackQueueKey)
+      .maybeSingle();
+    const rawFb = (Array.isArray(fbRow) ? fbRow[0] : fbRow) as { value?: unknown } | null;
+    if (rawFb?.value && typeof rawFb.value === "string") {
+      const parsed: unknown = JSON.parse(rawFb.value);
+      if (Array.isArray(parsed)) {
+        let fbCancelled = 0;
+        const nextQueue = parsed.map((item) => {
+          if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+          const rec = item as Record<string, unknown>;
+          if (rec.status !== "pending") return item;
+          const rJid = typeof rec.remote_jid === "string" ? rec.remote_jid.trim() : "";
+          const rUrl = typeof rec.preview_url === "string" ? rec.preview_url.trim() : "";
+          const matches =
+            (rJid && candidateJids.has(rJid)) || (rUrl && candidatePreviewUrls.has(rUrl));
+          if (!matches) return item;
+          fbCancelled += 1;
+          return { ...rec, status: "cancelled", updated_at: nowIso };
+        });
+        if (fbCancelled > 0) {
+          await db
+            .from("app_settings")
+            .upsert(
+              {
+                key: fallbackQueueKey,
+                value: JSON.stringify(nextQueue),
+                updated_at: nowIso,
+              },
+              { onConflict: "key" }
+            );
+          cleanedExternal.scheduledDeliveriesCancelled += fbCancelled;
+        }
+      }
+    }
+  } catch {
+    // best-effort
+  }
+
+  // 6. Remove backup local em storage/previews/${leadId} com contenção estrita (best-effort)
+  try {
+    const previewsRoot = path.resolve(process.cwd(), "storage", "previews");
+    const localBackupDir = path.resolve(previewsRoot, String(params.leadId));
+    const relBackup = path.relative(previewsRoot, localBackupDir);
+    const isSafeChild =
+      relBackup !== "" && !relBackup.startsWith("..") && !path.isAbsolute(relBackup);
+    if (isSafeChild) {
+      const existed = await fs.stat(localBackupDir).then(() => true).catch(() => false);
+      if (existed) {
+        await fs.rm(localBackupDir, { recursive: true, force: true });
+        cleanedExternal.localBackupRemoved = true;
+      }
+    }
+  } catch {
+    // best-effort
+  }
+
+  // 7. Regra CRM-safe: apaga linha SOMENTE para leads sintéticos (@local ou manual criado especificamente para prévia sem CRM/WhatsApp/IG)
+  const leadHasRealWhatsApp = hasRealWhatsAppForLead({
+    telefone: lead.telefone,
+    remoteJid: rawRemoteJid,
+  });
+  const isInstagramLead = isInstagramJidSafe(rawRemoteJid);
+  const hasAutomationOrigin = Boolean(lead.automation_id || bd._automationCapture);
+  const isSyntheticLead =
+    isSyntheticLocalJid(rawRemoteJid) ||
+    (previewJob.origin === "manual" &&
+      previewJob.createdForPreview !== false &&
+      !hasAutomationOrigin &&
+      !leadHasRealWhatsApp &&
+      !isInstagramLead);
+  const shouldDeleteRow = isSyntheticLead && params.deleteSyntheticLead !== false;
+
+  if (shouldDeleteRow) {
+    const { error: deleteErr } = await db
+      .from("leads_extraidos")
+      .delete()
+      .eq("id", params.leadId)
+      .eq("client_id", cleanClientId);
+
+    if (deleteErr) {
+      return {
+        ok: false,
+        status: 500,
+        deletedRow: false,
+        cleanedExternal,
+        code: "DB_ERROR",
+        error: "Não foi possível excluir o registro temporário da prévia.",
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      deletedRow: true,
+      cleanedExternal,
+      message: "Prévia de teste e registro temporário excluídos com sucesso.",
+    };
+  }
+
+  // Lead real de CRM/WhatsApp/Captador: PRESERVA o lead e limpa somente colunas `previa_*` e chaves `preview_*`
+  const { data: freshLeadRow } = await db
+    .from("leads_extraidos")
+    .select("business_details")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+  const freshBd = asBusinessDetails(
+    ((Array.isArray(freshLeadRow) ? freshLeadRow[0] : freshLeadRow) as { business_details?: unknown } | null)
+      ?.business_details ?? bd
+  );
+  const cleanedBusinessDetails: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(freshBd)) {
+    if (key.startsWith("preview_")) continue;
+    cleanedBusinessDetails[key] = value;
+  }
+
+  const clearPayload: Record<string, unknown> = {
+    previa_status: null,
+    link_previa: null,
+    previa_error: null,
+    previa_tentativas: 0,
+    previa_solicitada_em: null,
+    previa_pronta_em: null,
+    previa_ping_enviado_em: null,
+    previa_link_enviado_em: null,
+    previa_fup_3h_enviado_em: null,
+    previa_fup_24h_enviado_em: null,
+    previa_qa_score: null,
+    previa_qa_report: null,
+    previa_whatsapp_insights: null,
+    business_details: cleanedBusinessDetails,
+    updated_at: nowIso,
+  };
+
+  const { error: clearErr } = await db
+    .from("leads_extraidos")
+    .update(clearPayload)
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  if (clearErr) {
+    return {
+      ok: false,
+      status: 500,
+      deletedRow: false,
+      cleanedExternal,
+      code: "DB_ERROR",
+      error: "Não foi possível limpar os dados da prévia no registro do lead.",
+    };
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    deletedRow: false,
+    cleanedExternal,
+    message: "Prévia removida com sucesso. O lead foi preservado intacto no CRM.",
+  };
 }
 
 const DELIVERABLE_PREVIEW_STATUSES = new Set([

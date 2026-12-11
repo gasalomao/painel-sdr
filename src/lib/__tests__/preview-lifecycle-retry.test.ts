@@ -470,7 +470,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       .catch(() => false);
     expect(catalogExists).toBe(true);
 
-    // Quando maps_kit_harvested_at já existe, pula scraper
+    // Quando maps_kit_harvested_at já existe com acervo válido (>= 2 fotos), pula scraper
     scrapeGoogleMapsPlaceForKitMock.mockClear();
     await actualProvisionLeadWorkspace({
       lead: {
@@ -478,6 +478,10 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
         client_id: "c1",
         nome_negocio: "Clínica Alpha",
         maps_url: "https://www.google.com/maps/place/Alpha",
+        photos: [
+          "https://lh3.googleusercontent.com/p/AF1Qip1",
+          "https://lh3.googleusercontent.com/p/AF1Qip2",
+        ],
         business_details: { maps_kit_harvested_at: "2026-12-01T10:00:00.000Z" },
       },
       customWorkspaceDir: path.join(fakeRoot, "ws-harvest-skip"),
@@ -898,5 +902,120 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(await fs.stat(freshPrev).then(() => true).catch(() => false)).toBe(true);
     expect(await fs.stat(oldWs).then(() => true).catch(() => false)).toBe(false);
     expect(await fs.stat(oldPrev).then(() => true).catch(() => false)).toBe(false);
+  });
+
+  it("auditoria #236: CAS para PREVIA_AGUARDANDO_ENTREGA ocorre ANTES do enqueueScheduledPreviewDelivery e bloqueia agendamento WhatsApp quando cancelado na janela final", async () => {
+    const wsTmp = await fs.mkdtemp(path.join(os.tmpdir(), "cas-awaiting-ws-"));
+    createdDirs.push(wsTmp);
+    await fs.writeFile(path.join(wsTmp, "index.html"), "<html><body><h1>CAS Awaiting</h1></body></html>", "utf-8");
+
+    provisionLeadWorkspaceMock.mockResolvedValue({
+      workspaceDir: wsTmp,
+      photosDir: path.join(wsTmp, "fotos"),
+      txtPath: path.join(wsTmp, "INFORMACOES-DO-NEGOCIO.txt"),
+      photosCount: 3,
+      insights: {
+        linksAgendamento: [],
+        regrasPix: [],
+        diferenciaisServicos: [],
+        restricoesAtendimento: [],
+        mensagensIntegraisCliente: [],
+        rawSummary: "",
+      },
+      leadData: { nomeNegocio: "Clínica CAS WhatsApp" },
+    });
+    generateSiteWithAutoCorrectionMock.mockResolvedValue({
+      success: true,
+      attempts: 1,
+      violations: [],
+      run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 20, skillActivated: true },
+    });
+    deployToVercelMock.mockResolvedValue({
+      success: true,
+      url: "https://clinica-cas-wa.vercel.app",
+      targetUrl: "https://clinica-cas-wa.vercel.app",
+      deploymentId: "dpl_cas_wa",
+      projectName: "clinica-cas-wa",
+    });
+    inspectAutonomousSitePreviewMock.mockResolvedValue({
+      passed: true,
+      score: 94,
+      http: { ok: true, status: 200, responseTimeMs: 80 },
+      dom: {
+        brokenImages: [],
+        totalImages: 3,
+        whatsappLinks: ["https://wa.me/5511977770099"],
+        hasHorizontalOverflow: false,
+        title: "Clínica CAS",
+        hasH1: true,
+      },
+      critique: { score: 94, strengths: ["OK"], weaknesses: [], summary: "OK" },
+    });
+
+    const leadRow: Record<string, unknown> = {
+      id: 799,
+      client_id: "c-cas",
+      nome_negocio: "Clínica CAS WhatsApp",
+      ramo_negocio: "Odontologia",
+      remoteJid: "5511977770099@s.whatsapp.net",
+      previa_status: "PREVIA_SOLICITADA",
+      previa_tentativas: 0,
+      business_details: {
+        preview_job: { runId: "run-cas-799", origin: "whatsapp", testMode: false },
+      },
+    };
+
+    const baseDb = createInMemorySupabase({
+      leads: [leadRow],
+      appSettings: new Map(),
+      channelConnections: [{ client_id: "c-cas", instance_name: "inst-cas", status: "open", agent_id: 77 }],
+      agentSettings: [
+        {
+          id: 77,
+          client_id: "c-cas",
+          options: {
+            site_preview_delivery_timing: "prime_time",
+            site_preview_delivery_mode: "ping_confirm",
+            site_preview_preferred_slots: ["08:45", "13:00", "18:00"],
+          },
+        },
+      ],
+    });
+
+    // Simula cancelamento exato no instante do update para PREVIA_AGUARDANDO_ENTREGA
+    let cancelledOnCas = false;
+    const racingDb = {
+      from(table: string) {
+        const chain = baseDb.from(table);
+        if (table !== "leads_extraidos") return chain;
+        const origUpdate = chain.update;
+        chain.update = (payload: Record<string, unknown>) => {
+          if (payload.previa_status === "PREVIA_AGUARDANDO_ENTREGA" && !cancelledOnCas) {
+            cancelledOnCas = true;
+            leadRow.previa_status = "PREVIA_CANCELADA";
+            const bd = (leadRow.business_details as Record<string, unknown>) || {};
+            leadRow.business_details = {
+              ...bd,
+              preview_job: {
+                ...((bd.preview_job as Record<string, unknown>) || {}),
+                cancelRequested: true,
+              },
+            };
+          }
+          return origUpdate(payload);
+        };
+        return chain;
+      },
+    } as unknown as typeof import("@/lib/supabase_admin").supabaseAdmin;
+
+    const ok = await processSingleLeadPreview(leadRow, {
+      supabase: racingDb,
+      nowMs: Date.parse("2026-12-10T03:00:00.000Z"),
+    });
+
+    expect(ok).toBe(false);
+    expect(cancelledOnCas).toBe(true);
+    expect(leadRow.previa_status).toBe("PREVIA_CANCELADA");
+    expect(enqueueScheduledPreviewDeliveryMock).not.toHaveBeenCalled();
   });
 });

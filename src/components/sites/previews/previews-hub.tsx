@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -24,20 +24,30 @@ import {
   ServerOff,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import styles from "@/app/sites/sites.module.css";
 import { Button } from "@/components/ui/button";
+import { useAiModels } from "@/hooks/use-ai-models";
+import { ModelOptions } from "@/components/ai-module-shared";
 import { PreviewInspectorDrawer } from "./preview-inspector-drawer";
 import {
   AWAITING_DELIVERY_PREVIEW_STATUSES,
   FAILED_PREVIEW_STATUSES,
   PREVIEW_STAGE_ORDER,
   READY_PREVIEW_STATUSES,
+  SitesApiError,
   extractErrorMessage,
+  filterCompatibleAutonomousModels,
   formatElapsedSince,
   formatRelativePt,
+  formatRetryCountdownPt,
   isActivePreviewStatus,
+  isCancelledPreviewStatus,
+  isFailedPreviewStatus,
+  isKnownBrokenAutonomousModel,
   jsonInit,
   normalizeCounts,
   normalizeStageMap,
@@ -118,6 +128,10 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const [counts, setCounts] = useState(() => normalizeCounts(undefined, []));
   const [workerHealth, setWorkerHealth] = useState<WorkerHealthSummary | null>(null);
   const [activeBuildModel, setActiveBuildModel] = useState<string>("");
+  const [activeModelsMeta, setActiveModelsMeta] = useState<{
+    compatible?: boolean;
+    reason?: string | null;
+  } | null>(null);
   const [setupReady, setSetupReady] = useState<SetupReadiness | null>(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -134,8 +148,24 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const inspectedLeadId = manualInspect.set ? manualInspect.id : initialInspectLeadId;
   const [busyZipId, setBusyZipId] = useState<number | null>(null);
   const [busyRegenId, setBusyRegenId] = useState<number | null>(null);
+  const [busyCancelId, setBusyCancelId] = useState<number | null>(null);
+  const [busyDeleteId, setBusyDeleteId] = useState<number | null>(null);
+  const [retryPanel, setRetryPanel] = useState<{
+    itemId: number;
+    source: "active" | "table";
+    overrideModel: string;
+    testMode: boolean;
+  } | null>(null);
+  const [deletePanel, setDeletePanel] = useState<{
+    itemId: number;
+    source: "active" | "table";
+    protectedPrompt: string | null;
+  } | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const inFlightRef = useRef(false);
+
+  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
+  const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -168,6 +198,14 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
         setWorkerHealth(data.workerHealth ?? null);
         setActiveBuildModel(
           data.activeModels?.build || data.activeModels?.buildModelRef || "",
+        );
+        setActiveModelsMeta(
+          data.activeModels
+            ? {
+                compatible: data.activeModels.compatible,
+                reason: data.activeModels.reason ?? null,
+              }
+            : null,
         );
         setSetupReady(data.setupReady ?? null);
         setError("");
@@ -261,6 +299,12 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const needsSetup = Boolean(
     setupReady && (!setupReady.hasAiProvider || !setupReady.hasModel || !setupReady.hasVercelToken),
   );
+  const hasIncompatibleActiveModel = Boolean(
+    items !== null &&
+      (activeModelsMeta?.compatible === false ||
+        !activeBuildModel.trim() ||
+        isKnownBrokenAutonomousModel(activeBuildModel)),
+  );
   const hasFiltersActive = Boolean(debouncedQuery || statusFilter !== "all" || originFilter !== "all");
   const healthBadge = workerLabel(workerHealth);
 
@@ -329,6 +373,259 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     }
   }
 
+  async function handleCancelJob(item: PreviewListItem): Promise<void> {
+    if (busyCancelId !== null) return;
+    setBusyCancelId(item.id);
+    try {
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${item.id}`,
+        jsonInit({ action: "cancel" }, "POST"),
+      );
+      toast.success(res.message || `Geração cancelada para ${item.nomeNegocio}.`);
+      if (retryPanel?.itemId === item.id) setRetryPanel(null);
+      await fetchPreviews();
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível parar a geração."));
+    } finally {
+      setBusyCancelId(null);
+    }
+  }
+
+  function openRetryPanel(item: PreviewListItem, source: "active" | "table"): void {
+    setDeletePanel(null);
+    setRetryPanel((prev) =>
+      prev && prev.itemId === item.id && prev.source === source
+        ? null
+        : {
+            itemId: item.id,
+            source,
+            overrideModel: "",
+            testMode: item.hasWhatsApp ? item.testMode : true,
+          },
+    );
+  }
+
+  async function handleSubmitRetry(item: PreviewListItem): Promise<void> {
+    if (!retryPanel || retryPanel.itemId !== item.id || busyRegenId !== null) return;
+    setBusyRegenId(item.id);
+    try {
+      const effectiveTestMode = item.hasWhatsApp ? retryPanel.testMode : true;
+      const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
+        `/api/sites/previews/${item.id}`,
+        jsonInit(
+          {
+            action: "retry",
+            ...(retryPanel.overrideModel ? { overrideModel: retryPanel.overrideModel } : {}),
+            testMode: effectiveTestMode,
+          },
+          "POST",
+        ),
+      );
+      toast.success(
+        res.message ||
+          (retryPanel.overrideModel
+            ? `Regeração enfileirada com ${retryPanel.overrideModel} para ${item.nomeNegocio}.`
+            : `Regeração enfileirada para ${item.nomeNegocio}.`),
+      );
+      setRetryPanel(null);
+      await fetchPreviews();
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível regerar esta prévia."));
+    } finally {
+      setBusyRegenId(null);
+    }
+  }
+
+  function openDeletePanel(item: PreviewListItem, source: "active" | "table"): void {
+    setRetryPanel(null);
+    setDeletePanel((prev) =>
+      prev && prev.itemId === item.id && prev.source === source
+        ? null
+        : {
+            itemId: item.id,
+            source,
+            protectedPrompt: null,
+          },
+    );
+  }
+
+  async function handleConfirmDelete(item: PreviewListItem, confirmProtected = false): Promise<void> {
+    if (busyDeleteId !== null) return;
+    setBusyDeleteId(item.id);
+    try {
+      const query = confirmProtected ? "?confirmProtected=true" : "";
+      const res = await sitesApiRequest<{ ok: boolean; deletedRow?: boolean }>(
+        `/api/sites/previews/${item.id}${query}`,
+        jsonInit({ confirmProtected }, "DELETE"),
+      );
+      toast.success(
+        res.deletedRow
+          ? `Prévia de teste de ${item.nomeNegocio} apagada com sucesso.`
+          : `Prévia de ${item.nomeNegocio} removida mantendo o cliente intacto no CRM.`,
+      );
+      setDeletePanel(null);
+      if (inspectedLeadId === item.id) {
+        closeInspector();
+      }
+      await fetchPreviews();
+    } catch (err) {
+      if (err instanceof SitesApiError && (err.status === 409 || err.code === "PROTECTED_LEAD")) {
+        setDeletePanel((prev) =>
+          prev && prev.itemId === item.id
+            ? { ...prev, protectedPrompt: err.message }
+            : { itemId: item.id, source: "table", protectedPrompt: err.message },
+        );
+      } else {
+        toast.error(extractErrorMessage(err, "Não foi possível excluir a prévia."));
+      }
+    } finally {
+      setBusyDeleteId(null);
+    }
+  }
+
+  function renderRetryInlinePanel(item: PreviewListItem): React.JSX.Element | null {
+    if (!retryPanel || retryPanel.itemId !== item.id) return null;
+    const isBusy = busyRegenId === item.id;
+    const canSendWhatsApp = Boolean(item.hasWhatsApp);
+    const effectiveTestMode = canSendWhatsApp ? retryPanel.testMode : true;
+
+    return (
+      <div
+        className={styles.inlinePanel}
+        role="region"
+        aria-label={`Trocar modelo e regerar ${item.nomeNegocio}`}
+      >
+        <div className={styles.inlinePanelHead}>
+          <strong>Trocar modelo e regerar: {item.nomeNegocio}</strong>
+          <span className="text-xs text-[#a5b1a8]">
+            Selecione um modelo compatível (ferramentas + visão) ou mantenha o padrão global.
+          </span>
+        </div>
+
+        <div className={styles.inlinePanelControls}>
+          <label className="sr-only" htmlFor={`hub-retry-model-${item.id}`}>
+            Modelo para regeração de {item.nomeNegocio}
+          </label>
+          <select
+            id={`hub-retry-model-${item.id}`}
+            aria-label={`Modelo para regeração de ${item.nomeNegocio}`}
+            value={retryPanel.overrideModel}
+            onChange={(event) =>
+              setRetryPanel((prev) =>
+                prev ? { ...prev, overrideModel: event.target.value } : prev,
+              )
+            }
+            disabled={isBusy}
+          >
+            <option value="">Manter padrão global</option>
+            <ModelOptions models={compatibleModels} />
+          </select>
+
+          <label className={styles.inlineToggleLabel}>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={effectiveTestMode}
+              disabled={!canSendWhatsApp || isBusy}
+              onChange={(event) =>
+                setRetryPanel((prev) =>
+                  prev ? { ...prev, testMode: event.target.checked } : prev,
+                )
+              }
+              className={styles.toggleSwitch}
+            />
+            <span>Modo teste</span>
+          </label>
+
+          <Button
+            type="button"
+            disabled={isBusy}
+            onClick={() => void handleSubmitRetry(item)}
+          >
+            {isBusy ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RotateCcw className="size-4" aria-hidden="true" />
+            )}
+            <span>{isBusy ? "Regerando..." : "Regerar agora"}</span>
+          </Button>
+
+          <button
+            type="button"
+            className={styles.actionBtn}
+            disabled={isBusy}
+            onClick={() => setRetryPanel(null)}
+          >
+            Cancelar
+          </button>
+        </div>
+
+        {aiModelsLoading && (
+          <p className="m-0 text-xs text-[#a5b1a8]">Carregando modelos compatíveis...</p>
+        )}
+      </div>
+    );
+  }
+
+  function renderDeleteInlinePanel(item: PreviewListItem): React.JSX.Element | null {
+    if (!deletePanel || deletePanel.itemId !== item.id) return null;
+    const isBusy = busyDeleteId === item.id;
+    const isProtectedStep = Boolean(deletePanel.protectedPrompt);
+
+    return (
+      <div
+        className={`${styles.inlinePanel} ${isProtectedStep ? styles.inlinePanelWarn : styles.inlinePanelDanger}`}
+        role="region"
+        aria-label={`Confirmar exclusão da prévia de ${item.nomeNegocio}`}
+      >
+        <div className={styles.inlinePanelHead}>
+          <strong>
+            {isProtectedStep
+              ? `Lead protegido — confirmação adicional (${item.nomeNegocio})`
+              : `Excluir prévia de ${item.nomeNegocio}?`}
+          </strong>
+          <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
+            {isProtectedStep
+              ? deletePanel.protectedPrompt
+              : item.isSyntheticLocal
+                ? "Apaga a prévia de teste, ZIP e URL da Vercel."
+                : "Remove a prévia, ZIP e URL da Vercel mantendo o cliente intacto no CRM."}
+          </p>
+        </div>
+
+        <div className={styles.inlinePanelControls}>
+          <button
+            type="button"
+            className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
+            disabled={isBusy}
+            onClick={() => void handleConfirmDelete(item, isProtectedStep)}
+          >
+            {isBusy ? (
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Trash2 className="size-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {isBusy
+                ? "Excluindo..."
+                : isProtectedStep
+                  ? "Confirmar exclusão (lead protegido)"
+                  : "Confirmar exclusão"}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={styles.actionBtn}
+            disabled={isBusy}
+            onClick={() => setDeletePanel(null)}
+          >
+            Cancelar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   function clearFilters(): void {
     setSearchInput("");
     setDebouncedQuery("");
@@ -341,7 +638,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     { id: "active", label: "Em andamento", count: counts.active },
     { id: "ready", label: "Prontas", count: counts.ready },
     { id: "awaiting_delivery", label: "Aguardando entrega", count: counts.awaitingDelivery },
-    { id: "failed", label: "Com falha", count: counts.failed },
+    { id: "failed", label: "Com falha / Paradas", count: counts.failed },
     { id: "test", label: "Modo teste", count: counts.test },
   ];
 
@@ -423,6 +720,28 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
             <code>{activeBuildModel || "Automático"}</code>
           </span>
 
+          {hasIncompatibleActiveModel && (
+            <div className="inline-flex flex-wrap items-center gap-2">
+              <span
+                role="status"
+                className={styles.modelAlertChip}
+                title={
+                  activeModelsMeta?.reason ||
+                  "O modelo ativo não é compatível com visão/ferramentas no OpenCode."
+                }
+              >
+                <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {activeBuildModel.trim() ? "Modelo incompatível" : "Modelo não configurado"}
+                </span>
+              </span>
+              <Link href="/sites/settings#motor" className={styles.setupLink}>
+                <span>Escolher modelo compatível</span>
+                <ArrowRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+          )}
+
           <dl className={styles.healthMetrics}>
             <div className={styles.healthMetricItem}>
               <dt>Em andamento</dt>
@@ -488,6 +807,8 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
           <div className={styles.activeRunList}>
             {activeItems.map((item) => {
               const stageMap = normalizeStageMap(item.stages);
+              const isRetryPending = item.previaStatus === "PREVIA_RETRY_PENDENTE";
+              const isStopping = busyCancelId === item.id;
               return (
                 <article key={item.id} className={styles.activeRunRow}>
                   <div className={styles.activeRunTop}>
@@ -500,13 +821,25 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                       {item.testMode && (
                         <span className={`${styles.statusPill} ${styles.statusTest}`}>Modo teste</span>
                       )}
+                      {isRetryPending && (
+                        <span className={`${styles.statusPill} ${styles.statusWait}`}>
+                          Aguardando nova tentativa
+                        </span>
+                      )}
                     </div>
                     <div className={styles.activeRunMeta}>
                       <span>Tentativa {Math.max(1, item.attempts)}/3</span>
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="size-3.5" aria-hidden="true" />
-                        <span>{formatElapsedSince(item.updatedAt || item.createdAt)}</span>
-                      </span>
+                      {isRetryPending ? (
+                        <span className={styles.retryCountdown}>
+                          <Clock className="size-3.5" aria-hidden="true" />
+                          <span>{formatRetryCountdownPt(item.previewRetryAfter, nowTick)}</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="size-3.5" aria-hidden="true" />
+                          <span>{formatElapsedSince(item.updatedAt || item.createdAt)}</span>
+                        </span>
+                      )}
                       <button
                         type="button"
                         className={styles.actionBtn}
@@ -515,8 +848,53 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                         <Eye className="size-3.5" aria-hidden="true" />
                         <span>Inspecionar</span>
                       </button>
+                      <button
+                        type="button"
+                        className={`${styles.actionBtn} ${styles.actionBtnWarn}`}
+                        disabled={isStopping}
+                        onClick={() => void handleCancelJob(item)}
+                        aria-label={`Parar geração de ${item.nomeNegocio}`}
+                      >
+                        {isStopping ? (
+                          <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Square className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>{isStopping ? "Parando..." : "Parar"}</span>
+                      </button>
+                      {isRetryPending && (
+                        <>
+                          <button
+                            type="button"
+                            className={styles.actionBtn}
+                            onClick={() => openRetryPanel(item, "active")}
+                            aria-label={`Trocar modelo de ${item.nomeNegocio}`}
+                          >
+                            <RotateCcw className="size-3.5" aria-hidden="true" />
+                            <span>Trocar modelo</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
+                            onClick={() => openDeletePanel(item, "active")}
+                            aria-label={`Excluir prévia de ${item.nomeNegocio}`}
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                            <span>Excluir</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
+
+                  {isRetryPending && item.error && (
+                    <p className="m-0 text-xs text-[#fde68a]">
+                      Último motivo: {item.error}
+                    </p>
+                  )}
+
+                  {retryPanel?.itemId === item.id && retryPanel.source === "active" && renderRetryInlinePanel(item)}
+                  {deletePanel?.itemId === item.id && deletePanel.source === "active" && renderDeleteInlinePanel(item)}
 
                   <ol className={styles.stageTrack}>
                     {PREVIEW_STAGE_ORDER.map((stage, idx) => {
@@ -718,167 +1096,261 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                   const swatches = (item.brand?.swatches ?? []).slice(0, 4);
                   const externalUrl = safeHttpUrl(item.targetUrl) || safeHttpUrl(item.linkPrevia);
                   const isActive = isActivePreviewStatus(item.previaStatus);
-                  const isFailed = item.previaStatus === "PREVIA_FALHOU";
-                  const statusClass = isFailed
-                    ? styles.statusFailed
-                    : isActive
-                      ? styles.statusRunning
-                      : item.previaStatus === "AGUARDANDO_CONFIRMACAO" ||
-                          item.previaStatus === "AGUARDANDO_ENTREGA"
+                  const isRetryPending = item.previaStatus === "PREVIA_RETRY_PENDENTE";
+                  const isCancelled = isCancelledPreviewStatus(item.previaStatus);
+                  const isFailed = isFailedPreviewStatus(item.previaStatus) && !isCancelled;
+                  const isAwaitingDelivery = Boolean(
+                    item.previaStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(item.previaStatus),
+                  );
+                  const isReady = Boolean(
+                    item.previaStatus && READY_PREVIEW_STATUSES.has(item.previaStatus),
+                  );
+                  const canSwapModelInline = isFailed || isCancelled || isRetryPending;
+                  const statusClass = isCancelled
+                    ? styles.statusCancelled
+                    : isFailed
+                      ? styles.statusFailed
+                      : isRetryPending || isAwaitingDelivery
                         ? styles.statusWait
-                        : item.testMode
-                          ? styles.statusTest
-                          : styles.statusReady;
+                        : isActive
+                          ? styles.statusRunning
+                          : isReady
+                            ? item.testMode
+                              ? styles.statusTest
+                              : styles.statusReady
+                            : styles.statusCancelled;
+                  const showTableRetryPanel =
+                    retryPanel?.itemId === item.id && retryPanel.source === "table";
+                  const showTableDeletePanel =
+                    deletePanel?.itemId === item.id && deletePanel.source === "table";
 
                   return (
-                    <tr key={item.id}>
-                      <td>
-                        <div className={styles.leadCell}>
-                          <button
-                            type="button"
-                            className={styles.leadTitleBtn}
-                            onClick={() => openInspector(item.id)}
-                          >
-                            {item.nomeNegocio}
-                          </button>
-                          <div className={styles.leadSubline}>
-                            <span>{item.ramoNegocio || "Sem nicho"}</span>
-                            <span className={styles.originTag}>
-                              {item.origin === "whatsapp" ? "WhatsApp Auto" : "Manual"}
-                            </span>
-                            {item.testMode && <span className={styles.originTag}>Teste</span>}
-                          </div>
-                        </div>
-                      </td>
-
-                      <td>
-                        <div className="flex flex-col items-start gap-1">
-                          <span className={`${styles.statusPill} ${statusClass}`} title={item.error || undefined}>
-                            {previewStatusLabel(item.previaStatus, item.testMode)}
-                          </span>
-                          {item.error && (
-                            <span className="max-w-[210px] truncate text-xs text-[#fda4af]" title={item.error}>
-                              {item.error}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      <td>
-                        <div className={styles.brandCell}>
-                          {swatches.length > 0 ? (
-                            <div className={styles.swatchRow} aria-label="Paleta de cores da marca">
-                              {swatches.map((hex, i) => (
-                                <span
-                                  key={`${item.id}-sw-${i}`}
-                                  className={styles.swatchDot}
-                                  style={{ backgroundColor: hex }}
-                                  title={hex}
-                                />
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-[#a5b1a8]">Sem paleta</span>
-                          )}
-                          <span
-                            className={`${styles.logoTag} ${item.brand?.logoFound ? styles.logoTagReal : ""}`}
-                          >
-                            {item.brand?.logoFound ? "Logo real" : "Tipográfica"}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td>
-                        {typeof item.qaScore === "number" ? (
-                          <span
-                            className={`${styles.qaScore} ${
-                              item.qaScore >= 80
-                                ? styles.qaHigh
-                                : item.qaScore >= 60
-                                  ? styles.qaMid
-                                  : styles.qaLow
-                            }`}
-                          >
-                            {item.qaScore}
-                            <span className={styles.qaDenom}>/100</span>
-                          </span>
-                        ) : (
-                          <span className="text-xs text-[#a5b1a8]">—</span>
-                        )}
-                      </td>
-
-                      <td className="whitespace-nowrap text-xs text-[#a5b1a8]">
-                        {formatRelativePt(item.updatedAt || item.createdAt)}
-                      </td>
-
-                      <td>
-                        <div className={styles.rowActions}>
-                          <button
-                            type="button"
-                            className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
-                            onClick={() => openInspector(item.id)}
-                          >
-                            <Eye className="size-3.5" aria-hidden="true" />
-                            <span>Visualizar</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className={styles.actionBtn}
-                            disabled={busyZipId === item.id || isActive}
-                            onClick={() => void handleDownloadZip(item)}
-                            aria-label={`Baixar ZIP de ${item.nomeNegocio}`}
-                            title="Baixar ZIP offline (index.html + fotos)"
-                          >
-                            {busyZipId === item.id ? (
-                              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <Download className="size-3.5" aria-hidden="true" />
-                            )}
-                            <span>ZIP</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className={styles.actionBtn}
-                            disabled={!externalUrl}
-                            onClick={() => void handleCopyLink(item)}
-                            aria-label={`Copiar link de ${item.nomeNegocio}`}
-                            title="Copiar link da prévia"
-                          >
-                            <Copy className="size-3.5" aria-hidden="true" />
-                          </button>
-
-                          <button
-                            type="button"
-                            className={styles.actionBtn}
-                            disabled={busyRegenId === item.id || isActive}
-                            onClick={() => void handleQuickRegenerate(item)}
-                            aria-label={`Regerar prévia de ${item.nomeNegocio}`}
-                            title="Regerar em Modo Teste"
-                          >
-                            {busyRegenId === item.id ? (
-                              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <RotateCcw className="size-3.5" aria-hidden="true" />
-                            )}
-                          </button>
-
-                          {externalUrl && (
-                            <a
-                              href={externalUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className={styles.actionBtn}
-                              aria-label={`Abrir prévia externa de ${item.nomeNegocio}`}
-                              title="Abrir em nova aba"
+                    <Fragment key={item.id}>
+                      <tr>
+                        <td>
+                          <div className={styles.leadCell}>
+                            <button
+                              type="button"
+                              className={styles.leadTitleBtn}
+                              onClick={() => openInspector(item.id)}
                             >
-                              <ExternalLink className="size-3.5" aria-hidden="true" />
-                            </a>
+                              {item.nomeNegocio}
+                            </button>
+                            <div className={styles.leadSubline}>
+                              <span>{item.ramoNegocio || "Sem nicho"}</span>
+                              <span className={styles.originTag}>
+                                {item.origin === "whatsapp" ? "WhatsApp Auto" : "Manual"}
+                              </span>
+                              {item.testMode && <span className={styles.originTag}>Teste</span>}
+                            </div>
+                          </div>
+                        </td>
+
+                        <td>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className={`${styles.statusPill} ${statusClass}`} title={item.error || undefined}>
+                              {previewStatusLabel(item.previaStatus, item.testMode)}
+                            </span>
+                            {isRetryPending && item.previewRetryAfter && (
+                              <span className={styles.retryCountdown}>
+                                {formatRetryCountdownPt(item.previewRetryAfter, nowTick)}
+                              </span>
+                            )}
+                            {item.error && (
+                              <span className="max-w-[210px] truncate text-xs text-[#fda4af]" title={item.error}>
+                                {item.error}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td>
+                          <div className={styles.brandCell}>
+                            {swatches.length > 0 ? (
+                              <div className={styles.swatchRow} aria-label="Paleta de cores da marca">
+                                {swatches.map((hex, i) => (
+                                  <span
+                                    key={`${item.id}-sw-${i}`}
+                                    className={styles.swatchDot}
+                                    style={{ backgroundColor: hex }}
+                                    title={hex}
+                                  />
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-[#a5b1a8]">Sem paleta</span>
+                            )}
+                            <span
+                              className={`${styles.logoTag} ${item.brand?.logoFound ? styles.logoTagReal : ""}`}
+                            >
+                              {item.brand?.logoFound ? "Logo real" : "Tipográfica"}
+                            </span>
+                          </div>
+                        </td>
+
+                        <td>
+                          {typeof item.qaScore === "number" ? (
+                            <span
+                              className={`${styles.qaScore} ${
+                                item.qaScore >= 80
+                                  ? styles.qaHigh
+                                  : item.qaScore >= 60
+                                    ? styles.qaMid
+                                    : styles.qaLow
+                              }`}
+                            >
+                              {item.qaScore}
+                              <span className={styles.qaDenom}>/100</span>
+                            </span>
+                          ) : (
+                            <span className="text-xs text-[#a5b1a8]">—</span>
                           )}
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+
+                        <td className="whitespace-nowrap text-xs text-[#a5b1a8]">
+                          {formatRelativePt(item.updatedAt || item.createdAt)}
+                        </td>
+
+                        <td>
+                          <div className={styles.rowActions}>
+                            <button
+                              type="button"
+                              className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
+                              onClick={() => openInspector(item.id)}
+                            >
+                              <Eye className="size-3.5" aria-hidden="true" />
+                              <span>Visualizar</span>
+                            </button>
+
+                            {isActive && (
+                              <button
+                                type="button"
+                                className={`${styles.actionBtn} ${styles.actionBtnWarn}`}
+                                disabled={busyCancelId === item.id}
+                                onClick={() => void handleCancelJob(item)}
+                                aria-label={`Parar geração de ${item.nomeNegocio}`}
+                                title="Parar geração"
+                              >
+                                {busyCancelId === item.id ? (
+                                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Square className="size-3.5" aria-hidden="true" />
+                                )}
+                                <span>Parar</span>
+                              </button>
+                            )}
+
+                            {canSwapModelInline ? (
+                              <button
+                                type="button"
+                                className={styles.actionBtn}
+                                disabled={busyRegenId === item.id}
+                                onClick={() => openRetryPanel(item, "table")}
+                                aria-label={`Trocar modelo e regerar ${item.nomeNegocio}`}
+                                title="Trocar modelo e regerar"
+                              >
+                                {busyRegenId === item.id ? (
+                                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <RotateCcw className="size-3.5" aria-hidden="true" />
+                                )}
+                                <span>Trocar modelo</span>
+                              </button>
+                            ) : (
+                              <>
+                                {!isActive && (
+                                  <button
+                                    type="button"
+                                    className={styles.actionBtn}
+                                    disabled={busyZipId === item.id}
+                                    onClick={() => void handleDownloadZip(item)}
+                                    aria-label={`Baixar ZIP de ${item.nomeNegocio}`}
+                                    title="Baixar ZIP offline (index.html + fotos)"
+                                  >
+                                    {busyZipId === item.id ? (
+                                      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Download className="size-3.5" aria-hidden="true" />
+                                    )}
+                                    <span>ZIP</span>
+                                  </button>
+                                )}
+
+                                {!isActive && (
+                                  <button
+                                    type="button"
+                                    className={styles.actionBtn}
+                                    disabled={!externalUrl}
+                                    onClick={() => void handleCopyLink(item)}
+                                    aria-label={`Copiar link de ${item.nomeNegocio}`}
+                                    title="Copiar link da prévia"
+                                  >
+                                    <Copy className="size-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
+
+                                {!isActive && (
+                                  <button
+                                    type="button"
+                                    className={styles.actionBtn}
+                                    disabled={busyRegenId === item.id}
+                                    onClick={() => void handleQuickRegenerate(item)}
+                                    aria-label={`Regerar prévia de ${item.nomeNegocio}`}
+                                    title="Regerar em Modo Teste"
+                                  >
+                                    {busyRegenId === item.id ? (
+                                      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <RotateCcw className="size-3.5" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                )}
+
+                                {!isActive && externalUrl && (
+                                  <a
+                                    href={externalUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={styles.actionBtn}
+                                    aria-label={`Abrir prévia externa de ${item.nomeNegocio}`}
+                                    title="Abrir em nova aba"
+                                  >
+                                    <ExternalLink className="size-3.5" aria-hidden="true" />
+                                  </a>
+                                )}
+                              </>
+                            )}
+
+                            <button
+                              type="button"
+                              className={`${styles.actionBtn} ${styles.actionBtnDanger}`}
+                              disabled={busyDeleteId === item.id}
+                              onClick={() => openDeletePanel(item, "table")}
+                              aria-label={`Excluir prévia de ${item.nomeNegocio}`}
+                              title="Excluir prévia"
+                            >
+                              {busyDeleteId === item.id ? (
+                                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {showTableRetryPanel && (
+                        <tr className={styles.inlineActionRow}>
+                          <td colSpan={6}>{renderRetryInlinePanel(item)}</td>
+                        </tr>
+                      )}
+
+                      {showTableDeletePanel && (
+                        <tr className={styles.inlineActionRow}>
+                          <td colSpan={6}>{renderDeleteInlinePanel(item)}</td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>

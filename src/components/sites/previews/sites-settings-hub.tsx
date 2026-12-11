@@ -26,6 +26,7 @@ import {
   extractErrorMessage,
   filterCompatibleAutonomousModels,
   formatDurationMs,
+  isKnownBrokenAutonomousModel,
   jsonInit,
   sitesApiRequest,
   type ModelTestResult,
@@ -91,6 +92,13 @@ export function SitesSettingsHub(): React.JSX.Element {
 
   const { models: aiModels, loading: aiModelsLoading } = useAiModels();
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
+  const hasVisionMetadata = useMemo(
+    () =>
+      aiModels.some(
+        (m) => typeof (m as { supportsVision?: unknown }).supportsVision === "boolean",
+      ),
+    [aiModels],
+  );
 
   const loadSettings = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -521,9 +529,15 @@ export function SitesSettingsHub(): React.JSX.Element {
 
               {modelsDraft && (
                 <div className={styles.modelControlGroup}>
-                  {aiModelsLoading && (
+                  {aiModelsLoading ? (
                     <p className="m-0 text-xs text-[#a5b1a8]">
                       Sincronizando catálogo de modelos compatíveis da conta...
+                    </p>
+                  ) : (
+                    <p className="m-0 text-xs text-[#a5b1a8]">
+                      {hasVisionMetadata
+                        ? "As listas abaixo exibem apenas modelos com suporte a ferramentas (tool calling) e visão multimodal."
+                        : "As listas abaixo exibem apenas modelos compatíveis com ferramentas (tool calling) no OpenCode."}
                     </p>
                   )}
 
@@ -531,6 +545,21 @@ export function SitesSettingsHub(): React.JSX.Element {
                     const currentVal = modelsDraft[item.key] ?? "";
                     const isSavedMissing =
                       Boolean(currentVal) && !compatibleModels.some((m) => m.id === currentVal);
+                    const isSavedBroken = Boolean(currentVal) && isKnownBrokenAutonomousModel(currentVal);
+                    const resolvedBuildRef =
+                      data.resolvedModels.build || data.resolvedModels.buildModelRef || "";
+                    const isAutoBuildInheritedProblem =
+                      item.key === "autonomous_build_model" &&
+                      !currentVal &&
+                      (!data.resolvedModels.compatible ||
+                        !resolvedBuildRef ||
+                        isKnownBrokenAutonomousModel(resolvedBuildRef) ||
+                        Boolean(data.resolvedModels.reason));
+                    const isAutoBuildBlocking =
+                      isAutoBuildInheritedProblem &&
+                      (!data.resolvedModels.compatible ||
+                        !resolvedBuildRef ||
+                        isKnownBrokenAutonomousModel(resolvedBuildRef));
                     const testRes = testResults[item.key];
                     const isTesting = testingKey === item.key;
 
@@ -555,7 +584,9 @@ export function SitesSettingsHub(): React.JSX.Element {
                           >
                             <option value="">{item.emptyLabel}</option>
                             {isSavedMissing && (
-                              <option value={currentVal}>{currentVal} (salvo)</option>
+                              <option value={currentVal}>
+                                {currentVal} {isSavedBroken ? "(incompatível — troque este modelo)" : "(salvo)"}
+                              </option>
                             )}
                             <ModelOptions models={compatibleModels} />
                           </select>
@@ -576,6 +607,39 @@ export function SitesSettingsHub(): React.JSX.Element {
                         </div>
 
                         <p className={styles.fieldHint}>{item.hint}</p>
+
+                        {isAutoBuildInheritedProblem && (
+                          <div
+                            role={isAutoBuildBlocking ? "alert" : "status"}
+                            className={styles.safetyWarning}
+                          >
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[#fcd34d]" aria-hidden="true" />
+                            <span>
+                              {isAutoBuildBlocking ? (
+                                <>
+                                  O modo <strong>Automático</strong> está herdando um fallback incompatível ou desatualizado (
+                                  <code className={styles.monoCode}>{resolvedBuildRef || "não definido"}</code>).
+                                  {data.resolvedModels.reason ? ` ${data.resolvedModels.reason}` : ""} Selecione um modelo compatível com ferramentas e visão na lista acima.
+                                </>
+                              ) : (
+                                <>
+                                  Modo <strong>Automático</strong> ajustou o fallback herdado para{" "}
+                                  <code className={styles.monoCode}>{resolvedBuildRef}</code>.{" "}
+                                  {data.resolvedModels.reason} Recomendamos escolher explicitamente um modelo compatível acima.
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        )}
+
+                        {isSavedBroken && (
+                          <div role="alert" className={styles.safetyWarning}>
+                            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[#fcd34d]" aria-hidden="true" />
+                            <span>
+                              O modelo salvo (<code className={styles.monoCode}>{currentVal}</code>) é incompatível com o OpenCode (sem suporte confiável a ferramentas/visão). Troque por um modelo compatível da lista e salve.
+                            </span>
+                          </div>
+                        )}
 
                         {testRes && (
                           <div
