@@ -607,17 +607,25 @@ export const evolution = {
    */
   async setSettings(
     instance?: string,
-    overrides?: { groupsIgnore?: boolean; alwaysOnline?: boolean }
+    overrides?: Partial<{
+      rejectCall: boolean;
+      msgCall: string;
+      groupsIgnore: boolean;
+      alwaysOnline: boolean;
+      readMessages: boolean;
+      readStatus: boolean;
+      syncFullHistory: boolean;
+    }>
   ) {
     instance = await resolveInstance(instance);
     return evoFetch(`/settings/set/${instance}`, "POST", {
-      rejectCall: true,
-      msgCall: "No momento não atendemos por chamadas. Envie uma mensagem.",
+      rejectCall: overrides?.rejectCall ?? true,
+      msgCall: overrides?.msgCall ?? "No momento não atendemos por chamadas. Envie uma mensagem.",
       groupsIgnore: overrides?.groupsIgnore ?? false,
       alwaysOnline: overrides?.alwaysOnline ?? false,
-      readMessages: false,
-      readStatus: false,
-      syncFullHistory: false,
+      readMessages: overrides?.readMessages ?? false,
+      readStatus: overrides?.readStatus ?? false,
+      syncFullHistory: overrides?.syncFullHistory ?? false,
     });
   },
 

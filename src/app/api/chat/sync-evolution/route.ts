@@ -3,6 +3,7 @@ import { evolution } from "@/lib/evolution";
 import { supabaseAdmin as supabase } from "@/lib/supabase_admin";
 import { requireClientId, clientIdFromInstance } from "@/lib/tenant";
 import { checkTenantRateLimit } from "@/lib/saas-limits";
+import { evaluateInboundAccess } from "@/lib/personal-mode";
 
 /**
  * Sync messages directly from Evolution API to Supabase
@@ -62,6 +63,26 @@ export async function POST(req: NextRequest) {
         { status: 404 },
       );
     }
+
+    const access = await evaluateInboundAccess({
+      clientId: auth.clientId,
+      instanceName: targetInstance,
+      remoteJid: String(remoteJid),
+      fromMe: true,
+    });
+    if (!access.allowed) {
+      const reasonMsg =
+        access.reason === "personal_blacklist"
+          ? "Número na blacklist pessoal não pode ser sincronizado."
+          : access.reason === "non_direct_jid"
+            ? "Grupo, canal ou broadcast não pode ser sincronizado."
+            : "Instância em modo número pessoal: apenas leads salvos no CRM podem ser sincronizados.";
+      return NextResponse.json(
+        { error: reasonMsg, reason: access.reason },
+        { status: 403 },
+      );
+    }
+    const effectiveRemoteJid = access.effectiveJid || String(remoteJid);
 
     const evoData = await evolution.findMessages(remoteJid, safeCount, targetInstance);
     
@@ -126,7 +147,10 @@ export async function POST(req: NextRequest) {
             client_id: auth.clientId,
             ...(targetInstance ? { instance_name: targetInstance } : {}),
             message_id: msg.key?.id,
-            remote_jid: msg.key?.remoteJid || remoteJid,
+            remote_jid:
+              access.effectiveJid && access.effectiveJid !== remoteJid
+                ? access.effectiveJid
+                : msg.key?.remoteJid || effectiveRemoteJid,
             sender_type: senderType,
             content,
             media_type: (mediaType === "conversation" || mediaType === "extendedText") ? null : mediaType,

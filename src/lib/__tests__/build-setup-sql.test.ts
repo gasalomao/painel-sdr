@@ -37,6 +37,7 @@ const enterpriseHardeningScaleSql = readSql("migrations/038_agent_enterprise_har
 const saasSecurityAndBugfixesSql = readSql("migrations/039_saas_security_and_bugfixes.sql");
 const autonomousCloserAndFollowupSql = readSql("migrations/040_autonomous_closer_and_followup_hardening.sql");
 const lockdownRemainingRlsSql = readSql("migrations/041_lockdown_remaining_rls_and_actor_sessions.sql");
+const personalNumberModeSql = readSql("migrations/042_personal_number_mode.sql");
 const tempDirs: string[] = [];
 
 const expectedAppendedBody = [
@@ -68,6 +69,7 @@ const expectedAppendedBody = [
   saasSecurityAndBugfixesSql.trim(),
   autonomousCloserAndFollowupSql.trim(),
   lockdownRemainingRlsSql.trim(),
+  personalNumberModeSql.trim(),
 ].join("\n\n\n");
 
 function writeAllAppendedMigrations(cwd: string): void {
@@ -105,6 +107,11 @@ function writeAllAppendedMigrations(cwd: string): void {
   writeFileSync(
     join(cwd, "migrations", "041_lockdown_remaining_rls_and_actor_sessions.sql"),
     lockdownRemainingRlsSql,
+    "utf8",
+  );
+  writeFileSync(
+    join(cwd, "migrations", "042_personal_number_mode.sql"),
+    personalNumberModeSql,
     "utf8",
   );
 }
@@ -147,6 +154,8 @@ describe("scripts/build-setup-sql.mjs", () => {
     expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.agent_job_queue");
     expect(sql).toContain("CREATE OR REPLACE FUNCTION public.claim_agent_jobs");
     expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.website_run_activities");
+    expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.personal_contact_exclusions");
+    expect(sql).toContain("CREATE TABLE IF NOT EXISTS public.whatsapp_lid_mappings");
     expect(sql).toContain("idx_campaign_targets_claim");
     expect(sql).toContain("meta_fsm_state");
     expect(sql).toContain("increment_warmup_daily_counters");
@@ -391,6 +400,38 @@ describe("scripts/build-setup-sql.mjs", () => {
            AND (roles::text[] && ARRAY['public', 'anon', 'authenticated'])`,
       );
       expect(permissivePolicies).toEqual([]);
+
+      // 6) 042: inbound_mode, personal_contact_exclusions, whatsapp_lid_mappings + lockdown RLS
+      const { rows: inboundCol } = await db.query<{ column_name: string; column_default: string | null }>(
+        `SELECT column_name, column_default
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'channel_connections'
+           AND column_name = 'inbound_mode'`,
+      );
+      expect(inboundCol).toHaveLength(1);
+      expect(inboundCol[0]?.column_default).toContain("open");
+
+      const { rows: personalTbls } = await db.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname IN ('personal_contact_exclusions', 'whatsapp_lid_mappings')
+         ORDER BY c.relname`,
+      );
+      expect(personalTbls).toEqual([
+        { relname: "personal_contact_exclusions", relrowsecurity: true, relforcerowsecurity: true },
+        { relname: "whatsapp_lid_mappings", relrowsecurity: true, relforcerowsecurity: true },
+      ]);
+
+      const { rows: leadDigitsIdx } = await db.query<{ indexname: string }>(
+        `SELECT indexname
+         FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname = 'idx_leads_extraidos_client_phone_digits'`,
+      );
+      expect(leadDigitsIdx).toHaveLength(1);
     } finally {
       await db.close();
     }

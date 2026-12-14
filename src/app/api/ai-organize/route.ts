@@ -19,6 +19,8 @@ import {
   requireFeatureAccess,
 } from "@/lib/saas-limits";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
+import { extractDigits, getBrazilPhoneVariants, isInstagramJid } from "@/lib/jid-utils";
+import { getExcludedPhoneSetForTenant, normalizeInboundMode } from "@/lib/personal-mode";
 
 const adminClient = supabaseAdmin;
 
@@ -385,6 +387,7 @@ export async function POST(req: NextRequest) {
     type ChatMsgRow = {
       id?: number;
       remote_jid?: string;
+      instance_name?: string | null;
       content?: string | null;
       sender_type?: string | null;
       is_from_me?: boolean | null;
@@ -399,7 +402,7 @@ export async function POST(req: NextRequest) {
       let res = await fetchPagedQuery<ChatMsgRow>(() =>
         adminClient
           .from("chats_dashboard")
-          .select("id, remote_jid, content, sender_type, is_from_me, status_envio, media_type, mimetype, file_name, created_at")
+          .select("id, remote_jid, instance_name, content, sender_type, is_from_me, status_envio, media_type, mimetype, file_name, created_at")
           .in("remote_jid", jidChunk)
           .eq("client_id", clientIdScope)
           .order("created_at", { ascending: true })
@@ -434,6 +437,7 @@ export async function POST(req: NextRequest) {
 
     // Agrupar por contato com identificação EXATA de SDR vs CLIENTE + marcadores de mídia
     const grouped: Record<string, string[]> = {};
+    const latestInstanceByJid: Record<string, string> = {};
     const rawStatsByJid: Record<string, {
       sdrCount: number;
       clientCount: number;
@@ -446,6 +450,9 @@ export async function POST(req: NextRequest) {
     for (const msg of allChatRows) {
       const jid = msg.remote_jid;
       if (!jid) continue;
+      if (typeof msg.instance_name === "string" && msg.instance_name.trim()) {
+        latestInstanceByJid[jid] = msg.instance_name.trim();
+      }
       if (!grouped[jid]) {
         grouped[jid] = [];
         rawStatsByJid[jid] = {
@@ -477,18 +484,39 @@ export async function POST(req: NextRequest) {
 
     let numerosProcessados: string[] = Object.keys(grouped).filter((j) => grouped[j].length > 0 && !j.includes("@g.us"));
 
-    // Ignora números dos próprios chips conectados / aquecedor da conta para não poluir o Kanban
+    // Ignora números dos próprios chips conectados / aquecedor da conta + blacklist pessoal
+    const personalInstances = new Set<string>();
+    let allTenantConnsPersonal = false;
+    const excludedPhones = await getExcludedPhoneSetForTenant(clientIdScope);
+    const isJidBlacklisted = (jid: string): boolean => {
+      if (!jid || excludedPhones.size === 0 || isInstagramJid(jid)) return false;
+      const rawDigits = extractDigits(jid);
+      if (rawDigits && excludedPhones.has(rawDigits)) return true;
+      return getBrazilPhoneVariants(jid).some((v) => Boolean(v) && excludedPhones.has(v));
+    };
+
     try {
-      const [{ data: ownConns }, { data: ownWarmups }] = await Promise.all([
-        adminClient
+      const loadConns = async () => {
+        const withMode = await adminClient
           .from("channel_connections")
-          .select("instance_name, provider_config")
-          .eq("client_id", clientIdScope),
+          .select("instance_name, inbound_mode, provider_config")
+          .eq("client_id", clientIdScope);
+        if (withMode.error && (withMode.error.code === "42703" || withMode.error.code === "PGRST204" || /inbound_mode|column/i.test(String(withMode.error.message || "")))) {
+          return await adminClient
+            .from("channel_connections")
+            .select("instance_name, provider_config")
+            .eq("client_id", clientIdScope);
+        }
+        return withMode;
+      };
+      const [ownConnsRes, { data: ownWarmups }] = await Promise.all([
+        loadConns(),
         adminClient
           .from("whatsapp_warmup_configs")
           .select("phone_number")
           .eq("client_id", clientIdScope),
       ]);
+      const ownConns = ownConnsRes?.data;
       const ownPhones = new Set<string>();
       const addOwnDigits = (raw: unknown) => {
         const d = String(raw || "").replace(/@.*$/, "").replace(/\D/g, "");
@@ -501,21 +529,38 @@ export async function POST(req: NextRequest) {
           ownPhones.add(`55${ddd}9${rest}`);
         }
       };
+      let totalConns = 0;
       for (const c of ownConns || []) {
-        const cfgObj = (c as any)?.provider_config;
+        totalConns++;
+        const connRec = c as { instance_name?: string | null; inbound_mode?: unknown; provider_config?: Record<string, unknown> | null };
+        if (connRec.instance_name && normalizeInboundMode(connRec.inbound_mode) === "personal_leads_only") {
+          personalInstances.add(String(connRec.instance_name).trim());
+        }
+        const cfgObj = connRec.provider_config;
         addOwnDigits(cfgObj?.owner_phone);
         addOwnDigits(cfgObj?.owner_jid);
+      }
+      if (totalConns > 0 && personalInstances.size === totalConns) {
+        allTenantConnsPersonal = true;
       }
       for (const w of ownWarmups || []) {
         addOwnDigits((w as any)?.phone_number);
       }
-      if (ownPhones.size > 0) {
+      if (ownPhones.size > 0 || excludedPhones.size > 0) {
         numerosProcessados = numerosProcessados.filter((j) => {
+          if (isJidBlacklisted(j)) return false;
           const d = j.replace(/@.*$/, "").replace(/\D/g, "");
           return !d || !ownPhones.has(d);
         });
       }
     } catch {}
+
+    const isPersonalModeChat = (jid: string): boolean => {
+      if (personalInstances.size === 0) return false;
+      const inst = latestInstanceByJid[jid];
+      if (inst) return personalInstances.has(inst);
+      return allTenantConnsPersonal;
+    };
 
     chatsAnalyzed = numerosProcessados.length;
 
@@ -639,6 +684,44 @@ export async function POST(req: NextRequest) {
         reuniaoHorario: l.reuniao_horario_confirmado || null,
         prevResumo: l.resumo_ia || null,
       };
+    }
+
+    if (personalInstances.size > 0) {
+      // Em instâncias personal_leads_only, nunca cria leads novos ("Lead Via Chat") para chats fora do CRM
+      const missingInstJids = numerosProcessados.filter((j) => !latestInstanceByJid[j] && !leadMetaMap[j]);
+      if (missingInstJids.length > 0 && !allTenantConnsPersonal) {
+        try {
+          for (const jidChunk of chunkArray(missingInstJids, 80)) {
+            const { data: contactRows } = await adminClient
+              .from("contacts")
+              .select("id, remote_jid")
+              .eq("client_id", clientIdScope)
+              .in("remote_jid", jidChunk);
+            const jidByContactId = new Map<string, string>();
+            for (const c of (contactRows || []) as Array<{ id?: string | null; remote_jid?: string | null }>) {
+              if (c.id && c.remote_jid) jidByContactId.set(c.id, c.remote_jid);
+            }
+            const contactIds = [...jidByContactId.keys()];
+            if (contactIds.length === 0) continue;
+            const { data: sessRows } = await adminClient
+              .from("sessions")
+              .select("contact_id, instance_name")
+              .eq("client_id", clientIdScope)
+              .in("contact_id", contactIds);
+            for (const s of (sessRows || []) as Array<{ contact_id?: string | null; instance_name?: string | null }>) {
+              const jid = s.contact_id ? jidByContactId.get(s.contact_id) : undefined;
+              if (jid && s.instance_name && !latestInstanceByJid[jid]) {
+                latestInstanceByJid[jid] = s.instance_name.trim();
+              }
+            }
+          }
+        } catch {}
+      }
+      numerosProcessados = numerosProcessados.filter((j) => {
+        if (leadMetaMap[j]) return true;
+        return !isPersonalModeChat(j);
+      });
+      chatsAnalyzed = numerosProcessados.length;
     }
 
     const customOrganizerPrompt =
@@ -1093,6 +1176,9 @@ export async function POST(req: NextRequest) {
       const leadType = VALID_LEAD_TYPES.includes(leadTypeRaw) ? leadTypeRaw : null;
 
       const isLeadNovo = !statusAtualMap[jid] && !leadMetaMap[jid];
+      if (isJidBlacklisted(jid) || (isLeadNovo && isPersonalModeChat(jid))) {
+        continue;
+      }
       const statusMudou = statusAntigo !== novoStatus;
       const nomeResolvido = nomeNegocioMap[jid] || `Lead Via Chat (${jid.split("@")[0]})`;
       const finalHash = hashChatContent((grouped[jid] || []).slice(-15), novoStatus);

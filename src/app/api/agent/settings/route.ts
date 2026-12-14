@@ -11,6 +11,11 @@ import { isFeatureEnabledForSession } from "@/lib/saas-policy";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { cloneAgentForClient } from "@/lib/agent-clone";
 import { getChannelFamily, isInstagramProvider } from "@/lib/providers/types";
+import {
+  invalidateInstanceInboundModeCache,
+  normalizeInboundMode,
+  syncProviderPersonalModeSettings,
+} from "@/lib/personal-mode";
 
 export const dynamic = "force-dynamic";
 
@@ -366,8 +371,49 @@ function preserveSecretOptions(existingOpts: JsonObject, nextOpts: JsonObject): 
   return merged;
 }
 
+function isMissingInboundModeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = typeof rec.code === "string" ? rec.code : "";
+  if (code === "42703" || code === "PGRST204") return true;
+  const text = `${String(rec.message || "")} ${String(rec.details || "")}`.toLowerCase();
+  return text.includes("inbound_mode") && (text.includes("does not exist") || text.includes("could not find") || text.includes("schema cache"));
+}
+
+async function countPersonalExclusionsForClient(clientId: string): Promise<number> {
+  if (!supabaseAdmin || !clientId) return 0;
+  try {
+    const { count, error } = await supabaseAdmin
+      .from("personal_contact_exclusions")
+      .select("id", { count: "exact", head: true })
+      .eq("client_id", clientId);
+    if (error) return 0;
+    return typeof count === "number" ? count : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function loadAgentBundleForClient(agentId: number, clientId: string) {
   if (!supabaseAdmin) return null;
+  const loadConnections = async () => {
+    const withMode = await supabaseAdmin!
+      .from("channel_connections")
+      .select("instance_name, provider, created_at, inbound_mode")
+      .eq("agent_id", agentId)
+      .eq("client_id", clientId)
+      .order("created_at", { ascending: true });
+    if (withMode.error && isMissingInboundModeError(withMode.error)) {
+      return await supabaseAdmin!
+        .from("channel_connections")
+        .select("instance_name, provider, created_at")
+        .eq("agent_id", agentId)
+        .eq("client_id", clientId)
+        .order("created_at", { ascending: true });
+    }
+    return withMode;
+  };
+
   const [settingsRes, kbRes, connRes, stagesRes] = await Promise.all([
     supabaseAdmin
       .from("agent_settings")
@@ -381,12 +427,7 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
       .eq("agent_id", agentId)
       .eq("client_id", clientId)
       .order("created_at"),
-    supabaseAdmin
-      .from("channel_connections")
-      .select("instance_name, provider, created_at")
-      .eq("agent_id", agentId)
-      .eq("client_id", clientId)
-      .order("created_at", { ascending: true }),
+    loadConnections(),
     supabaseAdmin
       .from("agent_stages")
       .select("*")
@@ -402,7 +443,11 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
     return null;
   }
 
-  const connRows = (connRes.data || []) as Array<{ instance_name?: string; provider?: string | null }>;
+  const connRows = (connRes.data || []) as Array<{
+    instance_name?: string;
+    provider?: string | null;
+    inbound_mode?: unknown;
+  }>;
   const vinculoInstances = connRows
     .map((r) => String(r.instance_name || "").trim())
     .filter(Boolean);
@@ -414,6 +459,7 @@ async function loadAgentBundleForClient(agentId: number, clientId: string) {
     knowledge: (kbRes.data || []) as JsonObject[],
     stages: (stagesRes.data || []) as JsonObject[],
     vinculoInstance: waConn?.instance_name?.trim() || "",
+    vinculoInboundMode: normalizeInboundMode(waConn?.inbound_mode),
     vinculoInstagramInstance: igConn?.instance_name?.trim() || "",
     vinculoInstances,
   };
@@ -492,13 +538,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         return NextResponse.json({ success: true, agents: agents || [] });
       }
 
-      const [bundle, publicUrlRes] = await Promise.all([
+      const [bundle, publicUrlRes, personalExclusionsCount] = await Promise.all([
         loadAgentBundleForClient(requestedAgentId, auth.clientId),
         supabaseAdmin
           .from("app_settings")
           .select("value")
           .eq("key", "public_url")
           .maybeSingle(),
+        countPersonalExclusionsForClient(auth.clientId),
       ]);
       if (!bundle) {
         return NextResponse.json({ error: "Agente não encontrado" }, { status: 404 });
@@ -507,7 +554,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         (publicUrlRes.data as { value?: string | null } | null)?.value?.trim() ||
         process.env.NEXT_PUBLIC_APP_URL?.trim() ||
         "";
-      return NextResponse.json({ success: true, publicUrl, ...bundle });
+      return NextResponse.json({ success: true, publicUrl, personalExclusionsCount, ...bundle });
     }
 
     const [agentsRes, instancesRes, publicUrlRes] = await Promise.all([
@@ -566,7 +613,10 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       selectedId = agents[0].id;
     }
 
-    const bundle = selectedId ? await loadAgentBundleForClient(selectedId, auth.clientId) : null;
+    const [bundle, personalExclusionsCount] = await Promise.all([
+      selectedId ? loadAgentBundleForClient(selectedId, auth.clientId) : Promise.resolve(null),
+      countPersonalExclusionsForClient(auth.clientId),
+    ]);
 
     return NextResponse.json({
       success: true,
@@ -581,7 +631,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       knowledge: bundle?.knowledge ?? [],
       stages: bundle?.stages ?? [],
       vinculoInstance: bundle?.vinculoInstance ?? "",
+      vinculoInboundMode: bundle?.vinculoInboundMode ?? "open",
       vinculoInstagramInstance: bundle?.vinculoInstagramInstance ?? "",
+      personalExclusionsCount,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Erro ao carregar agente";
@@ -1078,6 +1130,73 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
           : body.options && typeof body.options === "object"
             ? (body.options as JsonObject).channel_settings
             : {};
+      const rawInboundMode =
+        body.inbound_mode !== undefined
+          ? body.inbound_mode
+          : incomingChannelSettings && typeof incomingChannelSettings === "object"
+            ? (incomingChannelSettings as JsonObject).inbound_mode
+            : undefined;
+      if (rawInboundMode !== undefined) {
+        const modeStr = typeof rawInboundMode === "string" ? rawInboundMode.trim() : "";
+        if (modeStr !== "open" && modeStr !== "personal_leads_only") {
+          return NextResponse.json(
+            { error: "inbound_mode inválido. Use 'open' ou 'personal_leads_only'." },
+            { status: 400 },
+          );
+        }
+        const normalizedMode = normalizeInboundMode(modeStr);
+        const { data: boundConns } = await supabaseAdmin
+          .from("channel_connections")
+          .select("instance_name, provider, provider_config")
+          .eq("agent_id", agentId)
+          .eq("client_id", auth.clientId);
+        const waConns = ((boundConns || []) as Array<{
+          instance_name?: string | null;
+          provider?: string | null;
+          provider_config?: Record<string, unknown> | null;
+        }>).filter((c) => c.instance_name && !isInstagramProvider(c.provider));
+
+        if (waConns.length > 0) {
+          const waNames = waConns.map((c) => String(c.instance_name));
+          const { error: modeUpdErr } = await supabaseAdmin
+            .from("channel_connections")
+            .update({ inbound_mode: normalizedMode })
+            .eq("agent_id", agentId)
+            .eq("client_id", auth.clientId)
+            .in("instance_name", waNames);
+          if (modeUpdErr) {
+            if (isMissingInboundModeError(modeUpdErr)) {
+              return NextResponse.json(
+                {
+                  error: "A coluna inbound_mode ainda não existe no banco. Aplique a migration 042_personal_number_mode.sql.",
+                  migrationRequired: true,
+                },
+                { status: 409 },
+              );
+            }
+            return NextResponse.json({ error: modeUpdErr.message }, { status: 500 });
+          }
+
+          await Promise.all(
+            waConns.map(async (conn) => {
+              const instName = String(conn.instance_name);
+              invalidateInstanceInboundModeCache(instName);
+              try {
+                const chMod = await import("@/lib/channel");
+                chMod.invalidateChannelCache?.(instName);
+              } catch {
+                // Best-effort
+              }
+              await syncProviderPersonalModeSettings({
+                instanceName: instName,
+                provider: conn.provider ?? null,
+                inboundMode: normalizedMode,
+                providerConfig: conn.provider_config ?? null,
+              }).catch(() => null);
+            }),
+          );
+        }
+      }
       const rawChannelOpts: JsonObject = preserveSecretOptions(existingOpts, {
         ...existingOpts,
         channel_settings: normalizeChannelSettings(

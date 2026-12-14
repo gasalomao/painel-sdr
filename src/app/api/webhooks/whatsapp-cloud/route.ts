@@ -25,6 +25,12 @@ import * as webhookSecurity from "@/lib/webhook-security";
 import { isClientActiveCached, isClientAdminCached } from "@/lib/saas-limits";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
+import {
+  evaluateInboundAccess,
+  isNonPersonalDirectJid,
+  normalizeInboundMode,
+  type InboundMode,
+} from "@/lib/personal-mode";
 
 export const dynamic = "force-dynamic";
 
@@ -412,6 +418,26 @@ export async function POST(req: NextRequest) {
       }
       const instanceName = connection.instanceName;
       const clientId = String(connection.clientId);
+      const fromMe = Boolean(m.fromMe);
+
+      if (isNonPersonalDirectJid(m.remoteJid)) {
+        continue;
+      }
+
+      const rawConnMode = (connection as { inboundMode?: unknown }).inboundMode;
+      const inboundMode: InboundMode | undefined =
+        rawConnMode !== undefined ? normalizeInboundMode(rawConnMode) : undefined;
+      const access = await evaluateInboundAccess({
+        clientId,
+        instanceName,
+        inboundMode,
+        remoteJid: m.remoteJid,
+        fromMe,
+      });
+      if (!access.allowed) {
+        continue;
+      }
+      const accessJid = access.effectiveJid || m.remoteJid;
 
       // Anti-duplicação: se já temos a msg, pula
       const [{ data: dupV2 }, { data: dupLegacy }] = await Promise.all([
@@ -422,15 +448,14 @@ export async function POST(req: NextRequest) {
 
       // Find/create contact + session (usando helpers compartilhados + suporte a variante BR 8/9º dígito)
       let contactId: string | null = null;
-      let effectiveJid: string = m.remoteJid;
+      let effectiveJid: string = accessJid;
       let sessionRow: any = null;
       const [{ findOrCreateContact, findOrCreateSession, healLeadNameFromPushName }, { maskJid }] = await Promise.all([
         import("@/app/api/webhooks/shared-helpers"),
         import("@/lib/pii"),
       ]);
-      const fromMe = Boolean(m.fromMe);
       try {
-        const contact = await findOrCreateContact(m.remoteJid, fromMe ? undefined : (m.pushName || undefined), clientId);
+        const contact = await findOrCreateContact(accessJid, fromMe ? undefined : (m.pushName || undefined), clientId);
         if (contact?.id) {
           const resolvedContactId = String(contact.id);
           contactId = resolvedContactId;

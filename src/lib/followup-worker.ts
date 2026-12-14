@@ -57,6 +57,7 @@ import {
   type ReserveSlotResult,
 } from "@/lib/warmup/chip-reputation-governor";
 import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+import { evaluateInboundAccess } from "@/lib/personal-mode";
 
 async function isFollowupWorkerInstanceGovernedByMeta(
   clientId: string,
@@ -1062,6 +1063,43 @@ type ProcessTargetResult = {
   minSafeIntervalSec?: number;
 };
 
+async function guardFollowupPersonalMode(
+  camp: FollowupCampaign,
+  target: FollowupTarget,
+  instanceName: string | null,
+  nomeLead: string,
+): Promise<ProcessTargetResult | null> {
+  const access = await evaluateInboundAccess({
+    clientId: camp.client_id,
+    instanceName,
+    remoteJid: target.remote_jid,
+  });
+  if (access.allowed) return null;
+
+  const blockReason =
+    access.reason === "personal_blacklist"
+      ? "Bloqueado na lista de exceções pessoais"
+      : access.reason === "not_a_crm_lead"
+        ? "Instância em modo pessoal: contato não é lead do CRM"
+        : `Follow-up bloqueado (${access.reason})`;
+  await supabase
+    .from("followup_targets")
+    .update({
+      status: "skipped",
+      error_message: blockReason,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", target.id)
+    .eq("client_id", camp.client_id);
+  await addFollowupLog(
+    camp.id,
+    camp.client_id,
+    `⊘ ${nomeLead} pulado no follow-up — ${blockReason}.`,
+    "warning",
+  );
+  return { outcome: "skipped" };
+}
+
 async function processTarget(
   camp: FollowupCampaign,
   target: FollowupTarget,
@@ -1136,6 +1174,14 @@ async function processTarget(
     );
     return { outcome: "skipped" };
   }
+
+  const earlyPersonalBlock = await guardFollowupPersonalMode(
+    camp,
+    target,
+    isAutoPoolInstance(camp.instance_name) ? null : camp.instance_name,
+    nomeLead,
+  );
+  if (earlyPersonalBlock) return earlyPersonalBlock;
 
   // 1. Cliente respondeu? Se sim, encerra follow-up.
   if (target.last_sent_at) {
@@ -1626,6 +1672,16 @@ async function processTarget(
     }
   } catch {
     /* degradado com segurança se módulo/tabela estiver ausente */
+  }
+
+  if (sendInstanceName && !isAutoPoolInstance(sendInstanceName) && (sendInstanceName !== camp.instance_name || isAutoPoolInstance(camp.instance_name))) {
+    const resolvedPersonalBlock = await guardFollowupPersonalMode(
+      camp,
+      target,
+      sendInstanceName,
+      nomeLead,
+    );
+    if (resolvedPersonalBlock) return resolvedPersonalBlock;
   }
 
   await addFollowupLog(camp.id, camp.client_id, `Processando ${nomeLead} — step ${target.current_step + 1}/${camp.steps.length}...`, "info");

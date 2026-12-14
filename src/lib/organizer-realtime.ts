@@ -4,6 +4,7 @@ import { inferStageRole, type KanbanColLite } from "@/lib/organizer-prompt";
 import { isFeatureEnabledForSession } from "@/lib/saas-policy";
 import { isClientActiveCached } from "@/lib/saas-limits";
 import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
+import { evaluateInboundAccess, isNonPersonalDirectJid } from "@/lib/personal-mode";
 
 declare global {
   var organizerRealtimeTimers: Map<string, NodeJS.Timeout> | undefined;
@@ -41,6 +42,60 @@ export type SystemSignalType =
   | "site_preview_sent"
   | "calendar_scheduled";
 
+async function resolveRealtimeInstanceName(
+  clientId: string,
+  remoteJid: string,
+  providedInstanceName?: string | null,
+): Promise<string | null> {
+  if (typeof providedInstanceName === "string" && providedInstanceName.trim()) {
+    return providedInstanceName.trim();
+  }
+  if (!supabaseAdmin || !clientId || !remoteJid) return null;
+  try {
+    const { data: chat } = await supabaseAdmin
+      .from("chats_dashboard")
+      .select("instance_name")
+      .eq("client_id", clientId)
+      .eq("remote_jid", remoteJid)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const chatInst = (chat as { instance_name?: string | null } | null)?.instance_name;
+    if (typeof chatInst === "string" && chatInst.trim()) {
+      return chatInst.trim();
+    }
+  } catch {
+    // Fail-safe
+  }
+  try {
+    const { data: contactRow } = await supabaseAdmin
+      .from("contacts")
+      .select("id")
+      .eq("client_id", clientId)
+      .eq("remote_jid", remoteJid)
+      .limit(1)
+      .maybeSingle();
+    const contactId = (contactRow as { id?: string | null } | null)?.id;
+    if (contactId) {
+      const { data: sess } = await supabaseAdmin
+        .from("sessions")
+        .select("instance_name")
+        .eq("client_id", clientId)
+        .eq("contact_id", contactId)
+        .order("last_message_at", { ascending: false, nullsFirst: false })
+        .limit(1)
+        .maybeSingle();
+      const sessInst = (sess as { instance_name?: string | null } | null)?.instance_name;
+      if (typeof sessInst === "string" && sessInst.trim()) {
+        return sessInst.trim();
+      }
+    }
+  } catch {
+    // Fail-safe para mocks parciais
+  }
+  return null;
+}
+
 /**
  * Camada 0 (0 Tokens): Move o lead instantaneamente no Kanban quando um evento
  * determinístico do sistema acontece (meta atingida, prévia solicitada, prévia enviada,
@@ -52,6 +107,8 @@ export async function promoteLeadBySystemSignal(params: {
   signal: SystemSignalType;
   reason: string;
   summary?: string;
+  instanceName?: string | null;
+  alternateJid?: string | null;
 }): Promise<{ moved: boolean; newStatus: string | null }> {
   const { clientId, remoteJid, signal, reason, summary } = params;
   if (!supabaseAdmin || !clientId || !remoteJid) {
@@ -59,6 +116,21 @@ export async function promoteLeadBySystemSignal(params: {
   }
 
   try {
+    const resolvedInstance = await resolveRealtimeInstanceName(
+      clientId,
+      remoteJid,
+      params.instanceName,
+    );
+    const access = await evaluateInboundAccess({
+      clientId,
+      instanceName: resolvedInstance,
+      remoteJid,
+      alternateJid: params.alternateJid,
+    });
+    if (!access.allowed) {
+      return { moved: false, newStatus: null };
+    }
+
     const [{ data: cols }, { data: lead }] = await Promise.all([
       supabaseAdmin
         .from("kanban_columns")
@@ -72,6 +144,10 @@ export async function promoteLeadBySystemSignal(params: {
         .eq("remoteJid", remoteJid)
         .maybeSingle(),
     ]);
+
+    if (access.inboundMode === "personal_leads_only" && !lead) {
+      return { moved: false, newStatus: null };
+    }
 
     const columns = (cols || []) as KanbanColLite[];
     const findCol = (regex: RegExp, fallbacks: string[]): string | null => {
@@ -173,13 +249,24 @@ export async function promoteLeadBySystemSignal(params: {
   }
 }
 
-async function executeRealtimeEvaluation(clientId: string, remoteJid: string): Promise<void> {
+async function executeRealtimeEvaluation(
+  clientId: string,
+  remoteJid: string,
+  instanceName?: string | null,
+): Promise<void> {
   const key = `${clientId}:${remoteJid}`;
   const inFlight = getInFlightSet();
   if (inFlight.has(key)) return;
   inFlight.add(key);
   try {
     if (!supabaseAdmin) return;
+    const resolvedInstance = await resolveRealtimeInstanceName(clientId, remoteJid, instanceName);
+    const access = await evaluateInboundAccess({
+      clientId,
+      instanceName: resolvedInstance,
+      remoteJid,
+    });
+    if (!access.allowed) return;
     if (!(await isClientActiveCached(clientId))) return;
 
     const { data: cli } = await supabaseAdmin
@@ -263,9 +350,10 @@ function ensureShutdownHook(): void {
 export function scheduleRealtimeLeadEvaluation(
   clientId: string,
   remoteJid: string,
-  delayMs: number = DEBOUNCE_MS
+  delayMs: number = DEBOUNCE_MS,
+  instanceName?: string | null,
 ): void {
-  if (!clientId || !remoteJid) return;
+  if (!clientId || !remoteJid || isNonPersonalDirectJid(remoteJid)) return;
   ensureShutdownHook();
   const key = `${clientId}:${remoteJid}`;
   const timers = getTimersMap();
@@ -278,11 +366,28 @@ export function scheduleRealtimeLeadEvaluation(
   const timer = setTimeout(async () => {
     timers.delete(key);
     pending.delete(key);
-    await executeRealtimeEvaluation(clientId, remoteJid);
+    await executeRealtimeEvaluation(clientId, remoteJid, instanceName);
   }, delayMs);
 
   if (typeof (timer as { unref?: () => void })?.unref === "function") {
     (timer as { unref: () => void }).unref();
   }
   timers.set(key, timer);
+
+  void resolveRealtimeInstanceName(clientId, remoteJid, instanceName)
+    .then((resolvedInstance) =>
+      evaluateInboundAccess({
+        clientId,
+        instanceName: resolvedInstance,
+        remoteJid,
+      }),
+    )
+    .then((access) => {
+      if (!access.allowed && timers.get(key) === timer) {
+        clearTimeout(timer);
+        timers.delete(key);
+        pending.delete(key);
+      }
+    })
+    .catch(() => {});
 }

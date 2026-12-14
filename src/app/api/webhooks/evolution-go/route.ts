@@ -60,6 +60,12 @@ import {
 import { maskJid } from "@/lib/pii";
 import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
 import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
+import {
+  evaluateInboundAccess,
+  isNonPersonalDirectJid,
+  normalizeInboundMode,
+  type InboundMode,
+} from "@/lib/personal-mode";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -147,16 +153,34 @@ export async function POST(req: NextRequest) {
 
     let clientId: string | null = null;
     let channelAgentId: number | null = null;
+    let inboundMode: InboundMode | undefined = undefined;
 
     // ===== VALIDAÇÃO DE ORIGEM ANTES DE ROTEAR/CLASSIFICAR QUALQUER EVENTO =====
     try {
-      const { data: conn, error: connError } = await supabase
+      let connRes = await supabase
         .from("channel_connections")
-        .select("client_id, agent_id, provider_config")
+        .select("client_id, agent_id, provider_config, inbound_mode")
         .eq("instance_name", instanceName)
         .maybeSingle();
+      if (
+        connRes.error &&
+        /inbound_mode|42703|PGRST204|does not exist|schema cache/i.test(
+          String((connRes.error as { message?: unknown; code?: unknown }).message || (connRes.error as { code?: unknown }).code || ""),
+        )
+      ) {
+        connRes = await supabase
+          .from("channel_connections")
+          .select("client_id, agent_id, provider_config")
+          .eq("instance_name", instanceName)
+          .maybeSingle();
+      }
+      const { data: conn, error: connError } = connRes;
       if (connError || !conn?.client_id) throw connError || new Error("connection_not_found");
       clientId = conn.client_id;
+      const rawInboundMode = (conn as { inbound_mode?: unknown }).inbound_mode;
+      if (rawInboundMode !== undefined) {
+        inboundMode = normalizeInboundMode(rawInboundMode);
+      }
       channelAgentId = typeof (conn as { agent_id?: unknown }).agent_id === "number"
         ? (conn as { agent_id: number }).agent_id
         : null;
@@ -380,17 +404,20 @@ export async function POST(req: NextRequest) {
     const message = raw.message || body.message || {};
     const unwrapped = unwrapMessage(message);
 
-    const remoteJid = String(key.remoteJid || raw.remoteJid || raw.from || "");
-    if (!remoteJid) return NextResponse.json({ ok: true, skipped: true, reason: "sem remoteJid" });
+    const rawRemoteJid = String(key.remoteJid || raw.remoteJid || raw.from || "");
+    if (!rawRemoteJid) return NextResponse.json({ ok: true, skipped: true, reason: "sem remoteJid" });
     const fromMe = key.fromMe ?? raw.fromMe ?? false;
 
     // Status/stories do WhatsApp: confirma postagem C1 quando fromMe=true e nunca envia ao CRM
-    if (remoteJid === "status@broadcast") {
+    if (rawRemoteJid === "status@broadcast") {
       if (fromMe) {
         const tsIso = resolveGoWebhookTimestampIso(raw, body);
         await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
       }
       return NextResponse.json({ ok: true, skipped: true, reason: "status@broadcast" });
+    }
+    if (!rawRemoteJid.includes("@g.us") && isNonPersonalDirectJid(rawRemoteJid)) {
+      return NextResponse.json({ ok: true, ignored: true, reason: "non_direct_jid" });
     }
     const messageId = String(key.id || raw.id || raw.messageId || "");
     if (!messageId) return NextResponse.json({ ok: true, skipped: true, reason: "sem messageId" });
@@ -428,12 +455,12 @@ export async function POST(req: NextRequest) {
     const pushName = raw.pushName || raw.push_name || "";
 
     // C7: Intercepta mensagens de grupo (@g.us) antes do CRM/SDR (paridade total whatsapp/route.ts)
-    if (remoteJid.includes("@g.us")) {
+    if (rawRemoteJid.includes("@g.us")) {
       try {
         const warmupGroupRes = await processIncomingGroupMessage({
           clientId,
           instanceName,
-          groupJid: remoteJid,
+          groupJid: rawRemoteJid,
           messageId,
           messageText: text,
           participant: key.participant || raw.participant,
@@ -455,7 +482,7 @@ export async function POST(req: NextRequest) {
       processPassiveOrganicGroupMessage({
         clientId,
         instanceName,
-        groupJid: remoteJid,
+        groupJid: rawRemoteJid,
         messageId,
         fromMe,
       }).catch(() => {});
@@ -470,12 +497,12 @@ export async function POST(req: NextRequest) {
 
     // Bloqueia tráfego 1x1 entre chips em aquecimento (recebido OU fromMe=true).
     const remoteJidAlt = key.remoteJidAlt || key.senderPn || null;
-    const altWhatsappJid = resolveAlternateWhatsappJid(remoteJid, remoteJidAlt, null);
+    const rawAltWhatsappJid = resolveAlternateWhatsappJid(rawRemoteJid, remoteJidAlt, null);
     const warmupCheck = await detectWarmupPeerTraffic({
       clientId,
       instanceName,
       messageId,
-      remoteJid,
+      remoteJid: rawRemoteJid,
       remoteJidAlt,
     });
     if (warmupCheck.blocked) {
@@ -488,12 +515,34 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // Blindagem de Modo Número Pessoal / Blacklist Pessoal (fromMe=false E fromMe=true)
+    const access = await evaluateInboundAccess({
+      clientId,
+      instanceName,
+      inboundMode,
+      remoteJid: rawRemoteJid,
+      alternateJid: rawAltWhatsappJid,
+      fromMe: Boolean(fromMe),
+    });
+    if (!access.allowed) {
+      return NextResponse.json({ ok: true, ignored: true, reason: access.reason });
+    }
+
+    const remoteJid =
+      access.effectiveJid && access.effectiveJid !== rawRemoteJid
+        ? access.effectiveJid
+        : rawRemoteJid;
+    const altWhatsappJid =
+      access.effectiveJid && access.effectiveJid !== rawRemoteJid
+        ? access.effectiveJid
+        : rawAltWhatsappJid;
+
     // C7: Escudo Externo (MMZap receive_only / hybrid_quarantine) — impede vazar bots do MMZap ao CRM/IA
     try {
       const extShield = await checkExternalWarmupInbound({
         clientId,
         instanceName,
-        remoteJid,
+        remoteJid: rawRemoteJid,
         remoteJidAlt,
         senderName: pushName,
         messageId,
@@ -547,7 +596,10 @@ export async function POST(req: NextRequest) {
       if (
         isAiSend(messageId) ||
         isPendingAutomatedSend(instanceName, remoteJid, text || "") ||
-        (isMediaMessage && isPendingAutomatedMedia(instanceName, remoteJid))
+        (rawRemoteJid !== remoteJid && isPendingAutomatedSend(instanceName, rawRemoteJid, text || "")) ||
+        (isMediaMessage &&
+          (isPendingAutomatedMedia(instanceName, remoteJid) ||
+            (rawRemoteJid !== remoteJid && isPendingAutomatedMedia(instanceName, rawRemoteJid))))
       ) {
         sender = "ai";
       } else if (isManualSend(messageId)) {

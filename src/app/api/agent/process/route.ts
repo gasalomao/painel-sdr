@@ -15,6 +15,7 @@ import { resolveFunnelStage, checkSchedulesSync, resolveAgentOutput, unwrapStruc
 import { detectBotOrUraLoop, isExplicitOptOutRequest, shouldAutoPauseAfterClosing, type GuardHistoryMessage } from "@/lib/agent-guards";
 import { isLeadOptedOut, recordLeadOptOut } from "@/lib/opt-out";
 import { buildLeadJidCandidates, isInstagramJid } from "@/lib/jid-utils";
+import { evaluateInboundAccess } from "@/lib/personal-mode";
 import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
 import { resolveContactLead } from "@/lib/inbox/contact-crm";
 import { dropTrailingCurrentMessage, extractUnansweredCustomerMessagesAfterAi, windowHistory, historyMessageContent, senderPrefix, historyRole, toGeminiTurns } from "@/lib/agent-history";
@@ -436,6 +437,29 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const clientId: string = tenantCtx
+      ? tenantCtx.clientId
+      : channel?.client_id || "";
+    if (!clientId) {
+      return NextResponse.json({ success: false, error: "Instância sem cliente vinculado." }, { status: 403 });
+    }
+    diagnosticClientId = clientId;
+
+    if (!isTestMode) {
+      const inboundAccess = await evaluateInboundAccess({
+        clientId,
+        instanceName,
+        remoteJid: String(remoteJid),
+        alternateJid: typeof alternateJid === "string" ? alternateJid : null,
+      });
+      if (!inboundAccess.allowed) {
+        return NextResponse.json(
+          { ok: true, skipped: true, reason: inboundAccess.reason },
+          { status: 200 },
+        );
+      }
+    }
+
     const sessionRow = (sessionRes as { data?: Record<string, unknown> | null } | null)?.data ?? null;
     if (!isTestMode && sessionId && sessionRow) {
       initialSessionData = {
@@ -502,13 +526,6 @@ export async function POST(req: NextRequest) {
       channel?.agent_id && Number.isSafeInteger(Number(channel.agent_id)) && Number(channel.agent_id) > 0
         ? Number(channel.agent_id)
         : null;
-    const clientId: string = tenantCtx
-      ? tenantCtx.clientId
-      : channel?.client_id || "";
-    if (!clientId) {
-      return NextResponse.json({ success: false, error: "Instância sem cliente vinculado." }, { status: 403 });
-    }
-    diagnosticClientId = clientId;
 
     let resolvedAgentId = explicitHeaderAgentId || sessionAgentId || channelAgentId || null;
     if (!resolvedAgentId && supabase) {

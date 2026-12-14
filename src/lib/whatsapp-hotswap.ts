@@ -1,6 +1,20 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { getChannelFamily } from "@/lib/providers/types";
+import {
+  invalidateInstanceInboundModeCache,
+  normalizeInboundMode,
+  syncProviderPersonalModeSettings,
+} from "@/lib/personal-mode";
+
+function isMissingInboundModeColumnError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = typeof rec.code === "string" ? rec.code : "";
+  if (code === "42703" || code === "PGRST204") return true;
+  const text = `${String(rec.message || "")} ${String(rec.details || "")}`.toLowerCase();
+  return text.includes("inbound_mode") && (text.includes("does not exist") || text.includes("could not find") || text.includes("schema cache"));
+}
 
 export interface HotswapInstanceParams {
   clientId: string;
@@ -67,17 +81,29 @@ export async function hotswapBannedInstance(
   }
 
   // Valida que o chip destino pertence ao tenant e verifica família de canal (Trap #30)
+  const loadOldConn = async () => {
+    const withMode = await supabaseAdmin!
+      .from("channel_connections")
+      .select("instance_name, client_id, status, provider, agent_id, inbound_mode")
+      .eq("client_id", clientId)
+      .eq("instance_name", oldInst);
+    if (withMode.error && isMissingInboundModeColumnError(withMode.error)) {
+      return await supabaseAdmin!
+        .from("channel_connections")
+        .select("instance_name, client_id, status, provider, agent_id")
+        .eq("client_id", clientId)
+        .eq("instance_name", oldInst);
+    }
+    return withMode;
+  };
+
   const [{ data: newConn }, { data: oldConnRows }] = await Promise.all([
     supabaseAdmin
       .from("channel_connections")
-      .select("instance_name, client_id, status, provider")
+      .select("instance_name, client_id, status, provider, provider_config")
       .eq("instance_name", newInst)
       .maybeSingle(),
-    supabaseAdmin
-      .from("channel_connections")
-      .select("instance_name, client_id, status, provider, agent_id")
-      .eq("client_id", clientId)
-      .eq("instance_name", oldInst),
+    loadOldConn(),
   ]);
 
   if (newConn && newConn.client_id && newConn.client_id !== clientId) {
@@ -93,10 +119,17 @@ export async function hotswapBannedInstance(
   }
 
   const oldConn = (oldConnRows || [])[0] as
-    | { instance_name?: string; provider?: string | null; agent_id?: number | null }
+    | { instance_name?: string; provider?: string | null; agent_id?: number | null; inbound_mode?: unknown }
     | undefined;
+  const oldInboundMode = normalizeInboundMode(oldConn?.inbound_mode);
   const newConnTyped = newConn as
-    | { instance_name?: string; client_id?: string | null; status?: string | null; provider?: string | null }
+    | {
+        instance_name?: string;
+        client_id?: string | null;
+        status?: string | null;
+        provider?: string | null;
+        provider_config?: Record<string, unknown> | null;
+      }
     | null;
 
   const resolveFamily = (provider: string | null | undefined): "whatsapp" | "instagram" => {
@@ -164,10 +197,20 @@ export async function hotswapBannedInstance(
     if (newConnTyped?.provider) {
       upsertPayload.provider = newConnTyped.provider;
     }
+    if (oldInboundMode === "personal_leads_only") {
+      upsertPayload.inbound_mode = "personal_leads_only";
+    }
 
-    await supabaseAdmin
+    const { error: upsertErr } = await supabaseAdmin
       .from("channel_connections")
       .upsert(upsertPayload, { onConflict: "instance_name" });
+    if (upsertErr && isMissingInboundModeColumnError(upsertErr) && "inbound_mode" in upsertPayload) {
+      const { inbound_mode: _ignored, ...fallbackPayload } = upsertPayload;
+      void _ignored;
+      await supabaseAdmin
+        .from("channel_connections")
+        .upsert(fallbackPayload, { onConflict: "instance_name" });
+    }
 
     await supabaseAdmin
       .from("channel_connections")
@@ -177,6 +220,15 @@ export async function hotswapBannedInstance(
 
     migratedAgentIds.push(boundAgentId);
     invalidateAgentConfigCache(boundAgentId);
+  } else if (oldInboundMode === "personal_leads_only" && newConnTyped) {
+    const { error: modeUpdErr } = await supabaseAdmin
+      .from("channel_connections")
+      .update({ inbound_mode: "personal_leads_only" })
+      .eq("client_id", clientId)
+      .eq("instance_name", newInst);
+    if (modeUpdErr && !isMissingInboundModeColumnError(modeUpdErr)) {
+      console.warn("[whatsapp-hotswap] Falha ao preservar inbound_mode no hotswap:", modeUpdErr.message);
+    }
   }
 
   // 2. Migra campanhas em andamento / pausadas / rascunho
@@ -299,6 +351,16 @@ export async function hotswapBannedInstance(
   } catch { /* opcional */ }
 
   // 9. Invalida caches de canal, agente e pausa global para ambos os chips
+  invalidateInstanceInboundModeCache(oldInst);
+  invalidateInstanceInboundModeCache(newInst);
+  if (oldInboundMode === "personal_leads_only") {
+    await syncProviderPersonalModeSettings({
+      instanceName: newInst,
+      provider: newConnTyped?.provider ?? null,
+      providerConfig: newConnTyped?.provider_config ?? null,
+      inboundMode: "personal_leads_only",
+    }).catch(() => null);
+  }
   try {
     const chMod = await import("@/lib/channel");
     if (typeof chMod.invalidateChannelCache === "function") {

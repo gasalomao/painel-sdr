@@ -27,6 +27,7 @@ import {
   type ReserveSlotResult,
 } from "@/lib/warmup/chip-reputation-governor";
 import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+import { evaluateInboundAccess } from "@/lib/personal-mode";
 
 export function computeAgentFollowupComposingMs(messageLength: number): number {
   const safeLen = Math.max(1, Math.floor(Number(messageLength || 0)));
@@ -992,6 +993,25 @@ async function processClaim(row: ClaimedFollowUp): Promise<void> {
   try {
     // Trap #2: aceitar JID WhatsApp válido + Instagram ativo (`ig:<digits>`)
     if (!isValidFollowupJid(row.remote_jid) || !row.instance_name) throw new Error("Destino de follow-up inválido.");
+    const access = await evaluateInboundAccess({
+      clientId: row.client_id,
+      instanceName: row.instance_name,
+      remoteJid: row.remote_jid,
+    });
+    if (!access.allowed) {
+      const blockReason =
+        access.reason === "personal_blacklist"
+          ? "Bloqueado na lista de exceções pessoais."
+          : access.reason === "not_a_crm_lead"
+            ? "Instância em modo pessoal: contato não é lead do CRM."
+            : `Follow-up bloqueado (${access.reason}).`;
+      await rpc("release_agent_followup", {
+        ...ownership(row),
+        p_status: "cancelled",
+        p_error: blockReason,
+      });
+      return;
+    }
     const rendered = await messageFor(row);
     if (rendered === null) {
       await rpc("release_agent_followup", { ...ownership(row), p_status: "cancelled", p_error: "Lead solicitou opt-out." });

@@ -7,7 +7,13 @@ import { isManualSend, isAiSend, isPendingAutomatedSend, isPendingAutomatedMedia
 import { DEFAULT_CLIENT_ID } from "@/lib/tenant";
 import { getInternalSecret, INTERNAL_SECRET_HEADER } from "@/lib/internal-auth";
 import { maskJid, truncForLog } from "@/lib/pii";
-import { getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
+import { buildLeadJidCandidates, getBrazilPhoneVariants, resolveAlternateWhatsappJid } from "@/lib/jid-utils";
+import {
+  evaluateInboundAccess,
+  isNonPersonalDirectJid,
+  normalizeInboundMode,
+  type InboundMode,
+} from "@/lib/personal-mode";
 import { cancelPendingFollowupsOnInbound } from "@/lib/followup-cancellation";
 import { describeDocument, describeImage, refreshProfilePicIfStale, sanitizeLogPayload, uploadMediaBase64 } from "../shared-helpers";
 import * as webhookSecurity from "@/lib/webhook-security";
@@ -362,17 +368,42 @@ async function healLeadNameFromPushName(remoteJid: string, pushName: string | un
   } catch { /* best-effort */ }
 }
 
-async function findOrCreateContact(remoteJid: string, pushName: string | undefined, clientId: string) {
+async function findOrCreateContact(
+  remoteJid: string,
+  pushName: string | undefined,
+  clientId: string,
+  alternateJid?: string | null,
+) {
   // FIX multi-tenant: busca ESCOPADA por client_id. Antes era ampla "para curar
   // colisão de tenants" — com a constraint composta (client_id, remote_jid) da
   // migração OTIMIZACAO_contacts_multi_tenant.sql, cada tenant tem SEU contato
   // para o mesmo número; buscar sem escopo pegava o do outro e invertia dono.
-  const { data: existing } = await supabase
+  const exactRes = await supabase
     .from("contacts")
     .select("id, push_name, client_id")
     .eq("remote_jid", remoteJid)
     .eq("client_id", clientId)
     .maybeSingle();
+
+  let existing = exactRes.data;
+  if (!existing) {
+    try {
+      const candidates = buildLeadJidCandidates(remoteJid, alternateJid).filter((c) => c !== remoteJid);
+      if (candidates.length > 0) {
+        const altRes = await supabase
+          .from("contacts")
+          .select("id, push_name, client_id")
+          .eq("client_id", clientId)
+          .in("remote_jid", candidates)
+          .limit(1);
+        if (altRes.data && altRes.data.length > 0) {
+          existing = altRes.data[0];
+        }
+      }
+    } catch {
+      // Fallback seguro para mocks parciais sem .in()
+    }
+  }
 
   if (existing) {
     // Alinhamento de Tenant (Backfill): se o contato existe com o client_id default ou nulo,
@@ -572,14 +603,32 @@ export async function POST(req: NextRequest) {
     }
 
     let clientId: string | null = null;
+    let inboundMode: InboundMode | undefined = undefined;
     try {
-      const { data: conn, error: connError } = await supabase
+      let connRes = await supabase
         .from("channel_connections")
-        .select("client_id, provider_config")
+        .select("client_id, provider_config, inbound_mode")
         .eq("instance_name", instanceName)
         .maybeSingle();
+      if (
+        connRes.error &&
+        /inbound_mode|42703|PGRST204|does not exist|schema cache/i.test(
+          String((connRes.error as { message?: unknown; code?: unknown }).message || (connRes.error as { code?: unknown }).code || ""),
+        )
+      ) {
+        connRes = await supabase
+          .from("channel_connections")
+          .select("client_id, provider_config")
+          .eq("instance_name", instanceName)
+          .maybeSingle();
+      }
+      const { data: conn, error: connError } = connRes;
       if (connError || !conn?.client_id) throw connError || new Error("connection_not_found");
       clientId = conn.client_id;
+      const rawInboundMode = (conn as { inbound_mode?: unknown }).inbound_mode;
+      if (rawInboundMode !== undefined) {
+        inboundMode = normalizeInboundMode(rawInboundMode);
+      }
       const cfg = (conn.provider_config || {}) as Record<string, unknown>;
       const expected = typeof cfg.webhook_secret === "string" ? cfg.webhook_secret : undefined;
       const strict = cfg.webhook_strict !== false;
@@ -617,35 +666,46 @@ export async function POST(req: NextRequest) {
 
     // Log resumido p/ debug — payload bruto contém mídia em base64 (MBs por
     // evento). Sanitizado + fire-and-forget: nunca bloqueia o webhook.
-    supabase.from("webhook_logs").insert({
-      client_id: clientId,
-      instance_name: instanceName,
-      event: eventName,
-      payload: { level: "raw", event: eventName, instance: instanceName, raw: sanitizeLogPayload(body) },
-      created_at: new Date().toISOString()
-    }).then(({ error }) => {
-      if (error) {
-        console.error("❌ Log error:", error.message);
-      } else {
-        import("@/lib/realtime-hub")
-          .then((m) =>
-            m.publishTenantRealtimeEvent?.(clientId!, "webhook_logs", "INSERT", {
-              instance_name: instanceName,
-              event: eventName,
-            }),
-          )
-          .catch(() => {});
-      }
-    });
+    // Para messages.upsert, só grava APÓS passar pela blindagem de modo pessoal
+    // para nunca persistir PII de contatos pessoais bloqueados.
+    const logRawWebhookEvent = () => {
+      supabase.from("webhook_logs").insert({
+        client_id: clientId,
+        instance_name: instanceName,
+        event: eventName,
+        payload: { level: "raw", event: eventName, instance: instanceName, raw: sanitizeLogPayload(body) },
+        created_at: new Date().toISOString()
+      }).then(({ error }) => {
+        if (error) {
+          console.error("❌ Log error:", error.message);
+        } else {
+          import("@/lib/realtime-hub")
+            .then((m) =>
+              m.publishTenantRealtimeEvent?.(clientId!, "webhook_logs", "INSERT", {
+                instance_name: instanceName,
+                event: eventName,
+              }),
+            )
+            .catch(() => {});
+        }
+      });
+    };
+
+    const isUpsertEvent = eventName === "messages.upsert" || eventName === "MESSAGES_UPSERT";
+    const isConnectionUpdateEvent =
+      eventName === "connection.update" || eventName === "CONNECTION_UPDATE";
+    if (isConnectionUpdateEvent) {
+      logRawWebhookEvent();
+    }
 
     // ============================================================
     // EVENTO: messages.upsert
     // ============================================================
-    if (eventName === "messages.upsert" || eventName === "MESSAGES_UPSERT") {
+    if (isUpsertEvent) {
       const data = body.data || body;
       const message = data.message || {};
       const finalId = data.key?.id || body.key?.id;
-      const remoteJid = data.key?.remoteJid || body.key?.remoteJid;
+      const rawRemoteJid = data.key?.remoteJid || body.key?.remoteJid;
       const fromMe = data.key?.fromMe ?? body.key?.fromMe ?? false;
       const pushName = data.pushName || body.pushName;
       const text = extractText(message);
@@ -655,15 +715,15 @@ export async function POST(req: NextRequest) {
       const fileSize = extractFileSize(message);
       const { quotedId, quotedText } = extractQuoted(message);
 
-      console.log(">>> MESSAGE PARSED ->", { id: finalId, jid: maskJid(remoteJid), text: truncForLog(text, 40), fromMe, type: msgType });
+      console.log(">>> MESSAGE PARSED ->", { id: finalId, jid: maskJid(rawRemoteJid), text: truncForLog(text, 40), fromMe, type: msgType });
 
-      if (!finalId || !remoteJid) {
+      if (!finalId || !rawRemoteJid) {
         console.warn(">>> [Webhook] Ignorando evento sem finalId ou remoteJid");
         return NextResponse.json({ success: false, error: "Missing message_id or remote_jid" });
       }
 
       const processingKey = `${clientId}:${finalId}`;
-      console.log(`>>> [Webhook] Processando mensagem id: ${finalId} de: ${maskJid(remoteJid)}`);
+      console.log(`>>> [Webhook] Processando mensagem id: ${finalId} de: ${maskJid(rawRemoteJid)}`);
 
       // Ignorar placeholderMessage do Baileys/Evolution (mensagem de controle pendente)
       const unwrappedForPlaceholder = unwrapMessage(message);
@@ -673,7 +733,7 @@ export async function POST(req: NextRequest) {
       }
 
       // Ignorar mensagens de status broadcast (e confirmar postagem C1 quando fromMe=true)
-      if (remoteJid === "status@broadcast") {
+      if (rawRemoteJid === "status@broadcast") {
         if (fromMe && clientId && instanceName) {
           const tsIso = resolveWebhookTimestampIso(data, body);
           await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
@@ -684,12 +744,12 @@ export async function POST(req: NextRequest) {
       // === Interceptador de Aquecimento de Chips e Grupos (Warmup Firewall) ===
       // 1. Mensagens de grupos (@g.us): NUNCA poluem o CRM / leads / SDR.
       // Se for grupo de aquecimento registrado, processa leitura e reação heurística zero-token.
-      if (remoteJid && remoteJid.includes("@g.us")) {
+      if (rawRemoteJid && rawRemoteJid.includes("@g.us")) {
         try {
           const warmupGroupRes = await processIncomingGroupMessage({
             clientId,
             instanceName,
-            groupJid: remoteJid,
+            groupJid: rawRemoteJid,
             messageId: finalId,
             messageText: text,
             participant: data.key?.participant || body.key?.participant,
@@ -697,7 +757,7 @@ export async function POST(req: NextRequest) {
           });
 
           if (warmupGroupRes.handled) {
-            console.log(`[WARMUP] 🛑 Grupo de aquecimento (${remoteJid}) interceptado [${warmupGroupRes.action}] -> CRM/SDR blindados.`);
+            console.log(`[WARMUP] 🛑 Grupo de aquecimento (${rawRemoteJid}) interceptado [${warmupGroupRes.action}] -> CRM/SDR blindados.`);
             return NextResponse.json({
               success: true,
               ignored: true,
@@ -715,7 +775,7 @@ export async function POST(req: NextRequest) {
         processPassiveOrganicGroupMessage({
           clientId,
           instanceName,
-          groupJid: remoteJid,
+          groupJid: rawRemoteJid,
           messageId: finalId,
           fromMe,
         }).catch(() => { });
@@ -727,17 +787,21 @@ export async function POST(req: NextRequest) {
         });
       }
 
+      if (isNonPersonalDirectJid(rawRemoteJid)) {
+        return NextResponse.json({ ok: true, ignored: true, reason: "non_direct_jid" });
+      }
+
       // 2. Mensagens 1x1 trocadas entre chips do mesmo tenant durante o aquecimento
       // (tanto recebidas quanto enviadas via fromMe=true, textos, áudios, vCards ou reações):
       // NÃO devem abrir sessões no CRM, poluir o chat nem acionar o agente de IA.
       const remoteJidAlt = data.key?.remoteJidAlt || body.key?.remoteJidAlt || data.key?.senderPn || body.key?.senderPn || null;
-      const altWhatsappJid = resolveAlternateWhatsappJid(remoteJid, remoteJidAlt, null);
-      if (remoteJid) {
+      const rawAltWhatsappJid = resolveAlternateWhatsappJid(rawRemoteJid, remoteJidAlt, null);
+      if (rawRemoteJid) {
         const warmupCheck = await detectWarmupPeerTraffic({
           clientId,
           instanceName,
           messageId: finalId,
-          remoteJid,
+          remoteJid: rawRemoteJid,
           remoteJidAlt,
         });
 
@@ -759,7 +823,23 @@ export async function POST(req: NextRequest) {
             peer_instance: warmupCheck.peerInstance || null,
           });
         }
+      }
 
+      // 2a. Blindagem de Modo Número Pessoal / Blacklist Pessoal (fromMe=false E fromMe=true)
+      // Executado ANTES de gravar webhook_logs, mídia, contacts, sessions, chats_dashboard, messages, auto-pausa ou IA.
+      const access = await evaluateInboundAccess({
+        clientId,
+        instanceName,
+        inboundMode,
+        remoteJid: rawRemoteJid,
+        alternateJid: rawAltWhatsappJid,
+        fromMe: Boolean(fromMe),
+      });
+      if (!access.allowed) {
+        return NextResponse.json({ ok: true, ignored: true, reason: access.reason });
+      }
+
+      if (rawRemoteJid) {
         // 2b. Escudo de Aquecimento Externo (MMZap receive_only / hybrid_quarantine):
         // Bloqueia mensagens de desconhecidos do aquecimento externo antes de criar contato/sessão ou acionar IA,
         // preservando 100% dos leads reais do CRM/campanha e nunca enviando resposta automática de volta.
@@ -767,7 +847,7 @@ export async function POST(req: NextRequest) {
           const extShield = await checkExternalWarmupInbound({
             clientId,
             instanceName,
-            remoteJid,
+            remoteJid: rawRemoteJid,
             remoteJidAlt,
             senderName: pushName,
             messageId: finalId,
@@ -790,6 +870,17 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // Mensagem autorizada → grava log sanitizado e canonicaliza JID efetivo (@lid -> @s.whatsapp.net)
+      logRawWebhookEvent();
+      const remoteJid =
+        access.effectiveJid && access.effectiveJid !== rawRemoteJid
+          ? access.effectiveJid
+          : rawRemoteJid;
+      const altWhatsappJid =
+        access.effectiveJid && access.effectiveJid !== rawRemoteJid
+          ? access.effectiveJid
+          : rawAltWhatsappJid;
+
       // === In-Memory Concurrency Set Guard ===
       if (!(globalThis as any).__processedMessageIds) {
         (globalThis as any).__processedMessageIds = new Set<string>();
@@ -810,7 +901,7 @@ export async function POST(req: NextRequest) {
           // Em mensagens fromMe (saíram do nosso número), `pushName` é o nome
           // do REMETENTE (nós) — não do contato. Passar isso renomearia o
           // contato errado. Por isso só usamos pushName de mensagens recebidas.
-          contactId = await findOrCreateContact(remoteJid, fromMe ? undefined : pushName, clientId);
+          contactId = await findOrCreateContact(remoteJid, fromMe ? undefined : pushName, clientId, altWhatsappJid);
           if (contactId) {
             session = await findOrCreateSession(contactId, instanceName, remoteJid, clientId);
           }
@@ -854,7 +945,10 @@ export async function POST(req: NextRequest) {
           if (
             isAiSend(finalId) ||
             isPendingAutomatedSend(instanceName, remoteJid, text) ||
-            (isMediaMessage && isPendingAutomatedMedia(instanceName, remoteJid))
+            (rawRemoteJid !== remoteJid && isPendingAutomatedSend(instanceName, rawRemoteJid, text)) ||
+            (isMediaMessage &&
+              (isPendingAutomatedMedia(instanceName, remoteJid) ||
+                (rawRemoteJid !== remoteJid && isPendingAutomatedMedia(instanceName, rawRemoteJid))))
           ) {
             sender = 'ai';
           } else if (isManualSend(finalId)) {
@@ -926,12 +1020,12 @@ export async function POST(req: NextRequest) {
           if (!base64Media && finalId) {
             console.log("[Media] Sem base64 inline — buscando via getBase64FromMedia...");
             try {
-              const got = await evolution.getBase64FromMedia(finalId, instanceName, remoteJid, fromMe);
+              const got = await evolution.getBase64FromMedia(finalId, instanceName, rawRemoteJid, fromMe);
               base64Media = got?.base64 || got?.data?.base64 || got?.message?.base64 || null;
               if (!base64Media && fromMe) {
                 // Em áudios enviados pelo celular, a Evolution API às vezes precisa de alguns milissegundos pra indexar no store
                 await new Promise((r) => setTimeout(r, 800));
-                const retryGot = await evolution.getBase64FromMedia(finalId, instanceName, remoteJid, fromMe);
+                const retryGot = await evolution.getBase64FromMedia(finalId, instanceName, rawRemoteJid, fromMe);
                 base64Media = retryGot?.base64 || retryGot?.data?.base64 || retryGot?.message?.base64 || null;
               }
               if (!base64Media && typeof got === "object") {
@@ -1032,7 +1126,7 @@ export async function POST(req: NextRequest) {
           aiQuotaAllowed
         ) {
           try {
-            const got = await evolution.getBase64FromMedia(finalId, instanceName, remoteJid, fromMe);
+            const got = await evolution.getBase64FromMedia(finalId, instanceName, rawRemoteJid, fromMe);
             base64Media = got?.base64 || got?.data?.base64 || got?.message?.base64 || null;
           } catch (fetchErr: unknown) {
             console.warn(
@@ -1679,9 +1773,38 @@ export async function POST(req: NextRequest) {
     if (eventName === "messages.update" || eventName === "MESSAGES_UPDATE" || eventName === "message.status.update") {
       const rawData = body.data || body;
       const items = Array.isArray(rawData) ? rawData : [rawData];
+      let allowedCount = 0;
+      let lastBlockedReason: string | null = null;
+      let hasAnyJid = false;
 
       for (const data of items) {
         if (!data || typeof data !== "object") continue;
+        const itemJid = String(data.key?.remoteJid || data.remoteJid || "").trim();
+        if (itemJid) {
+          hasAnyJid = true;
+          if (isNonPersonalDirectJid(itemJid)) {
+            lastBlockedReason = "non_direct_jid";
+            continue;
+          }
+          const access = await evaluateInboundAccess({
+            clientId,
+            instanceName,
+            inboundMode,
+            remoteJid: itemJid,
+            alternateJid: data.key?.remoteJidAlt || null,
+            fromMe: Boolean(data.key?.fromMe),
+          });
+          if (!access.allowed) {
+            lastBlockedReason = access.reason || "blocked";
+            continue;
+          }
+        } else if (inboundMode === "personal_leads_only") {
+          // Sem JID identificável em chip pessoal: evita atualizar ou logar payload não verificado.
+          lastBlockedReason = "unverified_personal_event";
+          continue;
+        }
+
+        allowedCount++;
         // Evolution v2.3.7 envia `keyId` no nível raiz do payload (além de `key.id` / `id`)
         const msgId = data.keyId || data.key?.id || data.id;
         const statusRaw = data.status ?? data.update?.status;
@@ -1708,12 +1831,21 @@ export async function POST(req: NextRequest) {
               clientId,
               instanceName,
               messageId: String(msgId),
-              remoteJid: data.key?.remoteJid || data.remoteJid || null,
+              remoteJid: itemJid || null,
               ackLevel,
             }).catch(() => null);
           }
         }
       }
+
+      if (allowedCount === 0 && (hasAnyJid || inboundMode === "personal_leads_only")) {
+        return NextResponse.json({
+          ok: true,
+          ignored: true,
+          reason: lastBlockedReason || "personal_mode_ignored",
+        });
+      }
+      logRawWebhookEvent();
       return NextResponse.json({ success: true, event: "status_updated" });
     }
 
@@ -1841,6 +1973,27 @@ export async function POST(req: NextRequest) {
     // ============================================================
     if (eventName === "messages.delete" || eventName === "MESSAGES_DELETE") {
       const data = body.data || body;
+      const delRemoteJid = String(data?.key?.remoteJid || body?.key?.remoteJid || data?.remoteJid || "").trim();
+      if (delRemoteJid) {
+        if (isNonPersonalDirectJid(delRemoteJid)) {
+          return NextResponse.json({ ok: true, ignored: true, reason: "non_direct_jid" });
+        }
+        const access = await evaluateInboundAccess({
+          clientId,
+          instanceName,
+          inboundMode,
+          remoteJid: delRemoteJid,
+          alternateJid: data?.key?.remoteJidAlt || body?.key?.remoteJidAlt || null,
+          fromMe: Boolean(data?.key?.fromMe),
+        });
+        if (!access.allowed) {
+          return NextResponse.json({ ok: true, ignored: true, reason: access.reason });
+        }
+        logRawWebhookEvent();
+      } else if (inboundMode !== "personal_leads_only") {
+        logRawWebhookEvent();
+      }
+
       const msgId = data.key?.id || data.id;
       if (msgId) {
         await supabase.from("messages").update({ content: "[Mensagem apagada]" }).eq("message_id", msgId).eq("client_id", clientId);
@@ -1854,12 +2007,56 @@ export async function POST(req: NextRequest) {
       const data = body.data || body;
       const sendRemoteJid = String(
         data?.key?.remoteJid || body?.key?.remoteJid || data?.remoteJid || ""
-      );
+      ).trim();
       if (sendRemoteJid === "status@broadcast" && clientId && instanceName) {
+        logRawWebhookEvent();
         const tsIso = resolveWebhookTimestampIso(data, body);
         await confirmStatusPostedFromWebhook(clientId, instanceName, tsIso).catch(() => null);
+        return NextResponse.json({ success: true, event: "send_mirrored" });
+      }
+      if (sendRemoteJid) {
+        if (isNonPersonalDirectJid(sendRemoteJid)) {
+          return NextResponse.json({ ok: true, ignored: true, reason: "non_direct_jid" });
+        }
+        const access = await evaluateInboundAccess({
+          clientId,
+          instanceName,
+          inboundMode,
+          remoteJid: sendRemoteJid,
+          alternateJid: data?.key?.remoteJidAlt || body?.key?.remoteJidAlt || null,
+          fromMe: true,
+        });
+        if (!access.allowed) {
+          return NextResponse.json({ ok: true, ignored: true, reason: access.reason });
+        }
+        logRawWebhookEvent();
+      } else if (inboundMode !== "personal_leads_only") {
+        logRawWebhookEvent();
       }
       return NextResponse.json({ success: true, event: "send_mirrored" });
+    }
+
+    const fallbackRemoteJid = String(
+      body?.data?.key?.remoteJid || body?.key?.remoteJid || body?.data?.remoteJid || body?.remoteJid || "",
+    ).trim();
+    if (fallbackRemoteJid) {
+      if (isNonPersonalDirectJid(fallbackRemoteJid)) {
+        return NextResponse.json({ ok: true, ignored: true, reason: "non_direct_jid" });
+      }
+      const access = await evaluateInboundAccess({
+        clientId,
+        instanceName,
+        inboundMode,
+        remoteJid: fallbackRemoteJid,
+        alternateJid: body?.data?.key?.remoteJidAlt || body?.key?.remoteJidAlt || null,
+        fromMe: Boolean(body?.data?.key?.fromMe ?? body?.key?.fromMe),
+      });
+      if (!access.allowed) {
+        return NextResponse.json({ ok: true, ignored: true, reason: access.reason });
+      }
+      logRawWebhookEvent();
+    } else if (inboundMode !== "personal_leads_only") {
+      logRawWebhookEvent();
     }
 
     console.log(">>> EVENTO NÃO TRATADO:", eventName);

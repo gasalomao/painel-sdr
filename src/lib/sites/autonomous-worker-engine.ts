@@ -64,6 +64,7 @@ import {
   type ReserveSlotResult,
 } from "@/lib/warmup/chip-reputation-governor";
 import { loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+import { isPhoneExcludedForTenant } from "@/lib/personal-mode";
 
 export interface AutonomousWorkerOptions {
   pollIntervalMs?: number;
@@ -184,6 +185,10 @@ async function dispatchWorkerActiveMessage(params: {
 
   if (skipSend) {
     return { msgId: fallbackMsgId, isInstagramSend };
+  }
+
+  if (await isPhoneExcludedForTenant(clientId, remoteJid)) {
+    throw new Error("Bloqueado na lista de exceções pessoais");
   }
 
   let outboundSlot: ReserveSlotResult | null = null;
@@ -411,6 +416,10 @@ export async function sendPingActiveMessage(
 
   if (!remoteJid || isSyntheticLocalJid(remoteJid) || !leadId || !clientId || !supabase) return false;
 
+  if (await isPhoneExcludedForTenant(clientId, remoteJid)) {
+    return false;
+  }
+
   const instanceName = await resolveInstanceForLead(remoteJid, clientId, supabase);
   if (!instanceName) {
     console.warn(`[autonomous-worker] Nenhuma instância compatível encontrada para enviar Ping ao lead #${leadId}`);
@@ -562,6 +571,7 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
   for (const lead of leads) {
     const linkSentAt = lead.previa_link_enviado_em ? new Date(lead.previa_link_enviado_em).getTime() : 0;
     if (!linkSentAt || isNaN(linkSentAt) || !lead.remoteJid || !lead.client_id) continue;
+    if (await isPhoneExcludedForTenant(lead.client_id, lead.remoteJid)) continue;
 
     const elapsed = now - linkSentAt;
 
@@ -3505,6 +3515,15 @@ export async function deliverApprovedPreviewToLead(
       status: 422,
       mode: fallbackMode,
       error: "Telefone/WhatsApp ausente ou inválido para este lead.",
+    };
+  }
+
+  if (await isPhoneExcludedForTenant(cleanClientId, remoteJid)) {
+    return {
+      ok: false,
+      status: 422,
+      mode: fallbackMode,
+      error: "Bloqueado na lista de exceções pessoais.",
     };
   }
 

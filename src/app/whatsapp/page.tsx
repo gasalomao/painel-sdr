@@ -21,6 +21,7 @@ import { cn } from "@/lib/utils";
 import { useClientSession } from "@/lib/use-session";
 import { InstagramConnectionTab } from "@/components/instagram/instagram-connection-tab";
 import { isInstagramProviderClient } from "@/components/instagram/types";
+import { PersonalModePanel, type PersonalInboundMode } from "@/components/whatsapp/personal-mode-panel";
 
 const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
   open: { label: "Conectado", color: "text-green-400", bg: "bg-green-500/10 border-green-500/20" },
@@ -48,6 +49,8 @@ type InstanceData = {
   phone_number_id?: string | null;
   provider_config?: any;
   proxy_summary?: ProxySummary;
+  inbound_mode?: PersonalInboundMode;
+  is_personal_mode?: boolean;
 };
 
 // ============================================================
@@ -496,6 +499,10 @@ function WhatsAppPageContent() {
   const [hotswapOld, setHotswapOld] = useState<string | null>(null);
   const [hotswapNew, setHotswapNew] = useState("");
   const [hotswapBusy, setHotswapBusy] = useState(false);
+  const [personalDialogState, setPersonalDialogState] = useState<{
+    open: boolean;
+    instanceName: string | null;
+  }>({ open: false, instanceName: null });
   const connectionsRef = useRef(connections);
   const [trustedChecklist, setTrustedChecklist] = useState<Record<TrustedChannelCheckId, boolean>>({
     wa_business: false,
@@ -1249,6 +1256,69 @@ function WhatsAppPageContent() {
     loadData();
   };
 
+  const handleChangeInstanceInboundMode = async (
+    instanceName: string,
+    nextMode: PersonalInboundMode,
+  ) => {
+    const currentConn = connections.find((c) => c.instance_name === instanceName);
+    const previousMode: PersonalInboundMode =
+      currentConn?.inbound_mode === "personal_leads_only" || currentConn?.is_personal_mode
+        ? "personal_leads_only"
+        : "open";
+    if (previousMode === nextMode) return;
+
+    setActionLoading((prev) => ({ ...prev, [`${instanceName}_inbound_mode`]: true }));
+    setConnections((prev) =>
+      prev.map((c) =>
+        c.instance_name === instanceName
+          ? { ...c, inbound_mode: nextMode, is_personal_mode: nextMode === "personal_leads_only" }
+          : c,
+      ),
+    );
+
+    try {
+      const res = await fetch("/api/instances", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ instance_name: instanceName, inbound_mode: nextMode }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false) {
+        setConnections((prev) =>
+          prev.map((c) =>
+            c.instance_name === instanceName
+              ? { ...c, inbound_mode: previousMode, is_personal_mode: previousMode === "personal_leads_only" }
+              : c,
+          ),
+        );
+        const msg = data?.error || "Não foi possível alterar o modo do chip.";
+        sonnerToast.error(msg);
+        throw new Error(msg);
+      }
+      sonnerToast.success(
+        nextMode === "personal_leads_only"
+          ? `Modo pessoal ativado em "${instanceName}".`
+          : `Atendimento aberto ativado em "${instanceName}".`,
+      );
+    } catch (err) {
+      setConnections((prev) =>
+        prev.map((c) =>
+          c.instance_name === instanceName
+            ? { ...c, inbound_mode: previousMode, is_personal_mode: previousMode === "personal_leads_only" }
+            : c,
+        ),
+      );
+      if (err instanceof Error && err.message) {
+        throw err;
+      }
+      const msg = "Erro de rede ao alterar o modo do chip.";
+      sonnerToast.error(msg);
+      throw new Error(msg);
+    } finally {
+      setActionLoading((prev) => ({ ...prev, [`${instanceName}_inbound_mode`]: false }));
+    }
+  };
+
   const handleRegisterWebhook = async (instanceName: string) => {
     setActionLoading(prev => ({ ...prev, [`${instanceName}_webhook`]: true }));
     try {
@@ -1648,7 +1718,23 @@ function WhatsAppPageContent() {
 
             <div className={styles.listHeading}>
               <h3>Conexões por QR Code <span>{qrConnections.length}</span></h3>
-              <p role="status">{loading ? "Consultando conexões…" : `${onlineCount} ${onlineCount === 1 ? "conectada" : "conectadas"} de ${qrConnections.length}`} · atualização automática</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <p role="status">{loading ? "Consultando conexões…" : `${onlineCount} ${onlineCount === 1 ? "conectada" : "conectadas"} de ${qrConnections.length}`} · atualização automática</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() =>
+                    setPersonalDialogState({
+                      open: true,
+                      instanceName: qrConnections[0]?.instance_name ?? null,
+                    })
+                  }
+                  className={styles.secondaryAction}
+                >
+                  <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                  Exceções pessoais
+                </Button>
+              </div>
             </div>
 
             {loading ? (
@@ -1676,6 +1762,12 @@ function WhatsAppPageContent() {
 
                   // So mostra QR se nao esta online
                   const isOnline = connState === "open";
+                  const inboundMode: PersonalInboundMode =
+                    conn.inbound_mode === "personal_leads_only" || conn.is_personal_mode
+                      ? "personal_leads_only"
+                      : "open";
+                  const isPersonalMode = inboundMode === "personal_leads_only";
+                  const isSavingMode = Boolean(actionLoading[`${conn.instance_name}_inbound_mode`]);
 
                   return (
                     <Card key={conn.id} className={styles.connection}>
@@ -1683,9 +1775,16 @@ function WhatsAppPageContent() {
                         <div className={styles.identity}>
                           <Smartphone className="w-5 h-5" aria-hidden="true" />
                           <div>
-                            <CardTitle className={styles.connectionName}>
-                              {conn.instance_name.includes("_") ? conn.instance_name.split("_").slice(1).join("_") : conn.instance_name}
-                            </CardTitle>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <CardTitle className={styles.connectionName}>
+                                {conn.instance_name.includes("_") ? conn.instance_name.split("_").slice(1).join("_") : conn.instance_name}
+                              </CardTitle>
+                              {isPersonalMode && (
+                                <Badge className="border-emerald-500/35 bg-emerald-500/15 text-emerald-200 text-xs font-medium px-2 py-0.5">
+                                  Modo pessoal
+                                </Badge>
+                              )}
+                            </div>
                             <p>{owner?.replace("@s.whatsapp.net", "") || (isOnline ? "Número não informado" : "Nenhum número conectado")}</p>
                             {profileName && <p>{profileName}</p>}
                           </div>
@@ -1699,6 +1798,74 @@ function WhatsAppPageContent() {
                             onChange={e => updateAgentMapping(conn.instance_name, e.target.value)} className={styles.field}>
                             {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                           </select>
+                        </div>
+
+                        <div className="rounded-xl border border-[#303a32] bg-[#111a14] p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-[#cedbd1]">
+                              Modo do chip
+                            </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              onClick={() =>
+                                setPersonalDialogState({
+                                  open: true,
+                                  instanceName: conn.instance_name,
+                                })
+                              }
+                              className="min-h-11 px-2.5 text-xs font-medium text-[#6ee7b7] hover:bg-[#1e3829] hover:text-[#9ce9bc]"
+                            >
+                              Exceções pessoais
+                            </Button>
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label={`Modo do chip ${conn.instance_name}`}
+                            className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+                          >
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={inboundMode === "open"}
+                              disabled={isSavingMode}
+                              onClick={() =>
+                                void handleChangeInstanceInboundMode(conn.instance_name, "open").catch(() => {})
+                              }
+                              className={cn(
+                                "min-h-11 rounded-lg border px-3 py-2 text-xs font-medium text-left transition-colors cursor-pointer",
+                                inboundMode === "open"
+                                  ? "border-[#46584b] bg-[#222a24] text-[#edf2ee]"
+                                  : "border-[#303a32] bg-[#181d19] text-[#a5b1a8] hover:text-[#edf2ee]",
+                                isSavingMode && "opacity-60 cursor-not-allowed",
+                              )}
+                            >
+                              Atendimento aberto
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={inboundMode === "personal_leads_only"}
+                              disabled={isSavingMode}
+                              onClick={() =>
+                                void handleChangeInstanceInboundMode(conn.instance_name, "personal_leads_only").catch(() => {})
+                              }
+                              className={cn(
+                                "min-h-11 rounded-lg border px-3 py-2 text-xs font-medium text-left transition-colors cursor-pointer",
+                                inboundMode === "personal_leads_only"
+                                  ? "border-emerald-500/45 bg-[#1e3829] text-emerald-200"
+                                  : "border-[#303a32] bg-[#181d19] text-[#a5b1a8] hover:text-[#edf2ee]",
+                                isSavingMode && "opacity-60 cursor-not-allowed",
+                              )}
+                            >
+                              Modo pessoal
+                            </button>
+                          </div>
+                          {isPersonalMode && (
+                            <p className="text-xs text-emerald-200/90 leading-relaxed">
+                              Atende apenas leads salvos no CRM; contatos pessoais e grupos são ignorados em silêncio.
+                            </p>
+                          )}
                         </div>
                         {isOnline ? (
                           <div className={styles.connectedState} role="status"><CheckCircle2 className="w-5 h-5" aria-hidden="true" /><div><strong>WhatsApp conectado</strong><p>Conexão estabelecida com este número.</p></div></div>
@@ -1742,6 +1909,11 @@ function WhatsAppPageContent() {
                           <Button onClick={() => handleSyncPhotos(conn.instance_name)} variant="outline" disabled={actionLoading[`${conn.instance_name}_sync_photos`]} className={styles.secondaryAction}>
                             <User className="w-4 h-4" aria-hidden="true" /> {actionLoading[`${conn.instance_name}_sync_photos`] ? "Sincronizando…" : "Sincronizar fotos"}
                           </Button>
+                          {isPersonalMode && (
+                            <p className="col-span-full text-xs text-emerald-200/90 rounded-lg border border-emerald-500/25 bg-[#13261b] px-3 py-2 leading-relaxed">
+                              Chip em modo pessoal: a sincronização de fotos puxa apenas leads salvos no CRM.
+                            </p>
+                          )}
                           <Button onClick={() => handleRegisterWebhook(conn.instance_name)} disabled={actionLoading[`${conn.instance_name}_webhook`]} variant="outline" className={styles.secondaryAction}>
                             {actionLoading[`${conn.instance_name}_webhook`] ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />} Sincronizar webhook
                           </Button>
@@ -2166,6 +2338,60 @@ function WhatsAppPageContent() {
                 <X className="w-4 h-4" /> Fechar
               </Button>
             </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: Modo Pessoal e Exceções Pessoais */}
+      <Dialog
+        open={personalDialogState.open}
+        onOpenChange={(open) =>
+          !open && setPersonalDialogState({ open: false, instanceName: null })
+        }
+      >
+        <DialogContent className={styles.dialog}>
+          <div className={styles.dialogHeader}>
+            <ShieldCheck className="w-5 h-5" aria-hidden="true" />
+            <div className="flex-1 min-w-0">
+              <DialogTitle>
+                Modo pessoal e exceções
+                {personalDialogState.instanceName ? ` · ${personalDialogState.instanceName}` : ""}
+              </DialogTitle>
+              <DialogDescription>
+                Configure a proteção para números pessoais e gerencie os telefones da conta que nunca devem receber atendimento da IA.
+              </DialogDescription>
+            </div>
+          </div>
+          <div className={styles.dialogBody}>
+            {(() => {
+              const targetConn = connections.find(
+                (c) => c.instance_name === personalDialogState.instanceName,
+              );
+              const targetMode: PersonalInboundMode =
+                targetConn?.inbound_mode === "personal_leads_only" || targetConn?.is_personal_mode
+                  ? "personal_leads_only"
+                  : "open";
+              const targetSaving = personalDialogState.instanceName
+                ? Boolean(actionLoading[`${personalDialogState.instanceName}_inbound_mode`])
+                : false;
+
+              return (
+                <PersonalModePanel
+                  instanceName={personalDialogState.instanceName}
+                  inboundMode={targetMode}
+                  savingMode={targetSaving}
+                  onChangeInboundMode={
+                    personalDialogState.instanceName
+                      ? (nextMode) =>
+                          handleChangeInstanceInboundMode(
+                            personalDialogState.instanceName as string,
+                            nextMode,
+                          )
+                      : undefined
+                  }
+                />
+              );
+            })()}
           </div>
         </DialogContent>
       </Dialog>

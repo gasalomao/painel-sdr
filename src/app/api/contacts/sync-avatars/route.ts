@@ -4,6 +4,7 @@ import { requireClientId } from "@/lib/tenant";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { getPhotoJid } from "@/lib/whatsapp-photo-utils";
 import { PhotoError, refreshPhotos, resolvePhotoConnection } from "@/lib/whatsapp-photos";
+import { getInstanceInboundMode, normalizeInboundMode } from "@/lib/personal-mode";
 
 export const dynamic = "force-dynamic";
 const BATCH_SIZE = 40;
@@ -28,7 +29,31 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (!auth.ok) return auth.response;
     const input = parseInput(await req.json().catch(() => null));
     const connection = await resolvePhotoConnection(auth.clientId, input.instance);
-    if (input.scope !== "leads") {
+    const targetMode = await getInstanceInboundMode(connection.instance_name, auth.clientId);
+    let restrictedToLeads = targetMode === "personal_leads_only";
+
+    if (!restrictedToLeads && !input.instance) {
+      try {
+        const res = await supabaseAdmin
+          .from("channel_connections")
+          .select("instance_name, provider, status, inbound_mode")
+          .eq("client_id", auth.clientId);
+        const rows = !res?.error && Array.isArray(res?.data) ? res.data : [];
+        restrictedToLeads = rows.some((row) => {
+          const rec = row as { provider?: unknown; status?: unknown; inbound_mode?: unknown };
+          const provider = typeof rec.provider === "string" ? rec.provider.trim().toLowerCase() : "evolution";
+          const status = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "open";
+          const isWhatsApp = ["evolution", "evolution_v2", "evolution_go", "whatsapp_cloud"].includes(provider);
+          const isActive = status === "connected" || status === "open";
+          return isWhatsApp && isActive && normalizeInboundMode(rec.inbound_mode) === "personal_leads_only";
+        });
+      } catch {
+        // Fail-safe para ambientes sem coluna inbound_mode ou mocks parciais
+      }
+    }
+
+    const effectiveScope = restrictedToLeads || input.scope === "leads" ? "leads" : "contacts";
+    if (effectiveScope !== "leads") {
       const updated = await bulkSyncProfilePics(connection.instance_name, auth.clientId, { strict: true });
       return NextResponse.json({ success: true, updated, instance: connection.instance_name });
     }
@@ -57,6 +82,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       total: totalQuery.count ?? 0, upperId,
       nextCursor: !result.cancelled && (page.data?.length ?? 0) > BATCH_SIZE ? leads[leads.length - 1].id : null,
       instance: connection.instance_name,
+      ...(restrictedToLeads ? { restrictedToLeads: true } : {}),
     });
   } catch (error) {
     return NextResponse.json({ success: false, error: error instanceof PhotoError ? error.message : "Não foi possível sincronizar as fotos." }, { status: error instanceof PhotoError ? error.status : 500 });

@@ -31,6 +31,7 @@ import { toast } from "sonner";
 import { confirmAction } from "@/components/ui/confirm-dialog";
 import type { SplitIntensity } from "@/lib/agent-format";
 import { getPromptVariables } from "@/lib/template-vars";
+import { PersonalModePanel, type PersonalInboundMode } from "@/components/whatsapp/personal-mode-panel";
 
 // Rótulos da barra "Intensidade do picote" (1 = picota pouco · 5 = picota muito).
 const SPLIT_INTENSITY_LABELS: Record<SplitIntensity, string> = {
@@ -143,6 +144,9 @@ export type InfoTabProps = {
   defaultAiModel?: string | null;  // modelo padrão da conta definido pelo admin
   appUrl: string; setAppUrl: (v: string) => void;
   vinculoInstance: string; setVinculoInstance: (v: string) => void;
+  vinculoInboundMode?: PersonalInboundMode;
+  onChangeVinculoInboundMode?: (nextMode: PersonalInboundMode) => Promise<void> | void;
+  savingVinculoMode?: boolean;
   allInstances: string[];
   savingVinculo: boolean;
   onSaveVinculo: (instanceName: string) => void;
@@ -971,6 +975,13 @@ export function InfoTab(p: InfoTabProps) {
                 Cada agente usa <strong>uma</strong> instância WhatsApp e pode ter <strong>uma</strong> conta Instagram simultaneamente.
               </p>
             </div>
+
+            <PersonalModePanel
+              instanceName={p.vinculoInstance || null}
+              inboundMode={p.vinculoInboundMode ?? "open"}
+              onChangeInboundMode={p.onChangeVinculoInboundMode}
+              savingMode={p.savingVinculoMode}
+            />
           </div>
 
           {/* Sub-bloco Instagram DM (Progressive Disclosure quando ON) */}

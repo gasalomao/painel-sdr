@@ -41,6 +41,7 @@ const APPENDED_MIGRATIONS = [
   "039_saas_security_and_bugfixes.sql",
   "040_autonomous_closer_and_followup_hardening.sql",
   "041_lockdown_remaining_rls_and_actor_sessions.sql",
+  "042_personal_number_mode.sql",
 ];
 
 const normalizeEol = (text) => text.replace(/\r\n/g, "\n");

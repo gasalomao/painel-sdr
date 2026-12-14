@@ -6,6 +6,11 @@ import { assertTenantCanCreateInstance } from "@/lib/saas-limits";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import * as channel from "@/lib/channel";
 import { WHATSAPP_PROVIDERS, isInstagramProvider } from "@/lib/providers/types";
+import {
+  getEvolutionSettingsForMode,
+  getInstanceInboundMode,
+  type EvolutionV2Settings,
+} from "@/lib/personal-mode";
 import { reconcileWarmupIdentityByPhone } from "@/lib/warmup/warmup-phone-memory";
 import {
   ensureProxyForInstance,
@@ -444,6 +449,7 @@ export async function POST(req: NextRequest) {
         } catch { }
 
         console.log(`[WhatsApp/Connect] Solicitando conexão para: ${instanceName} (provider: ${providerType})`);
+        const inboundMode = await getInstanceInboundMode(instanceName, session.clientId);
 
         let qrCode: string | null = null;
         let pairingCode: string | null = null;
@@ -548,10 +554,11 @@ export async function POST(req: NextRequest) {
 
           try {
             if (matchedGoId) {
+              const goSettings = getEvolutionSettingsForMode(inboundMode, "evolution_go");
               await fetch(`${goUrl}/instance/${matchedGoId}/advanced-settings`, {
                 method: "PUT",
                 headers: instGoHeaders,
-                body: JSON.stringify({ alwaysOnline: true, readMessages: true, rejectCall: true, ignoreGroups: true, ignoreStatus: true }),
+                body: JSON.stringify(goSettings),
                 signal: AbortSignal.timeout(10_000),
               });
             }
@@ -595,6 +602,14 @@ export async function POST(req: NextRequest) {
               safePublicUrlForEnsure,
               beforeConnectHook,
             );
+            if (inboundMode === "personal_leads_only") {
+              await evolution
+                .setSettings(
+                  instanceName,
+                  getEvolutionSettingsForMode("personal_leads_only", "evolution") as EvolutionV2Settings,
+                )
+                .catch(() => null);
+            }
             qrCode = res.qrcode?.base64 || res.base64 || res.qrcode?.code || res.code || null;
             pairingCode = res.qrcode?.pairingCode || res.pairingCode || null;
           } catch (err: unknown) {
@@ -611,6 +626,14 @@ export async function POST(req: NextRequest) {
                   safePublicUrlForEnsure,
                   effectiveWebhookSecret && publicUrl ? applyPreservedWebhook : undefined,
                 );
+                if (inboundMode === "personal_leads_only") {
+                  await evolution
+                    .setSettings(
+                      instanceName,
+                      getEvolutionSettingsForMode("personal_leads_only", "evolution") as EvolutionV2Settings,
+                    )
+                    .catch(() => null);
+                }
                 qrCode = retryRes.qrcode?.base64 || retryRes.base64 || retryRes.qrcode?.code || retryRes.code || null;
                 pairingCode = retryRes.qrcode?.pairingCode || retryRes.pairingCode || null;
               } catch (retryErr: unknown) {

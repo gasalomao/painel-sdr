@@ -18,6 +18,12 @@ import { assertTenantCanCreateAgent, assertTenantCanCreateInstance } from "@/lib
 import { invalidateAgentConfigCache } from "@/lib/agent-config-cache";
 import { getChannelFamily, isInstagramProvider } from "@/lib/providers/types";
 import {
+  invalidateInstanceInboundModeCache,
+  normalizeInboundMode,
+  syncProviderPersonalModeSettings,
+  type InboundMode,
+} from "@/lib/personal-mode";
+import {
   buildSafeProxySummary,
   ensureProxyForInstance,
   retireInstanceProxyAsUsed,
@@ -34,7 +40,17 @@ type ConnectionRow = {
   agent_id?: number | null;
   created_at?: string | null;
   provider_config?: Record<string, unknown> | null;
+  inbound_mode?: unknown;
 };
+
+function isMissingInboundModeColumnError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = typeof rec.code === "string" ? rec.code : "";
+  if (code === "42703" || code === "PGRST204") return true;
+  const text = `${String(rec.message || "")} ${String(rec.details || "")}`.toLowerCase();
+  return text.includes("inbound_mode") && (text.includes("does not exist") || text.includes("could not find") || text.includes("schema cache"));
+}
 
 function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -57,6 +73,8 @@ function sanitizeConnection(row: ConnectionRow) {
       : "assisted_1click"
     : undefined;
 
+  const inboundMode = normalizeInboundMode(row.inbound_mode);
+
   return {
     ...(row.id ? { id: row.id } : {}),
     instance_name: row.instance_name,
@@ -66,6 +84,8 @@ function sanitizeConnection(row: ConnectionRow) {
     status: row.status ?? null,
     agent_id: row.agent_id ?? null,
     created_at: row.created_at ?? null,
+    inbound_mode: inboundMode,
+    is_personal_mode: inboundMode === "personal_leads_only",
     proxy_summary: isIg ? null : buildSafeProxySummary(cfg),
     ...(phoneNumberId ? { phone_number_id: phoneNumberId } : {}),
     ...(isIg
@@ -94,14 +114,22 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const channelFilter: "whatsapp" | "instagram" | "all" =
     channelParam === "whatsapp" || channelParam === "instagram" ? channelParam : "all";
 
-  let q = supabaseAdmin
-    .from("channel_connections")
-    .select("id, instance_name, client_id, provider, status, agent_id, created_at, provider_config")
-    .order("created_at", { ascending: true });
+  const buildConnectionsQuery = (withInboundMode: boolean) => {
+    let q = withInboundMode
+      ? supabaseAdmin!
+          .from("channel_connections")
+          .select("id, instance_name, client_id, provider, status, agent_id, created_at, provider_config, inbound_mode")
+          .order("created_at", { ascending: true })
+      : supabaseAdmin!
+          .from("channel_connections")
+          .select("id, instance_name, client_id, provider, status, agent_id, created_at, provider_config")
+          .order("created_at", { ascending: true });
 
-  if (forceTenant || !auth.isAdmin) {
-    q = q.eq("client_id", auth.clientId);
-  }
+    if (forceTenant || !auth.isAdmin) {
+      q = q.eq("client_id", auth.clientId);
+    }
+    return q;
+  };
 
   const agentsPromise = includeAgents
     ? supabaseAdmin
@@ -111,7 +139,14 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         .order("id", { ascending: true })
     : null;
 
-  const [{ data, error }, agentsRes] = await Promise.all([q, agentsPromise]);
+  const [connFirstRes, agentsRes] = await Promise.all([buildConnectionsQuery(true), agentsPromise]);
+  let data = connFirstRes.data;
+  let error = connFirstRes.error;
+  if (error && isMissingInboundModeColumnError(error)) {
+    const fallbackRes = await buildConnectionsQuery(false);
+    data = fallbackRes.data;
+    error = fallbackRes.error;
+  }
   if (error) return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
 
   const allRows = (data || []) as ConnectionRow[];
@@ -255,12 +290,28 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     return NextResponse.json({ ok: false, error: "instance_name obrigatório" }, { status: 400 });
   }
 
-  const { data: current, error: curErr } = await supabaseAdmin
-    .from("channel_connections")
-    .select("id, client_id, agent_id, status, provider, provider_config")
-    .eq("instance_name", instanceName)
-    .eq("client_id", auth.clientId)
-    .maybeSingle();
+  const loadCurrentConnection = async (withInboundMode: boolean) => {
+    if (withInboundMode) {
+      return supabaseAdmin!
+        .from("channel_connections")
+        .select("id, client_id, agent_id, status, provider, provider_config, inbound_mode")
+        .eq("instance_name", instanceName)
+        .eq("client_id", auth.clientId)
+        .maybeSingle();
+    }
+    return supabaseAdmin!
+      .from("channel_connections")
+      .select("id, client_id, agent_id, status, provider, provider_config")
+      .eq("instance_name", instanceName)
+      .eq("client_id", auth.clientId)
+      .maybeSingle();
+  };
+
+  let currentRes = await loadCurrentConnection(true);
+  if (currentRes.error && isMissingInboundModeColumnError(currentRes.error)) {
+    currentRes = await loadCurrentConnection(false);
+  }
+  const { data: current, error: curErr } = currentRes;
 
   if (curErr) {
     return NextResponse.json({ ok: false, error: curErr.message }, { status: 500 });
@@ -281,6 +332,21 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
 
   if (typeof body?.status === "string" && (body.status === "open" || body.status === "close")) {
     patch.status = body.status;
+  }
+
+  let hasInboundModePatch = false;
+  let nextInboundMode: InboundMode = "open";
+  if (body?.inbound_mode !== undefined) {
+    const rawMode = typeof body.inbound_mode === "string" ? body.inbound_mode.trim() : "";
+    if (rawMode !== "open" && rawMode !== "personal_leads_only") {
+      return NextResponse.json(
+        { ok: false, error: "inbound_mode inválido. Use 'open' ou 'personal_leads_only'." },
+        { status: 400 },
+      );
+    }
+    hasInboundModePatch = true;
+    nextInboundMode = normalizeInboundMode(rawMode);
+    patch.inbound_mode = nextInboundMode;
   }
 
   if (body?.agent_id !== undefined) {
@@ -323,6 +389,16 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
     .eq("client_id", auth.clientId);
 
   if (updErr) {
+    if (hasInboundModePatch && isMissingInboundModeColumnError(updErr)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          migrationRequired: true,
+          error: "A coluna inbound_mode ainda não existe no banco. Aplique a migration 042_personal_number_mode.sql.",
+        },
+        { status: 409 },
+      );
+    }
     return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
   }
 
@@ -355,14 +431,36 @@ export async function PATCH(req: NextRequest): Promise<NextResponse> {
   if (patch.agent_id !== undefined) {
     if (current.agent_id) invalidateAgentConfigCache(Number(current.agent_id));
     invalidateAgentConfigCache(Number(patch.agent_id));
+  } else if (hasInboundModePatch && current.agent_id) {
+    invalidateAgentConfigCache(Number(current.agent_id));
+  }
+
+  let providerSynced = false;
+  if (hasInboundModePatch) {
+    invalidateInstanceInboundModeCache(instanceName);
+    const typedCurrent = current as { provider?: string | null; provider_config?: Record<string, unknown> | null };
+    const syncRes = await syncProviderPersonalModeSettings({
+      instanceName,
+      provider: typedCurrent.provider ?? null,
+      inboundMode: nextInboundMode,
+      providerConfig: typedCurrent.provider_config ?? null,
+    }).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    providerSynced = Boolean(syncRes.ok);
   }
 
   const { provider_config: _hiddenCfg, ...publicPatch } = patch;
   void _hiddenCfg;
+  const updatedRow: ConnectionRow = {
+    ...(current as unknown as ConnectionRow),
+    ...patch,
+    instance_name: instanceName,
+  };
   return NextResponse.json({
     ok: true,
     instance_name: instanceName,
     ...publicPatch,
     ...(hasAutoProxyPatch ? { auto_proxy: nextAutoProxy } : {}),
+    instance: sanitizeConnection(updatedRow),
+    ...(hasInboundModePatch ? { providerSynced } : {}),
   });
 }

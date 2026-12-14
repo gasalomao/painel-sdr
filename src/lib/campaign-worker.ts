@@ -80,6 +80,7 @@ import {
   type ReserveSlotResult,
 } from "@/lib/warmup/chip-reputation-governor";
 import { loadMetaChipState, loadMetaChipStateMap } from "@/lib/warmup/meta-trust-engine";
+import { isPhoneExcludedForTenant } from "@/lib/personal-mode";
 
 export { isFranchiseLead };
 
@@ -2589,7 +2590,7 @@ export async function shouldSkipTargetAsFranchise(
   return { skip: false };
 }
 
-async function processNextTarget(campaignId: string): Promise<"continue" | "done" | "stopped" | "out_of_hours" | "too_soon" | "cold_cap_rest"> {
+export async function processNextTarget(campaignId: string): Promise<"continue" | "done" | "stopped" | "out_of_hours" | "too_soon" | "cold_cap_rest"> {
   // Re-fetch campaign (status pode ter mudado)
   const { data: c } = await supabase.from("campaigns").select("*").eq("id", campaignId).single();
   if (!c) return "stopped";
@@ -2843,6 +2844,22 @@ async function processNextTarget(campaignId: string): Promise<"continue" | "done
     return "continue";
   }
   const target = claimed;
+
+  // Blacklist de exceções pessoais do tenant (nunca disparar para contatos pessoais)
+  if (await isPhoneExcludedForTenant(clientId, target.remote_jid)) {
+    await supabase.from("campaign_targets").update({
+      status: "failed",
+      error_message: "Bloqueado na lista de exceções pessoais",
+      attempts: (target.attempts || 0) + 1,
+    }).eq("id", target.id);
+    await incrementCampaignCounter(campaignId, "failed_count", 1, false);
+    await addCampaignLog(
+      campaignId,
+      `⛔ Bloqueado ${target.remote_jid} — Bloqueado na lista de exceções pessoais`,
+      "warning",
+    );
+    return "continue";
+  }
 
   // Opt-out check (inclui variantes de 8/9º dígito BR) — lead pediu parar. Pula + loga. Anti-spam + LGPD.
   const optVariants = buildJidLookupVariants(target.remote_jid);

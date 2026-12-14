@@ -43,6 +43,7 @@ import {
 } from "@/components/instagram/types";
 
 import { AgentSwitcher } from "./_components/agent-switcher";
+import type { PersonalInboundMode } from "@/components/whatsapp/personal-mode-panel";
 import { SARAH_AUTONOMOUS_CLOSER_PROMPT, SARAH_MENTOR_2STEP_PROMPT } from "@/lib/mentor-presets";
 import {
   GENERIC_IDLE_FOLLOWUP_STRATEGY,
@@ -141,7 +142,9 @@ export default function AgentePage() {
 
   // ============= INSTÂNCIA VINCULADA =============
   const [vinculoInstance, setVinculoInstance] = useState("");
+  const [vinculoInboundMode, setVinculoInboundMode] = useState<PersonalInboundMode>("open");
   const [savingVinculo, setSavingVinculo] = useState(false);
+  const [savingVinculoMode, setSavingVinculoMode] = useState(false);
   const [allInstances, setAllInstances] = useState<string[]>([]);
 
   // ============= COMPORTAMENTO =============
@@ -531,6 +534,7 @@ export default function AgentePage() {
     knowledge?: Array<{ id: string; title: string; content?: string }>;
     stages?: Stage[];
     vinculoInstance?: string;
+    vinculoInboundMode?: PersonalInboundMode;
     publicUrl?: string;
     appUrl?: string;
   };
@@ -692,6 +696,9 @@ export default function AgentePage() {
     }
     setKnowledge(Array.isArray(payload?.knowledge) ? payload.knowledge : []);
     setVinculoInstance(payload?.vinculoInstance || "");
+    setVinculoInboundMode(
+      payload?.vinculoInboundMode === "personal_leads_only" ? "personal_leads_only" : "open",
+    );
     setStages(Array.isArray(payload?.stages) ? payload.stages : []);
 
     // Reset de rascunhos e estado efêmero do simulador ao trocar de agente
@@ -985,6 +992,20 @@ export default function AgentePage() {
         throw new Error(data?.error || "Erro ao atualizar vínculo da instância");
       }
 
+      if (!instanceName) {
+        setVinculoInboundMode("open");
+      } else if (data?.vinculoInboundMode === "personal_leads_only" || data?.vinculoInboundMode === "open") {
+        setVinculoInboundMode(data.vinculoInboundMode);
+      } else {
+        const curRes = await fetch(`/api/agent/settings?agent_id=${activeAgentId}`, { cache: "no-store" }).catch(() => null);
+        const curData = curRes ? await curRes.json().catch(() => null) : null;
+        if (curData?.vinculoInboundMode === "personal_leads_only" || curData?.vinculoInboundMode === "open") {
+          setVinculoInboundMode(curData.vinculoInboundMode);
+        } else {
+          setVinculoInboundMode("open");
+        }
+      }
+
       toast.success(
         instanceName
           ? `Instância WhatsApp "${instanceName}" vinculada ao agente.`
@@ -1001,6 +1022,48 @@ export default function AgentePage() {
       setSavingVinculo(false);
     }
   }, [activeAgentId, agentsList]);
+
+  const handleChangeVinculoInboundMode = useCallback(
+    async (nextMode: PersonalInboundMode) => {
+      if (!vinculoInstance) return;
+      const previous = vinculoInboundMode;
+      setVinculoInboundMode(nextMode);
+      setSavingVinculoMode(true);
+      try {
+        const res = await fetch("/api/instances", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            instance_name: vinculoInstance,
+            inbound_mode: nextMode,
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || data?.ok === false) {
+          setVinculoInboundMode(previous);
+          const msg = data?.error || "Não foi possível alterar o modo da instância.";
+          toast.error(msg);
+          throw new Error(msg);
+        }
+        toast.success(
+          nextMode === "personal_leads_only"
+            ? "Modo número pessoal ativado nesta instância."
+            : "Atendimento aberto ativado nesta instância.",
+        );
+      } catch (err) {
+        setVinculoInboundMode(previous);
+        if (err instanceof Error && err.message) {
+          throw err;
+        }
+        const msg = "Erro de rede ao alterar o modo da instância.";
+        toast.error(msg);
+        throw new Error(msg);
+      } finally {
+        setSavingVinculoMode(false);
+      }
+    },
+    [vinculoInstance, vinculoInboundMode],
+  );
 
   // Remove chaves legadas sem escopo de conta para impedir vazamento entre perfis no mesmo navegador.
   useEffect(() => {
@@ -2548,6 +2611,9 @@ export default function AgentePage() {
                 defaultAiModel={defaultAiModel}
                 appUrl={appUrl} setAppUrl={setAppUrl}
                 vinculoInstance={vinculoInstance} setVinculoInstance={setVinculoInstance}
+                vinculoInboundMode={vinculoInboundMode}
+                onChangeVinculoInboundMode={handleChangeVinculoInboundMode}
+                savingVinculoMode={savingVinculoMode}
                 allInstances={allInstances}
                 savingVinculo={savingVinculo}
                 onSaveVinculo={saveVinculoInstant}
