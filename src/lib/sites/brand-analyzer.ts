@@ -64,12 +64,35 @@ export interface BrandPaletteTokens {
   wcagAudit: BrandWcagAudit;
 }
 
+export type ImpeccableColorStrategy = "restrained" | "committed" | "full-palette" | "drenched";
+
+export const IMPECCABLE_COLOR_STRATEGIES: readonly ImpeccableColorStrategy[] = [
+  "restrained",
+  "committed",
+  "full-palette",
+  "drenched",
+] as const;
+
+export interface BrandColorStrategyGuidance {
+  strategies: ImpeccableColorStrategy[];
+  brandSwatches: string[];
+  themePreference: "auto" | "light" | "dark";
+  wcagMinimum: string;
+  note: string;
+}
+
 export interface BrandIdentityAnalysis {
   logo: DetectedBrandLogo;
   palette: BrandPaletteTokens;
   visionUsed: boolean;
   pixelInspectionUsed: boolean;
   swatches: string[];
+  /** Cores hex reais extraídas da logo e/ou fotos do estabelecimento (vazio quando apenas preset). */
+  brandSwatches: string[];
+  /** Estratégias de cor oficiais do Impeccable disponíveis para o Visual World escolhido. */
+  suggestedColorStrategies: ImpeccableColorStrategy[];
+  /** Guidance de cor: Impeccable escolhe a estratégia fiel ao Visual World respeitando WCAG AA e eventual themePreference explícito. */
+  colorGuidance: BrandColorStrategyGuidance;
 }
 
 export interface PhotoPixelInspection {
@@ -94,6 +117,8 @@ export interface AnalyzeBrandIdentityOptions {
   environmentLuminance?: number;
   /** Camada A já calculada (evita reabrir o Chromium). */
   pixelInspections?: PhotoPixelInspection[];
+  /** Preferência explícita de tema enviada pelo operador ("light" | "dark" | "auto"). */
+  themePreference?: "auto" | "light" | "dark";
   signal?: AbortSignal;
 }
 
@@ -816,9 +841,60 @@ async function callVision(
   return parsed;
 }
 
+export function buildBrandColorStrategyGuidance(params: {
+  swatches: string[];
+  logo: DetectedBrandLogo;
+  palette: BrandPaletteTokens;
+  themePreference?: "auto" | "light" | "dark";
+}): {
+  brandSwatches: string[];
+  suggestedColorStrategies: ImpeccableColorStrategy[];
+  colorGuidance: BrandColorStrategyGuidance;
+} {
+  const realSwatchesRaw: Array<string | null> = [
+    ...params.logo.dominantColors.map(normalizeHex),
+    ...params.swatches.map(normalizeHex),
+  ];
+  if (params.palette.source === "logo" || params.palette.source === "environment") {
+    realSwatchesRaw.push(normalizeHex(params.palette.seedHex), normalizeHex(params.palette.secondaryHex));
+  }
+  const brandSwatches = Array.from(
+    new Set(realSwatchesRaw.filter((hex): hex is string => Boolean(hex)))
+  ).slice(0, 6);
+
+  const suggestedColorStrategies: ImpeccableColorStrategy[] = [...IMPECCABLE_COLOR_STRATEGIES];
+  const explicitTheme: "auto" | "light" | "dark" =
+    params.themePreference === "light" || params.themePreference === "dark"
+      ? params.themePreference
+      : "auto";
+
+  const themeNote =
+    explicitTheme === "auto"
+      ? "Tema (light ou dark) é aberto: escolha a polaridade que melhor serve a cena física e o Visual World escolhidos."
+      : `O operador definiu explicitamente themePreference="${explicitTheme}": respeite o modo ${explicitTheme} no Visual World escolhido.`;
+
+  const swatchNote =
+    brandSwatches.length > 0
+      ? `Use os brandSwatches reais extraídos (${brandSwatches.join(", ")}) como âncora cromática autêntica.`
+      : "Nenhuma swatch dominante foi extraída de logo/fotos; derive uma paleta autoral coerente com o Visual World e o negócio.";
+
+  return {
+    brandSwatches,
+    suggestedColorStrategies,
+    colorGuidance: {
+      strategies: [...suggestedColorStrategies],
+      brandSwatches: [...brandSwatches],
+      themePreference: explicitTheme,
+      wcagMinimum: "WCAG AA (>= 4.5:1 texto normal, >= 3:1 texto grande)",
+      note: `O bloco palette é uma referência calibrada em OKLCH/WCAG AA, não uma camisa-de-força. O Impeccable pode escolher livremente a estratégia de cor mais fiel ao Visual World (${suggestedColorStrategies.join(", ")}), desde que mantenha contraste WCAG AA em todos os textos e botões. ${swatchNote} ${themeNote}`,
+    },
+  };
+}
+
 export async function analyzeBrandIdentity(opts: AnalyzeBrandIdentityOptions): Promise<BrandIdentityAnalysis> {
   const photos = opts.photos ?? [];
   const niche = opts.niche;
+  const themePreference = opts.themePreference;
   try {
     const prioritized = prioritizePhotos(photos);
     let pixels: PhotoPixelInspection[] = opts.pixelInspections ?? [];
@@ -894,14 +970,37 @@ export async function analyzeBrandIdentity(opts: AnalyzeBrandIdentityOptions): P
       ? { ...logo, treatment: resolveLogoTreatment(logo, mode) }
       : logo;
 
-    return { logo: finalLogo, palette, visionUsed, pixelInspectionUsed, swatches };
-  } catch {
+    const strategyGuidance = buildBrandColorStrategyGuidance({
+      swatches,
+      logo: finalLogo,
+      palette,
+      themePreference,
+    });
+
     return {
-      logo: rejectedLogo("analysis_error"),
-      palette: getCalibratedPresetPalette(niche),
+      logo: finalLogo,
+      palette,
+      visionUsed,
+      pixelInspectionUsed,
+      swatches,
+      ...strategyGuidance,
+    };
+  } catch {
+    const fallbackLogo = rejectedLogo("analysis_error");
+    const fallbackPalette = getCalibratedPresetPalette(niche);
+    const strategyGuidance = buildBrandColorStrategyGuidance({
+      swatches: [],
+      logo: fallbackLogo,
+      palette: fallbackPalette,
+      themePreference,
+    });
+    return {
+      logo: fallbackLogo,
+      palette: fallbackPalette,
       visionUsed: false,
       pixelInspectionUsed: false,
       swatches: [],
+      ...strategyGuidance,
     };
   }
 }

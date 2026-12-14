@@ -23,22 +23,30 @@ export type AiModel = {
   description?: string;
   provider?: "gemini" | "openrouter" | "gateway" | "combo" | "nvidia";
   supportsTools?: boolean;
+  supportsVision?: boolean;
   isFreeEndpoint?: boolean;
 };
 
 let CACHE: { models: AiModel[]; at: number } | null = null;
 const TTL = 5 * 60 * 1000; // 5 min
 
-export function useAiModels() {
+export function resetAiModelsCacheForTests() {
+  CACHE = null;
+}
+
+export function useAiModels(opts?: { enabled?: boolean }) {
+  const enabled = opts?.enabled ?? true;
   const [models, setModels] = useState<AiModel[]>(CACHE?.models || []);
-  const [loading, setLoading] = useState(!CACHE);
+  const [loading, setLoading] = useState(enabled && !CACHE);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     async function load() {
       if (CACHE && Date.now() - CACHE.at < TTL) {
         setModels(CACHE.models);
+        setLoading(false);
         return;
       }
       setLoading(true);
@@ -52,15 +60,16 @@ export function useAiModels() {
         } else {
           if (!cancelled) setError(j?.error || "Lista vazia");
         }
-      } catch (e: any) {
-        if (!cancelled) setError(e?.message || "Falha ao carregar modelos");
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : "Falha ao carregar modelos";
+        if (!cancelled) setError(msg);
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
     load();
     return () => { cancelled = true; };
-  }, []);
+  }, [enabled]);
 
-  return { models, loading, error };
+  return { models, loading: enabled ? loading : false, error };
 }

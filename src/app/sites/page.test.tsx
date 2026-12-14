@@ -5,6 +5,7 @@ const navState = vi.hoisted(() => ({
   push: vi.fn(),
   replace: vi.fn(),
   search: "",
+  useAiModelsSpy: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -18,46 +19,49 @@ vi.mock("sonner", () => ({
 }));
 
 vi.mock("@/hooks/use-ai-models", () => ({
-  useAiModels: () => ({
-    models: [
-      {
-        id: "openrouter:anthropic/claude-sonnet-4",
-        name: "Claude Sonnet 4",
-        provider: "openrouter",
-        supportsTools: true,
-        supportsVision: true,
-      },
-      {
-        id: "gemini-2.5-pro",
-        name: "Gemini 2.5 Pro",
-        provider: "gemini",
-        supportsTools: true,
-        supportsVision: true,
-      },
-      {
-        id: "openrouter:baidu/ernie-5.5-flash-preview:free",
-        name: "Ernie Preview",
-        provider: "openrouter",
-        supportsTools: true,
-        supportsVision: true,
-      },
-      {
-        id: "openrouter:meta/text-only-model",
-        name: "Text Only",
-        provider: "openrouter",
-        supportsTools: true,
-        supportsVision: false,
-      },
-      {
-        id: "gateway:deepseek-chat",
-        name: "DeepSeek Chat",
-        provider: "gateway",
-        supportsTools: true,
-      },
-    ],
-    loading: false,
-    error: null,
-  }),
+  useAiModels: (opts?: { enabled?: boolean }) => {
+    navState.useAiModelsSpy(opts);
+    return {
+      models: [
+        {
+          id: "openrouter:anthropic/claude-sonnet-4",
+          name: "Claude Sonnet 4",
+          provider: "openrouter",
+          supportsTools: true,
+          supportsVision: true,
+        },
+        {
+          id: "gemini-2.5-pro",
+          name: "Gemini 2.5 Pro",
+          provider: "gemini",
+          supportsTools: true,
+          supportsVision: true,
+        },
+        {
+          id: "openrouter:baidu/ernie-5.5-flash-preview:free",
+          name: "Ernie Preview",
+          provider: "openrouter",
+          supportsTools: true,
+          supportsVision: true,
+        },
+        {
+          id: "openrouter:meta/text-only-model",
+          name: "Text Only",
+          provider: "openrouter",
+          supportsTools: true,
+          supportsVision: false,
+        },
+        {
+          id: "gateway:deepseek-chat",
+          name: "DeepSeek Chat",
+          provider: "gateway",
+          supportsTools: true,
+        },
+      ],
+      loading: false,
+      error: null,
+    };
+  },
 }));
 
 import SitesPage from "./page";
@@ -158,6 +162,7 @@ const samplePreviewDetail = {
 beforeEach(() => {
   navState.push.mockReset();
   navState.replace.mockReset();
+  navState.useAiModelsSpy.mockReset();
   navState.search = "";
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
@@ -794,5 +799,412 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     expect(buildSelect.innerHTML).not.toContain("ernie-5.5");
     expect(buildSelect.innerHTML).not.toContain("text-only-model");
     expect(buildSelect.innerHTML).not.toContain("deepseek-chat");
+  });
+
+  it("seletor rápido de Modelo Geral faz lazy load de useAiModels, testa com role='general', cancela teste em voo ao trocar select e salva unificado", async () => {
+    let firstTestSignal: AbortSignal | null = null;
+    let testCalls = 0;
+    let persistedBuild = "openrouter:anthropic/claude-sonnet-4";
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/test-model" && init?.method === "POST") {
+        testCalls += 1;
+        if (testCalls === 1) {
+          firstTestSignal = (init.signal as AbortSignal | undefined) ?? null;
+          return new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }
+        return Response.json({
+          ok: true,
+          latencyMs: 420,
+          provider: "Gemini",
+          supportsTools: true,
+          supportsVision: true,
+        });
+      }
+      if (url === "/api/sites/settings" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body || "{}"));
+        persistedBuild = body.models?.autonomous_build_model ?? persistedBuild;
+        return Response.json({
+          ok: true,
+          models: {
+            autonomous_build_model: persistedBuild,
+            autonomous_repair_model: "",
+            autonomous_qa_model: "",
+          },
+          resolvedModels: {
+            build: persistedBuild,
+            repair: persistedBuild,
+            qa: persistedBuild,
+            providerLabel: "Gemini",
+            compatible: true,
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [samplePreviewItem],
+        total: 1,
+        counts: { all: 1, active: 0, ready: 1, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: {
+          build: persistedBuild,
+          repair: persistedBuild,
+          qa: persistedBuild,
+          configured: {
+            build: persistedBuild,
+            repair: "",
+            qa: "",
+          },
+          agentOverrides: [],
+          providerLabel: "OpenRouter",
+          compatible: true,
+        },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    expect(await screen.findByText("Clínica Sorriso Real")).toBeInTheDocument();
+
+    // No load inicial de /sites, nenhum componente pede /api/ai-models (lazy enabled: false)
+    expect(navState.useAiModelsSpy).toHaveBeenCalled();
+    expect(
+      navState.useAiModelsSpy.mock.calls.every(
+        ([opts]) => (opts as { enabled?: boolean } | undefined)?.enabled === false,
+      ),
+    ).toBe(true);
+
+    // Abre o popover no chip do topo
+    const triggerBtn = screen.getByRole("button", { name: /Alterar modelo geral de Sites IA/i });
+    expect(triggerBtn).toHaveTextContent("openrouter:anthropic/claude-sonnet-4");
+    fireEvent.click(triggerBtn);
+
+    // Ao abrir o popover, habilita carregamento lazy de useAiModels
+    await waitFor(() => {
+      expect(
+        navState.useAiModelsSpy.mock.calls.some(
+          ([opts]) => (opts as { enabled?: boolean } | undefined)?.enabled === true,
+        ),
+      ).toBe(true);
+    });
+
+    const unifySwitch = await screen.findByRole("switch", {
+      name: /Usar o mesmo para Build, Reparo e QA/i,
+    });
+    expect(unifySwitch).toBeChecked();
+
+    const modelSelect = screen.getByLabelText(/Modelo padrão/i);
+    expect(modelSelect.innerHTML).not.toContain("ernie-5.5");
+    expect(modelSelect.innerHTML).not.toContain("text-only-model");
+
+    // Seleciona novo modelo e inicia teste que fica pendente, depois troca o select para validar AbortController
+    fireEvent.change(modelSelect, { target: { value: "gemini-2.5-pro" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Testar$/i }));
+    await waitFor(() => expect(firstTestSignal).not.toBeNull());
+
+    fireEvent.change(modelSelect, { target: { value: "" } });
+    expect((firstTestSignal as AbortSignal | null)?.aborted).toBe(true);
+
+    // Seleciona novamente gemini-2.5-pro e conclui teste unificado (role: "general")
+    fireEvent.change(modelSelect, { target: { value: "gemini-2.5-pro" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Testar$/i }));
+
+    expect(await screen.findByText(/Tools ✓ · Visão ✓/i)).toBeInTheDocument();
+    expect(screen.getByText(/420ms/i)).toBeInTheDocument();
+
+    const testCall = fetchMock.mock.calls.filter(
+      ([url, init]) => url === "/api/sites/test-model" && init?.method === "POST",
+    )[1];
+    expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+      modelRef: "gemini-2.5-pro",
+      role: "general",
+    });
+
+    // Salvar unificado limpa repair/qa para ""
+    fireEvent.click(screen.getByRole("button", { name: /Aplicar como padrão geral/i }));
+
+    await waitFor(() => {
+      const patchCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/sites/settings" && init?.method === "PATCH",
+      );
+      expect(patchCall).toBeDefined();
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
+        models: {
+          autonomous_build_model: "gemini-2.5-pro",
+          autonomous_repair_model: "",
+          autonomous_qa_model: "",
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(triggerBtn).toHaveTextContent("gemini-2.5-pro");
+    });
+  });
+
+  it("seletor rápido exibe badge split, testa com role='build', preserva split ao salvar e permite limpar agentOverrides com Seguir global", async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/test-model" && init?.method === "POST") {
+        return Response.json({
+          ok: true,
+          latencyMs: 310,
+          provider: "OpenRouter",
+          supportsTools: true,
+          supportsVision: false,
+        });
+      }
+      if (url === "/api/sites/settings" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body || "{}"));
+        if (body.agentToggle) {
+          return Response.json({ ok: true });
+        }
+        return Response.json({
+          ok: true,
+          models: {
+            autonomous_build_model: "gemini-2.5-pro",
+            autonomous_repair_model: "",
+            autonomous_qa_model: "gemini-2.5-flash",
+          },
+          resolvedModels: {
+            build: "gemini-2.5-pro",
+            repair: "gemini-2.5-pro",
+            qa: "gemini-2.5-flash",
+            providerLabel: "Gemini",
+            compatible: true,
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [samplePreviewItem],
+        total: 1,
+        counts: { all: 1, active: 1, ready: 1, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: {
+          build: "openrouter:anthropic/claude-sonnet-4",
+          repair: "openrouter:anthropic/claude-sonnet-4",
+          qa: "gemini-2.5-flash",
+          configured: {
+            build: "openrouter:anthropic/claude-sonnet-4",
+            repair: "",
+            qa: "gemini-2.5-flash",
+          },
+          agentOverrides: [
+            {
+              agentId: 10,
+              name: "Sarah Closer",
+              buildModel: "gemini-2.5-pro",
+            },
+          ],
+          providerLabel: "OpenRouter",
+          compatible: true,
+        },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    expect(await screen.findByText("Clínica Sorriso Real")).toBeInTheDocument();
+
+    const triggerBtn = screen.getByRole("button", { name: /Alterar modelo geral de Sites IA/i });
+    expect(within(triggerBtn).getByText("split")).toBeInTheDocument();
+    expect(
+      within(triggerBtn).getByLabelText(/Há agente com modelo próprio diferente do global/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(triggerBtn);
+
+    const unifySwitch = await screen.findByRole("switch", {
+      name: /Usar o mesmo para Build, Reparo e QA/i,
+    });
+    expect(unifySwitch).not.toBeChecked();
+    expect(screen.getByText(/gemini-2\.5-flash/i)).toBeInTheDocument();
+    expect(screen.getByText("Vale para próximas gerações")).toBeInTheDocument();
+    expect(screen.getByText("Sarah Closer")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Abrir \/agente/i })).toHaveAttribute("href", "/agente");
+
+    // Testar com toggle desligado envia role: "build"
+    fireEvent.click(screen.getByRole("button", { name: /^Testar$/i }));
+    expect(await screen.findByText(/Tools ✓/i)).toBeInTheDocument();
+    const testCall = fetchMock.mock.calls.find(
+      ([url, init]) => url === "/api/sites/test-model" && init?.method === "POST",
+    );
+    expect(JSON.parse(String(testCall?.[1]?.body))).toEqual({
+      modelRef: "openrouter:anthropic/claude-sonnet-4",
+      role: "build",
+    });
+
+    // Clicar em "Seguir global" dispara PATCH agentToggle com sitePreviewBuildModel: ""
+    fireEvent.click(screen.getByRole("button", { name: /Seguir global/i }));
+    await waitFor(() => {
+      const toggleCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/settings" &&
+          init?.method === "PATCH" &&
+          Boolean(JSON.parse(String(init.body || "{}")).agentToggle),
+      );
+      expect(toggleCall).toBeDefined();
+      expect(JSON.parse(String(toggleCall?.[1]?.body))).toEqual({
+        agentToggle: { agentId: 10, sitePreviewBuildModel: "" },
+      });
+    });
+
+    // Salvar mantendo split envia apenas autonomous_build_model
+    fireEvent.change(screen.getByLabelText(/Modelo padrão/i), {
+      target: { value: "gemini-2.5-pro" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Aplicar como padrão geral/i }));
+
+    await waitFor(() => {
+      const saveCall = fetchMock.mock.calls.find(
+        ([url, init]) =>
+          url === "/api/sites/settings" &&
+          init?.method === "PATCH" &&
+          Boolean(JSON.parse(String(init.body || "{}")).models),
+      );
+      expect(saveCall).toBeDefined();
+      expect(JSON.parse(String(saveCall?.[1]?.body))).toEqual({
+        models: { autonomous_build_model: "gemini-2.5-pro" },
+      });
+    });
+  });
+
+  it("useAiModels({ enabled: false }) não dispara fetch('/api/ai-models') até enabled virar true", async () => {
+    const actualMod =
+      await vi.importActual<typeof import("@/hooks/use-ai-models")>("@/hooks/use-ai-models");
+    actualMod.resetAiModelsCacheForTests();
+
+    fetchMock.mockResolvedValue(
+      Response.json({
+        success: true,
+        models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "gemini" }],
+      }),
+    );
+
+    function Harness({ enabled }: { enabled: boolean }) {
+      const { models, loading } = actualMod.useAiModels({ enabled });
+      return (
+        <div>
+          <span data-testid="count">{models.length}</span>
+          <span data-testid="loading">{String(loading)}</span>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness enabled={false} />);
+    expect(screen.getByTestId("count")).toHaveTextContent("0");
+    expect(screen.getByTestId("loading")).toHaveTextContent("false");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    rerender(<Harness enabled={true} />);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/ai-models", { cache: "no-store" });
+      expect(screen.getByTestId("count")).toHaveTextContent("1");
+    });
+  });
+
+  it("oculta erro fantasma em prévias prontas/aguardando entrega na tabela e na gaveta, e exibe violações desktop/mobile/detector no QA", async () => {
+    const readyWithStaleError: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 91,
+      nomeNegocio: "Era do Gelo",
+      previaStatus: "PREVIA_PRONTA",
+      error: "Reprovado no QA: Desktop: qa-browser-failed",
+    };
+    const awaitingWithStaleError: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 92,
+      nomeNegocio: "Dra. Catarina",
+      previaStatus: "PREVIA_AGUARDANDO_ENTREGA",
+      error: "Timeout antigo fantasma",
+    };
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/91") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            id: 91,
+            nomeNegocio: "Era do Gelo",
+            previaStatus: "PREVIA_PRONTA",
+            targetUrl: null,
+            error: "Reprovado no QA: Desktop: qa-browser-failed",
+            qa: {
+              ...samplePreviewDetail.qa,
+              geometry: {
+                desktop: {
+                  viewport: "desktop",
+                  ok: false,
+                  violations: [
+                    { code: "stuck-invisible-content", message: "2 blocos presos em opacity: 0" },
+                  ],
+                },
+                mobile: {
+                  viewport: "mobile",
+                  ok: false,
+                  violations: [
+                    { code: "horizontal-overflow", message: "scrollWidth excedeu 390px" },
+                  ],
+                },
+              },
+              detector: {
+                clean: false,
+                issuesCount: 1,
+                findings: [
+                  {
+                    rule: "overused-font",
+                    severity: "warning",
+                    selector: "h1",
+                    message: "Fonte genérica detectada",
+                  },
+                ],
+              },
+            },
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [readyWithStaleError, awaitingWithStaleError],
+        total: 2,
+        counts: { all: 2, active: 0, ready: 1, awaitingDelivery: 1, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    expect(await screen.findByText("Era do Gelo")).toBeInTheDocument();
+    expect(screen.getByText("Dra. Catarina")).toBeInTheDocument();
+
+    // Nenhum erro fantasma na tabela para PREVIA_PRONTA ou PREVIA_AGUARDANDO_ENTREGA
+    expect(screen.queryByText(/qa-browser-failed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Timeout antigo fantasma/i)).not.toBeInTheDocument();
+
+    // Abre a gaveta para Era do Gelo
+    fireEvent.click(screen.getByRole("button", { name: "Era do Gelo" }));
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    // Erro fantasma oculto mesmo no fallback de visualização sem URL
+    expect(await drawer.findByText("Visualização direta indisponível")).toBeInTheDocument();
+    expect(drawer.queryByText(/qa-browser-failed/i)).not.toBeInTheDocument();
+
+    // Violações desktop, mobile e detector exibidas na seção Auditoria QA
+    expect(drawer.getByText("Violações Desktop (1)")).toBeInTheDocument();
+    expect(drawer.getByText("stuck-invisible-content")).toBeInTheDocument();
+    expect(drawer.getByText("Violações Mobile (1)")).toBeInTheDocument();
+    expect(drawer.getByText("horizontal-overflow")).toBeInTheDocument();
+    expect(drawer.getByText("Detector Impeccable (1)")).toBeInTheDocument();
+    expect(drawer.getByText("overused-font")).toBeInTheDocument();
   });
 });

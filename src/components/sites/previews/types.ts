@@ -163,6 +163,37 @@ export interface PreviewListItem {
   zipBytes: number | null;
 }
 
+export interface PreviewQaViolation {
+  code?: string;
+  message?: string;
+  selector?: string;
+}
+
+export interface PreviewQaViewportSummary {
+  viewport?: string;
+  ok?: boolean;
+  violations?: Array<PreviewQaViolation | string>;
+  brokenImages?: string[];
+  hasHorizontalOverflow?: boolean | null;
+}
+
+export interface PreviewQaDetectorFinding {
+  rule?: string;
+  code?: string;
+  severity?: string;
+  selector?: string;
+  message?: string;
+}
+
+export interface PreviewQaDetectorSummary {
+  clean?: boolean | null;
+  issuesCount?: number | null;
+  blockingIssues?: string[];
+  advisoryIssues?: string[];
+  issues?: string[];
+  findings?: PreviewQaDetectorFinding[];
+}
+
 export interface PreviewQaSummary {
   score: number | null;
   passed?: boolean | null;
@@ -176,6 +207,11 @@ export interface PreviewQaSummary {
   cssErrors?: string[];
   httpStatus?: number | null;
   responseTimeMs?: number | null;
+  geometry?: {
+    desktop?: PreviewQaViewportSummary | null;
+    mobile?: PreviewQaViewportSummary | null;
+  } | null;
+  detector?: PreviewQaDetectorSummary | null;
   critique?: {
     score?: number | null;
     summary?: string | null;
@@ -257,6 +293,18 @@ export interface SetupReadiness {
   hasVercelToken: boolean;
 }
 
+export interface ActiveModelsConfigured {
+  build: string;
+  repair: string;
+  qa: string;
+}
+
+export interface AgentModelOverride {
+  agentId: number;
+  name: string;
+  buildModel: string;
+}
+
 export interface PreviewsListResponse {
   ok: boolean;
   items: PreviewListItem[];
@@ -280,6 +328,8 @@ export interface PreviewsListResponse {
     buildModelRef?: string | null;
     repairModelRef?: string | null;
     qaModelRef?: string | null;
+    configured?: ActiveModelsConfigured | null;
+    agentOverrides?: AgentModelOverride[] | null;
     providerLabel?: string | null;
     compatible?: boolean;
     reason?: string | null;
@@ -353,6 +403,7 @@ export interface ModelTestResult {
   ok: boolean;
   latencyMs?: number;
   provider?: string;
+  modelUsed?: string;
   supportsVision?: boolean;
   supportsTools?: boolean;
   error?: string;

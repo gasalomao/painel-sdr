@@ -69,6 +69,15 @@ const VALID_STAGE_KEYS = new Set<PreviewStageKey>([
   "whatsapp_delivery",
 ]);
 
+const CLEAN_ERROR_PREVIA_STATUSES = new Set([
+  "PREVIA_PRONTA",
+  "PREVIA_AGUARDANDO_ENTREGA",
+  "PREVIA_ENVIADA",
+  "PREVIA_ENTREGUE",
+  "PREVIA_ACEITA_X1",
+  "REUNIAO_AGENDADA",
+]);
+
 const DETAIL_COLUMNS =
   "id, client_id, nome_negocio, ramo_negocio, telefone, remoteJid, endereco, maps_url, previa_status, link_previa, previa_qa_score, previa_qa_report, previa_error, previa_tentativas, previa_solicitada_em, previa_pronta_em, previa_ping_enviado_em, previa_link_enviado_em, previa_fup_3h_enviado_em, previa_fup_24h_enviado_em, reuniao_agendada_em, business_details, updated_at, created_at";
 
@@ -139,6 +148,43 @@ function sanitizeQaReport(
       }
     : null;
 
+  const rawDetector = asNullableRecord(rec.detector);
+  const detector = rawDetector
+    ? {
+        clean: typeof rawDetector.clean === "boolean" ? rawDetector.clean : null,
+        issuesCount:
+          typeof rawDetector.issuesCount === "number" && Number.isFinite(rawDetector.issuesCount)
+            ? rawDetector.issuesCount
+            : null,
+        blockingIssues: Array.isArray(rawDetector.blockingIssues)
+          ? rawDetector.blockingIssues.filter((s): s is string => typeof s === "string")
+          : Array.isArray(rawDetector.issues)
+            ? rawDetector.issues.filter((s): s is string => typeof s === "string")
+            : [],
+        advisoryIssues: Array.isArray(rawDetector.advisoryIssues)
+          ? rawDetector.advisoryIssues.filter((s): s is string => typeof s === "string")
+          : [],
+        findings: Array.isArray(rawDetector.findings)
+          ? rawDetector.findings
+              .map((entry) => {
+                const fRec = asNullableRecord(entry);
+                if (!fRec) return null;
+                const rule = nonEmptyString(fRec.rule) || nonEmptyString(fRec.code);
+                const message = nonEmptyString(fRec.message);
+                if (!rule && !message) return null;
+                return {
+                  rule: rule || "detector",
+                  ...(nonEmptyString(fRec.severity) ? { severity: nonEmptyString(fRec.severity) } : {}),
+                  ...(nonEmptyString(fRec.selector) ? { selector: nonEmptyString(fRec.selector) } : {}),
+                  message: message || rule,
+                };
+              })
+              .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+              .slice(0, 20)
+          : [],
+      }
+    : null;
+
   const score =
     typeof rec.score === "number" && Number.isFinite(rec.score)
       ? rec.score
@@ -152,6 +198,7 @@ function sanitizeQaReport(
     css: asNullableRecord(rec.css),
     geometry,
     critique,
+    ...(detector ? { detector } : {}),
     error: nonEmptyString(rec.error) || null,
   };
 }
@@ -374,6 +421,12 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
   const linkSentAt = nonEmptyString(row.previa_link_enviado_em) || null;
   const deliveredAt = linkSentAt || pingSentAt || nonEmptyString(job.deliveredAt) || null;
 
+  const previaStatus = nonEmptyString(row.previa_status) || null;
+  const errorMessage =
+    previaStatus && CLEAN_ERROR_PREVIA_STATUSES.has(previaStatus)
+      ? nonEmptyString(row.previa_error) || null
+      : nonEmptyString(row.previa_error) || nonEmptyString(job.last_error) || null;
+
   return jsonNoStore({
     ok: true,
     preview: {
@@ -382,7 +435,7 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       ramoNegocio: nonEmptyString(row.ramo_negocio),
       endereco: nonEmptyString(row.endereco) || null,
       mapsUrl: nonEmptyString(row.maps_url) || null,
-      previaStatus: nonEmptyString(row.previa_status) || null,
+      previaStatus,
       previewRetryAfter: nonEmptyString(bd.preview_retry_after) || null,
       isSyntheticLocal: nonEmptyString(row.remoteJid).toLowerCase().endsWith("@local"),
       runId: nonEmptyString(job.runId) || null,
@@ -426,7 +479,7 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       testMode: Boolean(job.testMode),
       origin: job.origin === "manual" ? "manual" : "whatsapp",
       modelUsed: nonEmptyString(job.modelUsed) || nonEmptyString(job.overrideModel) || null,
-      error: nonEmptyString(row.previa_error) || nonEmptyString(job.last_error) || null,
+      error: errorMessage,
     },
   });
 }

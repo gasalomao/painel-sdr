@@ -512,13 +512,21 @@ export function InfoTab(p: InfoTabProps) {
   const canUseSites = Boolean(p.canUseSites ?? isRealAdmin);
   const compatiblePreviewBuildModels = useMemo(
     () =>
-      p.modelOptions.filter(
-        (m) =>
-          m.id !== "gateway:deepseek-chat" &&
-          m.id !== "gateway:deepseek-reasoner" &&
-          !m.id.startsWith("gateway:deepseek-") &&
-          m.supportsTools !== false,
-      ),
+      p.modelOptions.filter((m) => {
+        const idLower = (m.id || "").trim().toLowerCase();
+        const rawLower = (m.rawId || "").trim().toLowerCase();
+        const isBroken =
+          idLower === "gateway:deepseek-chat" ||
+          idLower === "gateway:deepseek-reasoner" ||
+          idLower.startsWith("gateway:deepseek-") ||
+          idLower.includes("ds_internal") ||
+          idLower.includes("baidu/ernie-5.5-flash-preview") ||
+          idLower.includes("ernie-5.5") ||
+          rawLower.includes("baidu/ernie-5.5-flash-preview") ||
+          rawLower.includes("ernie-5.5");
+        const supportsVision = (m as GroupableModel & { supportsVision?: boolean }).supportsVision;
+        return !isBroken && m.supportsTools !== false && supportsVision !== false;
+      }),
     [p.modelOptions],
   );
   const promptVariables = getPromptVariables({

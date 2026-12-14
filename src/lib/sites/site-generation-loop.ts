@@ -1,8 +1,8 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
-import * as os from "node:os";
 import * as path from "node:path";
+import postcss from "postcss";
 import {
   runOpenCodeHeadless,
   type OpenCodeRunOptions,
@@ -10,13 +10,30 @@ import {
   type OpenCodeTokenUsage,
   type SiteBuildStage,
 } from "./opencode-runner";
-import { detectImpeccableAntiPatterns, type ImpeccableDetectResult } from "./impeccable-detector";
 import {
-  QA_VIEWPORTS,
+  detectImpeccableAntiPatterns,
+  runImpeccableFirstViewport,
+  validateHtmlCss,
+  type ImpeccableDetectResult,
+} from "./impeccable-detector";
+import {
+  auditSingleViewportOnPage,
+  buildQaReportFromAudits,
+  closeBrowserWithTimeout,
+  critiqueWithVision,
+  failedAudit,
+  getBrowserMaxConcurrency,
   inspectLocalHtmlGeometry,
+  launchHardenedChromium,
+  withBrowserSemaphore,
   type GeometryViolation,
+  type HardenedChromiumLaunchResult,
+  type QaBrowserLike,
+  type QaPageLike,
   type QaViewport,
+  type TripleQAReport,
   type ViewportAudit,
+  type VisionCritiqueResult,
 } from "./qa-inspector";
 import {
   buildQualityCorrectionPrompt,
@@ -24,6 +41,12 @@ import {
   summarizeDetectorFindings,
   type QualityViolation,
 } from "./site-quality-gate";
+
+export { getBrowserMaxConcurrency, withBrowserSemaphore };
+
+export const DEFAULT_LOCAL_QA_MAX_LOOPS = 2;
+export const DEFAULT_LOCAL_BUILD_TIMEOUT_MS = 480_000;
+export const DEFAULT_LOCAL_REPAIR_TIMEOUT_MS = 180_000;
 
 export interface GenerateSiteOptions {
   /** Bridge interno OpenAI-compatible para o OpenCode CLI. */
@@ -39,9 +62,20 @@ export interface GenerateSiteOptions {
   learnedDesignGuidelines?: string;
   /** Folhas de contato explícitas para envio ao OpenCode. */
   contactSheets?: string[];
-  /** Tentativas extras de correção. Default: 3 (env SITE_QA_MAX_LOOPS). */
+  /** Tentativas extras de correção cirúrgica. Default: 2 (env SITE_QA_MAX_LOOPS). */
   maxLoops?: number;
+  /** Timeout genérico opcional (sobrescreve build e repair quando informado). */
   timeoutMs?: number;
+  /** Timeout dedicado do build (default: OPENCODE_BUILD_TIMEOUT_MS || 480_000). */
+  buildTimeoutMs?: number;
+  /** Timeout dedicado do repair cirúrgico (default: OPENCODE_REPAIR_TIMEOUT_MS || 180_000). */
+  repairTimeoutMs?: number;
+  /** Modelo usado na crítica visual local (Desktop + Mobile). */
+  qaModelRef?: string;
+  /** Ativa crítica visual local (Desktop + Mobile) 1× antes do deploy. Default: Boolean(qaModelRef). */
+  enableVisionCritique?: boolean;
+  /** Sessão Chromium customizada (útil para testes). */
+  browserSession?: QaBrowserSession;
   /** Sinal de abortamento externo para interromper OpenCode e encerrar o loop imediatamente. */
   signal?: AbortSignal;
   onLog?: (line: string) => void;
@@ -53,7 +87,9 @@ export interface SiteQualityEvaluation {
   violations: QualityViolation[];
   detector: ImpeccableDetectResult;
   cssValid: boolean;
+  cssErrors?: string[];
   geometryPassed: boolean;
+  audits?: ViewportAudit[];
 }
 
 export interface GenerateSiteResult {
@@ -64,28 +100,22 @@ export interface GenerateSiteResult {
   detector?: ImpeccableDetectResult;
   run: OpenCodeRunResult;
   usage?: OpenCodeTokenUsage & { model?: string };
+  /** Crítica visual local (Desktop + Mobile) quando habilitada. */
+  visionCritique?: VisionCritiqueResult;
+  /** Relatório consolidado do QA local pré-deploy (evita duplicar Puppeteer pós-deploy). */
+  localQaReport?: TripleQAReport;
+  /** True quando houve rollback para o melhor snapshot por regressão ou estagnação. */
+  rolledBack?: boolean;
 }
 
-export interface QaBrowserPage {
-  setViewport(viewport: {
-    width: number;
-    height: number;
-    isMobile: boolean;
-    hasTouch: boolean;
-    deviceScaleFactor: number;
-  }): Promise<void>;
-  goto(url: string, options: { waitUntil: string; timeout: number }): Promise<unknown>;
-  evaluate<T>(script: string): Promise<T>;
-  close(): Promise<void>;
-}
-
-export interface QaBrowserInstance {
-  newPage(): Promise<QaBrowserPage>;
-  close(): Promise<void>;
-}
+export type QaBrowserPage = QaPageLike;
+export type QaBrowserInstance = QaBrowserLike;
 
 export interface QaBrowserSession {
-  auditLocalHtml(htmlPath: string): Promise<ViewportAudit[]>;
+  auditLocalHtml(
+    htmlPath: string,
+    opts?: { captureScreenshots?: boolean; signal?: AbortSignal }
+  ): Promise<ViewportAudit[]>;
   close(): Promise<void>;
   getLaunchCount(): number;
 }
@@ -94,35 +124,9 @@ export interface EvaluateSiteQualityOptions {
   buildStage?: SiteBuildStage;
   browserSession?: QaBrowserSession;
   requireMapLinks?: boolean;
-}
-
-export function getBrowserMaxConcurrency(): number {
-  const parsed = Number.parseInt(process.env.BROWSER_MAX_CONCURRENCY || "1", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-}
-
-let activeBrowserTasks = 0;
-const browserWaitQueue: Array<() => void> = [];
-
-/**
- * Semáforo global de concorrência para avaliações Chromium (`BROWSER_MAX_CONCURRENCY`, padrão 1),
- * evitando picos de memória na VPS de 7.8 GB RAM.
- */
-export async function withBrowserSemaphore<T>(fn: () => Promise<T>): Promise<T> {
-  const limit = getBrowserMaxConcurrency();
-  if (activeBrowserTasks >= limit) {
-    await new Promise<void>((resolve) => {
-      browserWaitQueue.push(resolve);
-    });
-  }
-  activeBrowserTasks += 1;
-  try {
-    return await fn();
-  } finally {
-    activeBrowserTasks = Math.max(0, activeBrowserTasks - 1);
-    const next = browserWaitQueue.shift();
-    if (next) next();
-  }
+  captureScreenshots?: boolean;
+  runFirstViewport?: boolean;
+  signal?: AbortSignal;
 }
 
 const STATIC_MIME_TYPES: Record<string, string> = {
@@ -144,174 +148,105 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   ".otf": "font/otf",
 };
 
-function findChromeExecutable(): string | undefined {
-  if (process.env.PUPPETEER_EXECUTABLE_PATH && fsSync.existsSync(process.env.PUPPETEER_EXECUTABLE_PATH)) {
-    return process.env.PUPPETEER_EXECUTABLE_PATH;
-  }
-  if (os.platform() === "win32") {
-    const winPaths = [
-      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-      path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
-      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    ];
-    for (const p of winPaths) {
-      if (p && fsSync.existsSync(/*turbopackIgnore: true*/ p)) return p;
-    }
-  } else {
-    const linuxPaths = [
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-      "/usr/bin/google-chrome-stable",
-      "/usr/bin/google-chrome",
-    ];
-    for (const p of linuxPaths) {
-      if (p && fsSync.existsSync(/*turbopackIgnore: true*/ p)) return p;
-    }
-  }
-  return undefined;
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw || "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function buildGeometryEvalScript(vw: number, vh: number): string {
-  return `(() => {
-  var vw = ${vw}, vh = ${vh};
-  var violations = [];
-  function add(code, message) { if (violations.length < 40) violations.push({ code: code, message: message }); }
-  function num(value) { return parseFloat(value) || 0; }
-  function describe(el) {
-    var tag = el.tagName.toLowerCase();
-    var id = el.id ? "#" + el.id : "";
-    var cls = typeof el.className === "string" && el.className.trim()
-      ? "." + el.className.trim().split(/\\s+/).slice(0, 2).join(".")
-      : "";
-    return tag + id + cls;
-  }
-
-  var docWidth = document.documentElement ? document.documentElement.scrollWidth : 0;
-  if (docWidth > vw + 10) add("horizontal-overflow", "Largura do documento " + docWidth + "px excede a viewport " + vw + "px.");
-
-  if (document.body) {
-    var bodyStyle = getComputedStyle(document.body);
-    var bodyPad = Math.max(num(bodyStyle.paddingTop), num(bodyStyle.paddingRight), num(bodyStyle.paddingBottom), num(bodyStyle.paddingLeft));
-    if (bodyPad > 16) add("body-padding", "body com padding " + bodyStyle.padding + " (máximo aceitável: 16px).");
-    var bodyFont = num(bodyStyle.fontSize);
-    if (bodyFont > 0 && bodyFont < 12) add("tiny-text", "body com font-size " + bodyFont + "px (mínimo 12px).");
-    if (bodyFont > 24) add("oversized-text", "body com font-size " + bodyFont + "px (máximo 24px).");
-  }
-
-  var heavyText = [];
-  var textNodes = document.querySelectorAll("p,h1,h2,h3,h4,h5,h6,li,span,small,blockquote,figcaption,strong,em");
-  for (var i = 0; i < textNodes.length; i++) {
-    var el = textNodes[i];
-    if (!(el instanceof HTMLElement)) continue;
-    if (el.closest('[hidden],[aria-hidden="true"]')) continue;
-    if (el.offsetParent === null && getComputedStyle(el).position !== "fixed") continue;
-    var rect = el.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) continue;
-    var cs = getComputedStyle(el);
-    var pad = Math.max(num(cs.paddingTop), num(cs.paddingRight), num(cs.paddingBottom), num(cs.paddingLeft));
-    if (pad > 32) { heavyText.push(describe(el) + " (" + Math.round(pad) + "px)"); if (heavyText.length >= 5) break; }
-  }
-  if (heavyText.length > 0) add("text-padding", "Elementos de texto com padding > 32px: " + heavyText.join(", ") + ".");
-
-  var controls = document.querySelectorAll("a[href],button,[role=button],input[type=submit],summary");
-  for (var c = 0; c < controls.length; c++) {
-    var control = controls[c];
-    if (!(control instanceof HTMLElement)) continue;
-    var cr = control.getBoundingClientRect();
-    if (cr.width === 0 || cr.height === 0) continue;
-    var ccs = getComputedStyle(control);
-    var cpad = Math.max(num(ccs.paddingTop), num(ccs.paddingRight), num(ccs.paddingBottom), num(ccs.paddingLeft));
-    if (cpad > 48) add("control-padding", "Controle " + describe(control) + " com padding " + Math.round(cpad) + "px (máximo 48px).");
-    if (cr.height > Math.max(140, vh * 0.3)) add("oversized-control", "Controle " + describe(control) + " com " + Math.round(cr.width) + "x" + Math.round(cr.height) + "px.");
-  }
-
-  var brokenImages = [];
-  var images = document.querySelectorAll("img");
-  for (var m = 0; m < images.length; m++) {
-    var img = images[m];
-    var rawSrc = img.getAttribute("src") || "";
-    if (!rawSrc || rawSrc === "#") continue;
-    if (img.complete && img.naturalWidth === 0) brokenImages.push(img.src || rawSrc);
-  }
-  if (brokenImages.length > 0) add("broken-images", brokenImages.length + " imagem(ns) quebrada(s): " + brokenImages.slice(0, 3).join(", "));
-
-  var keyframes = 0;
-  var sheets = Array.from(document.styleSheets);
-  for (var s = 0; s < sheets.length; s++) {
-    try {
-      var rules = Array.from(sheets[s].cssRules);
-      for (var r = 0; r < rules.length; r++) { if (rules[r] instanceof CSSKeyframesRule) keyframes += 1; }
-    } catch (e) {}
-  }
-  if (keyframes === 0) add("missing-keyframes", "Nenhum @keyframes carregado na página.");
-
-  var outerHtml = document.documentElement ? document.documentElement.outerHTML : "";
-  if (outerHtml.indexOf("IntersectionObserver") === -1) add("missing-scroll-reveal", "Sem IntersectionObserver para revelação por scroll.");
-
-  var waLinks = [];
-  var anchors = document.querySelectorAll("a");
-  for (var a = 0; a < anchors.length; a++) {
-    var href = anchors[a].getAttribute("href") || "";
-    if (href.indexOf("wa.me") !== -1 || href.indexOf("whatsapp.com") !== -1) waLinks.push(href);
-  }
-
-  return {
-    violations: violations,
-    totalImages: images.length,
-    brokenImages: brokenImages,
-    whatsappLinks: waLinks,
-    hasHorizontalOverflow: docWidth > vw + 10,
-    title: document.title || "",
-    hasH1: document.querySelectorAll("h1").length > 0,
-    keyframes: keyframes
-  };
-})()`;
-}
-
-type EvaluatedGeometry = Omit<ViewportAudit, "viewport" | "ok" | "screenshotBase64">;
-
-async function defaultLaunchBrowser(): Promise<QaBrowserInstance | null> {
-  const executablePath = findChromeExecutable();
-  if (!executablePath) return null;
-
-  const puppeteerExtra = (await import("puppeteer-extra")).default;
-  const StealthPlugin = (await import("puppeteer-extra-plugin-stealth")).default;
-  puppeteerExtra.use(StealthPlugin());
-
-  const launched = await puppeteerExtra.launch({
-    headless: true,
-    executablePath,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-gpu",
-    ],
-  });
-  return launched as unknown as QaBrowserInstance;
+export function resolveLocalQaTimeouts(opts?: {
+  timeoutMs?: number;
+  buildTimeoutMs?: number;
+  repairTimeoutMs?: number;
+}): { buildTimeoutMs: number; repairTimeoutMs: number } {
+  const buildTimeoutMs =
+    opts?.buildTimeoutMs ??
+    opts?.timeoutMs ??
+    parsePositiveIntEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, DEFAULT_LOCAL_BUILD_TIMEOUT_MS);
+  const repairTimeoutMs =
+    opts?.repairTimeoutMs ??
+    opts?.timeoutMs ??
+    parsePositiveIntEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, DEFAULT_LOCAL_REPAIR_TIMEOUT_MS);
+  return { buildTimeoutMs, repairTimeoutMs };
 }
 
 /**
- * Cria uma sessão reutilizável de Chromium (1 única instância de browser/página
- * por loop QA) protegida pelo semáforo `BROWSER_MAX_CONCURRENCY`.
+ * Calcula peso agregado das violações para detectar regressão ou estagnação entre repairs.
+ */
+export function computeViolationWeight(violations: QualityViolation[]): number {
+  let total = 0;
+  for (const v of violations) {
+    const code = v.code || "";
+    if (code === "css-invalid" || code === "missing-index-html") {
+      total += 50;
+    } else if (
+      code.endsWith("-js-runtime-error") ||
+      code.endsWith("-stuck-invisible-content") ||
+      code.endsWith("-broken-images") ||
+      code.endsWith("-missing-hero-or-cta") ||
+      code.endsWith("-horizontal-overflow") ||
+      code.endsWith("-qa-browser-failed")
+    ) {
+      total += 10;
+    } else if (code === "impeccable-detector") {
+      const countMatch = v.message.match(/(\d+)\s+(?:anti-pattern|bloqueante)/i);
+      const count = countMatch ? Math.max(1, Number.parseInt(countMatch[1], 10)) : 1;
+      total += 5 + Math.min(15, count * 2);
+    } else if (
+      code === "banned-font" ||
+      code === "universal-padding" ||
+      code === "missing-real-photos" ||
+      code === "missing-noindex" ||
+      code === "unlocked-preview-form" ||
+      code === "preview-pricing-leak" ||
+      code === "missing-map-links" ||
+      code === "missing-interactive-modules" ||
+      code === "missing-reduced-motion" ||
+      code === "missing-motion"
+    ) {
+      total += 4;
+    } else if (code === "impeccable-skill-not-activated") {
+      total += 2;
+    } else {
+      total += 3;
+    }
+  }
+  return total;
+}
+
+function violationSignature(violations: QualityViolation[]): string {
+  return Array.from(new Set(violations.map((v) => v.code)))
+    .sort()
+    .join("|");
+}
+
+/**
+ * Cria uma sessão reutilizável de Chromium hardened (`puppeteer-core` puro, sem StealthPlugin,
+ * 1 única instância por loop QA) protegida pelo semáforo global `withBrowserSemaphore`.
  */
 export function createQaBrowserSession(
-  launchBrowser: () => Promise<QaBrowserInstance | null> = defaultLaunchBrowser
+  launchBrowser?: () => Promise<QaBrowserInstance | null>
 ): QaBrowserSession {
+  const isCustomLauncher = typeof launchBrowser === "function";
+  let hardenedHandle: HardenedChromiumLaunchResult | null = null;
   let browser: QaBrowserInstance | null = null;
   let page: QaBrowserPage | null = null;
   let launchCount = 0;
 
-  const ensurePage = async (): Promise<QaBrowserPage | null> => {
+  const ensurePage = async (signal?: AbortSignal): Promise<QaBrowserPage | null> => {
+    signal?.throwIfAborted();
     if (!browser) {
-      browser = await launchBrowser();
-      if (!browser) return null;
+      if (isCustomLauncher) {
+        browser = await launchBrowser();
+        if (!browser) return null;
+      } else {
+        hardenedHandle = await launchHardenedChromium({ signal });
+        browser = hardenedHandle.browser;
+      }
       launchCount += 1;
     }
     if (!page) {
       page = await browser.newPage();
+      page.setDefaultTimeout?.(20_000);
     }
     return page;
   };
@@ -321,15 +256,23 @@ export function createQaBrowserSession(
       await page.close().catch(() => {});
       page = null;
     }
-    if (browser) {
-      await browser.close().catch(() => {});
+    if (hardenedHandle) {
+      await hardenedHandle.close().catch(() => {});
+      hardenedHandle = null;
+      browser = null;
+    } else if (browser) {
+      await closeBrowserWithTimeout(browser, 5_000);
       browser = null;
     }
   };
 
   return {
     getLaunchCount: () => launchCount,
-    async auditLocalHtml(htmlPath: string): Promise<ViewportAudit[]> {
+    async auditLocalHtml(
+      htmlPath: string,
+      opts?: { captureScreenshots?: boolean; signal?: AbortSignal }
+    ): Promise<ViewportAudit[]> {
+      opts?.signal?.throwIfAborted();
       const resolvedEntry = path.resolve(htmlPath);
       const baseDir = path.dirname(resolvedEntry);
       const entryName = path.basename(resolvedEntry);
@@ -372,39 +315,46 @@ export function createQaBrowserSession(
       try {
         const address = server.address();
         const port = typeof address === "object" && address ? address.port : 0;
-        if (!port) return [];
+        if (!port) {
+          return [
+            failedAudit("desktop", "Servidor HTTP local não atribuiu porta."),
+            failedAudit("mobile", "Servidor HTTP local não atribuiu porta."),
+          ];
+        }
         const targetUrl = `http://127.0.0.1:${port}/${encodeURIComponent(entryName)}`;
 
         return await withBrowserSemaphore(async () => {
           try {
-            const activePage = await ensurePage();
-            if (!activePage) return [];
+            const activePage = await ensurePage(opts?.signal);
+            if (!activePage) {
+              // Launcher customizado retornando null em testes offline mantém []
+              return [];
+            }
 
             const audits: ViewportAudit[] = [];
             for (const viewport of ["desktop", "mobile"] as QaViewport[]) {
-              const spec = QA_VIEWPORTS[viewport];
-              await activePage.setViewport({
-                width: spec.width,
-                height: spec.height,
-                isMobile: spec.isMobile,
-                hasTouch: spec.hasTouch,
-                deviceScaleFactor: 1,
+              opts?.signal?.throwIfAborted();
+              const audit = await auditSingleViewportOnPage(activePage, targetUrl, viewport, {
+                captureScreenshot: opts?.captureScreenshots === true,
+                signal: opts?.signal,
               });
-              await activePage.goto(targetUrl, { waitUntil: "networkidle2", timeout: 25_000 });
-              const result = await activePage.evaluate<EvaluatedGeometry>(
-                buildGeometryEvalScript(spec.width, spec.height)
-              );
-              audits.push({
-                viewport,
-                ok: result.violations.length === 0,
-                ...result,
-              });
+              audits.push(audit);
             }
-            await activePage.goto("about:blank", { waitUntil: "load", timeout: 5_000 }).catch(() => {});
+            await activePage
+              .goto("about:blank", { waitUntil: "domcontentloaded", timeout: 5_000 })
+              .catch(() => {});
             return audits;
-          } catch {
+          } catch (err) {
             await resetInstance();
-            return [];
+            if (opts?.signal?.aborted) {
+              throw err;
+            }
+            const reason =
+              err instanceof Error ? err.message : typeof err === "string" ? err : "Falha no Chromium local";
+            return [
+              failedAudit("desktop", `Falha na inspeção Chromium local (desktop): ${reason}`),
+              failedAudit("mobile", `Falha na inspeção Chromium local (mobile): ${reason}`),
+            ];
           }
         });
       } finally {
@@ -461,9 +411,124 @@ async function detectBriefLocationData(workspaceDir: string): Promise<boolean> {
 }
 
 /**
+ * Gera um `DESIGN.md` leve resumindo os tokens reais (`:root` CSS custom properties),
+ * fontes carregadas e estrutura de seções do `index.html` aprovado (para futuras edições pós-venda).
+ */
+export function generateApprovedDesignMdFromHtml(
+  html: string,
+  opts?: { leadName?: string; niche?: string }
+): string {
+  const css = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi))
+    .map((m) => m[1])
+    .join("\n");
+
+  const rootTokens: Array<[string, string]> = [];
+  const declaredFonts = new Set<string>();
+
+  try {
+    const root = postcss.parse(css);
+    root.walkRules((rule) => {
+      const isRoot = /:root\b/i.test(rule.selector);
+      rule.walkDecls((decl) => {
+        if (isRoot && decl.prop.startsWith("--") && rootTokens.length < 40) {
+          rootTokens.push([decl.prop, decl.value.trim()]);
+        }
+        if (decl.prop.toLowerCase() === "font-family") {
+          const primary = decl.value.split(",")[0]?.replace(/^["']+|["']+$/g, "").trim();
+          if (primary && !/^var\(/i.test(primary)) {
+            declaredFonts.add(primary);
+          }
+        }
+      });
+    });
+  } catch {
+    // fallback silencioso caso CSS esteja vazio
+  }
+
+  const fontLinks = Array.from(
+    html.matchAll(/<link\b[^>]*href=["'](https:\/\/fonts\.googleapis\.com\/[^"']+)["'][^>]*>/gi)
+  ).map((m) => m[1]);
+
+  const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const sectionIds = Array.from(html.matchAll(/<section\b[^>]*\bid=["']([^"']+)["']/gi)).map((m) => m[1]);
+
+  const title = opts?.leadName ? `DESIGN.md — ${opts.leadName}` : "DESIGN.md — Sistema Visual Aprovado";
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    "> Gerado automaticamente após aprovação do QA V3 a partir dos tokens reais do `index.html`.",
+    "> Use este documento como autoridade visual em edições pós-venda para preservar a identidade aprovada.",
+    "",
+  ];
+
+  if (opts?.niche) {
+    lines.push(`- **Nicho:** ${opts.niche}`);
+  }
+  if (h1Match) {
+    lines.push(`- **Headline principal (H1):** ${h1Match.slice(0, 140)}`);
+  }
+  if (sectionIds.length > 0) {
+    lines.push(`- **Seções principais:** ${sectionIds.slice(0, 12).join(", ")}`);
+  }
+
+  lines.push("", "## Tipografia");
+  if (declaredFonts.size > 0) {
+    for (const font of declaredFonts) {
+      lines.push(`- \`${font}\``);
+    }
+  } else {
+    lines.push("- Tipografia herdada das variáveis CSS abaixo.");
+  }
+  if (fontLinks.length > 0) {
+    lines.push("", "### Fontes importadas");
+    for (const link of Array.from(new Set(fontLinks))) {
+      lines.push(`- ${link}`);
+    }
+  }
+
+  lines.push("", "## Tokens CSS (`:root`)");
+  if (rootTokens.length > 0) {
+    lines.push("```css", ":root {");
+    for (const [k, v] of rootTokens) {
+      lines.push(`  ${k}: ${v};`);
+    }
+    lines.push("}", "```");
+  } else {
+    lines.push("- Sem variáveis `:root` explícitas no bloco `<style>`.");
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+/**
+ * Pós-aprovação: se o workspace ainda não tiver `DESIGN.md`, grava um `DESIGN.md` leve
+ * resumindo os tokens e fontes reais do `index.html` aprovado.
+ */
+export async function writeApprovedDesignMdIfMissing(
+  workspaceDir: string,
+  opts?: { leadName?: string; niche?: string }
+): Promise<boolean> {
+  const designMdPath = path.join(workspaceDir, "DESIGN.md");
+  const alreadyExists = await fs
+    .stat(designMdPath)
+    .then((s) => s.isFile() && s.size > 0)
+    .catch(() => false);
+  if (alreadyExists) return false;
+
+  const htmlPath = path.join(workspaceDir, "index.html");
+  const html = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+  if (!html) return false;
+
+  const content = generateApprovedDesignMdFromHtml(html, opts);
+  await fs.writeFile(designMdPath, content, "utf-8");
+  return true;
+}
+
+/**
  * Camadas 1 + 2 + 3 sobre o index.html local (antes de qualquer deploy):
- * detector oficial, scanner estático (sintaxe CSS + movimento + estágio + interatividade + fotos em CSS/JS)
- * e geometria real em Chromium protegido por semáforo.
+ * detector oficial (`--json`), scanner estático e geometria real em Chromium hardened
+ * (Desktop 1440×900 + Mobile 390×844) protegido pelo semáforo global.
  */
 export async function evaluateSiteQuality(
   workspaceDir: string,
@@ -482,11 +547,23 @@ export async function evaluateSiteQuality(
         clean: false,
         issuesCount: 1,
         blockingIssues: 1,
+        advisoryIssues: 0,
         issues: ["missing-index-html"],
+        findings: [
+          {
+            rule: "missing-index-html",
+            severity: "error",
+            selector: htmlPath,
+            message: "index.html ausente",
+            advisory: false,
+          },
+        ],
         rawOutput: "index.html ausente",
       },
       cssValid: false,
+      cssErrors: ["index.html ausente"],
       geometryPassed: false,
+      audits: [],
     };
   }
 
@@ -504,6 +581,15 @@ export async function evaluateSiteQuality(
   }
 
   const detector = await detectImpeccableAntiPatterns(htmlPath);
+  if (options.runFirstViewport) {
+    await runImpeccableFirstViewport(
+      htmlPath,
+      path.join(workspaceDir, ".impeccable", "first-viewport"),
+      { signal: options.signal }
+    ).catch(() => null);
+  }
+
+  const cssValidation = validateHtmlCss(html);
   const staticViolations = scanHtmlStatic(html, {
     requirePhotos: photosCount > 0,
     availablePhotosCount: photosCount,
@@ -514,9 +600,16 @@ export async function evaluateSiteQuality(
     extraSources,
   });
 
+  // Note: `inspectLocalHtmlGeometry` -> `auditViewports` já adquire `withBrowserSemaphore` (sem deadlock!).
   const audits = options.browserSession
-    ? await options.browserSession.auditLocalHtml(htmlPath)
-    : await withBrowserSemaphore(() => inspectLocalHtmlGeometry(htmlPath));
+    ? await options.browserSession.auditLocalHtml(htmlPath, {
+        captureScreenshots: options.captureScreenshots,
+        signal: options.signal,
+      })
+    : await inspectLocalHtmlGeometry(htmlPath, options.signal, {
+        captureScreenshots: options.captureScreenshots,
+      });
+
   const geometryViolations: QualityViolation[] = audits.flatMap((audit: ViewportAudit) =>
     audit.violations.map((violation: GeometryViolation) => ({
       code: `geometry-${audit.viewport}-${violation.code}`,
@@ -524,21 +617,26 @@ export async function evaluateSiteQuality(
     }))
   );
 
-  const detectorDetails = summarizeDetectorFindings(detector.rawOutput);
-  const detectorViolations: QualityViolation[] = detector.blockingIssues > 0
-    ? [
-        {
-          code: "impeccable-detector",
-          message: `Detector oficial Impeccable: ${detector.issuesCount} anti-pattern(s) — ${detector.issues.join(", ")}${detectorDetails ? `\n${detectorDetails}` : ""}`,
-        },
-      ]
-    : [];
+  const detectorDetails = summarizeDetectorFindings(
+    detector.findings.length > 0 ? detector.findings : detector.rawOutput
+  );
+  const detectorViolations: QualityViolation[] =
+    detector.blockingIssues > 0
+      ? [
+          {
+            code: "impeccable-detector",
+            message: `Detector oficial Impeccable: ${detector.blockingIssues} bloqueante(s) (${detector.advisoryIssues} advisory) — ${detector.issues.join(", ")}${detectorDetails ? `\n${detectorDetails}` : ""}`,
+          },
+        ]
+      : [];
 
   return {
     violations: [...detectorViolations, ...staticViolations, ...geometryViolations],
     detector,
-    cssValid: !staticViolations.some((v) => v.code === "css-invalid"),
+    cssValid: cssValidation.valid,
+    cssErrors: cssValidation.errors,
     geometryPassed: geometryViolations.length === 0,
+    audits,
   };
 }
 
@@ -559,16 +657,96 @@ function makeAbortedOpenCodeRun(reason?: unknown): OpenCodeRunResult {
   };
 }
 
+function buildLocalReportFromEvaluation(
+  evaluation: SiteQualityEvaluation,
+  critique?: VisionCritiqueResult
+): TripleQAReport {
+  const desktop =
+    evaluation.audits?.find((a) => a.viewport === "desktop") ?? {
+      viewport: "desktop" as const,
+      ok: evaluation.geometryPassed,
+      violations: [],
+      totalImages: 0,
+      brokenImages: [],
+      whatsappLinks: [],
+      hasHorizontalOverflow: false,
+      title: "",
+      hasH1: true,
+      keyframes: 0,
+    };
+  const mobile =
+    evaluation.audits?.find((a) => a.viewport === "mobile") ?? {
+      viewport: "mobile" as const,
+      ok: evaluation.geometryPassed,
+      violations: [],
+      totalImages: 0,
+      brokenImages: [],
+      whatsappLinks: [],
+      hasHorizontalOverflow: false,
+      title: "",
+      hasH1: true,
+      keyframes: 0,
+    };
+
+  const effectiveCritique: VisionCritiqueResult = critique ?? {
+    score: evaluation.violations.length === 0 ? 85 : 0,
+    strengths: evaluation.violations.length === 0 ? ["Gate local (detector, CSS e geometria Desktop/Mobile) aprovado."] : [],
+    weaknesses: evaluation.violations.map((v) => `[${v.code}] ${v.message}`).slice(0, 5),
+    summary:
+      evaluation.violations.length === 0
+        ? "Site aprovado no QA local (sem crítica Vision configurada)."
+        : "Site reprovado no gate local.",
+  };
+
+  return buildQaReportFromAudits({
+    http: { status: 200, responseTimeMs: 0, ok: true },
+    css: { valid: evaluation.cssValid, errors: evaluation.cssErrors ?? [] },
+    desktop,
+    mobile,
+    critique: effectiveCritique,
+    browserFailed:
+      desktop.violations.some((v) => v.code === "qa-browser-failed") ||
+      mobile.violations.some((v) => v.code === "qa-browser-failed"),
+  });
+}
+
+function buildVisionViolation(critique: VisionCritiqueResult): QualityViolation {
+  const details = [
+    `Nota visual ${critique.score}/100 (< 75)`,
+    typeof critique.designSpecificityScore === "number"
+      ? `Especificidade de design: ${critique.designSpecificityScore}/100 (${critique.designSpecificityVerdict || "avaliado"})`
+      : null,
+    critique.summary,
+    ...(critique.weaknesses || []).slice(0, 4),
+  ]
+    .filter(Boolean)
+    .join(" | ");
+  return {
+    code: "vision-critique",
+    message: details,
+  };
+}
+
 /**
- * Gera o site e, se o gate reprovar, reexecuta o OpenCode com a lista de
- * violações antes de liberar o deploy. Deploy só acontece com `success: true`.
+ * Gera o site e, se o gate local reprovar, executa até `maxLoops` (padrão 2) reparos cirúrgicos
+ * com proteção anti-regressão/estagnação via snapshot `index.html.prev` + rollback,
+ * crítica visual local 1× (Desktop + Mobile) antes do deploy e geração pós-aprovação de `DESIGN.md`.
  */
 export async function generateSiteWithAutoCorrection(
   opts: GenerateSiteOptions
 ): Promise<GenerateSiteResult> {
   const envLoops = Number.parseInt(process.env.SITE_QA_MAX_LOOPS || "", 10);
-  const maxLoops = Math.max(0, opts.maxLoops ?? (Number.isFinite(envLoops) ? envLoops : 3));
+  const maxLoops = Math.max(
+    0,
+    opts.maxLoops ?? (Number.isFinite(envLoops) && envLoops >= 0 ? envLoops : DEFAULT_LOCAL_QA_MAX_LOOPS)
+  );
   const buildStage = opts.buildStage ?? "preview";
+  const shouldRunVision = opts.enableVisionCritique ?? Boolean(opts.qaModelRef);
+  const { buildTimeoutMs, repairTimeoutMs } = resolveLocalQaTimeouts({
+    timeoutMs: opts.timeoutMs,
+    buildTimeoutMs: opts.buildTimeoutMs,
+    repairTimeoutMs: opts.repairTimeoutMs,
+  });
 
   if (opts.signal?.aborted) {
     return {
@@ -605,7 +783,7 @@ export async function generateSiteWithAutoCorrection(
       buildStage,
       learnedDesignGuidelines: opts.learnedDesignGuidelines,
       contactSheets: opts.contactSheets,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: mode === "repair" ? repairTimeoutMs : buildTimeoutMs,
       additionalPrompt,
       bridge: opts.bridge,
       signal: opts.signal,
@@ -646,7 +824,50 @@ export async function generateSiteWithAutoCorrection(
     };
   };
 
-  const browserSession = createQaBrowserSession();
+  const htmlPath = path.join(opts.workspaceDir, "index.html");
+  const snapshotPath = path.join(opts.workspaceDir, "index.html.prev");
+  const ownsSession = !opts.browserSession;
+  const browserSession = opts.browserSession ?? createQaBrowserSession();
+
+  let visionCritique: VisionCritiqueResult | undefined;
+  let rolledBack = false;
+
+  const maybeEvaluateLocalVision = async (
+    evalResult: SiteQualityEvaluation
+  ): Promise<SiteQualityEvaluation> => {
+    if (!shouldRunVision || evalResult.violations.length > 0) return evalResult;
+    const desktopShot = evalResult.audits?.find((a) => a.viewport === "desktop")?.screenshotBase64;
+    const mobileShot = evalResult.audits?.find((a) => a.viewport === "mobile")?.screenshotBase64;
+    if (!desktopShot && !mobileShot) return evalResult;
+
+    opts.onLog?.("[Quality Gate] 👁️ Executando crítica visual local (Desktop 1440×900 + Mobile 390×844)...");
+    const critique = await critiqueWithVision({
+      desktopScreenshotBase64: desktopShot,
+      mobileScreenshotBase64: mobileShot,
+      leadName: opts.leadName,
+      niche: opts.niche,
+      qaModelRef: opts.qaModelRef,
+      signal: opts.signal,
+    });
+    visionCritique = critique;
+
+    if (critique.infraDegraded) {
+      opts.onLog?.(
+        `[Quality Gate] ⚠️ Vision API degradada por infraestrutura (${critique.infraError || "429/503/timeout"}) — seguindo sem disparar reparo cego.`
+      );
+      return evalResult;
+    }
+
+    if (critique.score < 75) {
+      return {
+        ...evalResult,
+        violations: [...evalResult.violations, buildVisionViolation(critique)],
+      };
+    }
+
+    return evalResult;
+  };
+
   try {
     if (opts.signal?.aborted) {
       return {
@@ -659,10 +880,21 @@ export async function generateSiteWithAutoCorrection(
     }
 
     let evaluation = withSkillViolationIfMissing(
-      await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
+      await evaluateSiteQuality(opts.workspaceDir, {
+        buildStage,
+        browserSession,
+        captureScreenshots: shouldRunVision,
+        signal: opts.signal,
+      })
     );
+    evaluation = await maybeEvaluateLocalVision(evaluation);
 
-    while (evaluation.violations.length > 0 && attempts <= maxLoops) {
+    let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+    let bestEvaluation = evaluation;
+    let bestWeight = computeViolationWeight(evaluation.violations);
+
+    let repairCount = 0;
+    while (evaluation.violations.length > 0 && repairCount < maxLoops) {
       if (opts.signal?.aborted) {
         return {
           success: false,
@@ -671,27 +903,71 @@ export async function generateSiteWithAutoCorrection(
           detector: evaluation.detector,
           run: makeAbortedOpenCodeRun(opts.signal.reason),
           usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+          ...(visionCritique ? { visionCritique } : {}),
         };
       }
 
+      repairCount += 1;
+      const prevHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+      if (prevHtml !== null) {
+        await fs.writeFile(snapshotPath, prevHtml, "utf-8").catch(() => {});
+      }
+      const prevWeight = computeViolationWeight(evaluation.violations);
+      const prevSig = violationSignature(evaluation.violations);
+
       opts.onLog?.(
-        `[Quality Gate] 🔁 Tentativa ${attempts}/${maxLoops} de correção — ${evaluation.violations.length} violação(ões): ${evaluation.violations.map((v) => v.code).join(", ")}`
+        `[Quality Gate] 🔧 Reparo cirúrgico ${repairCount}/${maxLoops} — ${evaluation.violations.length} violação(ões) (peso ${prevWeight}): ${evaluation.violations.map((v) => v.code).join(", ")}`
       );
 
-      const nextMode: "build" | "repair" = evaluation.violations.some(
-        (v) => v.code === "impeccable-skill-not-activated"
-      )
-        ? "build"
-        : "repair";
-      run = await runOnce(nextMode, buildQualityCorrectionPrompt(evaluation.violations, attempts, maxLoops));
+      // Nunca forçar nextMode="build" por falso negativo de skillActivated — sempre repair cirúrgico!
+      run = await runOnce("repair", buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops));
       accumulateUsage(run);
       everSkillActivated = everSkillActivated || run.skillActivated === true;
       attempts += 1;
 
-      if (opts.signal?.aborted || !run.success) break;
-      evaluation = withSkillViolationIfMissing(
-        await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession })
+      if (opts.signal?.aborted || !run.success) {
+        if (!run.success && bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+          evaluation = bestEvaluation;
+          rolledBack = true;
+        }
+        break;
+      }
+
+      let nextEval = withSkillViolationIfMissing(
+        await evaluateSiteQuality(opts.workspaceDir, {
+          buildStage,
+          browserSession,
+          captureScreenshots: shouldRunVision,
+          signal: opts.signal,
+        })
       );
+      nextEval = await maybeEvaluateLocalVision(nextEval);
+
+      const nextWeight = computeViolationWeight(nextEval.violations);
+      const nextSig = violationSignature(nextEval.violations);
+
+      const isRegression = nextWeight > bestWeight;
+      const isStagnation = nextEval.violations.length > 0 && nextSig === prevSig && nextWeight >= prevWeight;
+
+      if (isRegression || isStagnation) {
+        if (bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+        }
+        evaluation = bestEvaluation;
+        rolledBack = true;
+        opts.onLog?.(
+          `[Quality Gate] ↩️ Rollback aplicado (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}). Melhor snapshot restaurado e loop encerrado.`
+        );
+        break;
+      }
+
+      evaluation = nextEval;
+      if (nextWeight < bestWeight) {
+        bestWeight = nextWeight;
+        bestEvaluation = nextEval;
+        bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+      }
     }
 
     if (opts.signal?.aborted) {
@@ -702,27 +978,44 @@ export async function generateSiteWithAutoCorrection(
         detector: evaluation.detector,
         run: run.success ? makeAbortedOpenCodeRun(opts.signal.reason) : run,
         usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        ...(visionCritique ? { visionCritique } : {}),
+        ...(rolledBack ? { rolledBack } : {}),
       };
     }
 
-    if (evaluation.violations.length === 0) {
-      opts.onLog?.(`[Quality Gate] ✅ Aprovado em ${attempts} execução(ões): CSS válido, geometria Desktop/Mobile e movimento OK.`);
+    const passed = evaluation.violations.length === 0;
+    if (passed) {
+      await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
+        leadName: opts.leadName,
+        niche: opts.niche,
+      }).catch(() => false);
+      opts.onLog?.(
+        `[Quality Gate] ✅ Aprovado em ${attempts} execução(ões): detector, CSS, geometria Desktop/Mobile${visionCritique ? (visionCritique.infraDegraded ? " (Vision degradada por infra)" : ` e Vision ${visionCritique.score}/100`) : ""} OK.`
+      );
     } else {
       opts.onLog?.(
         `[Quality Gate] ❌ Reprovado após ${attempts} execução(ões): ${evaluation.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ")}`
       );
     }
 
+    const localQaReport = buildLocalReportFromEvaluation(evaluation, visionCritique);
+
     return {
-      success: evaluation.violations.length === 0,
+      success: passed,
       attempts,
       violations: evaluation.violations,
       detector: evaluation.detector,
       run,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      ...(visionCritique ? { visionCritique } : {}),
+      localQaReport,
+      ...(rolledBack ? { rolledBack } : {}),
     };
   } finally {
-    await browserSession.close();
+    await fs.rm(snapshotPath, { force: true }).catch(() => {});
+    if (ownsSession) {
+      await browserSession.close();
+    }
   }
 }
 
@@ -733,11 +1026,13 @@ export interface CorrectSiteQualityOptions {
   leadName?: string;
   niche?: string;
   buildStage?: SiteBuildStage;
-  /** Defeitos exatos vindos do QA pós-deploy ou Vision para orientar o reparo antes de descartar o HTML. */
+  /** Defeitos exatos vindos do QA ou Vision para orientar o reparo antes de descartar o HTML. */
   defects?: Array<string | QualityViolation>;
   browserSession?: QaBrowserSession;
   maxLoops?: number;
   timeoutMs?: number;
+  qaModelRef?: string;
+  enableVisionCritique?: boolean;
   signal?: AbortSignal;
   onLog?: (line: string) => void;
 }
@@ -775,9 +1070,7 @@ function mergeViolations(
 }
 
 /**
- * Corrige um site JÁ EXISTENTE no workspace até o gate passar.
- * Usado quando a geração terminou (ou estourou o tempo) ou quando o QA/Vision pós-deploy
- * reprovou: o agente edita o index.html existente com os defeitos exatos antes de descartar.
+ * Corrige um site JÁ EXISTENTE no workspace até o gate passar (com snapshot/rollback anti-regressão).
  */
 export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promise<{
   success: boolean;
@@ -786,10 +1079,18 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
   detector?: ImpeccableDetectResult;
   run?: OpenCodeRunResult;
   usage?: OpenCodeTokenUsage & { model?: string };
+  visionCritique?: VisionCritiqueResult;
+  localQaReport?: TripleQAReport;
+  rolledBack?: boolean;
 }> {
   const envLoops = Number.parseInt(process.env.SITE_QA_MAX_LOOPS || "", 10);
-  const maxLoops = Math.max(1, opts.maxLoops ?? (Number.isFinite(envLoops) ? envLoops : 3));
+  const maxLoops = Math.max(
+    1,
+    opts.maxLoops ?? (Number.isFinite(envLoops) && envLoops >= 1 ? envLoops : DEFAULT_LOCAL_QA_MAX_LOOPS)
+  );
   const buildStage = opts.buildStage ?? "preview";
+  const shouldRunVision = opts.enableVisionCritique ?? Boolean(opts.qaModelRef);
+  const { repairTimeoutMs } = resolveLocalQaTimeouts({ timeoutMs: opts.timeoutMs });
   const externalDefects = normalizeExternalDefects(opts.defects);
 
   if (opts.signal?.aborted) {
@@ -809,19 +1110,44 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     costUsd: 0,
   };
 
+  const htmlPath = path.join(opts.workspaceDir, "index.html");
+  const snapshotPath = path.join(opts.workspaceDir, "index.html.prev");
   const ownsSession = !opts.browserSession;
   const browserSession = opts.browserSession ?? createQaBrowserSession();
+
+  let visionCritique: VisionCritiqueResult | undefined;
+  let rolledBack = false;
+
   try {
-    let evaluation = await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession });
+    let evaluation = await evaluateSiteQuality(opts.workspaceDir, {
+      buildStage,
+      browserSession,
+      captureScreenshots: shouldRunVision,
+      signal: opts.signal,
+    });
     let activeViolations = mergeViolations(evaluation.violations, externalDefects);
+
+    let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+    let bestViolations = activeViolations;
+    let bestEvaluation = evaluation;
+    let bestWeight = computeViolationWeight(activeViolations);
+
     let attempts = 0;
     let run: OpenCodeRunResult | undefined;
 
     while (activeViolations.length > 0 && attempts < maxLoops) {
       if (opts.signal?.aborted) break;
       attempts += 1;
+
+      const prevHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+      if (prevHtml !== null) {
+        await fs.writeFile(snapshotPath, prevHtml, "utf-8").catch(() => {});
+      }
+      const prevWeight = computeViolationWeight(activeViolations);
+      const prevSig = violationSignature(activeViolations);
+
       opts.onLog?.(
-        `[Quality Gate] 🔧 Correção ${attempts}/${maxLoops} — ${activeViolations.length} violação(ões): ${activeViolations.map((v) => v.code).join(", ")}`
+        `[Quality Gate] 🔧 Correção ${attempts}/${maxLoops} — ${activeViolations.length} violação(ões) (peso ${prevWeight}): ${activeViolations.map((v) => v.code).join(", ")}`
       );
 
       const repairPrompt = buildQualityCorrectionPrompt(activeViolations, attempts, maxLoops);
@@ -832,7 +1158,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         niche: opts.niche,
         mode: "repair",
         buildStage,
-        timeoutMs: opts.timeoutMs,
+        timeoutMs: repairTimeoutMs,
         additionalPrompt: repairPrompt,
         bridge: opts.bridge,
         signal: opts.signal,
@@ -848,9 +1174,68 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (run.usage.costUsd ?? 0);
       }
 
-      if (opts.signal?.aborted || !run.success) break;
-      evaluation = await evaluateSiteQuality(opts.workspaceDir, { buildStage, browserSession });
-      activeViolations = evaluation.violations;
+      if (opts.signal?.aborted || !run.success) {
+        if (!run.success && bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+          evaluation = bestEvaluation;
+          activeViolations = bestViolations;
+          rolledBack = true;
+        }
+        break;
+      }
+
+      const nextEval = await evaluateSiteQuality(opts.workspaceDir, {
+        buildStage,
+        browserSession,
+        captureScreenshots: shouldRunVision,
+        signal: opts.signal,
+      });
+      const nextViolations = nextEval.violations;
+      const nextWeight = computeViolationWeight(nextViolations);
+      const nextSig = violationSignature(nextViolations);
+
+      const isRegression = nextWeight > bestWeight;
+      const isStagnation = nextViolations.length > 0 && nextSig === prevSig && nextWeight >= prevWeight;
+
+      if (isRegression || isStagnation) {
+        if (bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+        }
+        evaluation = bestEvaluation;
+        activeViolations = bestViolations;
+        rolledBack = true;
+        opts.onLog?.(
+          `[Quality Gate] ↩️ Rollback na correção (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}).`
+        );
+        break;
+      }
+
+      evaluation = nextEval;
+      activeViolations = nextViolations;
+      if (nextWeight < bestWeight) {
+        bestWeight = nextWeight;
+        bestEvaluation = nextEval;
+        bestViolations = nextViolations;
+        bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+      }
+    }
+
+    if (!opts.signal?.aborted && activeViolations.length === 0 && shouldRunVision) {
+      const desktopShot = evaluation.audits?.find((a) => a.viewport === "desktop")?.screenshotBase64;
+      const mobileShot = evaluation.audits?.find((a) => a.viewport === "mobile")?.screenshotBase64;
+      if (desktopShot || mobileShot) {
+        visionCritique = await critiqueWithVision({
+          desktopScreenshotBase64: desktopShot,
+          mobileScreenshotBase64: mobileShot,
+          leadName: opts.leadName,
+          niche: opts.niche,
+          qaModelRef: opts.qaModelRef,
+          signal: opts.signal,
+        });
+        if (!visionCritique.infraDegraded && visionCritique.score < 75) {
+          activeViolations = [buildVisionViolation(visionCritique)];
+        }
+      }
     }
 
     if (opts.signal?.aborted) {
@@ -861,10 +1246,17 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         detector: evaluation.detector,
         run: run && !run.success ? run : makeAbortedOpenCodeRun(opts.signal.reason),
         usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        ...(visionCritique ? { visionCritique } : {}),
+        ...(rolledBack ? { rolledBack } : {}),
       };
     }
 
-    if (activeViolations.length === 0) {
+    const passed = activeViolations.length === 0;
+    if (passed) {
+      await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
+        leadName: opts.leadName,
+        niche: opts.niche,
+      }).catch(() => false);
       opts.onLog?.(`[Quality Gate] ✅ Aprovado após ${attempts} correção(ões).`);
     } else {
       opts.onLog?.(
@@ -872,15 +1264,24 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       );
     }
 
+    const localQaReport = buildLocalReportFromEvaluation(
+      { ...evaluation, violations: activeViolations },
+      visionCritique
+    );
+
     return {
-      success: activeViolations.length === 0,
+      success: passed,
       attempts,
       violations: activeViolations,
       detector: evaluation.detector,
       run,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      ...(visionCritique ? { visionCritique } : {}),
+      localQaReport,
+      ...(rolledBack ? { rolledBack } : {}),
     };
   } finally {
+    await fs.rm(snapshotPath, { force: true }).catch(() => {});
     if (ownsSession) {
       await browserSession.close();
     }

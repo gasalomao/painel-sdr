@@ -56,6 +56,15 @@ const READY_PREVIA_STATUSES = new Set([
 
 const AWAITING_DELIVERY_STATUSES = new Set(["PREVIA_AGUARDANDO_ENTREGA"]);
 
+const CLEAN_ERROR_PREVIA_STATUSES = new Set([
+  "PREVIA_PRONTA",
+  "PREVIA_AGUARDANDO_ENTREGA",
+  "PREVIA_ENVIADA",
+  "PREVIA_ENTREGUE",
+  "PREVIA_ACEITA_X1",
+  "REUNIAO_AGENDADA",
+]);
+
 const FAILED_PREVIA_STATUSES = new Set([
   "PREVIA_FALHOU",
   "PREVIA_FALHA_DEFINITIVA",
@@ -271,6 +280,12 @@ function mapLeadRowToPreviewListItem(
       ? Math.max(0, Math.trunc(row.previa_tentativas))
       : 0;
 
+  const previaStatus = nonEmptyString(row.previa_status) || null;
+  const errorMessage =
+    previaStatus && CLEAN_ERROR_PREVIA_STATUSES.has(previaStatus)
+      ? nonEmptyString(row.previa_error) || null
+      : nonEmptyString(row.previa_error) || nonEmptyString(job.last_error) || null;
+
   return {
     id,
     nomeNegocio: nonEmptyString(row.nome_negocio) || `Lead #${id}`,
@@ -278,12 +293,12 @@ function mapLeadRowToPreviewListItem(
     telefone: nonEmptyString(row.telefone) || null,
     hasWhatsApp: hasRealWhatsApp({ telefone: row.telefone, remoteJid: row.remoteJid }),
     isSyntheticLocal: nonEmptyString(row.remoteJid).toLowerCase().endsWith("@local"),
-    previaStatus: nonEmptyString(row.previa_status) || null,
+    previaStatus,
     previewRetryAfter: nonEmptyString(bd.preview_retry_after) || null,
     linkPrevia,
     targetUrl,
     qaScore,
-    error: nonEmptyString(row.previa_error) || nonEmptyString(job.last_error) || null,
+    error: errorMessage,
     attempts,
     updatedAt: nonEmptyString(row.updated_at) || null,
     createdAt: nonEmptyString(row.created_at) || null,
@@ -324,6 +339,54 @@ function hasAnyConfiguredAiProvider(keys: AiKeys): boolean {
         !keys.gatewayBaseUrl.toLowerCase().includes("deepseek-chat"),
     );
   return hasCompatibleGateway;
+}
+
+interface AgentModelOverride {
+  agentId: number;
+  name: string;
+  buildModel: string;
+}
+
+async function readRawWebsiteSettingsValue(): Promise<Record<string, unknown>> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("website_settings")
+      .select("value")
+      .eq("id", 1)
+      .maybeSingle();
+    if (error || !data) return {};
+    return asRecord((data as { value?: unknown }).value);
+  } catch {
+    return {};
+  }
+}
+
+async function readTenantAgentModelOverrides(clientId: string): Promise<AgentModelOverride[]> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("agent_settings")
+      .select("id, name, options")
+      .eq("client_id", clientId)
+      .order("id", { ascending: true });
+    if (error || !Array.isArray(data)) return [];
+    const overrides: AgentModelOverride[] = [];
+    for (const row of data) {
+      const rec = asRecord(row);
+      const agentId = parsePositiveLeadId(rec.id);
+      if (!agentId) continue;
+      const opts = asRecord(rec.options);
+      const buildModel = nonEmptyString(opts.site_preview_build_model);
+      if (!buildModel) continue;
+      overrides.push({
+        agentId,
+        name: nonEmptyString(rec.name) || `Agente #${agentId}`,
+        buildModel,
+      });
+    }
+    return overrides;
+  } catch {
+    return [];
+  }
 }
 
 async function readWorkerHealthSafe(): Promise<WorkerHealthSummary> {
@@ -443,12 +506,18 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     query = query.not("previa_status", "is", null);
   }
 
-  const [leadsResult, workerHealth, resolvedModels, aiKeys] = await Promise.all([
+  const [leadsResult, workerHealth, rawWebsiteSettings, agentOverrides, aiKeys] = await Promise.all([
     query.order("updated_at", { ascending: false }).limit(500),
     readWorkerHealthSafe(),
-    resolveAutonomousPreviewModels({ clientId }),
+    readRawWebsiteSettingsValue(),
+    readTenantAgentModelOverrides(clientId),
     getAiKeys().catch(() => ({ ...EMPTY_KEYS })),
   ]);
+
+  const resolvedModels = await resolveAutonomousPreviewModels({
+    clientId,
+    websiteSettings: rawWebsiteSettings,
+  });
 
   if (leadsResult.error) {
     return jsonNoStore({ ok: false, error: "Erro ao listar prévias de sites." }, 500);
@@ -520,6 +589,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const hasModel = Boolean(buildModelRef && activeModelsCompatible);
   const hasVercelToken = Boolean(process.env.VERCEL_TOKEN?.trim());
 
+  const configuredModels = {
+    build: nonEmptyString(rawWebsiteSettings.autonomous_build_model),
+    repair: nonEmptyString(rawWebsiteSettings.autonomous_repair_model),
+    qa: nonEmptyString(rawWebsiteSettings.autonomous_qa_model),
+  };
+
   return jsonNoStore({
     ok: true,
     items,
@@ -532,6 +607,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       build: buildModelRef,
       repair: resolvedModels.repairModelRef,
       qa: resolvedModels.qaModelRef,
+      configured: configuredModels,
+      agentOverrides,
       providerLabel: resolvedModels.providerLabel,
       compatible: activeModelsCompatible,
       ...(activeModelsReason ? { reason: activeModelsReason } : {}),

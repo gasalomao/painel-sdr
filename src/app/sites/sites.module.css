@@ -477,6 +477,289 @@
   font-size: 12px;
 }
 
+.modelTriggerBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid #354339;
+  border-radius: 7px;
+  background: #141b16;
+  color: var(--color-muted-foreground);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.modelTriggerBtn:hover {
+  background: #202c24;
+  border-color: #4b6553;
+  color: var(--color-foreground);
+}
+
+.modelTriggerBtn[aria-expanded="true"],
+.modelTriggerBtn[data-popup-open] {
+  background: #1b2a21;
+  border-color: #49755b;
+  color: var(--color-foreground);
+}
+
+.modelTriggerBtnWarn {
+  background: var(--state-warn-bg);
+  border-color: var(--state-warn-border);
+  color: var(--state-warn-ink);
+}
+
+.modelTriggerBtnWarn:hover {
+  background: #3a301b;
+  border-color: #78612f;
+  color: #fef0c7;
+}
+
+.modelTriggerCode {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-foreground);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.modelTriggerBtnWarn .modelTriggerCode {
+  color: #fef0c7;
+}
+
+.modelSplitBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid #384a3e;
+  border-radius: 5px;
+  background: #1c2620;
+  color: #b7d2c1;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.modelOverrideDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #fcd34d;
+  flex-shrink: 0;
+}
+
+.modelTriggerChevron {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--color-muted-foreground);
+  transition: transform 160ms ease-out;
+}
+
+.modelTriggerBtn[aria-expanded="true"] .modelTriggerChevron,
+.modelTriggerBtn[data-popup-open] .modelTriggerChevron {
+  transform: rotate(180deg);
+}
+
+.modelPopoverPositioner {
+  z-index: 55;
+  outline: none;
+}
+
+.modelPopoverPopup {
+  width: min(460px, calc(100vw - 24px));
+  padding: 16px;
+  border: 1px solid #38473c;
+  border-radius: 10px;
+  background: var(--color-popover);
+  color: var(--color-popover-foreground);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  outline: none;
+}
+
+.modelPopoverHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.modelPopoverTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-foreground);
+}
+
+.modelPopoverDesc {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-muted-foreground);
+}
+
+.modelPopoverCloseBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-muted-foreground);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.modelPopoverCloseBtn:hover {
+  background: #222d26;
+  border-color: #354339;
+  color: var(--color-foreground);
+}
+
+.modelPopoverToggleBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-rail);
+}
+
+.modelPopoverToggleRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-foreground);
+  cursor: pointer;
+}
+
+.modelPopoverSplitLine {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.modelOverrideAlert {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--state-warn-border);
+  border-radius: 8px;
+  background: var(--state-warn-bg);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.modelOverrideList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.modelOverrideRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(252, 211, 77, 0.16);
+}
+
+.modelOverrideRow:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.modelOverrideFollowBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 3px 10px;
+  border: 1px solid #6b562a;
+  border-radius: 6px;
+  background: #211c11;
+  color: #fef0c7;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.modelOverrideFollowBtn:hover:not(:disabled) {
+  background: #332a17;
+  border-color: #8c7036;
+}
+
+.modelOverrideFollowBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.modelPopoverFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.modelPopoverFooterMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 12px;
+  color: var(--color-muted-foreground);
+}
+
+.modelPopoverAdvLink {
+  color: #9cebc5;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.modelPopoverAdvLink:hover {
+  color: #d1fae5;
+  text-decoration: underline;
+}
+
+.modelPopoverFooterActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
 .modelAlertChip {
   display: inline-flex;
   align-items: center;
@@ -2313,8 +2596,22 @@
   .surface [data-slot="button"],
   .dialog [data-slot="button"],
   .actionBtn,
-  .pillButton {
+  .pillButton,
+  .modelTriggerBtn {
     min-height: 44px;
+  }
+
+  .modelTriggerCode {
+    max-width: 165px;
+  }
+
+  .modelPopoverPopup {
+    padding: 14px;
+  }
+
+  .modelPopoverCloseBtn {
+    width: 40px;
+    height: 40px;
   }
 
   .settingsSection {

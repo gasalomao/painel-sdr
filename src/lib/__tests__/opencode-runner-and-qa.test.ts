@@ -224,15 +224,16 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
 
     expect(prompt).toContain("<learned_design_guidelines>");
     expect(prompt).toContain("Preferir grades editoriais assimétricas");
-    expect(prompt).toContain("10 seções");
+    expect(prompt).toContain("5 a 7 seções");
     expect(prompt).toContain("Google Maps");
     expect(prompt).toContain("Waze");
     expect(prompt).toContain("Uber");
     expect(prompt).toContain("FAQ");
     expect(prompt).toContain('content="noindex, nofollow"');
-    expect(prompt).toContain("FORMULÁRIOS TRAVADOS");
+    expect(prompt).toContain("ZERO FORMULÁRIOS DESABILITADOS ARTIFICIAIS");
+    expect(prompt).toContain('data-preview-locked="true"');
     expect(prompt).toContain("PROIBIÇÃO EXPLÍCITA DE PREÇO COMERCIAL DO SITE");
-    expect(prompt).toContain("Bricolage Grotesque");
+    expect(prompt).toContain("Tipografia autoral fora das fontes clichê");
     expect(prompt).not.toContain("Use exclusivamente 'DM Sans' para textos de interface e 'Syne' ou 'Outfit'");
   });
 
@@ -310,21 +311,19 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     expect(off.imageFiles[2]).toBe("fotos/zz-logo.png");
   });
 
-  it("buildAutonomousSitePrompt inclui coreografia de scroll e identidade de marca", () => {
+  it("buildAutonomousSitePrompt inclui movimento seguro, responsividade e identidade de marca", () => {
     const prompt = buildAutonomousSitePrompt({
       leadName: "Studio X",
       niche: "Estética",
       businessData: "Bio",
       buildStage: "production",
     });
-    expect(prompt).toContain("has-motion");
+    expect(prompt).toContain("opacity: 1");
     expect(prompt).toContain("overflow-x: clip");
-    expect(prompt).toContain('data-reveal="media"');
-    expect(prompt).toContain('data-reveal="heading"');
-    expect(prompt).toContain('data-reveal="stagger"');
-    expect(prompt).toContain("scroll-spy");
-    expect(prompt).toContain('aria-current="location"');
-    expect(prompt).toContain(".is-scrolled");
+    expect(prompt).toContain("prefers-reduced-motion: reduce");
+    expect(prompt).toContain("box-sizing: border-box");
+    expect(prompt).toContain("impeccable detect --json index.html");
+    expect(prompt).toContain("wordmark tipográfico autoral");
     expect(prompt).toContain("BRAND-IDENTITY.json");
     expect(prompt).toContain("badge_surface");
   });

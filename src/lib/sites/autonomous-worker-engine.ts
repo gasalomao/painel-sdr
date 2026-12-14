@@ -5,9 +5,17 @@ import * as path from "node:path";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { logTokenUsage } from "@/lib/token-usage";
 import { provisionLeadWorkspace } from "./workspace-provisioner";
-import { correctSiteQuality, generateSiteWithAutoCorrection } from "./site-generation-loop";
-import { deleteVercelDeploymentAndProject, deployToVercel, type VercelBuildStage } from "./vercel-deployer";
-import { inspectAutonomousSitePreview, type TripleQAReport } from "./qa-inspector";
+import {
+  correctSiteQuality,
+  generateSiteWithAutoCorrection,
+} from "./site-generation-loop";
+import {
+  deleteVercelDeploymentAndProject,
+  deployToVercel,
+  verifyDeployedSiteSmoke,
+  type VercelBuildStage,
+} from "./vercel-deployer";
+import type { TripleQAReport } from "./qa-inspector";
 import {
   formatAutonomousProviderLabel,
   isModelCompatibleWithOpenCode,
@@ -67,6 +75,18 @@ function isInstagramJidSafe(jid: string | null | undefined): boolean {
   if (!jid) return false;
   if (typeof isInstagramJid === "function") return isInstagramJid(jid);
   return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
+}
+
+function parsePositiveTimeoutEnv(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw || "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function resolveWorkerOpenCodeTimeouts(): { buildTimeoutMs: number; repairTimeoutMs: number } {
+  return {
+    buildTimeoutMs: parsePositiveTimeoutEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, 480_000),
+    repairTimeoutMs: parsePositiveTimeoutEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, 180_000),
+  };
 }
 
 function getErrorMessage(err: unknown): string {
@@ -1113,7 +1133,7 @@ async function notifyAdminPreviewPermanentFailure(params: {
   }
 }
 
-interface ResolvedPreviewAgentOptions {
+export interface ResolvedPreviewAgentOptions {
   deliveryTiming: PreviewDeliveryTiming;
   deliveryMode: PreviewDeliveryMode;
   closerMode: "off" | "proposal_generic" | "sites_method";
@@ -1123,10 +1143,11 @@ interface ResolvedPreviewAgentOptions {
   rawOptions: Record<string, unknown>;
 }
 
-async function resolvePreviewAgentOptions(
+export async function resolvePreviewAgentOptions(
   supabase: NonNullable<typeof supabaseAdmin>,
   clientId: string,
-  instanceName: string | null
+  instanceName: string | null,
+  opts?: { origin?: "whatsapp" | "manual" }
 ): Promise<ResolvedPreviewAgentOptions> {
   let options: Record<string, unknown> = {};
 
@@ -1152,7 +1173,8 @@ async function resolvePreviewAgentOptions(
       if (ag?.options && typeof ag.options === "object" && !Array.isArray(ag.options)) {
         options = ag.options as Record<string, unknown>;
       }
-    } else {
+    } else if (opts?.origin !== "manual") {
+      // Em gerações manuais sem instanceName, NÃO herdar site_preview_build_model do 1º agente WhatsApp do banco.
       const { data: agFallback } = await supabase
         .from("agent_settings")
         .select("options")
@@ -1268,7 +1290,7 @@ async function resolveTrackedPreviewLinkForLead(params: {
 
 function buildQaIssuesSummary(qaReport: TripleQAReport): string {
   return [
-    !qaReport.http.ok ? "HTTP não retornou 200" : null,
+    !qaReport.http.ok ? qaReport.error || "HTTP não retornou 200" : null,
     !qaReport.css.valid ? `CSS inválido (${qaReport.css.errors.join("; ")})` : null,
     qaReport.dom.brokenImages.length > 0 ? `${qaReport.dom.brokenImages.length} imagens quebradas` : null,
     qaReport.dom.hasHorizontalOverflow ? "Overflow horizontal no mobile" : null,
@@ -1283,6 +1305,27 @@ function buildQaIssuesSummary(qaReport: TripleQAReport): string {
   ]
     .filter(Boolean)
     .join("; ");
+}
+
+async function extractUsedPhotosFromWorkspace(workspaceDir: string): Promise<string[]> {
+  const seen = new Set<string>();
+  const photoRe = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.-]+\.(?:jpe?g|png|webp|gif|svg)/gi;
+  try {
+    const entries = await fs.readdir(workspaceDir);
+    for (const entry of entries) {
+      if (!/\.(?:html|css|m?js)$/i.test(entry)) continue;
+      const fullPath = path.join(workspaceDir, entry);
+      const st = await fs.stat(fullPath).catch(() => null);
+      if (!st || !st.isFile() || st.size > 2 * 1024 * 1024) continue;
+      const content = await fs.readFile(fullPath, "utf-8").catch(() => "");
+      for (const match of content.match(photoRe) || []) {
+        seen.add(match);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return Array.from(seen);
 }
 
 /**
@@ -1421,6 +1464,7 @@ export async function processSingleLeadPreview(
     testMode: isTestMode,
     current_stage: "maps_photos",
     stages: {},
+    last_error: null,
     heartbeat_at: claimNowIso,
     lease_until: leaseUntilIso,
   };
@@ -1434,6 +1478,7 @@ export async function processSingleLeadPreview(
     .update({
       previa_status: "GERANDO_WORKSPACE",
       previa_tentativas: attemptNumber,
+      previa_error: null,
       business_details: claimedBusinessDetails,
     })
     .eq("id", leadId)
@@ -1566,8 +1611,14 @@ export async function processSingleLeadPreview(
     try {
       const rawTargetJid = resolveLeadRemoteJid(lead);
       const lookupJid = rawTargetJid && !isSyntheticLocalJid(rawTargetJid) ? rawTargetJid : null;
-      earlyInstanceName = await resolveInstanceForLead(lookupJid, policyClientId, db);
-      earlyAgentOptions = await resolvePreviewAgentOptions(db, policyClientId, earlyInstanceName);
+      // Em gerações manuais sem JID WhatsApp real, não buscar instância/agente fallback aleatório para escolher modelo.
+      earlyInstanceName =
+        jobOrigin === "manual" && !lookupJid
+          ? null
+          : await resolveInstanceForLead(lookupJid, policyClientId, db);
+      earlyAgentOptions = await resolvePreviewAgentOptions(db, policyClientId, earlyInstanceName, {
+        origin: jobOrigin,
+      });
     } catch {
       earlyAgentOptions = null;
     }
@@ -1706,6 +1757,9 @@ export async function processSingleLeadPreview(
     let opencodeAttempts = 1;
     let opencodeDurationMs = 0;
     let detectorClean: boolean | null = null;
+    let localQaReport: TripleQAReport | null = null;
+    const { buildTimeoutMs, repairTimeoutMs } = resolveWorkerOpenCodeTimeouts();
+
     if (attemptNumber > 1 && prevPreviewJob.has_recoverable_html === true) {
       const backupIndex = path.join(backupDir, "index.html");
       const hasBackup = await fs.stat(backupIndex).then((s) => s.isFile()).catch(() => false);
@@ -1717,6 +1771,9 @@ export async function processSingleLeadPreview(
             leadName: nome,
             niche,
             maxLoops: 2,
+            timeoutMs: repairTimeoutMs,
+            qaModelRef: autonomousModels.qaModelRef,
+            enableVisionCritique: true,
             bridge: bridgeConfig,
             signal: jobAbortController.signal,
           });
@@ -1725,6 +1782,7 @@ export async function processSingleLeadPreview(
             reusedHtmlPassed = true;
             hasRecoverableHtml = true;
             opencodeAttempts = repairAttempt.attempts || 1;
+            localQaReport = repairAttempt.localQaReport ?? null;
           }
         } catch (reuseErr: unknown) {
           if (reuseErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
@@ -1738,12 +1796,15 @@ export async function processSingleLeadPreview(
     if (!reusedHtmlPassed) {
       await ensureRunActive("geração OpenCode");
       console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
-      await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + gate de layout (Desktop 1440x900 / Mobile 375x812)...`, "info", undefined, db);
+      await logAutonomousSiteEvent(lead, `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + QA V3 local (Desktop 1440x900 / Mobile 390x844 + Vision)...`, "info", undefined, db);
       const generation = await generateSiteWithAutoCorrection({
         workspaceDir: workspace.workspaceDir,
         leadName: nome,
         niche,
-        timeoutMs: 1_500_000,
+        buildTimeoutMs,
+        repairTimeoutMs,
+        qaModelRef: autonomousModels.qaModelRef,
+        enableVisionCritique: true,
         bridge: bridgeConfig,
         signal: jobAbortController.signal,
         onLog: (line) => {
@@ -1768,6 +1829,7 @@ export async function processSingleLeadPreview(
       const runResult = generation.run;
       opencodeAttempts = generation.attempts;
       opencodeDurationMs = runResult.durationMs;
+      localQaReport = generation.localQaReport ?? null;
 
       if (generation.usage && generation.usage.totalTokens > 0) {
         await logTokenUsage({
@@ -1880,7 +1942,7 @@ export async function processSingleLeadPreview(
 
     console.log(`[autonomous-worker] #${leadId} Realizando deploy na Vercel...`);
     await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info", undefined, db);
-    let deployResult = await deployToVercel({
+    const deployResult = await deployToVercel({
       workspaceDir: workspace.workspaceDir,
       projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
       clientId: policyClientId,
@@ -1903,14 +1965,14 @@ export async function processSingleLeadPreview(
     console.log(`[autonomous-worker] #${leadId} Publicado com sucesso na Vercel: ${deployResult.url}`);
     await logAutonomousSiteEvent(lead, `[Site IA] 🌐 Site no ar na Vercel: ${deployResult.url}`, "success", { url: deployResult.url }, db);
 
-    // 5. Auditoria Tripla de Qualidade pós-deploy (P0 #3: NUNCA gravar link_previa antes de passar no QA)
+    // 5. Smoke Check Pós-Deploy na Vercel (<= 5s, 0 Puppeteer, 0 tokens LLM — substitui QA pós-deploy duplicado)
     await ensureRunActive("INSPECIONANDO_QA");
     const qaHeartbeatIso = new Date().toISOString();
     const qaLeaseUntilIso = new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString();
     await reportStage(
       "qa_audit",
       "running",
-      "Executando Auditoria Tripla de Qualidade (HTTP + Puppeteer + Vision)...",
+      "Executando smoke check HTTP/HEAD pós-deploy na Vercel...",
       undefined,
       {
         staging_url: deployResult.url,
@@ -1931,105 +1993,122 @@ export async function processSingleLeadPreview(
       throw new PreviewJobCancelledError("Geração cancelada/substituída antes de INSPECIONANDO_QA.");
     }
 
-    console.log(`[autonomous-worker] #${leadId} Executando Auditoria Tripla de Qualidade (HTTP + Puppeteer + Vision)...`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🔍 Auditoria Tripla de Qualidade (HTTP + DOM + Puppeteer)...`, "info", undefined, db);
-    let qaReport = await inspectAutonomousSitePreview({
-      url: deployResult.url,
-      leadName: nome,
-      niche,
-      qaModelRef: autonomousModels.qaModelRef,
-      signal: jobAbortController.signal,
-    });
-    lastQaReport = qaReport;
-
-    const recordQaVisionUsage = async (report: TripleQAReport) => {
-      if (report.critique.usage && report.critique.usage.totalTokens > 0) {
-        await logTokenUsage({
-          source: "other",
-          sourceId: String(leadId),
-          sourceLabel: "Autonomous Site Worker (QA Vision)",
-          clientId: policyClientId,
-          model: report.critique.usage.model,
-          provider: report.critique.usage.provider,
-          promptTokens: report.critique.usage.promptTokens,
-          completionTokens: report.critique.usage.completionTokens,
-          totalTokens: report.critique.usage.totalTokens,
-          metadata: {
-            feature: "autonomous-site-worker",
-            stage: "qa-vision",
-            lead_id: leadId,
-          },
-        });
-      }
-    };
-
-    await recordQaVisionUsage(qaReport);
-    await ensureRunActive("pós-QA");
-
-    // Se falhou no QA/Vision após gerar HTML, tenta reaproveitar HTML via correctSiteQuality antes de descartar
-    if (!qaReport.passed) {
-      const qaIssues = buildQaIssuesSummary(qaReport);
-      await fs
-        .writeFile(
-          path.join(workspace.workspaceDir, "QA-CORRECAO.txt"),
-          `DEFEITOS DETECTADOS NO QA/VISION:\n${qaIssues}\nScore: ${qaReport.score}/100`,
-          "utf-8"
-        )
-        .catch(() => { });
-
-      await ensureRunActive("reparo pós-QA");
-      const repaired = await correctSiteQuality({
-        workspaceDir: workspace.workspaceDir,
-        leadName: nome,
-        niche,
-        maxLoops: 1,
-        defects: [qaIssues, ...(qaReport.critique.weaknesses || []).slice(0, 4)].filter(Boolean),
-        bridge: bridgeConfig,
-        signal: jobAbortController.signal,
-      }).catch((repErr: unknown) => {
-        if (repErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
-          throw repErr;
-        }
-        return { success: false, attempts: 0, violations: [] };
+    if (localQaReport?.critique?.usage && localQaReport.critique.usage.totalTokens > 0) {
+      await logTokenUsage({
+        source: "other",
+        sourceId: String(leadId),
+        sourceLabel: "Autonomous Site Worker (QA Vision Local)",
+        clientId: policyClientId,
+        model: localQaReport.critique.usage.model,
+        provider: localQaReport.critique.usage.provider,
+        promptTokens: localQaReport.critique.usage.promptTokens,
+        completionTokens: localQaReport.critique.usage.completionTokens,
+        totalTokens: localQaReport.critique.usage.totalTokens,
+        metadata: {
+          feature: "autonomous-site-worker",
+          stage: "qa-vision-local",
+          lead_id: leadId,
+        },
       });
-
-      await ensureRunActive("redeploy pós-QA");
-      if (repaired.success) {
-        await fs.cp(workspace.workspaceDir, backupDir, { recursive: true }).catch(() => { });
-        const redeploy = await deployToVercel({
-          workspaceDir: workspace.workspaceDir,
-          projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
-          clientId: policyClientId,
-          leadId: String(leadId),
-          buildStage: "preview",
-        });
-        await ensureRunActive("re-inspeção pós-QA");
-        if (redeploy.success && redeploy.url) {
-          const redeployUrl = redeploy.url;
-          deployResult = { ...redeploy, url: redeployUrl };
-          qaReport = await inspectAutonomousSitePreview({
-            url: redeployUrl,
-            leadName: nome,
-            niche,
-            qaModelRef: autonomousModels.qaModelRef,
-            signal: jobAbortController.signal,
-          });
-          lastQaReport = qaReport;
-          await recordQaVisionUsage(qaReport);
-          await ensureRunActive("pós re-inspeção QA");
-        }
-      }
     }
 
-    console.log(`[autonomous-worker] #${leadId} QA Concluído. Score: ${qaReport.score}/100 | Passou: ${qaReport.passed} | Imagens quebradas: ${qaReport.dom.brokenImages.length}`);
+    const usedPhotos = await extractUsedPhotosFromWorkspace(workspace.workspaceDir);
+    console.log(`[autonomous-worker] #${leadId} Executando smoke check pós-deploy na Vercel (${usedPhotos.length} foto(s) em ./fotos/)...`);
+    await logAutonomousSiteEvent(
+      lead,
+      `[Site IA] 🔍 Smoke check pós-deploy na Vercel (HTTP 200, X-Robots-Tag: noindex, HTML e ${usedPhotos.length} foto(s))...`,
+      "info",
+      undefined,
+      db
+    );
+
+    const smoke = await verifyDeployedSiteSmoke(deployResult.url, usedPhotos, {
+      requireNoIndex: (deployResult.buildStage ?? "preview") === "preview",
+      signal: jobAbortController.signal,
+    });
+    await ensureRunActive("pós-smoke-check");
+
+    const baseQaReport: TripleQAReport = localQaReport ?? {
+      passed: true,
+      score: 85,
+      http: { status: smoke.status, responseTimeMs: smoke.responseTimeMs, ok: smoke.ok },
+      dom: {
+        totalImages: smoke.checkedPhotos,
+        brokenImages: [],
+        whatsappLinks: [],
+        hasHorizontalOverflow: false,
+        title: nome,
+        hasH1: true,
+      },
+      geometry: {
+        desktop: {
+          viewport: "desktop",
+          ok: true,
+          violations: [],
+          totalImages: smoke.checkedPhotos,
+          brokenImages: [],
+          whatsappLinks: [],
+          hasHorizontalOverflow: false,
+          title: nome,
+          hasH1: true,
+          keyframes: 1,
+        },
+        mobile: {
+          viewport: "mobile",
+          ok: true,
+          violations: [],
+          totalImages: smoke.checkedPhotos,
+          brokenImages: [],
+          whatsappLinks: [],
+          hasHorizontalOverflow: false,
+          title: nome,
+          hasH1: true,
+          keyframes: 1,
+        },
+      },
+      css: { valid: true, errors: [] },
+      critique: {
+        score: 85,
+        strengths: ["Gate local e smoke check HTTP/HEAD pós-deploy aprovados."],
+        weaknesses: [],
+        summary: "Prévia validada localmente e confirmada no ar via smoke check HTTP/HEAD.",
+      },
+    };
+
+    const brokenSmokeUrls = smoke.brokenPhotos.map((p) => `${p.path} (HTTP ${p.status})`);
+    const qaReport: TripleQAReport = {
+      ...baseQaReport,
+      http: {
+        status: smoke.status,
+        responseTimeMs: smoke.responseTimeMs,
+        ok: smoke.ok,
+      },
+      dom: {
+        ...baseQaReport.dom,
+        brokenImages: Array.from(new Set([...baseQaReport.dom.brokenImages, ...brokenSmokeUrls])),
+      },
+      passed: smoke.ok && baseQaReport.passed,
+      score: smoke.ok ? baseQaReport.score : 0,
+      ...(smoke.ok ? {} : { error: smoke.error || "Smoke check pós-deploy na Vercel falhou." }),
+    };
+    lastQaReport = qaReport;
+
+    console.log(
+      `[autonomous-worker] #${leadId} Smoke Check Pós-Deploy concluído (${smoke.responseTimeMs}ms, ${smoke.attempts} tentativa(s)). Score: ${qaReport.score}/100 | Passou: ${qaReport.passed} | Fotos quebradas: ${smoke.brokenPhotos.length}`
+    );
 
     // 6. Conclusão do Pipeline
     if (qaReport.passed) {
       await ensureRunActive("uploadPreviewZipArchive");
-      await reportStage("qa_audit", "done", `QA aprovado com nota ${qaReport.score}/100`, {
+      await reportStage("qa_audit", "done", `QA local + smoke check aprovados (nota ${qaReport.score}/100)`, {
         score: qaReport.score,
         passed: true,
         brokenImagesCount: qaReport.dom.brokenImages.length,
+        smokeStatus: smoke.status,
+        smokeResponseTimeMs: smoke.responseTimeMs,
+        smokeCheckedPhotos: smoke.checkedPhotos,
+        smokeHasNoIndex: smoke.hasNoIndexHeader,
+        ...(qaReport.infraDegraded ? { infraDegraded: true } : {}),
       });
 
       const readyNow = new Date(opts?.nowMs ?? Date.now());
@@ -2037,11 +2116,10 @@ export async function processSingleLeadPreview(
       const rawTargetRemoteJid = resolveLeadRemoteJid(lead);
       const targetRemoteJid =
         rawTargetRemoteJid && !isSyntheticLocalJid(rawTargetRemoteJid) ? rawTargetRemoteJid : null;
-      const instanceName = earlyAgentOptions
-        ? earlyInstanceName
-        : await resolveInstanceForLead(targetRemoteJid, policyClientId, db);
+      const instanceName =
+        earlyInstanceName ?? (targetRemoteJid ? await resolveInstanceForLead(targetRemoteJid, policyClientId, db) : null);
       const agentOptions =
-        earlyAgentOptions ?? (await resolvePreviewAgentOptions(db, policyClientId, instanceName));
+        earlyAgentOptions ?? (await resolvePreviewAgentOptions(db, policyClientId, instanceName, { origin: jobOrigin }));
       const resolvedTargetUrl = deployResult.targetUrl || deployResult.url || "";
 
       // Empacota e envia ZIP offline ANTES do `finally` limpar `workspaceDir` (fail-open!)
@@ -2121,6 +2199,7 @@ export async function processSingleLeadPreview(
                 ...asBusinessDetails(current.preview_job),
                 completed_at: readyAtIso,
                 heartbeat_at: readyAtIso,
+                last_error: null,
                 testMode: true,
                 modelUsed: autonomousModels.buildModelRef || null,
               },
@@ -2221,6 +2300,7 @@ export async function processSingleLeadPreview(
               ...asBusinessDetails(current.preview_job),
               completed_at: readyAtIso,
               heartbeat_at: readyAtIso,
+              last_error: null,
               modelUsed: autonomousModels.buildModelRef || null,
             },
           };

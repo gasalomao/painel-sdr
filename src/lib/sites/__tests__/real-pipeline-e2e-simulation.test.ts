@@ -116,7 +116,8 @@ describe("Simulação Real Ponta a Ponta: Da Captação ao Agendamento via Sarah
     const filesInWorkspace = await fs.readdir(tempWorkspaceDir);
     expect(filesInWorkspace).toContain("INFORMACOES-DO-NEGOCIO.txt");
     expect(filesInWorkspace).toContain("PRODUCT.md");
-    expect(filesInWorkspace).toContain("DESIGN.md");
+    expect(filesInWorkspace).not.toContain("DESIGN.md");
+    expect(filesInWorkspace).toContain(".impeccable");
     expect(filesInWorkspace).toContain("AGENTS.md");
 
     // Lê o briefing do negócio para atestar a fidelidade dos dados minerados
@@ -435,8 +436,8 @@ describe("Simulação Real Ponta a Ponta: Da Captação ao Agendamento via Sarah
     expect(cleaned).toContain(".a { padding: 0 0 2rem; }");
     expect(cleaned).not.toContain("padding: 4rem");
     expect(cleaned).not.toContain("Sansactive");
-    expect(cleaned).toContain("DM Sans");
-    expect(cleaned).toContain("font-style: normal");
+    expect(cleaned).toContain("'Inter', sans-serif");
+    expect(cleaned).toContain("font-style: italic");
     expect(validateHtmlCss(cleaned).valid).toBe(true);
   });
 

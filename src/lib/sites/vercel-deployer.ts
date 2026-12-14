@@ -1034,3 +1034,288 @@ export async function downloadVercelDeploymentFiles(
     entries: results.filter((entry): entry is DownloadedVercelDeploymentEntry => entry !== null),
   };
 }
+
+export const SMOKE_CHECK_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000];
+export const SMOKE_CHECK_HEAD_CONCURRENCY = 6;
+
+export interface DeployedSiteSmokeOptions {
+  /** Se true (default), exige header `X-Robots-Tag` contendo `noindex` (estágio preview). */
+  requireNoIndex?: boolean;
+  /** Concorrência máxima para requisições `HEAD` nas imagens `./fotos/` (default: 6). */
+  concurrency?: number;
+  /** Backoffs entre tentativas em ms (default: [2000, 4000, 8000]). */
+  backoffMs?: number[];
+  /** Timeout por requisição HTTP em ms (default: 5000). */
+  requestTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SmokeBrokenPhoto {
+  path: string;
+  url: string;
+  status: number;
+}
+
+export interface DeployedSiteSmokeResult {
+  ok: boolean;
+  status: number;
+  responseTimeMs: number;
+  hasNoIndexHeader: boolean;
+  htmlValid: boolean;
+  checkedPhotos: number;
+  brokenPhotos: SmokeBrokenPhoto[];
+  attempts: number;
+  error?: string;
+}
+
+const SMOKE_PHOTO_REF_RE = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.-]+\.(?:jpe?g|png|webp|gif|svg)/gi;
+
+function normalizeExpectedPhotoPaths(expectedPhotos: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of expectedPhotos) {
+    if (typeof raw !== "string") continue;
+    const clean = raw
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\.\/+/, "")
+      .replace(/^\/+/, "");
+    if (!clean || clean.includes("..")) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function createAbortableTimeout(
+  outerSignal: AbortSignal | undefined,
+  timeoutMs: number
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(outerSignal?.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Smoke check HTTP timeout (${timeoutMs}ms)`));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+function sleepSmokeAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isIntactHtmlDocument(html: string): boolean {
+  const trimmed = html.trim();
+  if (trimmed.length < 40) return false;
+  return /<(?:!doctype\s+html|html\b)/i.test(trimmed) && /<body\b/i.test(trimmed) && /<\/html>/i.test(trimmed);
+}
+
+/**
+ * Smoke Check Pós-Deploy na Vercel (<= 5s típico, 0 Puppeteer, 0 tokens LLM):
+ * valida HTTP 200, `X-Robots-Tag: noindex`, HTML íntegro e `HEAD` paralelo
+ * (concorrência 6) nas imagens `./fotos/` usadas, com backoff `2s -> 4s -> 8s`.
+ */
+export async function verifyDeployedSiteSmoke(
+  targetUrl: string,
+  expectedPhotos: string[] = [],
+  opts?: DeployedSiteSmokeOptions
+): Promise<DeployedSiteSmokeResult> {
+  opts?.signal?.throwIfAborted();
+  const cleanUrl = String(targetUrl || "").trim();
+  if (!/^https?:\/\//i.test(cleanUrl)) {
+    return {
+      ok: false,
+      status: 0,
+      responseTimeMs: 0,
+      hasNoIndexHeader: false,
+      htmlValid: false,
+      checkedPhotos: 0,
+      brokenPhotos: [],
+      attempts: 0,
+      error: "URL de destino inválida para smoke check pós-deploy.",
+    };
+  }
+
+  const requireNoIndex = opts?.requireNoIndex !== false;
+  const concurrency = Math.max(
+    1,
+    Math.min(12, Math.floor(opts?.concurrency ?? SMOKE_CHECK_HEAD_CONCURRENCY))
+  );
+  const requestTimeoutMs = Math.max(500, Math.floor(opts?.requestTimeoutMs ?? 5_000));
+  const backoffSchedule =
+    opts?.backoffMs ??
+    (process.env.NODE_ENV === "test" ? [15, 30, 60] : [...SMOKE_CHECK_BACKOFF_MS]);
+  const maxAttempts = backoffSchedule.length + 1;
+  const baseUrlForAssets = cleanUrl.endsWith("/") ? cleanUrl : `${cleanUrl}/`;
+  const normalizedExplicitPhotos = normalizeExpectedPhotoPaths(expectedPhotos);
+
+  let lastResult: DeployedSiteSmokeResult = {
+    ok: false,
+    status: 0,
+    responseTimeMs: 0,
+    hasNoIndexHeader: false,
+    htmlValid: false,
+    checkedPhotos: 0,
+    brokenPhotos: [],
+    attempts: 0,
+    error: "Smoke check não executado.",
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    opts?.signal?.throwIfAborted();
+    const attemptStart = Date.now();
+    let status = 0;
+    let hasNoIndexHeader = false;
+    let htmlValid = false;
+    let htmlBody = "";
+    let fetchError = "";
+
+    const htmlTimer = createAbortableTimeout(opts?.signal, requestTimeoutMs);
+    try {
+      const res = await fetch(cleanUrl, {
+        method: "GET",
+        signal: htmlTimer.signal,
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteSmokeQA/3.0)" },
+      });
+      status = res.status;
+      const robotsHeader = res.headers.get("x-robots-tag") || "";
+      hasNoIndexHeader = /\bnoindex\b/i.test(robotsHeader);
+      if (status === 200) {
+        htmlBody = await res.text();
+        htmlValid = isIntactHtmlDocument(htmlBody);
+      }
+    } catch (err: unknown) {
+      if (opts?.signal?.aborted) throw err;
+      fetchError = getErrorMessage(err);
+    } finally {
+      htmlTimer.cleanup();
+    }
+
+    const photosToCheck =
+      normalizedExplicitPhotos.length > 0
+        ? normalizedExplicitPhotos
+        : normalizeExpectedPhotoPaths(htmlBody.match(SMOKE_PHOTO_REF_RE) || []);
+
+    const brokenPhotos: SmokeBrokenPhoto[] = [];
+
+    if (status === 200 && htmlValid && photosToCheck.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(concurrency, photosToCheck.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < photosToCheck.length) {
+          opts?.signal?.throwIfAborted();
+          const relPath = photosToCheck[cursor++];
+          if (!relPath) continue;
+          const assetUrl = new URL(relPath, baseUrlForAssets).toString();
+          const headTimer = createAbortableTimeout(opts?.signal, requestTimeoutMs);
+          try {
+            let headRes = await fetch(assetUrl, {
+              method: "HEAD",
+              signal: headTimer.signal,
+              headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteSmokeQA/3.0)" },
+            });
+            if (headRes.status === 405) {
+              headRes = await fetch(assetUrl, {
+                method: "GET",
+                signal: headTimer.signal,
+                headers: {
+                  Range: "bytes=0-0",
+                  "User-Agent": "Mozilla/5.0 (compatible; SiteSmokeQA/3.0)",
+                },
+              });
+              await headRes.body?.cancel?.().catch(() => {});
+            }
+            if (!headRes.ok) {
+              brokenPhotos.push({ path: relPath, url: assetUrl, status: headRes.status });
+            }
+          } catch (err: unknown) {
+            if (opts?.signal?.aborted) throw err;
+            brokenPhotos.push({ path: relPath, url: assetUrl, status: 0 });
+          } finally {
+            headTimer.cleanup();
+          }
+        }
+      });
+      await Promise.all(workers);
+    }
+
+    const responseTimeMs = Date.now() - attemptStart;
+    const noIndexOk = !requireNoIndex || hasNoIndexHeader;
+    const ok = status === 200 && htmlValid && noIndexOk && brokenPhotos.length === 0;
+
+    if (ok) {
+      return {
+        ok: true,
+        status,
+        responseTimeMs,
+        hasNoIndexHeader,
+        htmlValid,
+        checkedPhotos: photosToCheck.length,
+        brokenPhotos: [],
+        attempts: attempt + 1,
+      };
+    }
+
+    const reasons: string[] = [];
+    if (fetchError) reasons.push(`Erro de rede/timeout: ${fetchError}`);
+    else if (status !== 200) reasons.push(`HTTP ${status} (esperado 200)`);
+    if (status === 200 && !htmlValid) reasons.push("HTML truncado ou inválido");
+    if (status === 200 && !noIndexOk) reasons.push("Header X-Robots-Tag: noindex ausente");
+    if (brokenPhotos.length > 0) {
+      reasons.push(
+        `${brokenPhotos.length} foto(s) indisponível(is) no deploy: ${brokenPhotos
+          .slice(0, 4)
+          .map((p) => `${p.path} (HTTP ${p.status})`)
+          .join(", ")}`
+      );
+    }
+
+    lastResult = {
+      ok: false,
+      status,
+      responseTimeMs,
+      hasNoIndexHeader,
+      htmlValid,
+      checkedPhotos: photosToCheck.length,
+      brokenPhotos,
+      attempts: attempt + 1,
+      error: reasons.join(" | ") || "Smoke check pós-deploy falhou.",
+    };
+
+    if (attempt < backoffSchedule.length) {
+      await sleepSmokeAbortable(backoffSchedule[attempt], opts?.signal);
+    }
+  }
+
+  return lastResult;
+}

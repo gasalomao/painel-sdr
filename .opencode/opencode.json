@@ -14,6 +14,7 @@
       "*.webp": "deny",
       ".env": "deny",
       ".env*": "deny",
+      ".env.*": "deny",
       "**/.env*": "deny",
       "*.pem": "deny",
       "*.key": "deny"
@@ -23,6 +24,8 @@
       "~/.config/opencode/commands/impeccable.md": "allow",
       "/app/.opencode/skills/impeccable/*": "allow",
       "/app/.opencode/commands/impeccable.md": "allow",
+      "/home/worker/.config/opencode/skills/impeccable/*": "allow",
+      "/home/worker/.config/opencode/commands/impeccable.md": "allow",
       "/home/nextjs/.config/opencode/skills/impeccable/*": "allow",
       "/home/nextjs/.config/opencode/commands/impeccable.md": "allow",
       ".opencode/skills/impeccable/*": "allow",

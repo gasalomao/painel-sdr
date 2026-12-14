@@ -9,6 +9,7 @@ const {
   correctSiteQualityMock,
   deployToVercelMock,
   deleteVercelDeploymentAndProjectMock,
+  verifyDeployedSiteSmokeMock,
   inspectAutonomousSitePreviewMock,
   sendMessageMock,
   enqueueScheduledPreviewDeliveryMock,
@@ -24,6 +25,7 @@ const {
   correctSiteQualityMock: vi.fn(),
   deployToVercelMock: vi.fn(),
   deleteVercelDeploymentAndProjectMock: vi.fn(),
+  verifyDeployedSiteSmokeMock: vi.fn(),
   inspectAutonomousSitePreviewMock: vi.fn(),
   sendMessageMock: vi.fn(),
   enqueueScheduledPreviewDeliveryMock: vi.fn(),
@@ -59,6 +61,7 @@ vi.mock("@/lib/sites/site-generation-loop", () => ({
 vi.mock("@/lib/sites/vercel-deployer", () => ({
   deployToVercel: (...args: unknown[]) => deployToVercelMock(...args),
   deleteVercelDeploymentAndProject: (...args: unknown[]) => deleteVercelDeploymentAndProjectMock(...args),
+  verifyDeployedSiteSmoke: (...args: unknown[]) => verifyDeployedSiteSmokeMock(...args),
 }));
 
 vi.mock("@/lib/sites/qa-inspector", () => ({
@@ -284,6 +287,16 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       success: true,
       deploymentDeleted: true,
       projectDeleted: true,
+    });
+    verifyDeployedSiteSmokeMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      responseTimeMs: 40,
+      hasNoIndexHeader: true,
+      htmlValid: true,
+      checkedPhotos: 0,
+      brokenPhotos: [],
+      attempts: 1,
     });
     createTrackedPreviewUrlMock.mockImplementation(async (params: { targetUrl: string; leadName?: string }) => ({
       trackedUrl: `https://painel.exemplo.com/p/clinica-alpha-tok123`,
@@ -532,14 +545,22 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       projectName: "oficina-retry",
       buildStage: "preview",
     });
-    inspectAutonomousSitePreviewMock.mockResolvedValue({
-      passed: false,
-      score: 48,
-      http: { status: 200, responseTimeMs: 100, ok: true },
-      dom: { totalImages: 3, brokenImages: ["fotos/foto-01.jpg"], whatsappLinks: [], hasHorizontalOverflow: false, title: "Oficina", hasH1: true },
-      geometry: { desktop: { violations: [] }, mobile: { violations: [] } },
-      css: { valid: true, errors: [] },
-      critique: { score: 48, strengths: [], weaknesses: ["Imagem quebrada no hero"], summary: "Falhou" },
+    verifyDeployedSiteSmokeMock.mockResolvedValue({
+      ok: false,
+      status: 200,
+      responseTimeMs: 100,
+      hasNoIndexHeader: true,
+      htmlValid: true,
+      checkedPhotos: 3,
+      brokenPhotos: [
+        {
+          path: "fotos/foto-01.jpg",
+          url: "https://oficina-retry.vercel.app/fotos/foto-01.jpg",
+          status: 404,
+        },
+      ],
+      attempts: 1,
+      error: "1 foto(s) indisponível(is) no deploy: fotos/foto-01.jpg (HTTP 404)",
     });
     correctSiteQualityMock.mockResolvedValue({ success: false, attempts: 1, violations: [{ code: "broken-images", message: "img" }] });
 
@@ -567,7 +588,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       chats: [],
     });
 
-    // Tentativa 1 -> PREVIA_RETRY_PENDENTE com backoff 5m + tentativa de correctSiteQuality
+    // Tentativa 1 -> PREVIA_RETRY_PENDENTE com backoff 5m e backup recuperável gravado para tentativa 2
     const t1 = Date.now();
     const ok1 = await processSingleLeadPreview(leadRow, {
       supabase: db as unknown as typeof import("@/lib/supabase_admin").supabaseAdmin,
@@ -576,10 +597,14 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(ok1).toBe(false);
     expect(leadRow.previa_status).toBe("PREVIA_RETRY_PENDENTE");
     expect(leadRow.previa_tentativas).toBe(1);
-    expect(correctSiteQualityMock).toHaveBeenCalledTimes(1);
-    const bd1 = leadRow.business_details as { preview_retry_after?: string; preview_job?: { attempt?: number; lease_until?: string } };
+    expect(correctSiteQualityMock).toHaveBeenCalledTimes(0);
+    const bd1 = leadRow.business_details as {
+      preview_retry_after?: string;
+      preview_job?: { attempt?: number; lease_until?: string; has_recoverable_html?: boolean };
+    };
     expect(bd1.preview_job?.attempt).toBe(1);
     expect(bd1.preview_job?.lease_until).toBeDefined();
+    expect(bd1.preview_job?.has_recoverable_html).toBe(true);
     const retry1Ms = Date.parse(String(bd1.preview_retry_after));
     expect(retry1Ms - t1).toBeGreaterThanOrEqual(4 * 60 * 1000);
     expect(retry1Ms - t1).toBeLessThanOrEqual(6 * 60 * 1000);
@@ -592,7 +617,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(blockedBeforeBackoff).toBe(false);
     expect(leadRow.previa_tentativas).toBe(1);
 
-    // Tentativa 2 (após retry_after) -> PREVIA_RETRY_PENDENTE com backoff 15m
+    // Tentativa 2 (após retry_after) -> reaproveita HTML via correctSiteQuality e agenda backoff 15m
     const t2 = retry1Ms + 1000;
     const ok2 = await processSingleLeadPreview(leadRow, {
       supabase: db as unknown as typeof import("@/lib/supabase_admin").supabaseAdmin,
@@ -601,6 +626,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(ok2).toBe(false);
     expect(leadRow.previa_status).toBe("PREVIA_RETRY_PENDENTE");
     expect(leadRow.previa_tentativas).toBe(2);
+    expect(correctSiteQualityMock).toHaveBeenCalledTimes(1);
     const bd2 = leadRow.business_details as { preview_retry_after?: string };
     const retry2Ms = Date.parse(String(bd2.preview_retry_after));
     expect(retry2Ms - t2).toBeGreaterThanOrEqual(14 * 60 * 1000);
@@ -615,13 +641,15 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(ok3).toBe(false);
     expect(leadRow.previa_status).toBe("PREVIA_FALHA_DEFINITIVA");
     expect(leadRow.previa_tentativas).toBe(3);
+    expect(correctSiteQualityMock).toHaveBeenCalledTimes(2);
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
     const [admJid, admMsg, admInst] = sendMessageMock.mock.calls[0];
     expect(admJid).toBe("5511988887777@s.whatsapp.net");
     expect(admInst).toBe("wa-main");
     expect(String(admMsg)).toContain("Oficina Retry");
-    expect(String(admMsg)).toContain("48/100");
+    expect(String(admMsg)).toContain("0/100");
     expect(String(admMsg)).toContain("leadId=777");
+    createdDirs.push(path.resolve(process.cwd(), "storage", "previews", "777"));
   });
 
   it("em sucesso QA com same_day_afternoon enfileira entrega com keep_ai_active e grava PREVIA_AGUARDANDO_ENTREGA", async () => {

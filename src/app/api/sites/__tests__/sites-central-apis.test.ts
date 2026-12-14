@@ -1038,6 +1038,51 @@ describe("Central Sites IA APIs", () => {
       expect(rVision.ok).toBe(false);
       expect(rVision.hint.toLowerCase()).toContain("multimodal");
     });
+
+    it("role === 'general' valida Tools + Visão em 1 único request e classifica erro de visão", async () => {
+      mocks.executeOpenCodeBridgeChat.mockClear();
+      const res = await postTestModel(
+        makeReq("/api/sites/test-model", {
+          method: "POST",
+          body: { modelRef: "openrouter:anthropic/claude-sonnet-4", role: "general" },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.ok).toBe(true);
+      expect(data.supportsTools).toBe(true);
+      expect(data.supportsVision).toBe(true);
+      expect(mocks.executeOpenCodeBridgeChat).toHaveBeenCalledTimes(1);
+
+      const [payload, opts] = mocks.executeOpenCodeBridgeChat.mock.calls[0];
+      expect(payload.max_tokens).toBe(32);
+      expect(Array.isArray(payload.tools)).toBe(true);
+      expect(JSON.stringify(payload.tools)).toContain("health_ping");
+      expect(JSON.stringify(payload.messages)).toContain(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      );
+      expect(opts.signal).toBeInstanceOf(AbortSignal);
+
+      mocks.executeOpenCodeBridgeChat.mockResolvedValueOnce({
+        ok: false,
+        stream: false,
+        status: 400,
+        providerLabel: "OpenRouter",
+        modelUsed: "openrouter:text-only/model",
+        error: "This model does not support image inputs",
+      });
+      const visionErrRes = await (
+        await postTestModel(
+          makeReq("/api/sites/test-model", {
+            method: "POST",
+            body: { modelRef: "openrouter:text-only/model", role: "general" },
+          }),
+        )
+      ).json();
+      expect(visionErrRes.ok).toBe(false);
+      expect(visionErrRes.error.toLowerCase()).toContain("imagens");
+      expect(visionErrRes.hint.toLowerCase()).toContain("multimodal");
+    });
   });
 
   describe("GET /api/sites/previews e GET /api/sites/previews/[leadId]", () => {
@@ -1157,6 +1202,136 @@ describe("Central Sites IA APIs", () => {
       ).json();
       expect(recoveredRes.preview.targetUrl).toBe("https://padaria-legada.vercel.app");
       expect(recoveredRes.preview.ttlExpiresAt).toBe("2026-12-12T00:00:00.000Z");
+    });
+
+    it("expõe activeModels.configured e agentOverrides multi-tenant e omite job.last_error em prévias prontas/aguardando entrega", async () => {
+      // Configura override em 1 agente do CLIENT_A e 1 agente do CLIENT_B (não deve vazar CLIENT_B!)
+      mocks.tables.agent_settings = [
+        {
+          id: 10,
+          client_id: CLIENT_A,
+          name: "Sarah Closer",
+          options: { site_preview_build_model: "gemini-2.5-pro" },
+        },
+        {
+          id: 11,
+          client_id: CLIENT_A,
+          name: "Agente Sem Override",
+          options: { site_preview_build_model: "" },
+        },
+        {
+          id: 20,
+          client_id: CLIENT_B,
+          name: "Agente Tenant B",
+          options: { site_preview_build_model: "openrouter:openai/gpt-4.1" },
+        },
+      ];
+
+      // Injeta erro fantasma em job.last_error no lead 101 (PREVIA_PRONTA) + histórico preservado + detector QA
+      const lead101 = mocks.tables.leads_extraidos.find((l) => l.id === 101)!;
+      lead101.previa_error = null;
+      (lead101.business_details as Row).preview_job = {
+        ...((lead101.business_details as Row).preview_job as Row),
+        last_error: "Reprovado no QA: Desktop: qa-browser-failed",
+      };
+      (lead101.business_details as Row).preview_history = [
+        {
+          attempt: 1,
+          status: "failed",
+          error: "Reprovado no QA: Desktop: qa-browser-failed",
+        },
+        {
+          attempt: 2,
+          status: "ready",
+          qaScore: 94,
+        },
+      ];
+      (lead101.previa_qa_report as Row).detector = {
+        clean: false,
+        issuesCount: 1,
+        blockingIssues: ["overused-font"],
+        findings: [
+          { rule: "overused-font", severity: "warning", selector: "h1", message: "Trocar fonte" },
+        ],
+      };
+
+      // Lead aguardando entrega também não deve expor job.last_error; lead falho deve continuar expondo
+      mocks.tables.leads_extraidos.push(
+        {
+          id: 106,
+          client_id: CLIENT_A,
+          nome_negocio: "Clínica Aguardando",
+          ramo_negocio: "Clínica",
+          telefone: "11999990106",
+          remoteJid: "5511999990106@s.whatsapp.net",
+          previa_status: "PREVIA_AGUARDANDO_ENTREGA",
+          previa_error: null,
+          business_details: {
+            preview_job: {
+              origin: "whatsapp",
+              testMode: false,
+              last_error: "Erro fantasma de tentativa anterior",
+            },
+          },
+          updated_at: "2026-12-08T04:10:00.000Z",
+          created_at: "2026-12-08T04:00:00.000Z",
+        },
+        {
+          id: 107,
+          client_id: CLIENT_A,
+          nome_negocio: "Oficina Com Falha Real",
+          ramo_negocio: "Oficina",
+          telefone: "11999990107",
+          remoteJid: "5511999990107@s.whatsapp.net",
+          previa_status: "PREVIA_FALHOU",
+          previa_error: null,
+          business_details: {
+            preview_job: {
+              origin: "manual",
+              testMode: true,
+              last_error: "Falha real do OpenCode",
+            },
+          },
+          updated_at: "2026-12-08T04:11:00.000Z",
+          created_at: "2026-12-08T04:01:00.000Z",
+        },
+      );
+
+      const listRes = await getPreviews(makeReq("/api/sites/previews"));
+      expect(listRes.status).toBe(200);
+      const listData = await listRes.json();
+
+      expect(listData.activeModels.configured).toEqual({
+        build: "openrouter:anthropic/claude-sonnet-4",
+        repair: "",
+        qa: "gemini-2.5-flash",
+      });
+      expect(listData.activeModels.agentOverrides).toEqual([
+        { agentId: 10, name: "Sarah Closer", buildModel: "gemini-2.5-pro" },
+      ]);
+
+      const readyItem = listData.items.find((i: { id: number }) => i.id === 101);
+      const awaitingItem = listData.items.find((i: { id: number }) => i.id === 106);
+      const failedItem = listData.items.find((i: { id: number }) => i.id === 107);
+      expect(readyItem.error).toBeNull();
+      expect(awaitingItem.error).toBeNull();
+      expect(failedItem.error).toBe("Falha real do OpenCode");
+
+      // Detalhe /[leadId] também omite job.last_error em PREVIA_PRONTA, preserva history[] e expõe qa.detector
+      const detailRes = await getPreviewDetail(makeReq("/api/sites/previews/101"), {
+        params: Promise.resolve({ leadId: "101" }),
+      });
+      expect(detailRes.status).toBe(200);
+      const detailData = await detailRes.json();
+      expect(detailData.preview.error).toBeNull();
+      expect(detailData.preview.history[0].error).toBe(
+        "Reprovado no QA: Desktop: qa-browser-failed",
+      );
+      expect(detailData.preview.qa.detector).toMatchObject({
+        clean: false,
+        issuesCount: 1,
+        blockingIssues: ["overused-font"],
+      });
     });
   });
 

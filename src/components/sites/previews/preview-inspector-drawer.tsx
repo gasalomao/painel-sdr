@@ -77,6 +77,40 @@ function isSafeEmbedTargetUrl(raw: string | null | undefined): string | null {
   }
 }
 
+function normalizeQaViolations(
+  raw: unknown,
+): Array<{ code: string; message: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ code: string; message: string }> = [];
+  for (const entry of raw) {
+    if (typeof entry === "string" && entry.trim()) {
+      out.push({ code: "", message: entry.trim() });
+      continue;
+    }
+    if (entry && typeof entry === "object") {
+      const rec = entry as {
+        code?: unknown;
+        rule?: unknown;
+        selector?: unknown;
+        message?: unknown;
+      };
+      const code =
+        (typeof rec.code === "string" && rec.code.trim()) ||
+        (typeof rec.rule === "string" && rec.rule.trim()) ||
+        "";
+      const message = typeof rec.message === "string" ? rec.message.trim() : "";
+      const selector =
+        typeof rec.selector === "string" && rec.selector.trim()
+          ? ` (${rec.selector.trim()})`
+          : "";
+      if (code || message) {
+        out.push({ code, message: `${message || code}${selector}` });
+      }
+    }
+  }
+  return out;
+}
+
 export interface PreviewInspectorDrawerProps {
   leadId: number | null;
   onClose: () => void;
@@ -107,7 +141,22 @@ export function PreviewInspectorDrawer({
   const [deleting, setDeleting] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
 
-  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
+  const detailStatus = detail?.previaStatus ?? null;
+  const isDetailActive = Boolean(detailStatus && ACTIVE_PREVIEW_STATUSES.has(detailStatus));
+  const isDetailRetryPending = detailStatus === "PREVIA_RETRY_PENDENTE";
+  const isDetailCancelled = isCancelledPreviewStatus(detailStatus);
+  const isDetailFailed = Boolean(
+    detailStatus && FAILED_PREVIEW_STATUSES.has(detailStatus) && !isDetailCancelled,
+  );
+  const isDetailAwaiting = Boolean(
+    detailStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(detailStatus),
+  );
+  const isDetailReady = Boolean(detailStatus && READY_PREVIEW_STATUSES.has(detailStatus));
+  const showRecoveryPanel = isDetailFailed || isDetailCancelled || isDetailRetryPending;
+
+  const { models: aiModels, loading: aiModelsLoading } = useAiModels({
+    enabled: leadId !== null && (regenConfirmOpen || showRecoveryPanel),
+  });
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
 
   const loadDetail = useCallback(async (id: number, signal?: AbortSignal) => {
@@ -313,6 +362,18 @@ export function PreviewInspectorDrawer({
   const swatches = (brand?.swatches ?? []).filter((hex) => typeof hex === "string" && hex.trim().length > 0).slice(0, 6);
   const wcagPassed = brand?.wcagPasses ?? brand?.wcagAudit?.passes ?? null;
   const rawQa = detail?.qa ?? null;
+  const desktopViolations = normalizeQaViolations(rawQa?.geometry?.desktop?.violations);
+  const mobileViolations = normalizeQaViolations(rawQa?.geometry?.mobile?.violations);
+  const detectorRawFindings =
+    rawQa?.detector?.findings && rawQa.detector.findings.length > 0
+      ? rawQa.detector.findings
+      : rawQa?.detector?.blockingIssues && rawQa.detector.blockingIssues.length > 0
+        ? rawQa.detector.blockingIssues
+        : rawQa?.detector?.issues ?? [];
+  const detectorViolations = normalizeQaViolations(detectorRawFindings);
+  const detectorClean =
+    typeof rawQa?.detector?.clean === "boolean" ? rawQa.detector.clean : null;
+
   const qa = rawQa
     ? {
         score: rawQa.score ?? rawQa.critique?.score ?? null,
@@ -330,6 +391,14 @@ export function PreviewInspectorDrawer({
         responseTimeMs: rawQa.responseTimeMs ?? rawQa.http?.responseTimeMs ?? null,
       }
     : null;
+  const hasQaDetails = Boolean(
+    qa &&
+      (qa.score !== null ||
+        desktopViolations.length > 0 ||
+        mobileViolations.length > 0 ||
+        detectorViolations.length > 0 ||
+        detectorClean !== null),
+  );
   const hasWhatsApp = Boolean(detail?.whatsapp?.hasWhatsApp);
   const deliveredAt =
     detail?.whatsapp?.deliveredAt ||
@@ -337,14 +406,8 @@ export function PreviewInspectorDrawer({
     detail?.whatsapp?.sentAt ||
     null;
   const wasDelivered = Boolean(detail?.whatsapp?.delivered || deliveredAt);
-  const detailStatus = detail?.previaStatus ?? null;
-  const isDetailActive = Boolean(detailStatus && ACTIVE_PREVIEW_STATUSES.has(detailStatus));
-  const isDetailRetryPending = detailStatus === "PREVIA_RETRY_PENDENTE";
-  const isDetailCancelled = isCancelledPreviewStatus(detailStatus);
-  const isDetailFailed = Boolean(detailStatus && FAILED_PREVIEW_STATUSES.has(detailStatus) && !isDetailCancelled);
-  const isDetailAwaiting = Boolean(detailStatus && AWAITING_DELIVERY_PREVIEW_STATUSES.has(detailStatus));
-  const isDetailReady = Boolean(detailStatus && READY_PREVIEW_STATUSES.has(detailStatus));
-  const showRecoveryPanel = isDetailFailed || isDetailCancelled || isDetailRetryPending;
+  const visibleDetailError =
+    isDetailReady || isDetailAwaiting ? null : (detail?.error ?? null);
 
   const detailStatusClass = isDetailCancelled
     ? styles.statusCancelled
@@ -486,7 +549,7 @@ export function PreviewInspectorDrawer({
                     <AlertTriangle className="size-7 text-[#fcd34d]" aria-hidden="true" />
                     <h3>Visualização direta indisponível</h3>
                     <p>
-                      {detail?.error ||
+                      {visibleDetailError ||
                         "Esta prévia ainda não possui uma URL direta da Vercel publicada ou já expirou."}
                     </p>
                     <div className="flex flex-wrap justify-center gap-2">
@@ -678,29 +741,31 @@ export function PreviewInspectorDrawer({
                     <span>Auditoria QA</span>
                   </h3>
 
-                  {qa && qa.score !== null ? (
+                  {hasQaDetails && qa ? (
                     <>
-                      <div className="flex items-center justify-between gap-3">
-                        <span
-                          className={`${styles.qaScore} ${
-                            qa.score >= 80
-                              ? styles.qaHigh
-                              : qa.score >= 60
-                                ? styles.qaMid
-                                : styles.qaLow
-                          }`}
-                        >
-                          {qa.score}
-                          <span className={styles.qaDenom}>/100</span>
-                        </span>
-                        <span
-                          className={`${styles.statusPill} ${
-                            qa.passed === false ? styles.statusFailed : styles.statusReady
-                          }`}
-                        >
-                          {qa.passed === false ? "Reprovado no QA" : "Aprovado no QA"}
-                        </span>
-                      </div>
+                      {qa.score !== null && (
+                        <div className="flex items-center justify-between gap-3">
+                          <span
+                            className={`${styles.qaScore} ${
+                              qa.score >= 80
+                                ? styles.qaHigh
+                                : qa.score >= 60
+                                  ? styles.qaMid
+                                  : styles.qaLow
+                            }`}
+                          >
+                            {qa.score}
+                            <span className={styles.qaDenom}>/100</span>
+                          </span>
+                          <span
+                            className={`${styles.statusPill} ${
+                              qa.passed === false ? styles.statusFailed : styles.statusReady
+                            }`}
+                          >
+                            {qa.passed === false ? "Reprovado no QA" : "Aprovado no QA"}
+                          </span>
+                        </div>
+                      )}
 
                       {qa.summary && (
                         <p className="m-0 text-xs leading-relaxed text-[#c4d0c7]">{qa.summary}</p>
@@ -727,6 +792,20 @@ export function PreviewInspectorDrawer({
                             <dd>{qa.hasHorizontalOverflow ? "Detectado" : "Nenhum"}</dd>
                           </>
                         )}
+                        {(detectorClean !== null || detectorViolations.length > 0) && (
+                          <>
+                            <dt>Detector Impeccable</dt>
+                            <dd>
+                              {detectorClean === true && detectorViolations.length === 0 ? (
+                                <span className="text-[#6ee7b7]">Limpo</span>
+                              ) : (
+                                <span className="text-[#fcd34d]">
+                                  {detectorViolations.length} achado(s)
+                                </span>
+                              )}
+                            </dd>
+                          </>
+                        )}
                         {typeof qa.httpStatus === "number" && (
                           <>
                             <dt>Resposta HTTP</dt>
@@ -737,6 +816,66 @@ export function PreviewInspectorDrawer({
                           </>
                         )}
                       </dl>
+
+                      {desktopViolations.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-xs font-semibold text-[#fda4af]">
+                            Violações Desktop ({desktopViolations.length})
+                          </span>
+                          <ul className={styles.qaList}>
+                            {desktopViolations.slice(0, 6).map((v, idx) => (
+                              <li key={`desk-${idx}`}>
+                                {v.code ? <code className={styles.monoCode}>{v.code}</code> : null}
+                                {v.code && v.message && v.message !== v.code
+                                  ? `: ${v.message}`
+                                  : !v.code
+                                    ? v.message
+                                    : ""}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {mobileViolations.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-xs font-semibold text-[#fda4af]">
+                            Violações Mobile ({mobileViolations.length})
+                          </span>
+                          <ul className={styles.qaList}>
+                            {mobileViolations.slice(0, 6).map((v, idx) => (
+                              <li key={`mob-${idx}`}>
+                                {v.code ? <code className={styles.monoCode}>{v.code}</code> : null}
+                                {v.code && v.message && v.message !== v.code
+                                  ? `: ${v.message}`
+                                  : !v.code
+                                    ? v.message
+                                    : ""}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {detectorViolations.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="block text-xs font-semibold text-[#fde68a]">
+                            Detector Impeccable ({detectorViolations.length})
+                          </span>
+                          <ul className={styles.qaList}>
+                            {detectorViolations.slice(0, 6).map((v, idx) => (
+                              <li key={`det-${idx}`}>
+                                {v.code ? <code className={styles.monoCode}>{v.code}</code> : null}
+                                {v.code && v.message && v.message !== v.code
+                                  ? `: ${v.message}`
+                                  : !v.code
+                                    ? v.message
+                                    : ""}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                       {qa.strengths && qa.strengths.length > 0 && (
                         <div className="space-y-1">
@@ -841,7 +980,7 @@ export function PreviewInspectorDrawer({
                                 : "Falha na geração"}
                           </strong>
                           <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
-                            {detail?.error ||
+                            {visibleDetailError ||
                               (isDetailCancelled
                                 ? "Você pode trocar o modelo abaixo e regerar agora."
                                 : "Escolha um modelo compatível e tente novamente.")}

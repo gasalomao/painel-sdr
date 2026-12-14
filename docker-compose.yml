@@ -46,7 +46,7 @@ services:
       target: autonomous-site-worker
       args:
         INSTALL_OPENCODE: "true"
-        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.4.4}
+        OPENCODE_VERSION: ${OPENCODE_VERSION:-2.5.1}
         OPENCODE_TARBALL_SHA512: ${OPENCODE_TARBALL_SHA512:-}
     environment:
       - NODE_ENV=production

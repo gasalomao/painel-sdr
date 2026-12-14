@@ -1026,11 +1026,12 @@ describe("workspace-provisioner: onStage, themePreference, extraNote, brandSumma
     expect(result.brandSummary.logoDataUrl).toMatch(/^data:image\/png;base64,/);
     expect(Buffer.byteLength(result.brandSummary.logoDataUrl || "", "utf-8")).toBeLessThanOrEqual(35 * 1024);
 
-    // extraNote sanitizado em DESIGN.md e INFORMACOES-DO-NEGOCIO.txt
-    const designMd = await fs.readFile(path.join(tmpDir, "DESIGN.md"), "utf-8");
-    expect(designMd).toContain("<operator_extra_note>");
-    expect(designMd).toContain("Destacar implantes 3D e atendimento sábado.");
-    expect(designMd).not.toContain("Destacar implantes 3D</operator_extra_note>");
+    // extraNote sanitizado em AGENTS.md e INFORMACOES-DO-NEGOCIO.txt (sem pré-gerar DESIGN.md antes do build)
+    await expect(fs.stat(path.join(tmpDir, "DESIGN.md"))).rejects.toThrow();
+    const agentsMd = await fs.readFile(path.join(tmpDir, "AGENTS.md"), "utf-8");
+    expect(agentsMd).toContain("<operator_extra_note>");
+    expect(agentsMd).toContain("Destacar implantes 3D e atendimento sábado.");
+    expect(agentsMd).not.toContain("Destacar implantes 3D</operator_extra_note>");
 
     const txtContent = await fs.readFile(result.txtPath, "utf-8");
     expect(txtContent).toContain("ORIENTAÇÕES COMPLEMENTARES DO OPERADOR");
@@ -1103,6 +1104,16 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
         attempts: 1,
         violations: [],
         run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 1200 },
+        localQaReport: {
+          passed: true,
+          score: 91,
+          http: { status: 200, responseTimeMs: 80, ok: true },
+          dom: { totalImages: 0, brokenImages: [], whatsappLinks: [], hasHorizontalOverflow: false, title: "Manual Test", hasH1: true },
+          geometry: { desktop: { violations: [] }, mobile: { violations: [] } },
+          css: { valid: true, errors: [] },
+          critique: { score: 91, strengths: ["Limpo"], weaknesses: [], summary: "Aprovado" },
+          screenshotBase64: "data:image/png;base64,SHOULD_NOT_LAND_IN_HISTORY",
+        },
       };
     });
 
@@ -1126,6 +1137,12 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
         return new Response(
           JSON.stringify({ id: "dpl_manual_1", url: "manual-test.vercel.app", readyState: "READY" }),
           { status: 200 }
+        );
+      }
+      if (s.includes(".vercel.app")) {
+        return new Response(
+          '<!doctype html><html><head><title>Manual Test</title></head><body><h1>Manual Test</h1></body></html>',
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex, nofollow" } }
         );
       }
       return new Response(JSON.stringify({}), { status: 200 });
@@ -1239,10 +1256,17 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
     });
 
     globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
-      if (String(url).includes("/v13/deployments")) {
+      const s = String(url);
+      if (s.includes("/v13/deployments")) {
         return new Response(
           JSON.stringify({ id: "dpl_fo_1", url: "fail-open.vercel.app", readyState: "READY" }),
           { status: 200 }
+        );
+      }
+      if (s.includes(".vercel.app")) {
+        return new Response(
+          '<!doctype html><html><head><title>FailOpen</title></head><body><h1>FailOpen</h1></body></html>',
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex, nofollow" } }
         );
       }
       return new Response(JSON.stringify({}), { status: 200 });
@@ -1504,6 +1528,12 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
         return new Response(
           JSON.stringify({ id: "dpl_sec_local", url: "local-sec.vercel.app", readyState: "READY" }),
           { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (s.includes(".vercel.app")) {
+        return new Response(
+          '<!doctype html><html><head><title>Local Forced Test</title></head><body><h1>Local Forced Test</h1></body></html>',
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-robots-tag": "noindex, nofollow" } }
         );
       }
       return new Response(JSON.stringify({}), { status: 200 });

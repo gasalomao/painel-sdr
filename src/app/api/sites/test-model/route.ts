@@ -15,12 +15,23 @@ import {
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-type TestModelRole = "build" | "repair" | "qa" | "eval";
+type TestModelRole = "general" | "build" | "repair" | "qa" | "eval";
 
-const VALID_ROLES = new Set<TestModelRole>(["build", "repair", "qa", "eval"]);
+const VALID_ROLES = new Set<TestModelRole>(["general", "build", "repair", "qa", "eval"]);
 const TEST_TIMEOUT_MS = 15_000;
 const MICRO_PNG_1X1_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const HEALTH_PING_TOOL = {
+  type: "function",
+  function: {
+    name: "health_ping",
+    description: "Verifica suporte a chamadas de ferramenta.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+};
 
 interface HumanizedModelError {
   error: string;
@@ -88,14 +99,17 @@ function classifyModelTestFailure(
   }
 
   if (
-    role === "qa" &&
+    (role === "qa" || role === "general") &&
     /image|vision|multimodal|media|content.*array|unsupported.*input|does not support image/i.test(
       lower,
     )
   ) {
     return {
       error: "Este modelo não suporta entrada de imagens (visão).",
-      hint: "Para Auditoria Visual QA e detecção de logo, escolha um modelo multimodal (ex.: Gemini 2.5 Flash/Pro, Claude Sonnet ou GPT-4o).",
+      hint:
+        role === "general"
+          ? "O Modelo Geral também é usado na Auditoria Visual QA e detecção de logo. Escolha um modelo multimodal com tools (ex.: Claude Sonnet, Gemini 2.5 Flash/Pro ou GPT-4o)."
+          : "Para Auditoria Visual QA e detecção de logo, escolha um modelo multimodal (ex.: Gemini 2.5 Flash/Pro, Claude Sonnet ou GPT-4o).",
     };
   }
 
@@ -114,8 +128,8 @@ function classifyModelTestFailure(
 }
 
 function buildProbePayload(role: TestModelRole): Record<string, unknown> {
-  if (role === "qa") {
-    return {
+  if (role === "qa" || role === "general") {
+    const payload: Record<string, unknown> = {
       stream: false,
       max_tokens: 32,
       temperature: 0,
@@ -137,6 +151,12 @@ function buildProbePayload(role: TestModelRole): Record<string, unknown> {
         },
       ],
     };
+
+    if (role === "general") {
+      payload.tools = [HEALTH_PING_TOOL];
+    }
+
+    return payload;
   }
 
   const basePayload: Record<string, unknown> = {
@@ -152,19 +172,7 @@ function buildProbePayload(role: TestModelRole): Record<string, unknown> {
   };
 
   if (role === "build" || role === "repair") {
-    basePayload.tools = [
-      {
-        type: "function",
-        function: {
-          name: "health_ping",
-          description: "Verifica suporte a chamadas de ferramenta.",
-          parameters: {
-            type: "object",
-            properties: {},
-          },
-        },
-      },
-    ];
+    basePayload.tools = [HEALTH_PING_TOOL];
   }
 
   return basePayload;
@@ -209,7 +217,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         provider: formatAutonomousProviderLabel(modelRef),
         supportsVision: false,
         supportsTools: false,
-        error: "Papel do modelo inválido. Use build, repair, qa ou eval.",
+        error: "Papel do modelo inválido. Use general, build, repair, qa ou eval.",
       },
       400,
     );
@@ -255,8 +263,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         latencyMs,
         provider: result.providerLabel || provider,
         modelUsed: result.modelUsed || modelRef,
-        supportsVision: role === "qa",
-        supportsTools: role === "build" || role === "repair",
+        supportsVision: role === "qa" || role === "general",
+        supportsTools: role === "build" || role === "repair" || role === "general",
       });
     }
 

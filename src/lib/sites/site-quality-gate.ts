@@ -1,5 +1,9 @@
 import postcss from "postcss";
-import { validateHtmlCss } from "./impeccable-detector";
+import {
+  parseImpeccableDetectOutput,
+  validateHtmlCss,
+  type ImpeccableFinding,
+} from "./impeccable-detector";
 import type { SiteBuildStage } from "./opencode-runner";
 
 export interface QualityViolation {
@@ -14,7 +18,7 @@ export interface StaticScanOptions {
   logoFileName?: string | null;
   /** Quantidade real de fotos disponíveis em ./fotos/ (para calibrar mínimo de diversidade). */
   availablePhotosCount?: number;
-  /** Estágio de build: "preview" exige noindex, form travado e zero preço R$ de criação no rodapé. */
+  /** Estágio de build: "preview" exige noindex, bloqueia <form> destravado (se houver) e proíbe preço R$ de criação de site. */
   buildStage?: SiteBuildStage;
   /** Exige ao menos 2 módulos interativos (tabs, accordion/<details>, calculadora, filtro, slider). */
   requireInteractiveModules?: boolean;
@@ -24,22 +28,19 @@ export interface StaticScanOptions {
   extraSources?: Array<{ filename: string; content: string }>;
 }
 
-const BANNED_FONT_TOKENS = [
-  "Inter",
-  "Roboto",
-  "Arial",
-  "Open Sans",
-  "Fraunces",
-  "Geist",
-  "Space Grotesk",
-  "Plus Jakarta Sans",
-  "Cormorant Garamond",
-];
+/**
+ * Sincronizado com a regra `overused-font` do detector oficial do Impeccable.
+ * Avaliado APENAS contra a primeira família da stack tipográfica (fallbacks como
+ * `system-ui` ou `Arial` nas posições seguintes são permitidos).
+ */
+export const OVERUSED_FONT_RE =
+  /^(?:inter|roboto|open\s+sans|lato|montserrat|arial|helvetica|fraunces|geist(?:\s+(?:sans|mono))?|space\s+grotesk|plus\s+jakarta\s+sans|instrument\s+(?:serif|sans)|cormorant\s+garamond)$/i;
+
 const PHOTO_REF = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.-]+\.(?:jpe?g|png|webp)/gi;
-/** Motions obrigatórios pelo pipeline (pedido do produto). */
-const REQUIRED_EASING = /cubic-bezier\(\s*0?\.16\s*,\s*1\s*,\s*0?\.3\s*,\s*1\s*\)/i;
 const MAP_ROUTE_LINK_RE =
   /<a\b[^>]*\bhref\s*=\s*["'][^"']*(?:google\.com\/maps|maps\.google\.com|goo\.gl\/maps|maps\.app\.goo\.gl|waze\.com\/ul|ul\.waze\.com|m\.uber\.com)[^"']*["']/i;
+const FONT_CUSTOM_PROP_RE =
+  /^--font(?:-(?:display|body|heading|sans|serif|mono|primary|secondary|main|base|text|ui|brand|title|accent))?$/i;
 
 function extractStyleCss(html: string): string {
   return Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi))
@@ -65,18 +66,108 @@ function isUniversalReset(selector: string): boolean {
     .some((part) => /^\*(?:::(?:before|after))?$/.test(part));
 }
 
-function findBannedFonts(css: string): string[] {
+function extractFirstFontFromStack(stack: string): string | null {
+  const cleaned = stack.replace(/!important\s*$/i, "").trim();
+  if (!cleaned) return null;
+  const firstEntry = cleaned.split(",")[0]?.trim() || "";
+  if (!firstEntry) return null;
+  // Referências a custom properties (ex.: var(--font-body), Arial) são avaliadas na declaração da var.
+  if (/^var\s*\(/i.test(firstEntry)) return null;
+  if (/^(?:inherit|initial|unset|revert|revert-layer|sans-serif|serif|monospace|cursive|fantasy|system-ui|ui-sans-serif|ui-serif|ui-monospace)$/i.test(firstEntry)) {
+    return null;
+  }
+  const unquoted = firstEntry.replace(/^["']+|["']+$/g, "").replace(/\s+/g, " ").trim();
+  return unquoted || null;
+}
+
+function extractStackFromFontShorthand(value: string): string | null {
+  const cleaned = value.replace(/!important\s*$/i, "").trim();
+  const match = cleaned.match(
+    /(?:^|\s)(?:clamp\([^)]+\)|calc\([^)]+\)|[\d.]+(?:px|rem|em|%|pt|vw|vh|ch|ex)|(?:xx-|x-)?(?:small|large)|medium|smaller|larger)(?:\/[^\s]+)?\s+([\s\S]+)$/i
+  );
+  return match?.[1]?.trim() || null;
+}
+
+function checkFontDeclaration(prop: string, value: string, found: Set<string>): void {
+  const propLower = prop.trim().toLowerCase();
+  let stack: string | null = null;
+  if (propLower === "font-family" || FONT_CUSTOM_PROP_RE.test(propLower)) {
+    stack = value;
+  } else if (propLower === "font") {
+    stack = extractStackFromFontShorthand(value);
+  }
+  if (!stack) return;
+  const primary = extractFirstFontFromStack(stack);
+  if (primary && OVERUSED_FONT_RE.test(primary)) {
+    found.add(primary);
+  }
+}
+
+function findBannedFonts(css: string, inlineStyles: string[]): string[] {
   const found = new Set<string>();
-  const declarationRe = /\bfont(?:-family)?\s*:\s*([^;}]+)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = declarationRe.exec(css)) !== null) {
-    const value = match[1];
-    for (const font of BANNED_FONT_TOKENS) {
-      const tokenRe = new RegExp(`(?<![\\w-])${font.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "i");
-      if (tokenRe.test(value)) found.add(font);
+  try {
+    const root = postcss.parse(css);
+    root.walkDecls((decl) => {
+      checkFontDeclaration(decl.prop, decl.value, found);
+    });
+  } catch {
+    const declRe = /(?:^|[;{\s])(font(?:-family)?|--font(?:-[a-z0-9-]+)?)\s*:\s*([^;}]+)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = declRe.exec(css)) !== null) {
+      checkFontDeclaration(m[1], m[2], found);
     }
   }
+
+  for (const inlineStyle of inlineStyles) {
+    for (const piece of inlineStyle.split(";")) {
+      const idx = piece.indexOf(":");
+      if (idx <= 0) continue;
+      const prop = piece.slice(0, idx).trim();
+      const value = piece.slice(idx + 1).trim();
+      if (prop && value) {
+        checkFontDeclaration(prop, value, found);
+      }
+    }
+  }
+
   return Array.from(found);
+}
+
+/**
+ * Valida se o CSS contém ao menos uma curva `cubic-bezier(x1, y1, x2, y2)` ease-out válida
+ * (ex.: expo, quint, quart, cubic ou material ease-out), sem exigir string literal fixa.
+ */
+export function hasValidEaseOutBezier(css: string): boolean {
+  const re = /cubic-bezier\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(css)) !== null) {
+    const x1 = Number.parseFloat(match[1]);
+    const y1 = Number.parseFloat(match[2]);
+    const x2 = Number.parseFloat(match[3]);
+    const y2 = Number.parseFloat(match[4]);
+    if (![x1, y1, x2, y2].every(Number.isFinite)) continue;
+    // x1 e x2 no domínio [0, 1]; desaceleração suave sem overshoot elástico exagerado.
+    if (x1 >= 0 && x1 <= 1 && x2 >= 0 && x2 <= 1 && y1 >= 0 && y1 <= 1.15 && y2 >= 0.8 && y2 <= 1.1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasFlexibleMotionSystem(css: string): boolean {
+  if (hasValidEaseOutBezier(css)) return true;
+  if (/\banimation-timeline\s*:\s*(?:view|scroll)\s*\(/i.test(css)) return true;
+  if (/\btransition(?:-timing-function)?\s*:\s*[^;}]+/i.test(css)) return true;
+  if (/@keyframes\s+[\w-]+/i.test(css) && /\bease-out\b/i.test(css)) return true;
+  return false;
+}
+
+function hasAnyCssMotionDeclaration(css: string): boolean {
+  return (
+    /@keyframes\s+[\w-]+/i.test(css) ||
+    /\banimation(?:-name|-timeline)?\s*:/i.test(css) ||
+    /\btransition(?:-property|-duration)?\s*:/i.test(css)
+  );
 }
 
 function hasNoIndexMeta(html: string): boolean {
@@ -138,7 +229,9 @@ function hasPreviewPricingLeak(html: string): boolean {
     stripTags(m[1] || "")
   );
   const ctaSectionMatches = Array.from(
-    html.matchAll(/<section\b[^>]*(?:id|class)\s*=\s*["'][^"']*(?:cta|final|closing|fechamento|rodape)[^"']*["'][^>]*>([\s\S]*?)<\/section>/gi)
+    html.matchAll(
+      /<section\b[^>]*(?:id|class)\s*=\s*["'][^"']*(?:cta|final|closing|fechamento|rodape)[^"']*["'][^>]*>([\s\S]*?)<\/section>/gi
+    )
   ).map((m) => stripTags(m[1] || ""));
 
   const sections = Array.from(html.matchAll(/<section\b[^>]*>([\s\S]*?)<\/section>/gi)).map((m) =>
@@ -152,7 +245,6 @@ function hasPreviewPricingLeak(html: string): boolean {
     }
   }
 
-  // Também bloqueia ofertas explícitas de preço de criação de site em qualquer lugar da prévia.
   const fullText = stripTags(html);
   const explicitSitePricingRe =
     /(?:(?:cria[çc][aã]o|desenvolvimento)\s+de\s+site|seu\s+site\s+(?:por|a\s+partir\s+de)|plano\s+(?:do\s+)?site)[^.]{0,60}R\$\s*\d|R\$\s*\d[\d.,]*[^.]{0,60}(?:cria[çc][aã]o\s+de\s+site|desenvolvimento\s+(?:de|do)\s+site|plano\s+(?:do\s+)?site)/i;
@@ -172,7 +264,11 @@ export function countInteractiveModules(html: string, extraJsSources: string[] =
   }
 
   // 2. Tabs de especialidades / serviços
-  if (/(?:role\s*=\s*["']tablist["']|role\s*=\s*["']tab["']|data-tab(?:-target)?\s*=|class\s*=\s*["'][^"']*\btab-btn\b)/i.test(combined)) {
+  if (
+    /(?:role\s*=\s*["']tablist["']|role\s*=\s*["']tab["']|data-tab(?:-target)?\s*=|class\s*=\s*["'][^"']*\btab-btn\b)/i.test(
+      combined
+    )
+  ) {
     modules += 1;
   }
 
@@ -203,9 +299,9 @@ export function countInteractiveModules(html: string, extraJsSources: string[] =
 }
 
 /**
- * Camada 2 — scanner estático (sem browser): sintaxe CSS real, movimento,
- * regras do estágio (preview vs production), módulos interativos, links de rota
- * e diversidade real de `fotos/` em `.html`, `.css` e `.js`.
+ * Camada 2 — scanner estático (sem browser): sintaxe CSS real, tipografia primária,
+ * movimento flexível (sem string literal obrigatória), regras de estágio (sem exigir
+ * 10 seções nem formulário travado), links de rota e diversidade real de `fotos/`.
  */
 export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): QualityViolation[] {
   const violations: QualityViolation[] = [];
@@ -225,11 +321,10 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
       code: "css-invalid",
       message: `O CSS interno não parseia e o navegador descarta o stylesheet inteiro: ${cssValidation.errors.join(" | ")}`,
     });
-    // Sem CSS válido não há como avaliar as demais regras de estilo com segurança.
     return violations;
   }
 
-  // Reset universal com padding: sintoma exato do sanitizador antigo (`* { padding: 4rem }`).
+  // Reset universal com padding não-zero
   try {
     const root = postcss.parse(css);
     root.walkRules((rule) => {
@@ -244,43 +339,30 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
       });
     });
   } catch {
-    // já foi sinalizado por css-invalid
+    // já sinalizado por css-invalid
   }
 
-  const inlineCss = extractInlineStyleValues(html).join(";\n");
-  const bannedFonts = findBannedFonts(`${css}\n${inlineCss}`);
+  const inlineStyles = extractInlineStyleValues(html);
+  const bannedFonts = findBannedFonts(css, inlineStyles);
   if (bannedFonts.length > 0) {
     violations.push({
       code: "banned-font",
-      message: `Fontes proibidas pelo Craft Floor: ${bannedFonts.join(", ")}. Escolha tipografias editoriais fora da blacklist (ex: DM Sans, Syne, Outfit, Manrope, Satoshi, Bricolage Grotesque, Instrument Serif).`,
+      message: `Fontes clichê como família principal (${bannedFonts.join(", ")}). Escolha tipografias editoriais autorais fora da blacklist do Impeccable (ex.: Bricolage Grotesque, Manrope, Satoshi, Archivo, Epilogue, Newsreader, Playfair Display, Sora); fallbacks como system-ui/Arial nas posições secundárias são permitidos.`,
     });
   }
 
-  if (!/@keyframes\s+[\w-]+/i.test(css)) {
+  if (!hasFlexibleMotionSystem(css)) {
     violations.push({
-      code: "missing-keyframes",
-      message: "Nenhum @keyframes no CSS. Exija pelo menos duas animações nomeadas (reveal e microinteração).",
+      code: "missing-motion",
+      message:
+        "Nenhum sistema de movimento válido detectado no CSS. Use transições CSS suaves, `animation-timeline: view()` ou uma curva ease-out `cubic-bezier(...)` válida.",
     });
   }
 
-  if (!/IntersectionObserver/.test(`${html}\n${extraJs.join("\n")}`)) {
-    violations.push({
-      code: "missing-scroll-reveal",
-      message: "Sem IntersectionObserver: não há revelação progressiva por scroll. Adicione o observer que aplica a classe de reveal em [data-reveal].",
-    });
-  }
-
-  if (!REQUIRED_EASING.test(css)) {
-    violations.push({
-      code: "missing-easing",
-      message: "Falta a curva de movimento obrigatória cubic-bezier(0.16, 1, 0.3, 1) nas transições/animações.",
-    });
-  }
-
-  if (!/@media\s*\([^)]*prefers-reduced-motion/i.test(css)) {
+  if (hasAnyCssMotionDeclaration(css) && !/@media\s*\([^)]*prefers-reduced-motion/i.test(css)) {
     violations.push({
       code: "missing-reduced-motion",
-      message: "Falta @media (prefers-reduced-motion: reduce) desativando animações e transições.",
+      message: "Falta `@media (prefers-reduced-motion: reduce)` reduzindo animações e transições para acessibilidade.",
     });
   }
 
@@ -317,11 +399,12 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
       });
     }
 
+    // Não exige <form> na prévia; só bloqueia caso o HTML inclua um <form> destravado com envio real.
     const unlockedForms = findUnlockedPreviewForms(html);
     if (unlockedForms > 0) {
       violations.push({
         code: "unlocked-preview-form",
-        message: `Prévia contém ${unlockedForms} <form> destravado(s) com envio ativo antes da compra. Trave os formulários com disabled / data-preview-locked="true".`,
+        message: `Prévia contém ${unlockedForms} <form> destravado(s) com envio ativo antes da compra. Prefira CTA direto no WhatsApp ou trave o formulário com disabled / data-preview-locked="true".`,
       });
     }
 
@@ -338,7 +421,7 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
     if (interactiveCount < 2) {
       violations.push({
         code: "missing-interactive-modules",
-        message: `Apenas ${interactiveCount} módulo(s) interativo(s) detectado(s). Exija ao menos 2 módulos reais (ex: FAQ <details>, tabs, filtros, calculadora/simulador, slider).`,
+        message: `Apenas ${interactiveCount} módulo(s) interativo(s) detectado(s). Inclua ao menos 2 módulos úteis (ex: FAQ <details>, tabs, filtros, calculadora/simulador, slider).`,
       });
     }
   }
@@ -354,41 +437,61 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
 }
 
 /**
- * Extrai os achados element-level do detector oficial (stdout do Impeccable).
- * O stdout traz linhas no formato "[anti-pattern] <seletor> \"motivo\"" seguidas
- * de uma linha "→ ..." com a explicação. Isso vira texto de correção acionável.
+ * Resume de forma enxuta e acionável os achados bloqueantes do detector oficial do Impeccable
+ * a partir do JSON estruturado (`ImpeccableFinding[]` ou stdout JSON de `impeccable detect --json`),
+ * com fallback para formato textual legado.
  */
-export function summarizeDetectorFindings(rawOutput: string, maxItems = 40): string {
-  const lines = rawOutput.split(/\r?\n/);
-  const groups = new Map<string, { selectors: string[]; explanation: string }>();
-  let total = 0;
+export function summarizeDetectorFindings(
+  rawOutputOrFindings: string | ImpeccableFinding[],
+  maxItems = 25
+): string {
+  const allFindings = Array.isArray(rawOutputOrFindings)
+    ? rawOutputOrFindings
+    : parseImpeccableDetectOutput(rawOutputOrFindings).findings;
 
-  for (let i = 0; i < lines.length && total < maxItems; i++) {
-    const line = lines[i].trim();
-    const match = line.match(/^\[([a-z0-9-]+)\]\s*(.*)$/);
-    if (!match) continue;
+  const blockingFindings = allFindings.filter((f) => !f.advisory && f.severity !== "advisory");
+  if (blockingFindings.length === 0) return "";
 
-    const [, code, rest] = match;
-    const explanation = (lines[i + 1] || "").trim();
-    const selector = rest.split(/[:—]/)[0].trim() || rest.trim();
-    const group = groups.get(code) ?? { selectors: [], explanation: "" };
-    if (group.selectors.length < 40) group.selectors.push(selector);
-    if (!group.explanation && explanation.startsWith("→")) group.explanation = explanation;
-    groups.set(code, group);
-    total += 1;
+  const groups = new Map<
+    string,
+    { severity: string; selectors: string[]; messages: string[]; count: number }
+  >();
+
+  let collected = 0;
+  for (const finding of blockingFindings) {
+    if (collected >= maxItems) break;
+    const rule = finding.rule.trim() || "unknown";
+    const group = groups.get(rule) ?? {
+      severity: finding.severity,
+      selectors: [],
+      messages: [],
+      count: 0,
+    };
+    group.count += 1;
+    if (finding.severity === "error") group.severity = "error";
+    if (finding.selector && !group.selectors.includes(finding.selector) && group.selectors.length < 6) {
+      group.selectors.push(finding.selector);
+    }
+    const cleanMsg = finding.message.replace(/\s+/g, " ").trim().slice(0, 160);
+    if (cleanMsg && !group.messages.includes(cleanMsg) && group.messages.length < 2) {
+      group.messages.push(cleanMsg);
+    }
+    groups.set(rule, group);
+    collected += 1;
   }
 
   return Array.from(groups.entries())
-    .map(([code, group]) => {
-      const list = Array.from(new Set(group.selectors)).join(", ");
-      return `[${code}] ${group.selectors.length} ocorrência(s): ${list}\n  ${group.explanation}`;
+    .map(([rule, group]) => {
+      const selPart = group.selectors.length > 0 ? ` [${group.selectors.join(", ")}]` : "";
+      const msgPart = group.messages.length > 0 ? ` — ${group.messages.join(" | ")}` : "";
+      return `[${rule}] (${group.severity}, ${group.count}×)${selPart}${msgPart}`;
     })
     .join("\n");
 }
 
 /**
  * Prompt de correção cirúrgica enviado ao OpenCode quando o gate reprova.
- * Pede correção do arquivo existente — não uma nova geração do zero.
+ * Pede edição cirúrgica no arquivo existente — sem reescrever o site do zero.
  */
 export function buildQualityCorrectionPrompt(
   violations: QualityViolation[],
@@ -396,41 +499,23 @@ export function buildQualityCorrectionPrompt(
   maxLoops: number
 ): string {
   return [
-    `# CORREÇÃO OBRIGATÓRIA (tentativa ${attempt}/${maxLoops})`,
+    `# CORREÇÃO CIRÚRGICA OBRIGATÓRIA (tentativa ${attempt}/${maxLoops})`,
     "",
-    "O 'index.html' que você gerou foi REPROVADO na inspeção automática de layout e movimento.",
-    "Edite o 'index.html' EXISTENTE e corrija TODAS as violações listadas abaixo.",
-    "Preserve o conteúdo real do negócio, as fotos de ./fotos/ e a identidade visual já criada.",
+    "O `index.html` gerado foi REPROVADO na inspeção automática (detector, estático, geometria ou visão).",
+    "Edite o `index.html` EXISTENTE corrigindo APENAS as violações listadas abaixo.",
+    "Preserve o conteúdo real do negócio, as fotos de `./fotos/` e o Visual World já criado.",
     "Não recomece do zero e não troque a arquitetura da página.",
     "",
     "## Violações a corrigir",
     ...violations.map((v, i) => `${i + 1}. [${v.code}] ${v.message}`),
     "",
-    "## Contrato de movimento inegociável",
-    "- Pelo menos 2 blocos `@keyframes` nomeados e realmente usados.",
-    "- Revelação por scroll com `IntersectionObserver` aplicando a classe `.is-visible` em `[data-reveal]`.",
-    "- Curva padrão `cubic-bezier(0.16, 1, 0.3, 1)` nas transições de entrada.",
-    "- `@media (prefers-reduced-motion: reduce)` cirúrgico: reduza/desligue movimento espacial e animações de entrada mantendo hover/cor (NÃO use `0.01ms !important` global).",
-    "- Mantenha `html.has-motion` (estados iniciais ocultos/clipados só sob essa classe, nunca escondendo conteúdo se o JS falhar).",
-    "- Nada de pulso infinito em bolinhas de status.",
+    "## Regras inegociáveis de correção",
+    "- **Zero conteúdo preso invisível (`opacity: 0`):** todo elemento `[data-reveal]`, `section`, `img` ou `iframe` DEVE ficar visível (`opacity: 1`) após scroll. Se usar reveal por JS, proteja com `html.has-motion` e fallback seguro que garanta `opacity: 1`.",
+    "- **Hero + CTA na primeira dobra:** mantenha `<h1>` legível e proporcional (<= 75% da altura da dobra) e ao menos um botão/link CTA visível e clicável na primeira dobra em Desktop (1440×900) e Mobile (390×844).",
+    "- **Layout limpo:** `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }`, `html, body { overflow-x: clip; width: 100%; }`, `img { max-width: 100%; height: auto; }`, zero overflow horizontal em 390px.",
+    "- **Movimento acessível:** use curvas ease-out válidas, `animation-timeline: view()` ou CSS transitions suaves com `@media (prefers-reduced-motion: reduce)`.",
+    "- **Sem fontes clichê na família principal:** não use Inter, Roboto, Open Sans, Lato, Montserrat, Arial, Helvetica, Fraunces, Geist, Space Grotesk, Plus Jakarta Sans ou Instrument Serif como fonte primária.",
     "",
-    "## Contrato de layout",
-    "- `*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }` — padding zero no reset.",
-    "- Padding generoso apenas em containers/seções/cards; nunca em elementos de texto soltos.",
-    "- `html, body { overflow-x: clip; width: 100%; }` (preserva `position: sticky`) e `img { max-width: 100%; height: auto; }`.",
-    "- Botões com padding entre 0.75rem e 1.25rem vertical; nada de botões gigantes.",
-    "- Nenhum elemento pode passar da largura da viewport em 375px.",
-    "",
-    "## Anti-patterns do detector oficial que reprovaram a página",
-    "- `cramped-padding`: texto encostando em borda/fundo do container. Qualquer container com",
-    "  borda, outline ou fundo visível que contenha texto precisa de padding interno de pelo",
-    "  menos 12px (16px ideal). Vale para sections, cards, listas, linhas de horário, rodapé e",
-    "  blocos com border-bottom. Se a borda é decorativa, remova a borda em vez de encostar o texto.",
-    "- `undersized-ui-text`: nenhum texto útil (labels, legendas, badges, meta) abaixo de 12px.",
-    "  Texto secundário mínimo 12px, labels 12–13px, corpo 16px.",
-    "- `marquee`: nenhum loop horizontal infinito (ticker/marquee). Exiba a faixa de forma estática",
-    "  (grid/flex com quebra) ou com animação de entrada pontual, nunca infinita.",
-    "",
-    "Corrija com edições cirúrgicas no CSS/HTML existente. Não reescreva a página inteira.",
+    "Aplique edições mínimas e cirúrgicas no CSS/HTML/JS existente.",
   ].join("\n");
 }

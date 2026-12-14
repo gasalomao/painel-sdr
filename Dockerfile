@@ -86,8 +86,9 @@ FROM runtime-base AS autonomous-site-worker
 WORKDIR /app
 
 ARG INSTALL_OPENCODE=true
-ARG OPENCODE_VERSION=2.4.4
-ARG OPENCODE_TARBALL_SHA512=
+ARG OPENCODE_VERSION=2.5.1
+ARG OPENCODE_TARBALL_SHA512=sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==
+ARG OPENCODE_BASELINE_TARBALL_SHA512=sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg==
 ARG OPENCODE_STRICT_CHECKSUM=false
 
 RUN groupadd --system --gid 1002 worker && useradd --system --uid 1002 -g worker --create-home worker \
@@ -141,7 +142,8 @@ fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8"); \
 fs.copyFileSync(cfgPath, "/home/worker/.config/opencode/opencode.json"); \
 ' \
     && ln -sfn /app/.opencode/skills/impeccable /home/worker/.config/opencode/skills/impeccable \
-    && ln -sfn /app/.opencode/commands/impeccable.md /home/worker/.config/opencode/commands/impeccable.md
+    && ln -sfn /app/.opencode/commands/impeccable.md /home/worker/.config/opencode/commands/impeccable.md \
+    && chown -R worker:worker /home/worker/.config/opencode /app/.opencode
 
 # Verificação de integridade da engine Impeccable via sha256sum -c (engine-checksums.txt)
 RUN set -eu; \
@@ -151,7 +153,7 @@ RUN set -eu; \
     test -f "$VERSION_FILE"; \
     test -f "$CHECKSUMS_FILE"; \
     IMP_VER="$(tr -d '[:space:]' < "$VERSION_FILE")"; \
-    IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE")"; \
+    IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE" | tr -d '\r')"; \
     test -n "$IMP_SHA256"; \
     IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
     mkdir -p "$(dirname "$IMP_BIN")"; \
@@ -162,44 +164,67 @@ RUN set -eu; \
     sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
     chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"; \
     rm -rf "$SCRIPTS_DIR/bin/windows-x64" "$SCRIPTS_DIR/bin/darwin-arm64" "$SCRIPTS_DIR/bin/darwin-x64"; \
-    IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe
+    PROBE_OUT="$(IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe)"; \
+    echo "$PROBE_OUT"; \
+    test "$PROBE_OUT" = "impeccable-engine ${IMP_VER}"
 
-# Instalação opcional/validada do OpenCode CLI com verificação SRI/SHA-512
+# Instalação opcional/validada do OpenCode CLI com verificação SRI/SHA-512 e fallback baseline (CPUs sem AVX2)
 RUN set -eu; \
     if [ "$INSTALL_OPENCODE" = "true" ]; then \
-      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$OPENCODE_TARBALL_SHA512" ]; then \
+      PINNED_VERSION="2.5.1"; \
+      PINNED_X64_SHA512="sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg=="; \
+      PINNED_BASELINE_SHA512="sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg=="; \
+      EXPECTED_X64_SHA512="$OPENCODE_TARBALL_SHA512"; \
+      EXPECTED_BASELINE_SHA512="$OPENCODE_BASELINE_TARBALL_SHA512"; \
+      if [ "$OPENCODE_VERSION" = "$PINNED_VERSION" ]; then \
+        [ -n "$EXPECTED_X64_SHA512" ] || EXPECTED_X64_SHA512="$PINNED_X64_SHA512"; \
+        [ -n "$EXPECTED_BASELINE_SHA512" ] || EXPECTED_BASELINE_SHA512="$PINNED_BASELINE_SHA512"; \
+      else \
+        if [ "$EXPECTED_X64_SHA512" = "$PINNED_X64_SHA512" ]; then EXPECTED_X64_SHA512=""; fi; \
+        if [ "$EXPECTED_BASELINE_SHA512" = "$PINNED_BASELINE_SHA512" ]; then EXPECTED_BASELINE_SHA512=""; fi; \
+      fi; \
+      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$EXPECTED_X64_SHA512" ]; then \
         echo "ERRO: OPENCODE_TARBALL_SHA512 é obrigatório quando OPENCODE_STRICT_CHECKSUM=true." >&2; \
         exit 1; \
       fi; \
-      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
-      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
-      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
-      if [ -n "$OPENCODE_TARBALL_SHA512" ]; then \
+      verify_sri() { \
         node -e '\
 const fs = require("node:fs"); \
 const crypto = require("node:crypto"); \
 const expected = process.argv[1].trim(); \
 const buf = fs.readFileSync(process.argv[2]); \
+const pkg = process.argv[3]; \
 const digest = crypto.createHash("sha512").update(buf); \
 const sri = "sha512-" + digest.copy().digest("base64"); \
 const hex = digest.digest("hex"); \
 if (expected !== sri && expected !== hex) { \
-  console.error("ERRO: SHA-512 inválido para @opencode/cli-linux-x64! Esperado:", expected, "Obtido SRI:", sri); \
+  console.error("ERRO: SHA-512 inválido para " + pkg + "! Esperado:", expected, "Obtido SRI:", sri); \
   process.exit(1); \
 } \
-console.log("SRI/SHA-512 validado:", sri); \
-' "$OPENCODE_TARBALL_SHA512" "$TARBALL"; \
+console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
+' "$1" "$2" "$3"; \
+      }; \
+      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
+      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
+      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      if [ -n "$EXPECTED_X64_SHA512" ]; then \
+        verify_sri "$EXPECTED_X64_SHA512" "$TARBALL" "@opencode/cli-linux-x64"; \
       fi; \
       tar -xzf "$TARBALL" -C /tmp/oc; \
       install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
       if ! /usr/local/bin/opencode --version; then \
-        if [ -n "$OPENCODE_TARBALL_SHA512" ] || [ "$OPENCODE_STRICT_CHECKSUM" = "true" ]; then \
-          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict/checksum." >&2; \
+        if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$EXPECTED_BASELINE_SHA512" ]; then \
+          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict sem checksum baseline." >&2; \
           exit 1; \
         fi; \
+        echo "AVISO: @opencode/cli-linux-x64 falhou em --version (CPU sem AVX2?); tentando fallback @opencode/cli-linux-x64-baseline..." >&2; \
         rm -rf /tmp/oc/*; \
-        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz" \
-          | tar -xz -C /tmp/oc; \
+        BASELINE_TARBALL="/tmp/oc/cli-linux-x64-baseline.tgz"; \
+        curl -fsSL -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
+        if [ -n "$EXPECTED_BASELINE_SHA512" ]; then \
+          verify_sri "$EXPECTED_BASELINE_SHA512" "$BASELINE_TARBALL" "@opencode/cli-linux-x64-baseline"; \
+        fi; \
+        tar -xzf "$BASELINE_TARBALL" -C /tmp/oc; \
         install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
         /usr/local/bin/opencode --version; \
       fi; \
@@ -226,8 +251,9 @@ WORKDIR /app
 
 ARG WHISPER_MODEL=ggml-small.bin
 ARG INSTALL_OPENCODE=true
-ARG OPENCODE_VERSION=2.4.4
-ARG OPENCODE_TARBALL_SHA512=
+ARG OPENCODE_VERSION=2.5.1
+ARG OPENCODE_TARBALL_SHA512=sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==
+ARG OPENCODE_BASELINE_TARBALL_SHA512=sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg==
 ARG OPENCODE_STRICT_CHECKSUM=false
 ARG VERIFY_SCRAPER_SKIP_LAUNCH=0
 
@@ -297,7 +323,8 @@ fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8"); \
 fs.copyFileSync(cfgPath, "/home/nextjs/.config/opencode/opencode.json"); \
 ' \
     && ln -sfn /app/.opencode/skills/impeccable /home/nextjs/.config/opencode/skills/impeccable \
-    && ln -sfn /app/.opencode/commands/impeccable.md /home/nextjs/.config/opencode/commands/impeccable.md
+    && ln -sfn /app/.opencode/commands/impeccable.md /home/nextjs/.config/opencode/commands/impeccable.md \
+    && chown -R 1001:1001 /home/nextjs/.config/opencode /app/.opencode
 
 # OpenCode CLI + validação SHA-256 da engine Impeccable (habilitado por padrão para VPS 1-container; desative com INSTALL_OPENCODE=false)
 RUN set -eu; \
@@ -308,7 +335,7 @@ RUN set -eu; \
       test -f "$VERSION_FILE"; \
       test -f "$CHECKSUMS_FILE"; \
       IMP_VER="$(tr -d '[:space:]' < "$VERSION_FILE")"; \
-      IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE")"; \
+      IMP_SHA256="$(awk -v v="$IMP_VER" '$1 == v && $2 == "impeccable-linux-x64" { print $3; exit }' "$CHECKSUMS_FILE" | tr -d '\r')"; \
       test -n "$IMP_SHA256"; \
       IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
       mkdir -p "$(dirname "$IMP_BIN")"; \
@@ -319,40 +346,63 @@ RUN set -eu; \
       sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
       chmod 755 "$SCRIPTS_DIR/impeccable" "$IMP_BIN"; \
       rm -rf "$SCRIPTS_DIR/bin/windows-x64" "$SCRIPTS_DIR/bin/darwin-arm64" "$SCRIPTS_DIR/bin/darwin-x64"; \
-      IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe; \
-      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$OPENCODE_TARBALL_SHA512" ]; then \
+      PROBE_OUT="$(IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe)"; \
+      echo "$PROBE_OUT"; \
+      test "$PROBE_OUT" = "impeccable-engine ${IMP_VER}"; \
+      PINNED_VERSION="2.5.1"; \
+      PINNED_X64_SHA512="sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg=="; \
+      PINNED_BASELINE_SHA512="sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg=="; \
+      EXPECTED_X64_SHA512="$OPENCODE_TARBALL_SHA512"; \
+      EXPECTED_BASELINE_SHA512="$OPENCODE_BASELINE_TARBALL_SHA512"; \
+      if [ "$OPENCODE_VERSION" = "$PINNED_VERSION" ]; then \
+        [ -n "$EXPECTED_X64_SHA512" ] || EXPECTED_X64_SHA512="$PINNED_X64_SHA512"; \
+        [ -n "$EXPECTED_BASELINE_SHA512" ] || EXPECTED_BASELINE_SHA512="$PINNED_BASELINE_SHA512"; \
+      else \
+        if [ "$EXPECTED_X64_SHA512" = "$PINNED_X64_SHA512" ]; then EXPECTED_X64_SHA512=""; fi; \
+        if [ "$EXPECTED_BASELINE_SHA512" = "$PINNED_BASELINE_SHA512" ]; then EXPECTED_BASELINE_SHA512=""; fi; \
+      fi; \
+      if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$EXPECTED_X64_SHA512" ]; then \
         echo "ERRO: OPENCODE_TARBALL_SHA512 é obrigatório quando OPENCODE_STRICT_CHECKSUM=true." >&2; \
         exit 1; \
       fi; \
-      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
-      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
-      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
-      if [ -n "$OPENCODE_TARBALL_SHA512" ]; then \
+      verify_sri() { \
         node -e '\
 const fs = require("node:fs"); \
 const crypto = require("node:crypto"); \
 const expected = process.argv[1].trim(); \
 const buf = fs.readFileSync(process.argv[2]); \
+const pkg = process.argv[3]; \
 const digest = crypto.createHash("sha512").update(buf); \
 const sri = "sha512-" + digest.copy().digest("base64"); \
 const hex = digest.digest("hex"); \
 if (expected !== sri && expected !== hex) { \
-  console.error("ERRO: SHA-512 inválido para @opencode/cli-linux-x64! Esperado:", expected, "Obtido SRI:", sri); \
+  console.error("ERRO: SHA-512 inválido para " + pkg + "! Esperado:", expected, "Obtido SRI:", sri); \
   process.exit(1); \
 } \
-console.log("SRI/SHA-512 validado:", sri); \
-' "$OPENCODE_TARBALL_SHA512" "$TARBALL"; \
+console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
+' "$1" "$2" "$3"; \
+      }; \
+      rm -rf /tmp/oc && mkdir -p /tmp/oc; \
+      TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
+      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      if [ -n "$EXPECTED_X64_SHA512" ]; then \
+        verify_sri "$EXPECTED_X64_SHA512" "$TARBALL" "@opencode/cli-linux-x64"; \
       fi; \
       tar -xzf "$TARBALL" -C /tmp/oc; \
       install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
       if ! /usr/local/bin/opencode --version; then \
-        if [ -n "$OPENCODE_TARBALL_SHA512" ] || [ "$OPENCODE_STRICT_CHECKSUM" = "true" ]; then \
-          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict/checksum." >&2; \
+        if [ "$OPENCODE_STRICT_CHECKSUM" = "true" ] && [ -z "$EXPECTED_BASELINE_SHA512" ]; then \
+          echo "ERRO: binário @opencode/cli-linux-x64 falhou em --version no modo strict sem checksum baseline." >&2; \
           exit 1; \
         fi; \
+        echo "AVISO: @opencode/cli-linux-x64 falhou em --version (CPU sem AVX2?); tentando fallback @opencode/cli-linux-x64-baseline..." >&2; \
         rm -rf /tmp/oc/*; \
-        curl -fsSL "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz" \
-          | tar -xz -C /tmp/oc; \
+        BASELINE_TARBALL="/tmp/oc/cli-linux-x64-baseline.tgz"; \
+        curl -fsSL -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
+        if [ -n "$EXPECTED_BASELINE_SHA512" ]; then \
+          verify_sri "$EXPECTED_BASELINE_SHA512" "$BASELINE_TARBALL" "@opencode/cli-linux-x64-baseline"; \
+        fi; \
+        tar -xzf "$BASELINE_TARBALL" -C /tmp/oc; \
         install -m 755 /tmp/oc/package/bin/opencode /usr/local/bin/opencode; \
         /usr/local/bin/opencode --version; \
       fi; \

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { NextRequest } from "next/server";
@@ -123,10 +124,10 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
       resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
       execCommand: async (cmd, args) => {
         if (cmd === "opencode" && args[0] === "--version") {
-          return { exitCode: 0, stdout: "opencode 2.4.1\n", stderr: "" };
+          return { exitCode: 0, stdout: "opencode 2.5.1\n", stderr: "" };
         }
         if (cmd.endsWith("impeccable") && args[0] === "engine-probe") {
-          return { exitCode: 0, stdout: "impeccable-engine 0.1.18\n", stderr: "" };
+          return { exitCode: 0, stdout: "impeccable-engine 0.1.42\n", stderr: "" };
         }
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
       },
@@ -140,9 +141,9 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
 
     expect(report.ok).toBe(true);
     expect(report.errors).toHaveLength(0);
-    expect(report.opencode).toEqual({ ok: true, path: "opencode", version: "opencode 2.4.1" });
+    expect(report.opencode).toEqual({ ok: true, path: "opencode", version: "opencode 2.5.1" });
     expect(report.impeccable.ok).toBe(true);
-    expect(report.impeccable.engineVersion).toBe("0.1.18");
+    expect(report.impeccable.engineVersion).toBe("0.1.42");
     expect(report.chromium).toEqual({
       ok: true,
       path: "/usr/bin/chromium",
@@ -187,8 +188,8 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
       fileExists: (p) => p === "/usr/bin/chromium",
       resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
       execCommand: async (_cmd, args) => {
-        if (args[0] === "--version") return { exitCode: 0, stdout: "2.4.1", stderr: "" };
-        return { exitCode: 0, stdout: "impeccable-engine 0.1.18", stderr: "" };
+        if (args[0] === "--version") return { exitCode: 0, stdout: "2.5.1", stderr: "" };
+        return { exitCode: 0, stdout: "impeccable-engine 0.1.42", stderr: "" };
       },
       resolveProviders: async () => {
         throw new Error("supabase offline");
@@ -214,8 +215,8 @@ describe("Wave 3 — Preflight Fail-Fast (autonomous-site-worker)", () => {
       fileExists: (p) => p === "/usr/bin/chromium",
       resolveImpeccable: () => "/app/.opencode/skills/impeccable/scripts/impeccable",
       execCommand: async (_cmd, args) => {
-        if (args[0] === "--version") return { exitCode: 0, stdout: "2.4.1", stderr: "" };
-        return { exitCode: 0, stdout: "impeccable-engine 0.1.18", stderr: "" };
+        if (args[0] === "--version") return { exitCode: 0, stdout: "2.5.1", stderr: "" };
+        return { exitCode: 0, stdout: "impeccable-engine 0.1.42", stderr: "" };
       },
       resolveProviders: providersNone,
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
@@ -247,15 +248,62 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
       path.join(repoRoot, ".opencode", "skills", "impeccable", "scripts", "impeccable"),
     );
     expect(impeccableLauncherBytes.includes(13)).toBe(false);
+
+    // Skill Impeccable 4.13.8 + Engine 0.1.42 + checksums oficiais + zero binários rastreados
+    const skillMd = readRepoFile(".opencode/skills/impeccable/SKILL.md");
+    expect(skillMd).toContain("version: 4.13.8");
+
+    const engineVersion = readRepoFile(".opencode/skills/impeccable/scripts/VERSION").trim();
+    expect(engineVersion).toBe("0.1.42");
+
+    const checksums = readRepoFile(".opencode/skills/impeccable/scripts/engine-checksums.txt");
+    expect(checksums).toContain(
+      "0.1.42 impeccable-linux-x64 13b32165c37a693bfc3f2a066f4f0ffe7941fa78740199ac3152f0ea8129a274",
+    );
+    expect(checksums).toContain(
+      "0.1.42 impeccable-windows-x64.exe 1f8e4e5295291402ef34009e4614f33745641947e42498ff975490d6bf0c16a1",
+    );
+
+    const commandMd = readRepoFile(".opencode/commands/impeccable.md");
+    expect(commandMd).toContain('skill({ name: "impeccable" })');
+
+    const opencodeCfg = JSON.parse(readRepoFile(".opencode/opencode.json")) as {
+      permission?: { read?: Record<string, string>; external_directory?: Record<string, string> };
+      provider?: Record<string, unknown>;
+    };
+    expect(opencodeCfg.permission?.read?.["fotos/*"]).toBe("deny");
+    expect(opencodeCfg.permission?.read?.[".env*"]).toBe("deny");
+    expect(opencodeCfg.permission?.external_directory?.["/home/worker/.config/opencode/skills/impeccable/*"]).toBe("allow");
+    expect(opencodeCfg.permission?.external_directory?.["/home/nextjs/.config/opencode/skills/impeccable/*"]).toBe("allow");
+    expect(opencodeCfg.provider).toBeUndefined();
+
+    const trackedBins = execFileSync("git", ["ls-files", ".opencode/skills/impeccable/scripts/bin"], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+    }).trim();
+    expect(trackedBins).toBe("");
+
+    const trackedOpencodeFiles = execFileSync("git", ["ls-files", ".opencode"], {
+      cwd: repoRoot,
+      encoding: "utf-8",
+    })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    expect(trackedOpencodeFiles.some((f) => f.endsWith(".exe") || f.includes("/scripts/bin/"))).toBe(false);
   });
 
-  it("Dockerfile preserva runner web e define stage autonomous-site-worker UID 1002 com checksums e template seguro", () => {
+  it("Dockerfile preserva runner web e define stage autonomous-site-worker UID 1002 com OpenCode 2.5.1, Impeccable 0.1.42 e fallback baseline", () => {
     const dockerfile = readRepoFile("Dockerfile");
+    const expectedX64Sri =
+      "sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==";
+    const expectedBaselineSri =
+      "sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg==";
+
     expect(dockerfile).toContain("FROM runtime-base AS autonomous-site-worker");
     expect(dockerfile).toContain("--uid 1002");
     expect(dockerfile).toContain("USER 1002");
     expect(dockerfile).toContain("ARG INSTALL_OPENCODE=true");
-    expect(dockerfile).toContain("ARG OPENCODE_VERSION=2.4.4");
+    expect(dockerfile).toContain("ARG OPENCODE_VERSION=2.5.1");
     expect(dockerfile).toContain("INTERNAL_APP_URL=http://127.0.0.1:3000");
     expect(dockerfile).toContain("ARG OPENCODE_TARBALL_SHA512=");
     expect(dockerfile).toContain("engine-checksums.txt");
@@ -265,11 +313,43 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
     expect(dockerfile).not.toContain("{env:ROUTER_BASE_URL}");
     expect(dockerfile).toContain('CMD ["npm", "run", "sites:autonomous-worker"]');
 
-    // Preserva runner como stage final da aplicação web
+    // Preserva runner como stage final da aplicação web e valida os 2 stages igualmente
     const workerIdx = dockerfile.indexOf("AS autonomous-site-worker");
     const runnerIdx = dockerfile.indexOf("AS runner");
     expect(workerIdx).toBeGreaterThan(-1);
     expect(runnerIdx).toBeGreaterThan(workerIdx);
+    const workerStage = dockerfile.slice(workerIdx, runnerIdx);
+    const runnerStage = dockerfile.slice(runnerIdx);
+
+    for (const stage of [workerStage, runnerStage]) {
+      expect(stage).toContain("ARG OPENCODE_VERSION=2.5.1");
+      expect(stage).toContain(`ARG OPENCODE_TARBALL_SHA512=${expectedX64Sri}`);
+      expect(stage).toContain(`ARG OPENCODE_BASELINE_TARBALL_SHA512=${expectedBaselineSri}`);
+      expect(stage).toContain(
+        "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64",
+      );
+      expect(stage).toContain("sha256sum -c -");
+      expect(stage).toContain('IMPECCABLE_LAUNCHER_PROBE=1 "$SCRIPTS_DIR/impeccable" engine-probe');
+      expect(stage).toContain("@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz");
+      expect(stage).not.toContain('if [ -n "$OPENCODE_TARBALL_SHA512" ] || [ "$OPENCODE_STRICT_CHECKSUM" = "true" ]');
+    }
+
+    expect(workerStage).toContain(
+      "ln -sfn /app/.opencode/skills/impeccable /home/worker/.config/opencode/skills/impeccable",
+    );
+    expect(workerStage).toContain(
+      "ln -sfn /app/.opencode/commands/impeccable.md /home/worker/.config/opencode/commands/impeccable.md",
+    );
+    expect(workerStage).toContain("chown -R worker:worker /home/worker /app/.opencode /app/storage");
+
+    expect(runnerStage).toContain(
+      "ln -sfn /app/.opencode/skills/impeccable /home/nextjs/.config/opencode/skills/impeccable",
+    );
+    expect(runnerStage).toContain(
+      "ln -sfn /app/.opencode/commands/impeccable.md /home/nextjs/.config/opencode/commands/impeccable.md",
+    );
+    expect(runnerStage).toContain("chown -R 1001:1001 /home/nextjs /app/.opencode /app/storage");
+
     expect(dockerfile).toContain("USER nextjs");
     expect(dockerfile).toContain('CMD ["node", "server.js"]');
   });
@@ -278,6 +358,7 @@ describe("Wave 3 — Infraestrutura Docker, Compose e Canary CI", () => {
     const compose = readRepoFile("docker-compose.yml");
     expect(compose).toContain("autonomous-site-worker:");
     expect(compose).toContain("target: autonomous-site-worker");
+    expect(compose).toContain("OPENCODE_VERSION: ${OPENCODE_VERSION:-2.5.1}");
     expect(compose).toContain("OPENCODE_MAX_CONCURRENCY=${OPENCODE_MAX_CONCURRENCY:-1}");
     expect(compose).toContain("BROWSER_MAX_CONCURRENCY=${BROWSER_MAX_CONCURRENCY:-1}");
     expect(compose).toContain("AUTONOMOUS_SITE_WORKER_ENABLED=true");

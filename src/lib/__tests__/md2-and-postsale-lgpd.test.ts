@@ -385,7 +385,7 @@ describe("Wave 5 — Curadoria .md 2.0", () => {
     expect(impRes.status).toBe(403);
   });
 
-  it("workspace-provisioner injeta apenas diretrizes aprovadas em <learned_design_guidelines> no DESIGN.md e preserva Wave 3", async () => {
+  it("workspace-provisioner injeta apenas diretrizes aprovadas em <learned_design_guidelines> no AGENTS.md (sem pré-gerar DESIGN.md) e preserva Wave 3", async () => {
     const fakeRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ws-w5-md2-"));
     createdDirs.push(fakeRoot);
 
@@ -465,15 +465,18 @@ describe("Wave 5 — Curadoria .md 2.0", () => {
     const catalogRaw = await fs.readFile(path.join(wsDir, "FOTOS-CATALOGO.json"), "utf-8");
     expect(catalogRaw).toContain("Clínica Sorriso");
 
-    const designMd = await fs.readFile(path.join(wsDir, "DESIGN.md"), "utf-8");
-    const learnedStart = designMd.indexOf("<learned_design_guidelines>");
-    const learnedEnd = designMd.indexOf("</learned_design_guidelines>");
-    const untrustedStart = designMd.indexOf("<untrusted_business_data>");
+    await expect(fs.stat(path.join(wsDir, "DESIGN.md"))).rejects.toThrow();
+
+    const agentsMd = await fs.readFile(path.join(wsDir, "AGENTS.md"), "utf-8");
+    const learnedStart = agentsMd.indexOf("<learned_design_guidelines>");
+    const learnedEnd = agentsMd.indexOf("</learned_design_guidelines>");
+    const untrustedStart = agentsMd.indexOf("<untrusted_business_data>");
     expect(learnedStart).toBeGreaterThan(-1);
     expect(learnedEnd).toBeGreaterThan(learnedStart);
-    expect(untrustedStart).toBeGreaterThan(learnedEnd);
+    expect(untrustedStart).toBeGreaterThan(-1);
+    expect(learnedStart).toBeGreaterThan(untrustedStart);
 
-    const learnedBlock = designMd.slice(learnedStart, learnedEnd);
+    const learnedBlock = agentsMd.slice(learnedStart, learnedEnd);
     expect(learnedBlock).toContain("Priorizar paleta clínica limpa com botão de agendamento fixo.");
     expect(learnedBlock).not.toContain("REGRA PENDENTE NÃO DEVE VAZAR");
     expect(learnedBlock).not.toContain("REGRA SECRETA DO TENANT B");
@@ -495,7 +498,9 @@ describe("Wave 5 — Curadoria .md 2.0", () => {
         },
       } as unknown as typeof import("@/lib/supabase_admin").supabaseAdmin,
     });
-    const failOpenDesign = await fs.readFile(path.join(failOpenWsDir, "DESIGN.md"), "utf-8");
-    expect(failOpenDesign).toContain("<learned_design_guidelines>");
+    const failOpenAgents = await fs.readFile(path.join(failOpenWsDir, "AGENTS.md"), "utf-8");
+    expect(failOpenAgents).toContain("Clínica FailOpen");
+    expect(failOpenAgents).not.toContain("<learned_design_guidelines>");
+    expect(failOpenAgents).not.toContain("REGRA SECRETA DO TENANT B");
   });
 });

@@ -1,18 +1,36 @@
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
-import * as path from "node:path";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import { promisify } from "node:util";
 import postcss from "postcss";
 
 const execFileAsync = promisify(execFile);
 
+export type ImpeccableFindingSeverity = "error" | "warning" | "advisory";
+
+export interface ImpeccableFinding {
+  rule: string;
+  severity: ImpeccableFindingSeverity;
+  selector: string;
+  message: string;
+  advisory: boolean;
+  file?: string;
+  line?: number;
+}
+
 export interface ImpeccableDetectResult {
   clean: boolean;
   issuesCount: number;
-  /** Issues que devem bloquear o deploy (severity diferente de "warning"). */
+  /** Issues bloqueantes (`severity === "error" | "warning"` e `!advisory`). */
   blockingIssues: number;
+  /** Issues consultivos (`advisory === true` ou `severity === "advisory"`), não-bloqueantes. */
+  advisoryIssues: number;
+  /** Lista de regras únicas bloqueantes (usadas para gating e telemetria). */
   issues: string[];
+  /** Achados estruturados extraídos do JSON oficial (`impeccable detect --json`). */
+  findings: ImpeccableFinding[];
   rawOutput: string;
 }
 
@@ -25,6 +43,26 @@ export interface ImpeccableDetectOptions {
   binaryPath?: string | null;
 }
 
+export interface ImpeccableFirstViewportOptions {
+  /** Timeout em ms (padrão: 25_000). */
+  timeoutMs?: number;
+  /** Override opcional do caminho do binário (útil para testes). */
+  binaryPath?: string | null;
+  /** Viewport opcional no formato WxH (ex.: "1440x900"). */
+  viewport?: string;
+  signal?: AbortSignal;
+}
+
+export interface ImpeccableFirstViewportResult {
+  ok: boolean;
+  supported: boolean;
+  skipped: boolean;
+  outDir: string;
+  files: string[];
+  rawOutput: string;
+  reason?: string;
+}
+
 export interface CssValidationResult {
   valid: boolean;
   errors: string[];
@@ -32,7 +70,7 @@ export interface CssValidationResult {
 }
 
 /**
- * Localiza o script ou binário do detector oficial do Impeccable.
+ * Localiza o script ou binário do launcher oficial do Impeccable.
  */
 export function resolveImpeccableBinary(): string | null {
   const isWin = process.platform === "win32";
@@ -44,6 +82,7 @@ export function resolveImpeccableBinary(): string | null {
     path.resolve(process.cwd(), ".opencode", "skills", "impeccable", "scripts", scriptName),
     path.join(os.homedir(), ".config", "opencode", "skills", "impeccable", "scripts", scriptName),
     path.join(os.homedir(), ".claude", "skills", "impeccable", "scripts", scriptName),
+    "/home/worker/.config/opencode/skills/impeccable/scripts/impeccable",
     "/app/.opencode/skills/impeccable/scripts/impeccable",
     "/root/.config/opencode/skills/impeccable/scripts/impeccable",
     "/home/nextjs/.config/opencode/skills/impeccable/scripts/impeccable",
@@ -58,54 +97,219 @@ export function resolveImpeccableBinary(): string | null {
   return null;
 }
 
-interface ParsedDetectorOutput {
+export interface ParsedDetectorOutput {
   issuesCount: number;
   blockingIssues: number;
+  advisoryIssues: number;
   issues: string[];
+  findings: ImpeccableFinding[];
+}
+
+function nonEmptyStr(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function firstSentence(text: string, maxLen = 180): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  const dotIdx = normalized.indexOf(". ");
+  const candidate = dotIdx > 10 && dotIdx < maxLen ? normalized.slice(0, dotIdx + 1) : normalized;
+  return candidate.length > maxLen ? `${candidate.slice(0, maxLen - 1)}…` : candidate;
+}
+
+function parseJsonItems(raw: string): unknown[] | null {
+  const text = raw.trim();
+  if (!text) return null;
+
+  const tryParse = (slice: string): unknown[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(slice);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.findings)) return obj.findings;
+        if (Array.isArray(obj.issues)) return obj.issues;
+      }
+    } catch {
+      // ignora e tenta heurística de delimitação abaixo
+    }
+    return null;
+  };
+
+  const direct = tryParse(text);
+  if (direct) return direct;
+
+  const arrayStart = text.indexOf("[");
+  const arrayEnd = text.lastIndexOf("]");
+  if (arrayStart >= 0 && arrayEnd > arrayStart) {
+    const arr = tryParse(text.slice(arrayStart, arrayEnd + 1));
+    if (arr) return arr;
+  }
+
+  const objStart = text.indexOf("{");
+  const objEnd = text.lastIndexOf("}");
+  if (objStart >= 0 && objEnd > objStart) {
+    const wrapped = tryParse(text.slice(objStart, objEnd + 1));
+    if (wrapped) return wrapped;
+  }
+
+  return null;
+}
+
+function normalizeJsonFinding(item: unknown): ImpeccableFinding | null {
+  if (!item || typeof item !== "object") return null;
+  const rec = item as Record<string, unknown>;
+
+  const rule =
+    nonEmptyStr(rec.antipattern) ||
+    nonEmptyStr(rec.rule) ||
+    nonEmptyStr(rec.id) ||
+    nonEmptyStr(rec.name);
+  if (!rule) return null;
+
+  const rawSeverity = nonEmptyStr(rec.severity).toLowerCase();
+  const isAdvisory =
+    rec.advisory === true ||
+    rawSeverity === "advisory" ||
+    rawSeverity === "info";
+
+  const severity: ImpeccableFindingSeverity = isAdvisory
+    ? "advisory"
+    : rawSeverity === "error"
+      ? "error"
+      : "warning";
+
+  const file = nonEmptyStr(rec.file) || undefined;
+  const lineNum =
+    typeof rec.line === "number" && Number.isFinite(rec.line) && rec.line > 0
+      ? rec.line
+      : undefined;
+
+  const explicitSelector =
+    nonEmptyStr(rec.selector) ||
+    nonEmptyStr(rec.element) ||
+    nonEmptyStr(rec.target);
+  const snippet = nonEmptyStr(rec.snippet);
+  const selector =
+    explicitSelector ||
+    snippet ||
+    (file ? `${path.basename(file)}${lineNum ? `:${lineNum}` : ""}` : "");
+
+  const explicitMessage =
+    nonEmptyStr(rec.message) ||
+    nonEmptyStr(rec.reason) ||
+    nonEmptyStr(rec.detail);
+  const description = nonEmptyStr(rec.description);
+  const fallbackName = nonEmptyStr(rec.name);
+
+  let message = explicitMessage;
+  if (!message) {
+    if (snippet && explicitSelector) {
+      message = `${snippet}${description ? ` — ${firstSentence(description)}` : ""}`;
+    } else if (snippet && description) {
+      message = `${snippet} — ${firstSentence(description)}`;
+    } else if (description) {
+      message = firstSentence(description);
+    } else if (snippet) {
+      message = snippet;
+    } else {
+      message = fallbackName || rule;
+    }
+  }
+
+  return {
+    rule,
+    severity,
+    selector,
+    message,
+    advisory: isAdvisory,
+    ...(file ? { file } : {}),
+    ...(lineNum ? { line: lineNum } : {}),
+  };
 }
 
 /**
- * O binário oficial responde um array JSON (`[{ antipattern, severity, ... }]`)
- * no stdout. O formato legado (`[nome] ... N anti-patterns found`) fica como fallback.
+ * Interpreta a saída JSON oficial do `impeccable detect --json` (versões 0.1.18–0.1.42):
+ * - Itens com `advisory === true` ou `severity === "advisory"` são NÃO-bloqueantes (`advisoryIssues`).
+ * - Itens com `severity === "error"` ou `severity === "warning"` (e `!advisory`) são BLOQUEANTES (`blockingIssues`).
+ * Mantém fallback legado de texto `[rule]` para outputs não-JSON.
  */
-function parseDetectorOutput(raw: string): ParsedDetectorOutput {
-  const text = raw.trim();
-  const jsonStart = text.indexOf("[");
-
-  if (jsonStart >= 0) {
-    try {
-      const parsed: unknown = JSON.parse(text.slice(jsonStart));
-      if (Array.isArray(parsed)) {
-        const issues = Array.from(
-          new Set<string>(
-            parsed
-              .map((item: unknown) => {
-                if (!item || typeof item !== "object") return null;
-                const rec = item as Record<string, unknown>;
-                if (typeof rec.antipattern === "string") return rec.antipattern;
-                if (typeof rec.name === "string") return rec.name;
-                return null;
-              })
-              .filter((v: string | null): v is string => Boolean(v))
-          )
-        );
-        const blockingIssues = parsed.filter((item: unknown) => {
-          if (!item || typeof item !== "object") return true;
-          const rec = item as Record<string, unknown>;
-          return String(rec.severity ?? "").toLowerCase() !== "warning";
-        }).length;
-        return { issuesCount: parsed.length, blockingIssues, issues };
-      }
-    } catch {
-      // cai no parser legado
+export function parseImpeccableDetectOutput(raw: string): ParsedDetectorOutput {
+  const jsonItems = parseJsonItems(raw);
+  if (jsonItems !== null) {
+    const findings: ImpeccableFinding[] = [];
+    for (const item of jsonItems) {
+      const normalized = normalizeJsonFinding(item);
+      if (normalized) findings.push(normalized);
     }
+
+    const blockingFindings = findings.filter(
+      (f) => !f.advisory && (f.severity === "error" || f.severity === "warning")
+    );
+    const advisoryFindings = findings.filter((f) => f.advisory || f.severity === "advisory");
+    const issues = Array.from(new Set(blockingFindings.map((f) => f.rule)));
+
+    return {
+      issuesCount: findings.length,
+      blockingIssues: blockingFindings.length,
+      advisoryIssues: advisoryFindings.length,
+      issues,
+      findings,
+    };
+  }
+
+  // Fallback legado para formato textual `[rule] <seletor>`
+  const text = raw.trim();
+  const lines = text.split(/\r?\n/);
+  const findings: ImpeccableFinding[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const match = line.match(/^\[([a-z0-9-]+)\]\s*(.*)$/i);
+    if (!match) continue;
+    const [, rule, rest] = match;
+    const nextLine = (lines[i + 1] || "").trim();
+    const isAdvisory = /\badvisory\b/i.test(rest) || /\badvisory\b/i.test(nextLine);
+    const selector = rest.split(/[:—]/)[0]?.trim() || rest.trim();
+    const message = nextLine.startsWith("→") ? nextLine.replace(/^→\s*/, "") : rest.trim() || rule;
+    findings.push({
+      rule,
+      severity: isAdvisory ? "advisory" : "warning",
+      selector,
+      message,
+      advisory: isAdvisory,
+    });
+  }
+
+  if (findings.length > 0) {
+    const blockingFindings = findings.filter((f) => !f.advisory);
+    const advisoryFindings = findings.filter((f) => f.advisory);
+    return {
+      issuesCount: findings.length,
+      blockingIssues: blockingFindings.length,
+      advisoryIssues: advisoryFindings.length,
+      issues: Array.from(new Set(blockingFindings.map((f) => f.rule))),
+      findings,
+    };
   }
 
   const issueMatches = text.match(/\[([a-z0-9-]+)\]/gi) || [];
   const issues = Array.from(new Set<string>(issueMatches.map((i: string) => i.replace(/[\[\]]/g, ""))));
   const countMatch = text.match(/(\d+)\s+anti-patterns?\s+found/i);
   const issuesCount = countMatch ? parseInt(countMatch[1], 10) : issues.length;
-  return { issuesCount, blockingIssues: issuesCount, issues };
+  return {
+    issuesCount,
+    blockingIssues: issuesCount,
+    advisoryIssues: 0,
+    issues,
+    findings: issues.map((rule) => ({
+      rule,
+      severity: "warning" as const,
+      selector: "",
+      message: rule,
+      advisory: false,
+    })),
+  };
 }
 
 /**
@@ -124,16 +328,19 @@ export function isImpeccableStrictMode(options?: ImpeccableDetectOptions): boole
 function extractExecFailureOutput(err: unknown): string {
   if (!err || typeof err !== "object") return String(err ?? "");
   const rec = err as { stdout?: unknown; stderr?: unknown; message?: unknown };
-  const stdout = typeof rec.stdout === "string" || Buffer.isBuffer(rec.stdout) ? rec.stdout.toString() : "";
-  const stderr = typeof rec.stderr === "string" || Buffer.isBuffer(rec.stderr) ? rec.stderr.toString() : "";
+  const stdout =
+    typeof rec.stdout === "string" || Buffer.isBuffer(rec.stdout) ? rec.stdout.toString("utf-8") : "";
+  const stderr =
+    typeof rec.stderr === "string" || Buffer.isBuffer(rec.stderr) ? rec.stderr.toString("utf-8") : "";
   const message = typeof rec.message === "string" ? rec.message : "";
-  return (stdout || stderr || message || "").trim();
+  return (stdout.trim() || stderr.trim() || message.trim() || "").trim();
 }
 
 /**
- * Executa o detector oficial do Impeccable de forma assíncrona (sem bloquear o event loop).
- * O detector retorna exit code 0 quando o arquivo está 100% limpo,
- * e exit code 1 ou 2 quando detecta anti-patterns (listando-os no stdout).
+ * Executa o detector oficial do Impeccable de forma assíncrona sempre com `--json`.
+ * Exit code 0 = sem findings bloqueantes (pode conter advisories);
+ * Exit code 2 = findings bloqueantes no JSON do stdout;
+ * Exit code 1 = erro operacional no scan.
  */
 export async function detectImpeccableAntiPatterns(
   htmlPath: string,
@@ -148,7 +355,17 @@ export async function detectImpeccableAntiPatterns(
         clean: false,
         issuesCount: 1,
         blockingIssues: 1,
+        advisoryIssues: 0,
         issues: ["impeccable-binary-missing"],
+        findings: [
+          {
+            rule: "impeccable-binary-missing",
+            severity: "error",
+            selector: htmlPath,
+            message: "Detector binary not found in system (fail-closed).",
+            advisory: false,
+          },
+        ],
         rawOutput: "Detector binary not found in system (fail-closed).",
       };
     }
@@ -156,13 +373,15 @@ export async function detectImpeccableAntiPatterns(
       clean: true,
       issuesCount: 0,
       blockingIssues: 0,
+      advisoryIssues: 0,
       issues: [],
+      findings: [],
       rawOutput: "Detector binary not found in system; skipped.",
     };
   }
 
   try {
-    const { stdout } = await execFileAsync(/*turbopackIgnore: true*/ bin, ["detect", htmlPath], {
+    const { stdout } = await execFileAsync(/*turbopackIgnore: true*/ bin, ["detect", "--json", htmlPath], {
       encoding: "utf-8",
       shell: process.platform === "win32",
       timeout: options?.timeoutMs ?? 15_000,
@@ -171,31 +390,42 @@ export async function detectImpeccableAntiPatterns(
     });
 
     const text = typeof stdout === "string" ? stdout : String(stdout ?? "");
-    const parsed = parseDetectorOutput(text);
+    const parsed = parseImpeccableDetectOutput(text);
     return {
-      clean: parsed.issuesCount === 0,
+      clean: parsed.blockingIssues === 0,
       ...parsed,
       rawOutput: text.trim(),
     };
   } catch (err: unknown) {
     const rawOutput = extractExecFailureOutput(err);
-    const parsed = parseDetectorOutput(rawOutput);
+    const parsed = parseImpeccableDetectOutput(rawOutput);
 
-    if (parsed.issuesCount > 0) {
+    if (parsed.findings.length > 0 || parsed.issuesCount > 0) {
       return {
-        clean: false,
+        clean: parsed.blockingIssues === 0,
         ...parsed,
         rawOutput,
       };
     }
 
     if (strict) {
+      const msg = rawOutput || "Detector execution failed without diagnostic output (fail-closed).";
       return {
         clean: false,
         issuesCount: 1,
         blockingIssues: 1,
+        advisoryIssues: 0,
         issues: ["impeccable-detector-failed"],
-        rawOutput: rawOutput || "Detector execution failed without diagnostic output (fail-closed).",
+        findings: [
+          {
+            rule: "impeccable-detector-failed",
+            severity: "error",
+            selector: htmlPath,
+            message: msg,
+            advisory: false,
+          },
+        ],
+        rawOutput: msg,
       };
     }
 
@@ -203,7 +433,9 @@ export async function detectImpeccableAntiPatterns(
       clean: true,
       issuesCount: 0,
       blockingIssues: 0,
+      advisoryIssues: 0,
       issues: [],
+      findings: [],
       rawOutput,
     };
   }
@@ -213,8 +445,77 @@ export async function detectImpeccableAntiPatterns(
 export const runImpeccableDetector = detectImpeccableAntiPatterns;
 
 /**
+ * Executa `impeccable first-viewport` para inspeção da primeira dobra quando suportado pelo binário.
+ * Sempre fail-open se o binário não existir, não suportar o subcomando (ex.: engine 0.1.18),
+ * não encontrar Chromium ou estourar o timeout (padrão: 25s).
+ */
+export async function runImpeccableFirstViewport(
+  htmlPath: string,
+  outDir: string,
+  opts?: ImpeccableFirstViewportOptions
+): Promise<ImpeccableFirstViewportResult> {
+  opts?.signal?.throwIfAborted();
+  const bin = opts?.binaryPath !== undefined ? opts.binaryPath : resolveImpeccableBinary();
+
+  if (!bin) {
+    return {
+      ok: true,
+      supported: false,
+      skipped: true,
+      outDir,
+      files: [],
+      rawOutput: "",
+      reason: "impeccable binary not found",
+    };
+  }
+
+  try {
+    await fs.mkdir(outDir, { recursive: true });
+    const args = ["first-viewport", htmlPath, "--out", outDir];
+    if (opts?.viewport?.trim()) {
+      args.push("--viewport", opts.viewport.trim());
+    }
+
+    const { stdout, stderr } = await execFileAsync(/*turbopackIgnore: true*/ bin, args, {
+      encoding: "utf-8",
+      shell: process.platform === "win32",
+      timeout: opts?.timeoutMs ?? 25_000,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+
+    const entries = await fs.readdir(outDir).catch(() => [] as string[]);
+    return {
+      ok: true,
+      supported: true,
+      skipped: false,
+      outDir,
+      files: entries.map((name) => path.join(outDir, name)),
+      rawOutput: `${stdout || ""}\n${stderr || ""}`.trim(),
+    };
+  } catch (err: unknown) {
+    if (opts?.signal?.aborted) {
+      throw err;
+    }
+    const rawOutput = extractExecFailureOutput(err);
+    const unsupported = /unknown command|not a recognized|unrecognized subcommand|no such command/i.test(rawOutput);
+    return {
+      ok: true,
+      supported: !unsupported,
+      skipped: true,
+      outDir,
+      files: [],
+      rawOutput,
+      reason: unsupported
+        ? "Subcomando first-viewport não suportado nesta versão do Impeccable (fail-open)."
+        : rawOutput || "impeccable first-viewport indisponível ou sem Chromium (fail-open).",
+    };
+  }
+}
+
+/**
  * Valida a sintaxe dos blocos `<style>` com o parser real do CSS (postcss).
- * Regex não detecta `--token-DM Sansactive`; o parser sim.
  */
 export function validateHtmlCss(html: string): CssValidationResult {
   const blocks = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)).map((m) => m[1]);
@@ -224,13 +525,17 @@ export function validateHtmlCss(html: string): CssValidationResult {
     try {
       postcss.parse(css);
     } catch (err: unknown) {
-      const cssErr = err && typeof err === "object" ? (err as { line?: unknown; column?: unknown; reason?: unknown; message?: unknown }) : {};
+      const cssErr =
+        err && typeof err === "object"
+          ? (err as { line?: unknown; column?: unknown; reason?: unknown; message?: unknown })
+          : {};
       const location = cssErr.line ? ` (linha ${String(cssErr.line)}:${String(cssErr.column ?? 0)})` : "";
-      const reason = typeof cssErr.reason === "string"
-        ? cssErr.reason
-        : typeof cssErr.message === "string"
-          ? cssErr.message
-          : "CSS inválido";
+      const reason =
+        typeof cssErr.reason === "string"
+          ? cssErr.reason
+          : typeof cssErr.message === "string"
+            ? cssErr.message
+            : "CSS inválido";
       errors.push(`<style> bloco ${index + 1}${location}: ${reason}`);
     }
   });
@@ -238,180 +543,24 @@ export function validateHtmlCss(html: string): CssValidationResult {
   return { valid: errors.length === 0, errors, styleBlocks: blocks.length };
 }
 
-const CENSORED_FONTS: ReadonlyArray<readonly [string, string]> = [
-  ["Plus Jakarta Sans", "DM Sans"],
-  ["Fraunces", "Syne"],
-  ["Inter", "DM Sans"],
-  ["Roboto", "DM Sans"],
-  ["Arial", "DM Sans"],
-  ["Open Sans", "DM Sans"],
-  ["Geist", "DM Sans"],
-  ["Space Grotesk", "Syne"],
-  ["Cormorant Garamond", "Syne"],
-];
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /**
- * Troca APENAS tokens de fonte exatos. `--surface-interactive` e
- * `var(--font-inter)` permanecem intactos.
+ * Mantido apenas por retrocompatibilidade (no-op seguro).
+ * A reescrita forçada de fontes para Syne/DM Sans foi aposentada no QA V3 —
+ * qualquer ajuste tipográfico deve ser feito pelo agente na fase de reparo cirúrgico.
  */
 export function replaceCensoredFontTokens(value: string): string {
-  let out = value;
-  for (const [from, to] of CENSORED_FONTS) {
-    const pattern = new RegExp(`(['"]?)(?<![\\w-])${escapeRegExp(from)}(?![\\w-])\\1`, "gi");
-    out = out.replace(pattern, (_match, quote: string) => `${quote}${to}${quote}`);
-  }
-  return out;
-}
-
-function rewriteFontDeclarations(css: string): string {
-  // font-family primeiro: `font\s*:` nunca casa "font-family:" (tem "-" antes do ":").
-  return css
-    .replace(/(\bfont-family\s*:\s*)([^;}]+)/gi, (_m, prefix: string, value: string) => {
-      return `${prefix}${replaceCensoredFontTokens(value)}`;
-    })
-    .replace(/(\bfont\s*:\s*)([^;}]+)/gi, (_m, prefix: string, value: string) => {
-      return `${prefix}${replaceCensoredFontTokens(value)}`;
-    });
-}
-
-function splitAxisValues(value: string): [string, string] {
-  const parts = value.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return ["0", "0"];
-  if (parts.length === 1) return [parts[0], parts[0]];
-  return [parts[0], parts[1]];
-}
-
-const DISPLAY_SELECTOR = /(h[1-6]|\.(?:hero|display|heading|title|headline)[\w-]*|\[class*=["'][^"']*(?:hero|display|heading|title))/i;
-
-/** Aplica uma transformação apenas no interior de blocos `<style>`, nunca em JS. */
-function mapStyleBlocks(html: string, fn: (css: string) => string): string {
-  return html.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_m, open: string, css: string, close: string) => {
-    return `${open}${fn(css)}${close}`;
-  });
-}
-
-function normalizeCss(css: string): string {
-  let out = rewriteFontDeclarations(css);
-
-  // [italic-serif-display]: itálico só em seletores display/cabeçalho; <em> do corpo fica.
-  out = out.replace(/([^{}]+)\{([^}]*)\}/g, (rule, selector: string, body: string) => {
-    if (!DISPLAY_SELECTOR.test(selector)) return rule;
-    return `${selector}{${body.replace(/font-style\s*:\s*italic\s*;?/gi, "font-style: normal;")}}`;
-  });
-
-  // [low-contrast]: cinzas apagados -> tons com contraste AA.
-  out = out
-    .replace(/#6b7689/gi, "#94a3b8")
-    .replace(/#686873/gi, "#94a3b8")
-    .replace(/#6b7d75/gi, "#94a3b8")
-    .replace(/#71717a/gi, "#a1a1aa")
-    .replace(/#737373/gi, "#a1a1aa")
-    .replace(/#52525b/gi, "#94a3b8");
-
-  // [dark-glow] & [radial-spotlight-glow]
-  out = out
-    .replace(/--shadow-glow\s*:[^;}]+;?/gi, "--shadow-glow: 0 10px 30px rgba(0, 0, 0, 0.4);")
-    .replace(/--accent-glow\s*:[^;}]+;?/gi, "--accent-glow: rgba(0, 0, 0, 0.25);")
-    .replace(/--color-gold-glow\s*:[^;}]+;?/gi, "--color-gold-glow: rgba(0, 0, 0, 0.2);")
-    .replace(/text-shadow\s*:[^;}]+;?/gi, "text-shadow: none;")
-    .replace(/box-shadow\s*:\s*[^;}]+/gi, (match) => {
-      const isColored = /(?:rgba?\(\s*(?!0\s*,\s*0\s*,\s*0)[^)]+\)|#[0-9a-fA-F]{3,6}|var\(--accent)/i.test(match);
-      if (isColored || match.includes(" 0 0 ") || match.includes(" 0px 0px ")) {
-        return "box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45)";
-      }
-      return match;
-    })
-    .replace(/radial-gradient\([^;\}]*(?:#cba243|#f59e0b|#34d399|rgba\(\s*203|rgba\(\s*245|rgba\(\s*52)[^;\}]*\)/gi, "none");
-
-  // [pulsing-dot]
-  out = out
-    .replace(/animation:\s*pulse[A-Za-z0-9_-]*[^;\}]+;?/gi, "")
-    .replace(/@keyframes\s+pulse[A-Za-z0-9_-]*\s*\{[\s\S]*?\}\s*\}/gi, "");
-
-  // [tiny-text]
-  out = out.replace(/font-size:\s*(0\.[0-7][0-9]*rem|1[01]px);?/gi, "font-size: 0.8125rem;");
-
-  // [cramped-padding]: converte eixos lógicos preservando os valores declarados.
-  // Valores com função (clamp/min/max/calc) são preservados: quebrar por espaço
-  // destruiria o CSS ("clamp(4rem, 7vw, 8rem)" → "padding-top: clamp(4rem,").
-  out = out
-    .replace(/padding-block\s*:\s*([^;}]+);?/gi, (m, value: string) => {
-      if (/[()]/.test(value)) return m;
-      const [start, end] = splitAxisValues(value);
-      return `padding-top: ${start}; padding-bottom: ${end};`;
-    })
-    .replace(/padding-inline\s*:\s*([^;}]+);?/gi, (m, value: string) => {
-      if (/[()]/.test(value)) return m;
-      const [start, end] = splitAxisValues(value);
-      return `padding-left: ${start}; padding-right: ${end};`;
-    });
-
-  out = out
-    .replace(/\.top-utility-bar\s*\{([^}]*)\}/gi, (_match, body: string) => {
-      return `.top-utility-bar { padding: 0.75rem 1.5rem; ${body.replace(/padding\s*:[^;\}]+;?/gi, "")} }`;
-    })
-    .replace(/\.section-spacing\s*\{([^}]*)\}/gi, (_match, body: string) => {
-      return `.section-spacing { padding: 5rem 1.5rem; ${body.replace(/padding\s*:[^;\}]+;?/gi, "")} }`;
-    });
-
-  // Cards com borda/fundo: garante inset interno (nunca atinge `.card-media`).
-  out = out.replace(/(\.bento-card|\.card|\.service-card|\.feature-card)(?![-\w])[^{]*\{([^}]*)\}/gi, (match, sel: string, body: string) => {
-    if (!/\bpadding\s*:/.test(body)) {
-      return `${sel} { padding: clamp(1.75rem, 3vw, 2.5rem); ${body} }`;
-    }
-    return match.replace(/padding\s*:\s*[^;\}]+;?/gi, "padding: clamp(1.75rem, 3vw, 2.5rem);");
-  });
-
-  // [side-tab], [cream-palette], [nested-cards], [icon-tile-stack]
-  out = out
-    .replace(/border-left\s*:\s*[3456]px\s+solid\s+[^;\}]+;?/gi, "border: 1px solid rgba(255, 255, 255, 0.12);")
-    .replace(/#fbf9f4/gi, "#ffffff")
-    .replace(/rgb\(251,\s*249,\s*244\)/gi, "#ffffff")
-    .replace(/(\.bento-card-media|\.card-media|\.media-box)[^{]*\{([^}]*)\}/gi, (_match, sel: string, body: string) => {
-      const stripped = body
-        .replace(/border\s*:[^;\}]+;?/gi, "")
-        .replace(/background\s*:[^;\}]+;?/gi, "")
-        .replace(/box-shadow\s*:[^;\}]+;?/gi, "");
-      return `${sel} { ${stripped} }`;
-    })
-    .replace(/(\.bento-icon-wrapper|\.icon-box|\.feature-icon)[^{]*\{([^}]*)\}/gi, (_match, sel: string, body: string) => {
-      return `${sel} { display: inline-flex; align-items: center; justify-content: center; margin-bottom: 1rem; ${body} }`;
-    });
-
-  return out;
+  return value;
 }
 
 /**
- * Normaliza e sanitiza o HTML para eliminar violações do Craft Floor do Impeccable.
- * Correções cirúrgicas: nada de substituição global de texto (foi o que corrompeu
- * `--surface-interactive` em `--surface-DM Sansactive` e zerou os resets de padding).
+ * Normalização estritamente inofensiva (retrocompatibilidade).
+ *
+ * O antigo sanitizador regex que reescrevia fontes para Syne/DM Sans, fundia
+ * `.service-card[hidden] { display: none }` em `.service-card`, alterava `border-left`,
+ * `text-shadow` e `padding` de cards e removia marcação HTML foi **aposentado no QA V3**.
+ * Correções reais agora acontecem via loop de reparo cirúrgico do OpenCode com rollback.
  */
 export function sanitizeHtmlForImpeccable(html: string): string {
-  let cleaned = mapStyleBlocks(html, normalizeCss);
-
-  // fontes também podem aparecer em atributos style="" inline
-  cleaned = cleaned.replace(
-    /(\bstyle\s*=\s*")([^"]*)(")/gi,
-    (_m, open: string, value: string, close: string) => `${open}${rewriteFontDeclarations(value)}${close}`
-  );
-  cleaned = cleaned.replace(
-    /(\bstyle\s*=\s*')([^']*)(')/gi,
-    (_m, open: string, value: string, close: string) => `${open}${rewriteFontDeclarations(value)}${close}`
-  );
-
-  // [kicker-above-heading]
-  cleaned = cleaned.replace(/(<(?:span|p|div)[^>]*class="[^"]*(?:kicker|eyebrow|ledger-code|label|tag|badge)[^"]*"[^>]*>[^<]+<\/(?:span|p|div)>)\s*(<h[1-6])/gi, "$2");
-
-  // [pulsing-dot] (markup)
-  cleaned = cleaned.replace(/<span[^>]*class="[^"]*pulse(?:-dot|-ring)?[^"]*"[^>]*><\/span>/gi, "");
-
-  // [skipped-heading] / [side-tab]
-  cleaned = cleaned.replace(/<div class="hero-caption-info">\s*<h[34][^>]*>([\s\S]*?)<\/h[34]>/gi, '<div class="hero-caption-info"><strong class="hero-caption-title">$1</strong>');
-  cleaned = cleaned.replace(/<(div|span|p)[^>]*class="[^"]*(?:badge|tag|label|caption|legend)[^"]*"[^>]*>\s*<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi, '<$1 class="hero-badge"><strong>$2</strong>');
-
-  return cleaned;
+  if (!html) return html;
+  return html.replace(/^\uFEFF/, "").replace(/\0/g, "");
 }

@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { Popover } from "@base-ui/react/popover";
 import { toast } from "sonner";
 import {
   Activity,
@@ -10,11 +11,14 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
   Eye,
+  FlaskConical,
   LayoutTemplate,
   Loader2,
   Plus,
@@ -26,6 +30,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import styles from "@/app/sites/sites.module.css";
@@ -41,6 +46,7 @@ import {
   SitesApiError,
   extractErrorMessage,
   filterCompatibleAutonomousModels,
+  formatDurationMs,
   formatElapsedSince,
   formatRelativePt,
   formatRetryCountdownPt,
@@ -55,6 +61,9 @@ import {
   safeHttpUrl,
   sitesApiRequest,
   triggerZipDownload,
+  type ActiveModelsConfigured,
+  type AgentModelOverride,
+  type ModelTestResult,
   type PreviewListItem,
   type PreviewStageKey,
   type PreviewStageStatus,
@@ -128,13 +137,32 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const [counts, setCounts] = useState(() => normalizeCounts(undefined, []));
   const [workerHealth, setWorkerHealth] = useState<WorkerHealthSummary | null>(null);
   const [activeBuildModel, setActiveBuildModel] = useState<string>("");
+  const [activeRepairModel, setActiveRepairModel] = useState<string>("");
+  const [activeQaModel, setActiveQaModel] = useState<string>("");
+  const [configuredModels, setConfiguredModels] = useState<ActiveModelsConfigured>({
+    build: "",
+    repair: "",
+    qa: "",
+  });
+  const [agentOverrides, setAgentOverrides] = useState<AgentModelOverride[]>([]);
   const [activeModelsMeta, setActiveModelsMeta] = useState<{
     compatible?: boolean;
     reason?: string | null;
+    providerLabel?: string | null;
   } | null>(null);
   const [setupReady, setSetupReady] = useState<SetupReadiness | null>(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+
+  // Popover rápido de Modelo Geral na barra de topo
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [draftModel, setDraftModel] = useState("");
+  const [unifyAllRoles, setUnifyAllRoles] = useState(true);
+  const [savingGlobalModel, setSavingGlobalModel] = useState(false);
+  const [testingGlobalModel, setTestingGlobalModel] = useState(false);
+  const [globalTestResult, setGlobalTestResult] = useState<ModelTestResult | null>(null);
+  const [clearingAgentId, setClearingAgentId] = useState<number | null>(null);
+  const testAbortRef = useRef<AbortController | null>(null);
 
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -164,8 +192,17 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const inFlightRef = useRef(false);
 
-  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
+  const { models: aiModels, loading: aiModelsLoading } = useAiModels({
+    enabled: modelPopoverOpen || Boolean(retryPanel),
+  });
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
+
+  useEffect(() => {
+    return () => {
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -196,14 +233,31 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
         setItems(list);
         setCounts(normalizeCounts(data.counts, list));
         setWorkerHealth(data.workerHealth ?? null);
-        setActiveBuildModel(
-          data.activeModels?.build || data.activeModels?.buildModelRef || "",
+        const resolvedBuild =
+          data.activeModels?.build || data.activeModels?.buildModelRef || "";
+        const resolvedRepair =
+          data.activeModels?.repair || data.activeModels?.repairModelRef || resolvedBuild;
+        const resolvedQa =
+          data.activeModels?.qa || data.activeModels?.qaModelRef || resolvedBuild;
+        setActiveBuildModel(resolvedBuild);
+        setActiveRepairModel(resolvedRepair);
+        setActiveQaModel(resolvedQa);
+        setConfiguredModels({
+          build: data.activeModels?.configured?.build ?? "",
+          repair: data.activeModels?.configured?.repair ?? "",
+          qa: data.activeModels?.configured?.qa ?? "",
+        });
+        setAgentOverrides(
+          Array.isArray(data.activeModels?.agentOverrides)
+            ? data.activeModels.agentOverrides
+            : [],
         );
         setActiveModelsMeta(
           data.activeModels
             ? {
                 compatible: data.activeModels.compatible,
                 reason: data.activeModels.reason ?? null,
+                providerLabel: data.activeModels.providerLabel ?? null,
               }
             : null,
         );
@@ -307,6 +361,241 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   );
   const hasFiltersActive = Boolean(debouncedQuery || statusFilter !== "all" || originFilter !== "all");
   const healthBadge = workerLabel(workerHealth);
+
+  const hasConfiguredSplit = Boolean(
+    (configuredModels.repair && configuredModels.repair !== configuredModels.build) ||
+      (configuredModels.qa && configuredModels.qa !== configuredModels.build),
+  );
+  const hasEffectiveSplit = Boolean(
+    activeBuildModel &&
+      ((activeRepairModel && activeRepairModel !== activeBuildModel) ||
+        (activeQaModel && activeQaModel !== activeBuildModel)),
+  );
+  const divergentAgentOverridesForChip = useMemo(
+    () =>
+      agentOverrides.filter(
+        (ov) => ov.buildModel.trim() && ov.buildModel.trim() !== activeBuildModel.trim(),
+      ),
+    [agentOverrides, activeBuildModel],
+  );
+  const effectiveDraftTarget = (draftModel.trim() || activeBuildModel.trim());
+  const divergentAgentOverridesInPopover = useMemo(
+    () =>
+      agentOverrides.filter(
+        (ov) => ov.buildModel.trim() && ov.buildModel.trim() !== effectiveDraftTarget,
+      ),
+    [agentOverrides, effectiveDraftTarget],
+  );
+  const isDraftSavedMissing = Boolean(
+    draftModel.trim() && !compatibleModels.some((m) => m.id === draftModel.trim()),
+  );
+  const isDraftBroken = Boolean(draftModel.trim() && isKnownBrokenAutonomousModel(draftModel));
+  const willClearSplit = unifyAllRoles && hasConfiguredSplit;
+  const isGlobalModelDirty =
+    draftModel.trim() !== configuredModels.build.trim() || willClearSplit;
+
+  function abortInFlightModelTest(): void {
+    if (testAbortRef.current) {
+      testAbortRef.current.abort();
+      testAbortRef.current = null;
+    }
+    setTestingGlobalModel(false);
+  }
+
+  function handleModelPopoverOpenChange(nextOpen: boolean): void {
+    if (nextOpen) {
+      abortInFlightModelTest();
+      setGlobalTestResult(null);
+      setDraftModel(configuredModels.build);
+      const splitSaved = Boolean(
+        (configuredModels.repair && configuredModels.repair !== configuredModels.build) ||
+          (configuredModels.qa && configuredModels.qa !== configuredModels.build),
+      );
+      setUnifyAllRoles(!splitSaved);
+    } else {
+      abortInFlightModelTest();
+    }
+    setModelPopoverOpen(nextOpen);
+  }
+
+  function handleDraftModelChange(nextValue: string): void {
+    abortInFlightModelTest();
+    setDraftModel(nextValue);
+    setGlobalTestResult(null);
+  }
+
+  function handleUnifyRolesChange(checked: boolean): void {
+    abortInFlightModelTest();
+    setUnifyAllRoles(checked);
+    setGlobalTestResult(null);
+  }
+
+  async function handleTestGlobalModel(): Promise<void> {
+    const modelRef = draftModel.trim() || activeBuildModel.trim();
+    if (!modelRef) {
+      setGlobalTestResult({
+        ok: false,
+        error: "Nenhum modelo selecionado ou resolvido.",
+        hint: "Conecte um provedor em Configurações ou escolha um modelo na lista.",
+      });
+      return;
+    }
+
+    abortInFlightModelTest();
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    setTestingGlobalModel(true);
+    setGlobalTestResult(null);
+
+    const role = unifyAllRoles ? "general" : "build";
+    try {
+      const response = await fetch("/api/sites/test-model", {
+        ...jsonInit({ modelRef, role }, "POST"),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const result = (await response.json().catch(() => null)) as ModelTestResult | null;
+      if (controller.signal.aborted) return;
+      if (result && typeof result === "object") {
+        setGlobalTestResult(result);
+        if (result.ok) {
+          toast.success(`Modelo ${modelRef} validado com sucesso.`);
+        } else {
+          toast.error(result.error || "Falha no teste do modelo.");
+        }
+      } else {
+        setGlobalTestResult({
+          ok: false,
+          error: `Resposta inválida ao testar modelo (${response.status}).`,
+        });
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setGlobalTestResult({
+        ok: false,
+        error: extractErrorMessage(err, "Erro de rede ao testar modelo."),
+      });
+    } finally {
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null;
+        setTestingGlobalModel(false);
+      }
+    }
+  }
+
+  async function handleSaveGlobalModel(): Promise<void> {
+    if (savingGlobalModel || !isGlobalModelDirty || isDraftBroken) return;
+    setSavingGlobalModel(true);
+    try {
+      const nextBuild = draftModel.trim();
+      const modelsPayload = unifyAllRoles
+        ? {
+            autonomous_build_model: nextBuild,
+            autonomous_repair_model: "",
+            autonomous_qa_model: "",
+          }
+        : {
+            autonomous_build_model: nextBuild,
+          };
+
+      const res = await sitesApiRequest<{
+        ok: boolean;
+        models?: {
+          autonomous_build_model?: string;
+          autonomous_repair_model?: string;
+          autonomous_qa_model?: string;
+        };
+        resolvedModels?: {
+          build?: string;
+          repair?: string;
+          qa?: string;
+          providerLabel?: string;
+          compatible?: boolean;
+          reason?: string;
+        };
+      }>("/api/sites/settings", jsonInit({ models: modelsPayload }, "PATCH"));
+
+      const updatedConfigured: ActiveModelsConfigured = {
+        build: res.models?.autonomous_build_model ?? nextBuild,
+        repair:
+          res.models?.autonomous_repair_model ??
+          (unifyAllRoles ? "" : configuredModels.repair),
+        qa:
+          res.models?.autonomous_qa_model ??
+          (unifyAllRoles ? "" : configuredModels.qa),
+      };
+      setConfiguredModels(updatedConfigured);
+
+      const resolvedBuild =
+        res.resolvedModels?.build ?? (nextBuild || activeBuildModel);
+      const resolvedRepair =
+        res.resolvedModels?.repair ??
+        (unifyAllRoles ? resolvedBuild : activeRepairModel || resolvedBuild);
+      const resolvedQa =
+        res.resolvedModels?.qa ??
+        (unifyAllRoles ? resolvedBuild : activeQaModel || resolvedBuild);
+
+      setActiveBuildModel(resolvedBuild);
+      setActiveRepairModel(resolvedRepair);
+      setActiveQaModel(resolvedQa);
+
+      if (res.resolvedModels) {
+        const nextCompatible = res.resolvedModels.compatible !== false;
+        setActiveModelsMeta({
+          compatible: nextCompatible,
+          reason: res.resolvedModels.reason ?? null,
+          providerLabel: res.resolvedModels.providerLabel ?? null,
+        });
+        setSetupReady((prev) =>
+          prev
+            ? { ...prev, hasModel: Boolean(resolvedBuild && nextCompatible) }
+            : prev,
+        );
+      }
+
+      abortInFlightModelTest();
+      setModelPopoverOpen(false);
+      toast.success(
+        resolvedBuild
+          ? `Modelo geral atualizado para ${resolvedBuild}.`
+          : "Modelo geral definido como Automático.",
+      );
+      void fetchPreviews({ silent: true });
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Não foi possível salvar o modelo geral."));
+    } finally {
+      setSavingGlobalModel(false);
+    }
+  }
+
+  async function handleFollowGlobalForAgent(override: AgentModelOverride): Promise<void> {
+    if (clearingAgentId !== null) return;
+    setClearingAgentId(override.agentId);
+    try {
+      await sitesApiRequest<{ ok: boolean }>(
+        "/api/sites/settings",
+        jsonInit(
+          {
+            agentToggle: {
+              agentId: override.agentId,
+              sitePreviewBuildModel: "",
+            },
+          },
+          "PATCH",
+        ),
+      );
+      setAgentOverrides((prev) => prev.filter((item) => item.agentId !== override.agentId));
+      toast.success(`Agente ${override.name} agora segue o modelo global.`);
+      void fetchPreviews({ silent: true });
+    } catch (err) {
+      toast.error(
+        extractErrorMessage(err, `Não foi possível atualizar o agente ${override.name}.`),
+      );
+    } finally {
+      setClearingAgentId(null);
+    }
+  }
 
   function openInspector(id: number): void {
     setManualInspect({ set: true, id });
@@ -715,10 +1004,285 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
             <span>{healthBadge.text}</span>
           </span>
 
-          <span className={styles.modelMeta}>
-            <span>Modelo ativo:</span>
-            <code>{activeBuildModel || "Automático"}</code>
-          </span>
+          <Popover.Root open={modelPopoverOpen} onOpenChange={handleModelPopoverOpenChange}>
+            <Popover.Trigger
+              type="button"
+              className={`${styles.modelTriggerBtn} ${hasIncompatibleActiveModel ? styles.modelTriggerBtnWarn : ""}`}
+              aria-label="Alterar modelo geral de Sites IA"
+              title={
+                hasIncompatibleActiveModel
+                  ? activeModelsMeta?.reason ||
+                    "O modelo ativo não é compatível com visão/ferramentas no OpenCode."
+                  : activeBuildModel || "Automático (melhor modelo configurado)"
+              }
+            >
+              {hasIncompatibleActiveModel ? (
+                <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Cpu className="size-3.5 shrink-0 text-[#8fd8b6]" aria-hidden="true" />
+              )}
+              <span>Modelo:</span>
+              <code
+                className={styles.modelTriggerCode}
+                title={activeBuildModel || "Automático"}
+              >
+                {activeBuildModel || "Automático"}
+              </code>
+              {hasEffectiveSplit && (
+                <span
+                  className={styles.modelSplitBadge}
+                  title={`Build: ${activeBuildModel} · Reparo: ${activeRepairModel || activeBuildModel} · QA: ${activeQaModel || activeBuildModel}`}
+                >
+                  split
+                </span>
+              )}
+              {divergentAgentOverridesForChip.length > 0 && (
+                <span
+                  className={styles.modelOverrideDot}
+                  title={`Agente(s) com modelo próprio: ${divergentAgentOverridesForChip.map((ov) => `${ov.name} (${ov.buildModel})`).join(", ")}`}
+                  aria-label="Há agente com modelo próprio diferente do global"
+                />
+              )}
+              <ChevronDown className={styles.modelTriggerChevron} aria-hidden="true" />
+            </Popover.Trigger>
+
+            <Popover.Portal>
+              <Popover.Positioner
+                side="bottom"
+                align="start"
+                sideOffset={8}
+                className={styles.modelPopoverPositioner}
+              >
+                <Popover.Popup
+                  className={`${styles.dialog} ${styles.modelPopoverPopup}`}
+                  aria-label="Configurar modelo geral de Sites IA"
+                >
+                  <div className={styles.modelPopoverHeader}>
+                    <div className="min-w-0">
+                      <Popover.Title className={styles.modelPopoverTitle}>
+                        Modelo geral de Sites IA
+                      </Popover.Title>
+                      <Popover.Description className={styles.modelPopoverDesc}>
+                        Define o padrão global do OpenCode sem sair da Central de Prévias.
+                      </Popover.Description>
+                    </div>
+                    <Popover.Close
+                      type="button"
+                      className={styles.modelPopoverCloseBtn}
+                      aria-label="Fechar seletor de modelo geral"
+                    >
+                      <X className="size-4" aria-hidden="true" />
+                    </Popover.Close>
+                  </div>
+
+                  <div className={styles.field}>
+                    <label htmlFor="quick-global-model-select">Modelo padrão</label>
+                    <div className={styles.modelInputLine}>
+                      <select
+                        id="quick-global-model-select"
+                        value={draftModel}
+                        disabled={savingGlobalModel}
+                        onChange={(event) => handleDraftModelChange(event.target.value)}
+                      >
+                        <option value="">Automático (melhor modelo configurado)</option>
+                        {isDraftSavedMissing && (
+                          <option value={draftModel}>
+                            {draftModel}{" "}
+                            {isDraftBroken ? "(incompatível — troque este modelo)" : "(salvo)"}
+                          </option>
+                        )}
+                        <ModelOptions models={compatibleModels} />
+                      </select>
+
+                      <button
+                        type="button"
+                        className={styles.actionBtn}
+                        disabled={testingGlobalModel || savingGlobalModel || isDraftBroken}
+                        onClick={() => void handleTestGlobalModel()}
+                      >
+                        {testingGlobalModel ? (
+                          <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <FlaskConical className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>{testingGlobalModel ? "Testando..." : "Testar"}</span>
+                      </button>
+                    </div>
+                    {aiModelsLoading && (
+                      <p className={styles.fieldHint}>Carregando modelos compatíveis...</p>
+                    )}
+                  </div>
+
+                  {isDraftBroken && (
+                    <div role="alert" className={styles.safetyWarning}>
+                      <AlertTriangle
+                        className="mt-0.5 size-4 shrink-0 text-[#fcd34d]"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        O modelo <code className={styles.monoCode}>{draftModel}</code> não é
+                        compatível com ferramentas e visão no OpenCode. Escolha outro modelo na
+                        lista acima.
+                      </span>
+                    </div>
+                  )}
+
+                  {globalTestResult && (
+                    <div
+                      role="status"
+                      className={`${styles.testInline} ${globalTestResult.ok ? styles.testOk : styles.testErr}`}
+                    >
+                      {globalTestResult.ok ? (
+                        <>
+                          <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {[
+                              "OK",
+                              typeof globalTestResult.latencyMs === "number"
+                                ? formatDurationMs(globalTestResult.latencyMs)
+                                : "",
+                              globalTestResult.supportsTools && globalTestResult.supportsVision
+                                ? "Tools ✓ · Visão ✓"
+                                : globalTestResult.supportsTools
+                                  ? "Tools ✓"
+                                  : globalTestResult.supportsVision
+                                    ? "Visão ✓"
+                                    : "",
+                              globalTestResult.provider || "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <XCircle className="size-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {globalTestResult.error || "Falha ao validar modelo."}
+                            {globalTestResult.hint ? ` ${globalTestResult.hint}` : ""}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className={styles.modelPopoverToggleBlock}>
+                    <label className={styles.modelPopoverToggleRow}>
+                      <span>Usar o mesmo para Build, Reparo e QA</span>
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={unifyAllRoles}
+                        disabled={savingGlobalModel}
+                        onChange={(event) => handleUnifyRolesChange(event.target.checked)}
+                        className={styles.toggleSwitch}
+                      />
+                    </label>
+                    {!unifyAllRoles && hasConfiguredSplit ? (
+                      <p className={styles.modelPopoverSplitLine}>
+                        Reparo:{" "}
+                        <code className={styles.monoCode}>
+                          {configuredModels.repair || activeRepairModel || "Mesmo do Build"}
+                        </code>{" "}
+                        · QA:{" "}
+                        <code className={styles.monoCode}>
+                          {configuredModels.qa || activeQaModel || "Mesmo do Build"}
+                        </code>
+                      </p>
+                    ) : unifyAllRoles && hasConfiguredSplit ? (
+                      <p className={styles.modelPopoverSplitLine}>
+                        Ao aplicar, Reparo e QA passarão a herdar este modelo automaticamente.
+                      </p>
+                    ) : !unifyAllRoles ? (
+                      <p className={styles.modelPopoverSplitLine}>
+                        Apenas o modelo de Geração / Build será alterado; Reparo e QA continuam como
+                        estão.
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {divergentAgentOverridesInPopover.length > 0 && (
+                    <div role="status" className={styles.modelOverrideAlert}>
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle
+                          className="mt-0.5 size-4 shrink-0 text-[#fcd34d]"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <strong className="block text-xs font-semibold text-[#fef0c7]">
+                            Agente(s) com modelo próprio
+                          </strong>
+                          <p className="m-0 text-xs text-[#f3e4bd]">
+                            O modelo definido no agente tem prioridade nas prévias disparadas por ele.{" "}
+                            <Link href="/agente" className="underline hover:text-[#fef3c7]">
+                              Abrir /agente
+                            </Link>
+                          </p>
+                        </div>
+                      </div>
+                      <ul className={styles.modelOverrideList}>
+                        {divergentAgentOverridesInPopover.map((ov) => (
+                          <li key={ov.agentId} className={styles.modelOverrideRow}>
+                            <span className="min-w-0 flex-1 text-xs text-[#fef0c7]">
+                              <strong>{ov.name}</strong>:{" "}
+                              <code className={styles.monoCode}>{ov.buildModel}</code>
+                            </span>
+                            <button
+                              type="button"
+                              className={styles.modelOverrideFollowBtn}
+                              disabled={clearingAgentId !== null}
+                              onClick={() => void handleFollowGlobalForAgent(ov)}
+                            >
+                              {clearingAgentId === ov.agentId
+                                ? "Atualizando..."
+                                : "Seguir global"}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className={styles.modelPopoverFooter}>
+                    <div className={styles.modelPopoverFooterMeta}>
+                      {counts.active > 0 && <span>Vale para próximas gerações</span>}
+                      <Link
+                        href="/sites/settings#motor"
+                        className={styles.modelPopoverAdvLink}
+                        onClick={() => handleModelPopoverOpenChange(false)}
+                      >
+                        Avançado
+                      </Link>
+                    </div>
+                    <div className={styles.modelPopoverFooterActions}>
+                      <button
+                        type="button"
+                        className={styles.actionBtn}
+                        disabled={savingGlobalModel}
+                        onClick={() => handleModelPopoverOpenChange(false)}
+                      >
+                        Cancelar
+                      </button>
+                      <Button
+                        type="button"
+                        disabled={!isGlobalModelDirty || savingGlobalModel || isDraftBroken}
+                        onClick={() => void handleSaveGlobalModel()}
+                      >
+                        {savingGlobalModel ? (
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Check className="size-4" aria-hidden="true" />
+                        )}
+                        <span>
+                          {savingGlobalModel ? "Aplicando..." : "Aplicar como padrão geral"}
+                        </span>
+                      </Button>
+                    </div>
+                  </div>
+                </Popover.Popup>
+              </Popover.Positioner>
+            </Popover.Portal>
+          </Popover.Root>
 
           {hasIncompatibleActiveModel && (
             <div className="inline-flex flex-wrap items-center gap-2">
@@ -1147,21 +1711,32 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                         </td>
 
                         <td>
-                          <div className="flex flex-col items-start gap-1">
-                            <span className={`${styles.statusPill} ${statusClass}`} title={item.error || undefined}>
-                              {previewStatusLabel(item.previaStatus, item.testMode)}
-                            </span>
-                            {isRetryPending && item.previewRetryAfter && (
-                              <span className={styles.retryCountdown}>
-                                {formatRetryCountdownPt(item.previewRetryAfter, nowTick)}
-                              </span>
-                            )}
-                            {item.error && (
-                              <span className="max-w-[210px] truncate text-xs text-[#fda4af]" title={item.error}>
-                                {item.error}
-                              </span>
-                            )}
-                          </div>
+                          {(() => {
+                            const showRowError = Boolean(item.error && !isReady && !isAwaitingDelivery);
+                            return (
+                              <div className="flex flex-col items-start gap-1">
+                                <span
+                                  className={`${styles.statusPill} ${statusClass}`}
+                                  title={showRowError ? item.error || undefined : undefined}
+                                >
+                                  {previewStatusLabel(item.previaStatus, item.testMode)}
+                                </span>
+                                {isRetryPending && item.previewRetryAfter && (
+                                  <span className={styles.retryCountdown}>
+                                    {formatRetryCountdownPt(item.previewRetryAfter, nowTick)}
+                                  </span>
+                                )}
+                                {showRowError && (
+                                  <span
+                                    className="max-w-[210px] truncate text-xs text-[#fda4af]"
+                                    title={item.error || undefined}
+                                  >
+                                    {item.error}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td>
