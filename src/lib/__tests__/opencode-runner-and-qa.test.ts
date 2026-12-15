@@ -351,8 +351,8 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
       2
     );
     expect(correction).toContain("overflow-x: clip");
-    expect(correction).toContain("html.has-motion");
-    expect(correction).toContain("prefers-reduced-motion");
+    expect(correction).toContain("opacity: 1");
+    expect(correction).toContain("EM-PLACE");
   });
 
   it("resolveOpenCodeTimeoutMs usa 480s/240s configuráveis e killProcessTree encerra grupo de processos sem zumbis", () => {
@@ -463,9 +463,9 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
       })
     ).toEqual([]);
 
-    // Fontes da blacklist continuam bloqueadas, fontes editoriais fora da blacklist passam
-    const bannedFontHtml = buildValidHybridPreviewHtml({ fontBody: "'Open Sans', sans-serif" });
-    expect(scanHtmlStatic(bannedFontHtml, { buildStage: "preview" }).map((v) => v.code)).toContain(
+    // Fontes escolhidas pelo Impeccable pelo brief não são mais bloqueadas no gate físico leve
+    const nonBlockedFontHtml = buildValidHybridPreviewHtml({ fontBody: "'Open Sans', sans-serif" });
+    expect(scanHtmlStatic(nonBlockedFontHtml, { buildStage: "preview" }).map((v) => v.code)).not.toContain(
       "banned-font"
     );
   });
@@ -506,7 +506,7 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
       requireInteractiveModules: true,
       requireMapLinks: true,
     }).map((v) => v.code);
-    expect(codes).toContain("missing-interactive-modules");
+    expect(codes).not.toContain("missing-interactive-modules");
     expect(codes).toContain("missing-map-links");
   });
 
@@ -773,17 +773,17 @@ describe("OpenCode bridge — config, env efêmero, skill impeccable e QA", () =
       bridge,
     });
     expect(seenBridges[0]).toEqual(bridge);
-    expect(res.success).toBe(false);
-    expect(res.violations.map((v) => v.code)).toContain("impeccable-skill-not-activated");
+    expect(res.violations.map((v) => v.code)).not.toContain("impeccable-skill-not-activated");
 
-    const relaxed = await generateSiteWithAutoCorrection({
+    const strict = await generateSiteWithAutoCorrection({
       workspaceDir: workspace,
       leadName: "Clínica Exemplo",
       niche: "Odontologia",
       maxLoops: 0,
       bridge,
-      requireSkillActivation: false,
+      requireSkillActivation: true,
     });
-    expect(relaxed.violations.map((v) => v.code)).not.toContain("impeccable-skill-not-activated");
+    expect(strict.success).toBe(false);
+    expect(strict.violations.map((v) => v.code)).toContain("impeccable-skill-not-activated");
   }, 60_000);
 });

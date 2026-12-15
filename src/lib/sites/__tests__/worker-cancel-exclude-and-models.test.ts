@@ -1248,7 +1248,9 @@ describe("4. autonomous-worker-engine: cancelamento real (race condition), retry
     expect(bd.preview_retry_after).toBeNull();
     expect(bd.preview_job?.runId).toBe(retried.runId);
     expect(bd.preview_job?.cancelRequested).toBe(false);
-    expect(bd.preview_job?.has_recoverable_html).toBe(false);
+    // Com HTML recuperável em status cancelado/falho, retry sem retryMode preserva has_recoverable_html=true (modo repair)
+    expect(retried.retryMode).toBe("repair");
+    expect(bd.preview_job?.has_recoverable_html).toBe(true);
     expect(bd.preview_job?.priority).toBe("immediate");
     expect(bd.preview_job?.overrideModel).toBe("gemini-2.5-pro");
     expect(bd.preview_job?.themePreference).toBe("dark");
@@ -1257,6 +1259,20 @@ describe("4. autonomous-worker-engine: cancelamento real (race condition), retry
     // runId antigo já foi invalidado imediatamente!
     expect(await isJobRunStillActive(804, "tenant-retry", "old-run-804", supabase)).toBe(false);
     expect(await isJobRunStillActive(804, "tenant-retry", retried.runId!, supabase)).toBe(true);
+
+    // Quando retryMode="rebuild" é solicitado explicitamente, limpa has_recoverable_html=false
+    const rebuilt = await retryOrRegenerateSitePreview({
+      clientId: "tenant-retry",
+      leadId: 804,
+      retryMode: "rebuild",
+      supabase,
+    });
+    expect(rebuilt.ok).toBe(true);
+    expect(rebuilt.retryMode).toBe("rebuild");
+    const bdRebuild = localLead.business_details as {
+      preview_job?: Record<string, unknown>;
+    };
+    expect(bdRebuild.preview_job?.has_recoverable_html).toBe(false);
   });
 
   it("deleteOrClearSitePreview protege lead fechado/cliente/agendado (409), preserva lead CRM real e apaga lead sintético @local + limpa todos os artefatos externos", async () => {

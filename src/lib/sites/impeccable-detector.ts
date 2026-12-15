@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import postcss from "postcss";
 
@@ -23,14 +24,16 @@ export interface ImpeccableFinding {
 export interface ImpeccableDetectResult {
   clean: boolean;
   issuesCount: number;
-  /** Issues bloqueantes (`severity === "error" | "warning"` e `!advisory`). */
+  /** Issues reportadas como error/warning pelo detector; uso exclusivamente de telemetria/diagnóstico (não bloqueiam o build). */
   blockingIssues: number;
   /** Issues consultivos (`advisory === true` ou `severity === "advisory"`), não-bloqueantes. */
   advisoryIssues: number;
-  /** Lista de regras únicas bloqueantes (usadas para gating e telemetria). */
+  /** Lista de regras únicas detectadas (telemetria e auto-inspeção dentro da sessão). */
   issues: string[];
   /** Achados estruturados extraídos do JSON oficial (`impeccable detect --json`). */
   findings: ImpeccableFinding[];
+  /** Indica explicitamente que os achados estilísticos servem apenas para telemetria/diagnóstico e não bloqueiam o pipeline. */
+  diagnosticOnly?: boolean;
   rawOutput: string;
 }
 
@@ -50,6 +53,10 @@ export interface ImpeccableFirstViewportOptions {
   binaryPath?: string | null;
   /** Viewport opcional no formato WxH (ex.: "1440x900"). */
   viewport?: string;
+  /** Seletor CSS da tese/hero principal para `--thesis` (padrão: "h1"). */
+  thesisSelector?: string;
+  /** Seletor CSS do CTA principal para `--action` (padrão: "a[href], button, [role='button']"). */
+  actionSelector?: string;
   signal?: AbortSignal;
 }
 
@@ -338,9 +345,8 @@ function extractExecFailureOutput(err: unknown): string {
 
 /**
  * Executa o detector oficial do Impeccable de forma assíncrona sempre com `--json`.
- * Exit code 0 = sem findings bloqueantes (pode conter advisories);
- * Exit code 2 = findings bloqueantes no JSON do stdout;
- * Exit code 1 = erro operacional no scan.
+ * Resultado estritamente de telemetria/diagnóstico: achados estilísticos informam a
+ * auto-inspeção e métricas do worker, mas não bloqueiam o build do site.
  */
 export async function detectImpeccableAntiPatterns(
   htmlPath: string,
@@ -366,6 +372,7 @@ export async function detectImpeccableAntiPatterns(
             advisory: false,
           },
         ],
+        diagnosticOnly: true,
         rawOutput: "Detector binary not found in system (fail-closed).",
       };
     }
@@ -376,6 +383,7 @@ export async function detectImpeccableAntiPatterns(
       advisoryIssues: 0,
       issues: [],
       findings: [],
+      diagnosticOnly: true,
       rawOutput: "Detector binary not found in system; skipped.",
     };
   }
@@ -394,6 +402,7 @@ export async function detectImpeccableAntiPatterns(
     return {
       clean: parsed.blockingIssues === 0,
       ...parsed,
+      diagnosticOnly: true,
       rawOutput: text.trim(),
     };
   } catch (err: unknown) {
@@ -404,6 +413,7 @@ export async function detectImpeccableAntiPatterns(
       return {
         clean: parsed.blockingIssues === 0,
         ...parsed,
+        diagnosticOnly: true,
         rawOutput,
       };
     }
@@ -425,6 +435,7 @@ export async function detectImpeccableAntiPatterns(
             advisory: false,
           },
         ],
+        diagnosticOnly: true,
         rawOutput: msg,
       };
     }
@@ -436,6 +447,7 @@ export async function detectImpeccableAntiPatterns(
       advisoryIssues: 0,
       issues: [],
       findings: [],
+      diagnosticOnly: true,
       rawOutput,
     };
   }
@@ -445,9 +457,9 @@ export async function detectImpeccableAntiPatterns(
 export const runImpeccableDetector = detectImpeccableAntiPatterns;
 
 /**
- * Executa `impeccable first-viewport` para inspeção da primeira dobra quando suportado pelo binário.
- * Sempre fail-open se o binário não existir, não suportar o subcomando (ex.: engine 0.1.18),
- * não encontrar Chromium ou estourar o timeout (padrão: 25s).
+ * Executa `impeccable first-viewport <url> --thesis <sel> --action <sel> [--capture <dir>]`
+ * compatível com Impeccable 0.1.42+. Sempre fail-open silencioso de diagnóstico se o binário
+ * não existir, não suportar o subcomando, não encontrar Chromium ou estourar o timeout (padrão: 25s).
  */
 export async function runImpeccableFirstViewport(
   htmlPath: string,
@@ -471,7 +483,21 @@ export async function runImpeccableFirstViewport(
 
   try {
     await fs.mkdir(outDir, { recursive: true });
-    const args = ["first-viewport", htmlPath, "--out", outDir];
+    const targetUrl = /^(?:https?|file):\/\//i.test(htmlPath)
+      ? htmlPath
+      : pathToFileURL(path.resolve(htmlPath)).href;
+    const thesisSelector = opts?.thesisSelector?.trim() || "h1";
+    const actionSelector = opts?.actionSelector?.trim() || "a[href], button, [role='button']";
+    const args = [
+      "first-viewport",
+      targetUrl,
+      "--thesis",
+      thesisSelector,
+      "--action",
+      actionSelector,
+      "--capture",
+      outDir,
+    ];
     if (opts?.viewport?.trim()) {
       args.push("--viewport", opts.viewport.trim());
     }
@@ -499,7 +525,9 @@ export async function runImpeccableFirstViewport(
       throw err;
     }
     const rawOutput = extractExecFailureOutput(err);
-    const unsupported = /unknown command|not a recognized|unrecognized subcommand|no such command/i.test(rawOutput);
+    const unsupported = /unknown command|not a recognized|unrecognized subcommand|no such command|unknown option/i.test(
+      rawOutput
+    );
     return {
       ok: true,
       supported: !unsupported,
@@ -508,7 +536,7 @@ export async function runImpeccableFirstViewport(
       files: [],
       rawOutput,
       reason: unsupported
-        ? "Subcomando first-viewport não suportado nesta versão do Impeccable (fail-open)."
+        ? "Subcomando ou flags de first-viewport incompatíveis nesta versão do Impeccable (fail-open)."
         : rawOutput || "impeccable first-viewport indisponível ou sem Chromium (fail-open).",
     };
   }

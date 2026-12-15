@@ -302,11 +302,11 @@ export function buildAutonomousSitePrompt(opts: {
     ``,
     `# DIRETIVA DE EXECUÇÃO — IMPECCABLE-NATIVO HEADLESS V3 (ESTÁGIO: ${buildStage.toUpperCase()})`,
     ``,
-    `1. FLUXO OFICIAL IMPECCABLE HEADLESS (SEM INTERAÇÃO HUMANA):`,
+    `1. FLUXO OFICIAL IMPECCABLE HEADLESS (SESSÃO ÚNICA QUENTE — SEM INTERAÇÃO HUMANA):`,
     `- Ative APENAS a skill oficial \`impeccable\` via tool calling: \`skill({ name: "impeccable" })\`.`,
     `- Rode \`.opencode/skills/impeccable/scripts/impeccable context\` (Windows: \`impeccable.cmd context\`) para carregar o estado do projeto.`,
-    `- Leia \`.impeccable/concept-roll.txt\`, \`PRODUCT.md\`, \`BRAND-IDENTITY.json\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\`. Se \`.impeccable/concept-roll.txt\` estiver ausente, rode \`.opencode/skills/impeccable/scripts/impeccable concept-seed --scope direction --mode persuade\`.`,
-    `- **Crie um Visual World original para este negócio:** honre o \`ASSIGNED INDEX\` e os challengers do concept-roll, escolha a estratégia de cor em \`BRAND-IDENTITY.json\` (\`suggestedColorStrategies\` + \`brandSwatches\`, respeitando WCAG AA e eventual \`themePreference\` explícito) e grave o surface brief via \`impeccable surface-brief write index.html <arquivo>\` (nunca copie o direction contract para o HTML final).`,
+    `- Inspecione \`.impeccable/concept-roll.txt\`, \`PRODUCT.md\`, \`BRAND-IDENTITY.json\`, \`FOTOS-CATALOGO.json\`, \`INFORMACOES-DO-NEGOCIO.txt\` e as fotos reais / contact sheets anexadas (nunca abra \`.jpg\`/\`.png\`/\`.webp\` com \`read\`). Se \`.impeccable/concept-roll.txt\` estiver ausente, rode \`.opencode/skills/impeccable/scripts/impeccable concept-seed --scope direction --mode persuade\`.`,
+    `- **Crie um Visual World único ("The brief wins."):** honre o \`ASSIGNED INDEX\` e os challengers do concept-roll, escolha a estratégia de cor em \`BRAND-IDENTITY.json\` (\`suggestedColorStrategies\` + \`brandSwatches\`, respeitando WCAG AA e eventual \`themePreference\` explícito) e grave o surface brief via \`impeccable surface-brief write index.html <arquivo>\` (nunca copie o direction contract para o HTML final).`,
     `- Leia \`.opencode/skills/impeccable/reference/craft-floor.md\` imediatamente antes de escrever o código.`,
     `- **Modo 100% Headless:** NUNCA chame a ferramenta \`question\` nem execute comandos interativos (\`serve-question\`, \`impeccable live\`, \`live-server\`, \`impeccable login\`, \`component-review\`).`,
     `- Construa \`index.html\` diretamente no destino final (arquivo único completo, responsivo, sem build step).`,
@@ -340,9 +340,9 @@ export function buildAutonomousSitePrompt(opts: {
     ``,
     `5. IDENTIDADE DE MARCA, MOVIMENTO SEGURO & VERIFICAÇÃO FINAL:`,
     `- **Logo (\`BRAND-IDENTITY.json\`):** se \`logo.found === true\`, aplique a logo real APENAS no header e no footer seguindo \`treatment\` (\`bare\`, \`light_multiply\`, \`badge_surface\` com \`cornerHex\`, usando selo limpo claro em rodapé escuro para garantir contraste). Se \`logo.found === false\`, crie um **wordmark tipográfico autoral** próprio do negócio — PROIBIDO quadradinho genérico de 2 iniciais idêntico para todos e PROIBIDO usar foto como logo fake.`,
-    `- **Zero elementos presos em \`opacity: 0\`:** toda animação de entrada/reveal DEVE garantir que o elemento chegue a \`opacity: 1\` ao entrar na viewport (com fallback seguro caso JS/observer não dispare e respeito a \`@media (prefers-reduced-motion: reduce)\`). Proibido \`[pulsing-dot]\`, \`[dark-glow]\`, \`[kicker-above-heading]\`, \`[nested-cards]\`, \`[side-tab]\` e texto menor que 12px.`,
-    `- **Layout responsivo (desktop 1440px e mobile 375px/390px):** \`box-sizing: border-box\`, \`html, body { overflow-x: clip; width: 100%; }\`, \`img { max-width: 100%; height: auto; }\`, zero overflow horizontal, \`h1\` e CTA principal visíveis na 1ª dobra e contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 texto grande).`,
-    `- **Validação CLI obrigatória antes de encerrar:** rode \`.opencode/skills/impeccable/scripts/impeccable detect --json index.html\` (e \`impeccable first-viewport\` se disponível) e corrija todos os warnings e errors bloqueantes antes de finalizar.`,
+    `- **Animações de scroll suaves e zero elementos presos em \`opacity: 0\`:** aplique reveals/animações de scroll suaves respeitando \`@media (prefers-reduced-motion: reduce)\` e garantindo que TODO elemento visível chegue a \`opacity: 1\` (com fallback seguro caso JS/observer não dispare). Proibido \`[pulsing-dot]\`, \`[dark-glow]\`, \`[kicker-above-heading]\`, \`[nested-cards]\`, \`[side-tab]\` e texto menor que 12px.`,
+    `- **Layout responsivo (desktop 1440px e mobile 375px/390px):** \`box-sizing: border-box\`, \`html, body { overflow-x: clip; width: 100%; }\`, \`img { max-width: 100%; height: auto; }\`, zero overflow horizontal, \`h1\` e CTA principal visíveis/alcançáveis e contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 texto grande).`,
+    `- **Auto-inspeção e polimento dentro desta mesma sessão antes de encerrar:** rode \`.opencode/skills/impeccable/scripts/impeccable detect --json index.html\` e corrija apenas slop/defeitos reais sem destruir a identidade do Visual World; quando o Chromium estiver disponível, inspecione e faça o polimento final via fluxo Impeccable (\`impeccable shot\` / \`polish\`) antes de finalizar.`,
     ``,
     additionalPrompt ? `ORIENTAÇÃO ESPECÍFICA:\n${additionalPrompt}` : "",
   ]
@@ -355,22 +355,19 @@ export function buildAutonomousSitePrompt(opts: {
  * automaticamente: sem esta troca, o agente reativa o fluxo de descoberta visual
  * do Impeccable em vez de corrigir cirurgicamente o `index.html`.
  */
-const REPAIR_AGENTS_MD = `# MODO REPARO CIRÚRGICO
+const REPAIR_AGENTS_MD = `# MODO REPARO CIRÚRGICO (100% EM-PLACE)
 
-Edite APENAS \`index.html\` em-place para resolver os defeitos objetivos listados no prompt.
+Edite APENAS \`index.html\` em-place para corrigir somente os defeitos físicos/objetivos listados no prompt (ex.: CSS quebrado, imagem quebrada, overflow horizontal, elemento travado em \`opacity: 0\`, erro JS, \`noindex\`, form travado ou vazamento de preço de agência).
 
-- NÃO rode \`/impeccable\` nem \`concept-seed\`, NÃO crie novos arquivos, NÃO leia fotos, NÃO redesenhe o Visual World.
-- Preserve a identidade visual existente (paleta, tipografia, logo, fotos reais, links WhatsApp e rotas), mexendo apenas nos seletores/propriedades necessários para eliminar os defeitos.
+- NÃO redesenhe do zero, NÃO apague seções, fotos reais ou identidade visual, NÃO crie novos arquivos e NÃO leia fotos.
+- NÃO execute \`/impeccable\` nem \`concept-seed\` novamente e NÃO trave nem reescreva estilos por avisos cosméticos do detector.
+- Preserve a identidade visual existente (paleta, tipografia, logo, fotos reais, links WhatsApp e rotas), mexendo apenas nos seletores/propriedades necessários para eliminar os defeitos físicos/objetivos.
 - Garanta que nenhum conteúdo visível fique preso em \`opacity: 0\`.
-- Antes de encerrar, valide com:
-  \`.opencode/skills/impeccable/scripts/impeccable detect --json index.html\`
-  (Windows: \`.opencode/skills/impeccable/scripts/impeccable.cmd detect --json index.html\`)
-  e confirme 0 warnings/errors bloqueantes.
 `;
 
 /**
- * Prompt cirúrgico enxuto do modo "repair": corrige defeitos objetivos (seletor + medida + ação)
- * em-place no `index.html` sem desperdiçar contexto nem redesenhar a página.
+ * Prompt cirúrgico enxuto do modo "repair": corrige defeitos físicos/objetivos (seletor + medida + ação)
+ * em-place no \`index.html\` existente sem desperdiçar contexto nem redesenhar a página.
  */
 export function buildRepairPrompt(opts: {
   leadName?: string;
@@ -378,19 +375,19 @@ export function buildRepairPrompt(opts: {
 }): string {
   const { leadName = "Empresa", violationsSummary } = opts;
   const safeLead = escapePromptDelimiter(leadName.replace(/[\r\n"<>]/g, " ").trim(), "untrusted_business_data") || "Empresa";
-  const defects = violationsSummary.trim() || "(nenhum defeito detalhado; valide com detect --json)";
+  const defects = violationsSummary.trim() || "(nenhum defeito físico detalhado; revise apenas se há CSS/imagem/JS quebrado ou overflow)";
 
   return [
-    `MODO REPARO CIRÚRGICO — ${safeLead}`,
+    `MODO REPARO CIRÚRGICO (100% EM-PLACE) — ${safeLead}`,
     ``,
-    `Corrija APENAS os defeitos objetivos abaixo editando \`index.html\` em-place:`,
+    `Corrija APENAS os defeitos físicos/objetivos abaixo editando o \`index.html\` EXISTENTE em-place (CSS quebrado, imagem quebrada, overflow horizontal, elemento travado em \`opacity: 0\`, erro JS, \`noindex\`, form travado ou vazamento de preço de agência):`,
     defects,
     ``,
-    `Regras:`,
-    `- Edite SOMENTE \`index.html\`; não crie/apague arquivos nem leia fotos.`,
-    `- Preserve o Visual World, paleta, tipografia, logo, fotos reais e seções existentes; faça apenas ajustes cirúrgicos de CSS/HTML/JS para cada defeito (seletor + medida + ação).`,
+    `Regras obrigatórias:`,
+    `- Edite SOMENTE \`index.html\` em-place; NÃO redesenhe do zero, NÃO apague seções/fotos/identidade, NÃO crie arquivos e NÃO leia fotos.`,
+    `- NÃO rode \`/impeccable\` novamente nem altere o layout por avisos cosméticos de detector.`,
+    `- Preserve o Visual World, paleta, tipografia, logo, fotos reais e seções existentes; faça apenas ajustes cirúrgicos de CSS/HTML/JS para cada defeito listado.`,
     `- Garanta que nenhum elemento visível permaneça preso em \`opacity: 0\` após scroll.`,
-    `- Valide antes de concluir: \`.opencode/skills/impeccable/scripts/impeccable detect --json index.html\` (Windows: \`.cmd\`) até zerar warnings/errors bloqueantes.`,
   ].join("\n");
 }
 
@@ -418,6 +415,10 @@ const OPENCODE_ALLOWED_ENV_KEYS = [
   "XDG_CONFIG_HOME",
   "XDG_DATA_HOME",
   "XDG_CACHE_HOME",
+  "PUPPETEER_EXECUTABLE_PATH",
+  "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD",
+  "CHROME_PATH",
+  "CHROMIUM_PATH",
 ] as const;
 
 const FORBIDDEN_OPENCODE_ENV_KEYS = new Set([

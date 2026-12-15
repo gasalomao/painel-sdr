@@ -1,6 +1,12 @@
-import * as os from "node:os";
 import type { ContactSheetInfo, DownloadedPhotoInfo } from "@/lib/lead-maps-kit";
 import { executeOpenCodeBridgeChat } from "./opencode-bridge";
+import {
+  CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS,
+  findChromeExecutable,
+  launchHardenedChromium,
+  withBrowserSemaphore,
+  type HardenedChromiumLaunchResult,
+} from "./qa-inspector";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -455,25 +461,16 @@ export async function inspectPhotosPixelsWithChromium(
   const targets = prioritizePhotos(photos.filter((p) => isImageMime(p.mimeType) && p.data?.byteLength > 0)).slice(0, 6);
   if (targets.length === 0) return [];
 
-  let browser: Awaited<ReturnType<(typeof import("puppeteer-core"))["default"]["launch"]>> | null = null;
-  try {
-    const kit = await import("@/lib/lead-maps-kit");
-    const executablePath = kit.findChromeExecutable();
-    if (!executablePath) return [];
-    const puppeteerCore = await import("puppeteer-core");
-    browser = await puppeteerCore.default.launch({
-      headless: true,
-      executablePath,
-      env: {
-        ...process.env,
-        HOME: os.tmpdir(),
-        CHROME_CRASHPAD_PIPE_NAME: "",
-      },
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-    });
-    if (!browser) return [];
-    const page = await browser.newPage();
-    const results: PhotoPixelInspection[] = [];
+  const executablePath = findChromeExecutable();
+  if (!executablePath) return [];
+
+  return withBrowserSemaphore(async () => {
+    let handle: HardenedChromiumLaunchResult | null = null;
+    try {
+      handle = await launchHardenedChromium({ executablePath });
+      const page = await handle.browser.newPage();
+      page.setDefaultTimeout?.(CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS);
+      const results: PhotoPixelInspection[] = [];
     const evalScript = `(async function(dataUri) {
       var img = new Image();
       await new Promise(function(resolve, reject) {
@@ -588,12 +585,13 @@ export async function inspectPhotosPixelsWithChromium(
         // foto individual falhou: ignora
       }
     }
-    return results;
-  } catch {
-    return [];
-  } finally {
-    if (browser) await browser.close().catch(() => {});
-  }
+      return results;
+    } catch {
+      return [];
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */

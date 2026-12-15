@@ -12,7 +12,6 @@ import {
 } from "./opencode-runner";
 import {
   detectImpeccableAntiPatterns,
-  runImpeccableFirstViewport,
   validateHtmlCss,
   type ImpeccableDetectResult,
 } from "./impeccable-detector";
@@ -38,7 +37,6 @@ import {
 import {
   buildQualityCorrectionPrompt,
   scanHtmlStatic,
-  summarizeDetectorFindings,
   type QualityViolation,
 } from "./site-quality-gate";
 
@@ -46,12 +44,12 @@ export { getBrowserMaxConcurrency, withBrowserSemaphore };
 
 export const DEFAULT_LOCAL_QA_MAX_LOOPS = 2;
 export const DEFAULT_LOCAL_BUILD_TIMEOUT_MS = 480_000;
-export const DEFAULT_LOCAL_REPAIR_TIMEOUT_MS = 180_000;
+export const DEFAULT_LOCAL_REPAIR_TIMEOUT_MS = 360_000;
 
 export interface GenerateSiteOptions {
   /** Bridge interno OpenAI-compatible para o OpenCode CLI. */
   bridge?: OpenCodeRunOptions["bridge"];
-  /** Exige ativação da skill impeccable no build (default true). */
+  /** Exige ativação da skill impeccable no build (default false). */
   requireSkillActivation?: boolean;
   workspaceDir: string;
   leadName?: string;
@@ -68,11 +66,11 @@ export interface GenerateSiteOptions {
   timeoutMs?: number;
   /** Timeout dedicado do build (default: OPENCODE_BUILD_TIMEOUT_MS || 480_000). */
   buildTimeoutMs?: number;
-  /** Timeout dedicado do repair cirúrgico (default: OPENCODE_REPAIR_TIMEOUT_MS || 180_000). */
+  /** Timeout dedicado do repair cirúrgico (default: OPENCODE_REPAIR_TIMEOUT_MS || 360_000). */
   repairTimeoutMs?: number;
   /** Modelo usado na crítica visual local (Desktop + Mobile). */
   qaModelRef?: string;
-  /** Ativa crítica visual local (Desktop + Mobile) 1× antes do deploy. Default: Boolean(qaModelRef). */
+  /** Ativa crítica visual local (Desktop + Mobile) 1× antes do deploy. Default: false (opt-in explícito). */
   enableVisionCritique?: boolean;
   /** Sessão Chromium customizada (útil para testes). */
   browserSession?: QaBrowserSession;
@@ -106,6 +104,10 @@ export interface GenerateSiteResult {
   localQaReport?: TripleQAReport;
   /** True quando houve rollback para o melhor snapshot por regressão ou estagnação. */
   rolledBack?: boolean;
+  /** True quando `index.html` permanece íntegro no disco (mesmo se um repair falhar/expirar). */
+  hasValidHtml?: boolean;
+  /** Mensagem do último repair que falhou ou expirou após o build inicial. */
+  lastRepairError?: string;
 }
 
 export type QaBrowserPage = QaPageLike;
@@ -246,7 +248,7 @@ export function createQaBrowserSession(
     }
     if (!page) {
       page = await browser.newPage();
-      page.setDefaultTimeout?.(20_000);
+      page.setDefaultTimeout?.(25_000);
     }
     return page;
   };
@@ -580,14 +582,17 @@ export async function evaluateSiteQuality(
     // BRAND-IDENTITY.json é opcional
   }
 
-  const detector = await detectImpeccableAntiPatterns(htmlPath);
-  if (options.runFirstViewport) {
-    await runImpeccableFirstViewport(
-      htmlPath,
-      path.join(workspaceDir, ".impeccable", "first-viewport"),
-      { signal: options.signal }
-    ).catch(() => null);
-  }
+  const detector: ImpeccableDetectResult = await detectImpeccableAntiPatterns(htmlPath).catch(
+    (err: unknown): ImpeccableDetectResult => ({
+      clean: true,
+      issuesCount: 0,
+      blockingIssues: 0,
+      advisoryIssues: 0,
+      issues: [],
+      findings: [],
+      rawOutput: err instanceof Error ? err.message : "detector telemetry error",
+    })
+  );
 
   const cssValidation = validateHtmlCss(html);
   const staticViolations = scanHtmlStatic(html, {
@@ -617,21 +622,8 @@ export async function evaluateSiteQuality(
     }))
   );
 
-  const detectorDetails = summarizeDetectorFindings(
-    detector.findings.length > 0 ? detector.findings : detector.rawOutput
-  );
-  const detectorViolations: QualityViolation[] =
-    detector.blockingIssues > 0
-      ? [
-          {
-            code: "impeccable-detector",
-            message: `Detector oficial Impeccable: ${detector.blockingIssues} bloqueante(s) (${detector.advisoryIssues} advisory) — ${detector.issues.join(", ")}${detectorDetails ? `\n${detectorDetails}` : ""}`,
-          },
-        ]
-      : [];
-
   return {
-    violations: [...detectorViolations, ...staticViolations, ...geometryViolations],
+    violations: [...staticViolations, ...geometryViolations],
     detector,
     cssValid: cssValidation.valid,
     cssErrors: cssValidation.errors,
@@ -689,13 +681,16 @@ function buildLocalReportFromEvaluation(
     };
 
   const effectiveCritique: VisionCritiqueResult = critique ?? {
-    score: evaluation.violations.length === 0 ? 85 : 0,
-    strengths: evaluation.violations.length === 0 ? ["Gate local (detector, CSS e geometria Desktop/Mobile) aprovado."] : [],
+    score: evaluation.violations.length === 0 ? 90 : 0,
+    strengths:
+      evaluation.violations.length === 0
+        ? ["Site gerado com Impeccable e aprovado no check físico (HTML/CSS/Desktop/Mobile)."]
+        : [],
     weaknesses: evaluation.violations.map((v) => `[${v.code}] ${v.message}`).slice(0, 5),
     summary:
       evaluation.violations.length === 0
-        ? "Site aprovado no QA local (sem crítica Vision configurada)."
-        : "Site reprovado no gate local.",
+        ? "Aprovado no check físico (HTML/CSS/Desktop/Mobile) + Impeccable."
+        : "Site reprovado no check físico (HTML/CSS/Desktop/Mobile).",
   };
 
   return buildQaReportFromAudits({
@@ -727,10 +722,25 @@ function buildVisionViolation(critique: VisionCritiqueResult): QualityViolation 
   };
 }
 
+async function hasValidHtmlOnDisk(htmlPath: string): Promise<boolean> {
+  try {
+    const content = await fs.readFile(htmlPath, "utf-8");
+    const trimmed = content.trim();
+    // Exige abertura E fechamento (</html> ou </body>) para não aceitar HTML truncado por timeout.
+    return (
+      trimmed.length > 0 &&
+      /<(?:!doctype\s+html|html\b|body\b)/i.test(trimmed) &&
+      /<\/(?:html|body)\s*>/i.test(trimmed)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Gera o site e, se o gate local reprovar, executa até `maxLoops` (padrão 2) reparos cirúrgicos
  * com proteção anti-regressão/estagnação via snapshot `index.html.prev` + rollback,
- * crítica visual local 1× (Desktop + Mobile) antes do deploy e geração pós-aprovação de `DESIGN.md`.
+ * crítica visual local 1× (Desktop + Mobile, opt-in) antes do deploy e geração pós-aprovação de `DESIGN.md`.
  */
 export async function generateSiteWithAutoCorrection(
   opts: GenerateSiteOptions
@@ -741,12 +751,16 @@ export async function generateSiteWithAutoCorrection(
     opts.maxLoops ?? (Number.isFinite(envLoops) && envLoops >= 0 ? envLoops : DEFAULT_LOCAL_QA_MAX_LOOPS)
   );
   const buildStage = opts.buildStage ?? "preview";
-  const shouldRunVision = opts.enableVisionCritique ?? Boolean(opts.qaModelRef);
+  const shouldRunVision = opts.enableVisionCritique === true;
+  const requireSkillActivation = opts.requireSkillActivation === true;
   const { buildTimeoutMs, repairTimeoutMs } = resolveLocalQaTimeouts({
     timeoutMs: opts.timeoutMs,
     buildTimeoutMs: opts.buildTimeoutMs,
     repairTimeoutMs: opts.repairTimeoutMs,
   });
+
+  const htmlPath = path.join(opts.workspaceDir, "index.html");
+  const snapshotPath = path.join(opts.workspaceDir, "index.html.prev");
 
   if (opts.signal?.aborted) {
     return {
@@ -754,6 +768,7 @@ export async function generateSiteWithAutoCorrection(
       attempts: 0,
       violations: [],
       run: makeAbortedOpenCodeRun(opts.signal.reason),
+      hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
     };
   }
 
@@ -791,17 +806,24 @@ export async function generateSiteWithAutoCorrection(
     });
 
   let attempts = 1;
-  let run = await runOnce("build");
-  accumulateUsage(run);
-  let everSkillActivated = run.skillActivated === true;
+  const buildRun = await runOnce("build");
+  let run = buildRun;
+  accumulateUsage(buildRun);
+  let everSkillActivated = buildRun.skillActivated === true;
+  if (buildRun.skillActivated === false) {
+    opts.onLog?.(
+      "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no build (seguindo sem bloqueio)."
+    );
+  }
 
-  if (opts.signal?.aborted || !run.success) {
+  if (opts.signal?.aborted || !buildRun.success) {
     return {
       success: false,
       attempts,
       violations: [],
-      run: opts.signal?.aborted && run.success ? makeAbortedOpenCodeRun(opts.signal.reason) : run,
+      run: opts.signal?.aborted && buildRun.success ? makeAbortedOpenCodeRun(opts.signal.reason) : buildRun,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
     };
   }
 
@@ -812,7 +834,7 @@ export async function generateSiteWithAutoCorrection(
   };
 
   const withSkillViolationIfMissing = (evalResult: SiteQualityEvaluation): SiteQualityEvaluation => {
-    if (everSkillActivated || opts.requireSkillActivation === false) {
+    if (everSkillActivated || !requireSkillActivation) {
       return evalResult;
     }
     if (evalResult.violations.some((v) => v.code === "impeccable-skill-not-activated")) {
@@ -824,13 +846,12 @@ export async function generateSiteWithAutoCorrection(
     };
   };
 
-  const htmlPath = path.join(opts.workspaceDir, "index.html");
-  const snapshotPath = path.join(opts.workspaceDir, "index.html.prev");
   const ownsSession = !opts.browserSession;
   const browserSession = opts.browserSession ?? createQaBrowserSession();
 
   let visionCritique: VisionCritiqueResult | undefined;
   let rolledBack = false;
+  let lastRepairError: string | undefined;
 
   const maybeEvaluateLocalVision = async (
     evalResult: SiteQualityEvaluation
@@ -876,6 +897,7 @@ export async function generateSiteWithAutoCorrection(
         violations: [],
         run: makeAbortedOpenCodeRun(opts.signal.reason),
         usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
       };
     }
 
@@ -904,6 +926,8 @@ export async function generateSiteWithAutoCorrection(
           run: makeAbortedOpenCodeRun(opts.signal.reason),
           usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
           ...(visionCritique ? { visionCritique } : {}),
+          hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
+          ...(lastRepairError ? { lastRepairError } : {}),
         };
       }
 
@@ -920,16 +944,31 @@ export async function generateSiteWithAutoCorrection(
       );
 
       // Nunca forçar nextMode="build" por falso negativo de skillActivated — sempre repair cirúrgico!
-      run = await runOnce("repair", buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops));
-      accumulateUsage(run);
-      everSkillActivated = everSkillActivated || run.skillActivated === true;
+      const repairRun = await runOnce(
+        "repair",
+        buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops)
+      );
+      run = repairRun;
+      accumulateUsage(repairRun);
+      everSkillActivated = everSkillActivated || repairRun.skillActivated === true;
       attempts += 1;
+      if (repairRun.skillActivated === false) {
+        opts.onLog?.(
+          "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no repair (seguindo sem bloqueio)."
+        );
+      }
 
-      if (opts.signal?.aborted || !run.success) {
-        if (!run.success && bestHtml !== null) {
-          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
-          evaluation = bestEvaluation;
-          rolledBack = true;
+      if (opts.signal?.aborted || !repairRun.success) {
+        if (!repairRun.success) {
+          lastRepairError = repairRun.error || "Repair do OpenCode falhou ou excedeu timeout.";
+          if (bestHtml !== null) {
+            await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+            evaluation = bestEvaluation;
+            rolledBack = true;
+            opts.onLog?.(
+              `[Quality Gate] ↩️ Repair falhou/expirou (${lastRepairError}). Melhor index.html restaurado no disco.`
+            );
+          }
         }
         break;
       }
@@ -948,7 +987,11 @@ export async function generateSiteWithAutoCorrection(
       const nextSig = violationSignature(nextEval.violations);
 
       const isRegression = nextWeight > bestWeight;
-      const isStagnation = nextEval.violations.length > 0 && nextSig === prevSig && nextWeight >= prevWeight;
+      const isStagnation =
+        nextEval.violations.length > 0 &&
+        nextWeight >= prevWeight &&
+        nextEval.violations.length >= evaluation.violations.length &&
+        nextSig === prevSig;
 
       if (isRegression || isStagnation) {
         if (bestHtml !== null) {
@@ -970,6 +1013,8 @@ export async function generateSiteWithAutoCorrection(
       }
     }
 
+    const diskHtmlValid = await hasValidHtmlOnDisk(htmlPath);
+
     if (opts.signal?.aborted) {
       return {
         success: false,
@@ -980,6 +1025,8 @@ export async function generateSiteWithAutoCorrection(
         usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
         ...(visionCritique ? { visionCritique } : {}),
         ...(rolledBack ? { rolledBack } : {}),
+        hasValidHtml: diskHtmlValid,
+        ...(lastRepairError ? { lastRepairError } : {}),
       };
     }
 
@@ -990,7 +1037,7 @@ export async function generateSiteWithAutoCorrection(
         niche: opts.niche,
       }).catch(() => false);
       opts.onLog?.(
-        `[Quality Gate] ✅ Aprovado em ${attempts} execução(ões): detector, CSS, geometria Desktop/Mobile${visionCritique ? (visionCritique.infraDegraded ? " (Vision degradada por infra)" : ` e Vision ${visionCritique.score}/100`) : ""} OK.`
+        `[Quality Gate] ✅ Aprovado em ${attempts} execução(ões): check físico Desktop/Mobile${visionCritique ? (visionCritique.infraDegraded ? " (Vision degradada por infra)" : ` e Vision ${visionCritique.score}/100`) : ""} OK.`
       );
     } else {
       opts.onLog?.(
@@ -999,17 +1046,23 @@ export async function generateSiteWithAutoCorrection(
     }
 
     const localQaReport = buildLocalReportFromEvaluation(evaluation, visionCritique);
+    const effectiveRun =
+      !run.success && buildRun.success && diskHtmlValid
+        ? buildRun
+        : run;
 
     return {
       success: passed,
       attempts,
       violations: evaluation.violations,
       detector: evaluation.detector,
-      run,
+      run: effectiveRun,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
       ...(visionCritique ? { visionCritique } : {}),
       localQaReport,
       ...(rolledBack ? { rolledBack } : {}),
+      hasValidHtml: diskHtmlValid,
+      ...(lastRepairError ? { lastRepairError } : {}),
     };
   } finally {
     await fs.rm(snapshotPath, { force: true }).catch(() => {});
@@ -1037,6 +1090,12 @@ export interface CorrectSiteQualityOptions {
   onLog?: (line: string) => void;
 }
 
+/**
+ * Códigos operacionais/transitórios (smoke HTTP, falha de provider/OpenCode, repair abortado) não descrevem
+ * defeitos no HTML; repassá-los ao reparo dispararia um OpenCode repair inútil (até 360s) em HTML limpo.
+ */
+const NON_HTML_DEFECT_CODES = new Set(["qa-smoke", "opencode", "repair-failed"]);
+
 function normalizeExternalDefects(defects?: Array<string | QualityViolation>): QualityViolation[] {
   if (!Array.isArray(defects) || defects.length === 0) return [];
   const normalized: QualityViolation[] = [];
@@ -1044,9 +1103,16 @@ function normalizeExternalDefects(defects?: Array<string | QualityViolation>): Q
     if (typeof item === "string") {
       const trimmed = item.trim();
       if (trimmed) {
-        normalized.push({ code: "qa-vision-defect", message: trimmed });
+        const coded = trimmed.match(/^\[([a-z0-9_-]+)\]\s*(.+)$/i);
+        if (coded && coded[1] && coded[2]?.trim()) {
+          if (NON_HTML_DEFECT_CODES.has(coded[1].toLowerCase())) continue;
+          normalized.push({ code: coded[1], message: coded[2].trim() });
+        } else {
+          normalized.push({ code: "qa-vision-defect", message: trimmed });
+        }
       }
     } else if (item && typeof item.code === "string" && typeof item.message === "string") {
+      if (NON_HTML_DEFECT_CODES.has(item.code.toLowerCase())) continue;
       normalized.push({ code: item.code, message: item.message });
     }
   }
@@ -1082,6 +1148,8 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
   visionCritique?: VisionCritiqueResult;
   localQaReport?: TripleQAReport;
   rolledBack?: boolean;
+  hasValidHtml: boolean;
+  lastRepairError?: string;
 }> {
   const envLoops = Number.parseInt(process.env.SITE_QA_MAX_LOOPS || "", 10);
   const maxLoops = Math.max(
@@ -1089,9 +1157,10 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     opts.maxLoops ?? (Number.isFinite(envLoops) && envLoops >= 1 ? envLoops : DEFAULT_LOCAL_QA_MAX_LOOPS)
   );
   const buildStage = opts.buildStage ?? "preview";
-  const shouldRunVision = opts.enableVisionCritique ?? Boolean(opts.qaModelRef);
+  const shouldRunVision = opts.enableVisionCritique === true;
   const { repairTimeoutMs } = resolveLocalQaTimeouts({ timeoutMs: opts.timeoutMs });
   const externalDefects = normalizeExternalDefects(opts.defects);
+  const htmlPath = path.join(opts.workspaceDir, "index.html");
 
   if (opts.signal?.aborted) {
     return {
@@ -1099,6 +1168,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       attempts: 0,
       violations: externalDefects,
       run: makeAbortedOpenCodeRun(opts.signal.reason),
+      hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
     };
   }
 
@@ -1110,13 +1180,13 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     costUsd: 0,
   };
 
-  const htmlPath = path.join(opts.workspaceDir, "index.html");
   const snapshotPath = path.join(opts.workspaceDir, "index.html.prev");
   const ownsSession = !opts.browserSession;
   const browserSession = opts.browserSession ?? createQaBrowserSession();
 
   let visionCritique: VisionCritiqueResult | undefined;
   let rolledBack = false;
+  let lastRepairError: string | undefined;
 
   try {
     let evaluation = await evaluateSiteQuality(opts.workspaceDir, {
@@ -1175,11 +1245,14 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       }
 
       if (opts.signal?.aborted || !run.success) {
-        if (!run.success && bestHtml !== null) {
-          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
-          evaluation = bestEvaluation;
-          activeViolations = bestViolations;
-          rolledBack = true;
+        if (!run.success) {
+          lastRepairError = run.error || "Repair do OpenCode falhou ou excedeu timeout.";
+          if (bestHtml !== null) {
+            await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+            evaluation = bestEvaluation;
+            activeViolations = bestViolations;
+            rolledBack = true;
+          }
         }
         break;
       }
@@ -1195,7 +1268,11 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       const nextSig = violationSignature(nextViolations);
 
       const isRegression = nextWeight > bestWeight;
-      const isStagnation = nextViolations.length > 0 && nextSig === prevSig && nextWeight >= prevWeight;
+      const isStagnation =
+        nextViolations.length > 0 &&
+        nextWeight >= prevWeight &&
+        nextViolations.length >= activeViolations.length &&
+        nextSig === prevSig;
 
       if (isRegression || isStagnation) {
         if (bestHtml !== null) {
@@ -1238,6 +1315,8 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       }
     }
 
+    const diskHtmlValid = await hasValidHtmlOnDisk(htmlPath);
+
     if (opts.signal?.aborted) {
       return {
         success: false,
@@ -1248,6 +1327,8 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
         ...(visionCritique ? { visionCritique } : {}),
         ...(rolledBack ? { rolledBack } : {}),
+        hasValidHtml: diskHtmlValid,
+        ...(lastRepairError ? { lastRepairError } : {}),
       };
     }
 
@@ -1279,6 +1360,8 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       ...(visionCritique ? { visionCritique } : {}),
       localQaReport,
       ...(rolledBack ? { rolledBack } : {}),
+      hasValidHtml: diskHtmlValid,
+      ...(lastRepairError ? { lastRepairError } : {}),
     };
   } finally {
     await fs.rm(snapshotPath, { force: true }).catch(() => {});

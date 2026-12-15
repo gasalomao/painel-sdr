@@ -531,7 +531,7 @@ describe("Motor Criativo V3 — Impeccable-Nativo Headless", () => {
       expect(prompt).toContain("ícone SVG oficial reconhecível do WhatsApp");
       expect(prompt).toContain("opacity: 1");
       expect(prompt).toContain("impeccable detect --json index.html");
-      expect(prompt).toContain("impeccable first-viewport");
+      expect(prompt).toContain("impeccable shot");
       expect(prompt).toContain('content="noindex, nofollow"');
       expect(prompt).toContain("PROIBIÇÃO EXPLÍCITA DE PREÇO COMERCIAL DO SITE");
 
@@ -541,7 +541,7 @@ describe("Motor Criativo V3 — Impeccable-Nativo Headless", () => {
       expect(prompt).toContain("<learned_design_guidelines>");
     });
 
-    it("buildRepairPrompt gera prompt cirúrgico enxuto com defeitos objetivos e verificação via detect --json", () => {
+    it("buildRepairPrompt gera prompt cirúrgico enxuto com defeitos objetivos em-place sem re-rodar /impeccable", () => {
       const summary =
         "- [stuck-invisible-content] seletor `.services-grid` com opacity=0 após scroll → garantir opacity: 1 ao entrar na viewport.";
       const prompt = buildRepairPrompt({
@@ -549,10 +549,10 @@ describe("Motor Criativo V3 — Impeccable-Nativo Headless", () => {
         violationsSummary: summary,
       });
 
-      expect(prompt).toContain("MODO REPARO CIRÚRGICO");
+      expect(prompt).toContain("MODO REPARO CIRÚRGICO (100% EM-PLACE)");
       expect(prompt).toContain("Studio Boreal");
       expect(prompt).toContain(summary);
-      expect(prompt).toContain("impeccable detect --json index.html");
+      expect(prompt).toContain("NÃO rode `/impeccable` novamente");
       expect(prompt).toContain("opacity: 0");
       expect(prompt.length).toBeLessThan(1200);
       expect(prompt).not.toContain("Fábrica de Divas");

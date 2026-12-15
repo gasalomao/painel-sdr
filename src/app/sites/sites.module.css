@@ -1261,6 +1261,21 @@
   color: #a7f3d0;
 }
 
+.recoverableBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid #2e5440;
+  border-radius: 5px;
+  background: #14241c;
+  color: #9cebc5;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
 .qaScore {
   display: inline-flex;
   align-items: baseline;
@@ -1416,6 +1431,103 @@
   flex: 1 1 240px;
   min-width: 0;
   padding: 8px 12px;
+}
+
+.retryModeField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.retryModeLabel {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.retryModeGroup {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--surface-input);
+}
+
+.retryModeGroupStacked {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.retryModeOption {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-muted-foreground);
+  text-align: left;
+  cursor: pointer;
+}
+
+.retryModeOption:hover:not(:disabled) {
+  background: #1b241e;
+  border-color: #324036;
+  color: var(--color-foreground);
+}
+
+.retryModeOption:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.retryModeOption[aria-pressed="true"] {
+  background: #1b3326;
+  border-color: #3d6b52;
+  color: #edf2ee;
+}
+
+.retryModeOptionRebuild[aria-pressed="true"] {
+  background: #272116;
+  border-color: #6b562a;
+  color: #fef0c7;
+}
+
+.retryModeOptionTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: inherit;
+}
+
+.retryModeOption[aria-pressed="true"] .retryModeOptionTitle {
+  color: #a7f3d0;
+}
+
+.retryModeOptionRebuild[aria-pressed="true"] .retryModeOptionTitle {
+  color: #fde68a;
+}
+
+.retryModeOptionDesc {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--color-muted-foreground);
+}
+
+.retryModeOption[aria-pressed="true"] .retryModeOptionDesc {
+  color: #c4d0c7;
+}
+
+.retryModeOptionRebuild[aria-pressed="true"] .retryModeOptionDesc {
+  color: #e6d3a3;
 }
 
 /* ==================== Alerts, Skeletons & Empty States ==================== */
@@ -2630,6 +2742,10 @@
   .modelInputLine select {
     flex: 1 1 100%;
     width: 100%;
+  }
+
+  .retryModeGroup {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

@@ -161,6 +161,7 @@ export interface PreviewListItem {
   brand: PreviewBrandSummary | null;
   hasZip: boolean;
   zipBytes: number | null;
+  hasRecoverableHtml?: boolean;
 }
 
 export interface PreviewQaViolation {
@@ -274,9 +275,29 @@ export interface PreviewDetail {
   modelUsed: string | null;
   attempts?: number;
   error: string | null;
+  hasRecoverableHtml?: boolean;
   updatedAt: string | null;
   createdAt: string | null;
 }
+
+export type PreviewRetryMode = "repair" | "rebuild";
+
+export const PREVIEW_RETRY_MODE_OPTIONS: ReadonlyArray<{
+  id: PreviewRetryMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "repair",
+    label: "Corrigir site atual",
+    description: "Mantém o site já gerado e corrige apenas os defeitos detectados.",
+  },
+  {
+    id: "rebuild",
+    label: "Recriar do zero",
+    description: "Descarta o HTML atual e gera uma nova versão completa.",
+  },
+];
 
 export interface PreviewsCounts {
   all: number;
@@ -555,7 +576,7 @@ export function previewStatusLabel(status: string | null | undefined, testMode?:
     case "FAZENDO_DEPLOY":
       return "Publicando na Vercel";
     case "INSPECIONANDO_QA":
-      return "Auditoria visual QA";
+      return "Check físico + Impeccable";
     case "PREVIA_RETRY_PENDENTE":
       return "Aguardando nova tentativa";
     case "PREVIA_PRONTA":

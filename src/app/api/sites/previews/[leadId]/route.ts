@@ -37,8 +37,10 @@ export const dynamic = "force-dynamic";
 
 type RouteContext = { params: Promise<{ leadId: string }> };
 type ThemePreference = "auto" | "light" | "dark";
+type RetryMode = "repair" | "rebuild";
 
 const VALID_THEME_PREFERENCES = new Set<ThemePreference>(["auto", "light", "dark"]);
+const VALID_RETRY_MODES = new Set<RetryMode>(["repair", "rebuild"]);
 const MAX_DELETE_BODY_BYTES = 8 * 1024;
 
 function stripControlChars(raw: string): string {
@@ -479,6 +481,7 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       testMode: Boolean(job.testMode),
       origin: job.origin === "manual" ? "manual" : "whatsapp",
       modelUsed: nonEmptyString(job.modelUsed) || nonEmptyString(job.overrideModel) || null,
+      hasRecoverableHtml: Boolean(job.has_recoverable_html),
       error: errorMessage,
     },
   });
@@ -596,6 +599,20 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
       if (cleaned) extraNote = cleaned;
     }
 
+    let retryMode: RetryMode | undefined;
+    if (body.retryMode !== undefined && body.retryMode !== null && body.retryMode !== "") {
+      if (
+        typeof body.retryMode !== "string" ||
+        !VALID_RETRY_MODES.has(body.retryMode.trim() as RetryMode)
+      ) {
+        return jsonNoStore(
+          { ok: false, error: "retryMode inválido. Use 'repair' ou 'rebuild'." },
+          400,
+        );
+      }
+      retryMode = body.retryMode.trim() as RetryMode;
+    }
+
     try {
       const result = await retryOrRegenerateSitePreview({
         clientId: auth.ctx.clientId,
@@ -604,6 +621,7 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
         ...(typeof testMode === "boolean" ? { testMode } : {}),
         ...(themePreference ? { themePreference } : {}),
         ...(extraNote ? { extraNote } : {}),
+        ...(retryMode ? { retryMode } : {}),
       });
       const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
       return jsonNoStore(
@@ -616,6 +634,7 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
           ...(typeof result.testMode === "boolean" ? { testMode: result.testMode } : {}),
           ...(typeof result.hasWhatsApp === "boolean" ? { hasWhatsApp: result.hasWhatsApp } : {}),
           ...(result.overrideModel !== undefined ? { overrideModel: result.overrideModel } : {}),
+          ...(result.retryMode ? { retryMode: result.retryMode } : {}),
           ...(result.requestedAt ? { requestedAt: result.requestedAt } : {}),
           ...(result.message ? { message: result.message } : {}),
           ...(result.error ? { error: result.error } : {}),

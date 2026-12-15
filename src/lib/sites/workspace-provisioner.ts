@@ -11,12 +11,18 @@ import {
   scrapeGoogleMapsPlaceForKit,
   buildPhotosCatalog,
   generateContactSheets,
-  findChromeExecutable,
   type EnrichedLeadKitData,
   type PhotosCatalogDocument,
   type ContactSheetInfo,
   type DownloadedPhotoInfo,
 } from "@/lib/lead-maps-kit";
+import {
+  CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS,
+  findChromeExecutable,
+  launchHardenedChromium,
+  withBrowserSemaphore,
+  type HardenedChromiumLaunchResult,
+} from "./qa-inspector";
 import {
   extractWhatsAppConversationContext,
   type WhatsAppExtractedInsights,
@@ -224,26 +230,18 @@ async function buildLogoThumbnailDataUrl(
 
   if (!useChromium) return null;
 
-  let browser: Awaited<ReturnType<(typeof import("puppeteer-core"))["default"]["launch"]>> | null = null;
-  try {
-    const executablePath = findChromeExecutable();
-    if (!executablePath) return null;
-    const puppeteerCore = await import("puppeteer-core");
-    browser = await puppeteerCore.default.launch({
-      headless: true,
-      executablePath,
-      env: {
-        ...process.env,
-        HOME: os.tmpdir(),
-        CHROME_CRASHPAD_PIPE_NAME: "",
-      },
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-    });
-    if (!browser) return null;
-    const page = await browser.newPage();
-    const isPng = mime.toLowerCase() === "image/png";
-    const resized = (await page.evaluate(
-      `(async function(src, preferPng) {
+  const executablePath = findChromeExecutable();
+  if (!executablePath) return null;
+
+  return withBrowserSemaphore(async () => {
+    let handle: HardenedChromiumLaunchResult | null = null;
+    try {
+      handle = await launchHardenedChromium({ executablePath });
+      const page = await handle.browser.newPage();
+      page.setDefaultTimeout?.(CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS);
+      const isPng = mime.toLowerCase() === "image/png";
+      const resized = (await page.evaluate(
+        `(async function(src, preferPng) {
         var img = new Image();
         await new Promise(function(resolve, reject) {
           img.onload = function() { resolve(); };
@@ -271,17 +269,18 @@ async function buildLogoThumbnailDataUrl(
         }
         return out;
       })(${JSON.stringify(directDataUrl)}, ${JSON.stringify(isPng)})`
-    )) as string | null;
+      )) as string | null;
 
-    if (typeof resized === "string" && Buffer.byteLength(resized, "utf-8") <= MAX_LOGO_DATA_URL_BYTES) {
-      return resized;
+      if (typeof resized === "string" && Buffer.byteLength(resized, "utf-8") <= MAX_LOGO_DATA_URL_BYTES) {
+        return resized;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (handle) await handle.close().catch(() => {});
     }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (browser) await browser.close().catch(() => {});
-  }
+  });
 }
 
 export function buildPreviewBrandSummary(

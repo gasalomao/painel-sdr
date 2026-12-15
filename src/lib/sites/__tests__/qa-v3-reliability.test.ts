@@ -558,18 +558,19 @@ describe("QA V3 Reliability Suite", () => {
       })
     ).toEqual([]);
 
-    // Instrument Serif como 1ª fonte => bloqueado, e recomendação NÃO cita Instrument Serif / Syne / DM Sans / Outfit
-    const bannedPrimary = modernClean.replace(
+    // Instrument Serif como 1ª fonte => não bloqueia mais no gate físico leve (tipografia é responsabilidade do Impeccable)
+    const nonBlockedFontHtml = modernClean.replace(
       "--font-display: 'Bricolage Grotesque', Arial, sans-serif;",
       "--font-display: 'Instrument Serif', Georgia, serif;"
     );
-    const fontViolations = scanHtmlStatic(bannedPrimary, { buildStage: "preview" });
-    const fontErr = fontViolations.find((v) => v.code === "banned-font");
-    expect(fontErr).toBeDefined();
-    expect(fontErr?.message).not.toMatch(/\b(?:Syne|DM Sans|Outfit)\b/i);
-    expect(fontErr?.message).not.toMatch(/ex\.?:.*Instrument Serif/i);
+    const fontViolations = scanHtmlStatic(nonBlockedFontHtml, { buildStage: "preview" });
+    expect(fontViolations.find((v) => v.code === "banned-font")).toBeUndefined();
 
-    const prompt = buildQualityCorrectionPrompt(fontViolations, 1, 2);
+    const prompt = buildQualityCorrectionPrompt(
+      [{ code: "universal-padding", message: "Reset universal com padding: 8px" }],
+      1,
+      2
+    );
     expect(prompt).not.toContain("DM Sans");
     expect(prompt).not.toContain("Syne");
   });
@@ -858,15 +859,15 @@ describe("QA V3 Reliability Suite", () => {
   it("7. site-generation-loop: maxLoops=2 padrão, rollback em regressão de repair, nunca força nextMode='build' por skillActivated=false", async () => {
     expect(DEFAULT_LOCAL_QA_MAX_LOOPS).toBe(2);
     expect(DEFAULT_LOCAL_BUILD_TIMEOUT_MS).toBe(480_000);
-    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(180_000);
-    expect(resolveLocalQaTimeouts()).toEqual({ buildTimeoutMs: 480_000, repairTimeoutMs: 180_000 });
+    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(360_000);
+    expect(resolveLocalQaTimeouts()).toEqual({ buildTimeoutMs: 480_000, repairTimeoutMs: 360_000 });
 
     const tmp = await mkTmp("qa-v3-rollback-");
     const v1Html = buildHealthyV3Html({
-      // 1 violação leve (fonte banida -> peso 4)
-      cssExtra: "h2 { font-family: 'Inter', sans-serif; }",
+      // 1 violação física leve (universal-padding -> peso 4)
+      cssExtra: "* { padding: 4px; }",
     });
-    const worseV2Html = `<style>:root { --broken: ;;; { </style><html><body></body></html>`; // css-invalid -> peso 10 (regressão!)
+    const worseV2Html = `<style>:root { --broken: ;;; { </style><html><body></body></html>`; // css-invalid -> peso 50 (regressão!)
 
     const observedModes: Array<string | undefined> = [];
     const observedTimeouts: Array<number | undefined> = [];
@@ -904,19 +905,19 @@ describe("QA V3 Reliability Suite", () => {
     expect(res.rolledBack).toBe(true);
     // 1 build + 1 repair (saiu imediatamente no rollback sem desperdiçar o 2º repair!)
     expect(observedModes).toEqual(["build", "repair"]);
-    expect(observedTimeouts).toEqual([480_000, 180_000]);
+    expect(observedTimeouts).toEqual([480_000, 360_000]);
 
     // index.html foi restaurado para o melhor snapshot (v1Html) e index.html.prev foi limpo!
     const finalHtml = await fs.readFile(path.join(tmp, "index.html"), "utf-8");
     expect(finalHtml).toBe(v1Html);
     expect(await fs.stat(path.join(tmp, "index.html.prev")).then(() => true).catch(() => false)).toBe(false);
     expect(computeViolationWeight([{ code: "css-invalid", message: "bad" }])).toBeGreaterThan(
-      computeViolationWeight([{ code: "banned-font", message: "Inter" }])
+      computeViolationWeight([{ code: "universal-padding", message: "padding" }])
     );
   });
 
   it("8. vercel-deployer: verifyDeployedSiteSmoke valida HTTP 200, X-Robots-Tag: noindex, HTML íntegro, HEAD paralelo (<=6) com backoff", async () => {
-    expect(SMOKE_CHECK_BACKOFF_MS).toEqual([2_000, 4_000, 8_000]);
+    expect(SMOKE_CHECK_BACKOFF_MS).toEqual([3_000, 5_000, 8_000, 12_000]);
     expect(SMOKE_CHECK_HEAD_CONCURRENCY).toBe(6);
 
     let getCalls = 0;

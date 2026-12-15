@@ -61,6 +61,8 @@ export interface VercelDeployOptions {
   token?: string;
   teamId?: string;
   buildStage?: VercelBuildStage;
+  pollIntervalMs?: number;
+  pollMaxAttempts?: number;
 }
 
 export interface VercelDeployResult {
@@ -557,10 +559,22 @@ export async function deployToVercel(
       // best-effort
     }
 
-    // Se a Vercel retornou BUILDING/INITIALIZING, faz polling curto até ficar READY
+    if (deployData.readyState === "ERROR" || deployData.readyState === "CANCELED") {
+      return {
+        success: false,
+        deploymentId,
+        projectName: safeName,
+        buildStage: effectiveBuildStage,
+        error: `Deployment Vercel falhou com estado ${deployData.readyState}.`,
+      };
+    }
+
+    // Se a Vercel retornou BUILDING/INITIALIZING, faz polling até ficar READY/ERROR/CANCELED (15 × 3s ≈ 45s)
+    const pollMaxAttempts = Math.max(1, Math.floor(opts.pollMaxAttempts ?? 15));
+    const pollIntervalMs = Math.max(1, Math.floor(opts.pollIntervalMs ?? 3_000));
     if (deployData.readyState && deployData.readyState !== "READY" && deploymentId) {
-      for (let i = 0; i < 5; i++) {
-        await sleep(2000);
+      for (let i = 0; i < pollMaxAttempts; i++) {
+        await sleep(pollIntervalMs);
         try {
           const checkRes = await fetch(
             `https://api.vercel.com/v13/deployments/${deploymentId}${query}`,
@@ -573,6 +587,15 @@ export async function deployToVercel(
             if (checkData.readyState === "READY") {
               finalUrl = `https://${checkData.url || deployData.url}`;
               break;
+            }
+            if (checkData.readyState === "ERROR" || checkData.readyState === "CANCELED") {
+              return {
+                success: false,
+                deploymentId,
+                projectName: safeName,
+                buildStage: effectiveBuildStage,
+                error: `Deployment Vercel falhou durante o build (${checkData.readyState}).`,
+              };
             }
           }
         } catch {
@@ -1035,7 +1058,7 @@ export async function downloadVercelDeploymentFiles(
   };
 }
 
-export const SMOKE_CHECK_BACKOFF_MS: readonly number[] = [2_000, 4_000, 8_000];
+export const SMOKE_CHECK_BACKOFF_MS: readonly number[] = [3_000, 5_000, 8_000, 12_000];
 export const SMOKE_CHECK_HEAD_CONCURRENCY = 6;
 
 export interface DeployedSiteSmokeOptions {
@@ -1043,9 +1066,9 @@ export interface DeployedSiteSmokeOptions {
   requireNoIndex?: boolean;
   /** Concorrência máxima para requisições `HEAD` nas imagens `./fotos/` (default: 6). */
   concurrency?: number;
-  /** Backoffs entre tentativas em ms (default: [2000, 4000, 8000]). */
+  /** Backoffs entre tentativas em ms (default: [3000, 5000, 8000, 12000]). */
   backoffMs?: number[];
-  /** Timeout por requisição HTTP em ms (default: 5000). */
+  /** Timeout por requisição HTTP em ms (default: 8000). */
   requestTimeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -1141,9 +1164,9 @@ function isIntactHtmlDocument(html: string): boolean {
 }
 
 /**
- * Smoke Check Pós-Deploy na Vercel (<= 5s típico, 0 Puppeteer, 0 tokens LLM):
+ * Smoke Check Pós-Deploy na Vercel (0 Puppeteer, 0 tokens LLM):
  * valida HTTP 200, `X-Robots-Tag: noindex`, HTML íntegro e `HEAD` paralelo
- * (concorrência 6) nas imagens `./fotos/` usadas, com backoff `2s -> 4s -> 8s`.
+ * (concorrência 6) nas imagens `./fotos/` usadas, com backoff `3s -> 5s -> 8s -> 12s`.
  */
 export async function verifyDeployedSiteSmoke(
   targetUrl: string,
@@ -1171,7 +1194,7 @@ export async function verifyDeployedSiteSmoke(
     1,
     Math.min(12, Math.floor(opts?.concurrency ?? SMOKE_CHECK_HEAD_CONCURRENCY))
   );
-  const requestTimeoutMs = Math.max(500, Math.floor(opts?.requestTimeoutMs ?? 5_000));
+  const requestTimeoutMs = Math.max(500, Math.floor(opts?.requestTimeoutMs ?? 8_000));
   const backoffSchedule =
     opts?.backoffMs ??
     (process.env.NODE_ENV === "test" ? [15, 30, 60] : [...SMOKE_CHECK_BACKOFF_MS]);

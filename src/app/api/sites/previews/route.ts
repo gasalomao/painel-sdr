@@ -127,6 +127,7 @@ interface PreviewListItem {
   brand: PreviewBrandSummary | null;
   hasZip: boolean;
   zipBytes: number | null;
+  hasRecoverableHtml: boolean;
 }
 
 function sanitizePostgrestSearchTerm(raw: string): string {
@@ -315,6 +316,7 @@ function mapLeadRowToPreviewListItem(
     brand: extractLightBrand(bd.preview_brand),
     hasZip: hasValidArchive,
     zipBytes,
+    hasRecoverableHtml: Boolean(job.has_recoverable_html),
   };
 }
 

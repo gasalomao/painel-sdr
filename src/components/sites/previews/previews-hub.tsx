@@ -30,6 +30,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Wrench,
   X,
   XCircle,
 } from "lucide-react";
@@ -41,6 +42,7 @@ import { PreviewInspectorDrawer } from "./preview-inspector-drawer";
 import {
   AWAITING_DELIVERY_PREVIEW_STATUSES,
   FAILED_PREVIEW_STATUSES,
+  PREVIEW_RETRY_MODE_OPTIONS,
   PREVIEW_STAGE_ORDER,
   READY_PREVIEW_STATUSES,
   SitesApiError,
@@ -65,6 +67,7 @@ import {
   type AgentModelOverride,
   type ModelTestResult,
   type PreviewListItem,
+  type PreviewRetryMode,
   type PreviewStageKey,
   type PreviewStageStatus,
   type PreviewsListResponse,
@@ -183,6 +186,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     source: "active" | "table";
     overrideModel: string;
     testMode: boolean;
+    retryMode: PreviewRetryMode;
   } | null>(null);
   const [deletePanel, setDeletePanel] = useState<{
     itemId: number;
@@ -690,6 +694,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
             source,
             overrideModel: "",
             testMode: item.hasWhatsApp ? item.testMode : true,
+            retryMode: item.hasRecoverableHtml === true ? "repair" : "rebuild",
           },
     );
   }
@@ -699,12 +704,15 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     setBusyRegenId(item.id);
     try {
       const effectiveTestMode = item.hasWhatsApp ? retryPanel.testMode : true;
+      const hasRecoverable = item.hasRecoverableHtml === true;
+      const effectiveRetryMode = hasRecoverable ? retryPanel.retryMode : undefined;
       const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
         `/api/sites/previews/${item.id}`,
         jsonInit(
           {
             action: "retry",
             ...(retryPanel.overrideModel ? { overrideModel: retryPanel.overrideModel } : {}),
+            ...(effectiveRetryMode ? { retryMode: effectiveRetryMode } : {}),
             testMode: effectiveTestMode,
           },
           "POST",
@@ -712,9 +720,13 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
       );
       toast.success(
         res.message ||
-          (retryPanel.overrideModel
-            ? `Regeração enfileirada com ${retryPanel.overrideModel} para ${item.nomeNegocio}.`
-            : `Regeração enfileirada para ${item.nomeNegocio}.`),
+          (effectiveRetryMode === "repair"
+            ? retryPanel.overrideModel
+              ? `Correção em-place enfileirada com ${retryPanel.overrideModel} para ${item.nomeNegocio}.`
+              : `Correção em-place enfileirada para ${item.nomeNegocio}.`
+            : retryPanel.overrideModel
+              ? `Regeração enfileirada com ${retryPanel.overrideModel} para ${item.nomeNegocio}.`
+              : `Regeração enfileirada para ${item.nomeNegocio}.`),
       );
       setRetryPanel(null);
       await fetchPreviews();
@@ -777,6 +789,19 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     const isBusy = busyRegenId === item.id;
     const canSendWhatsApp = Boolean(item.hasWhatsApp);
     const effectiveTestMode = canSendWhatsApp ? retryPanel.testMode : true;
+    const hasRecoverable = item.hasRecoverableHtml === true;
+    const isRepairMode = hasRecoverable && retryPanel.retryMode === "repair";
+    const submitLabel = hasRecoverable
+      ? isRepairMode
+        ? isBusy
+          ? "Corrigindo..."
+          : "Corrigir com este modelo"
+        : isBusy
+          ? "Recriando..."
+          : "Recriar agora"
+      : isBusy
+        ? "Regerando..."
+        : "Regerar agora";
 
     return (
       <div
@@ -785,11 +810,63 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
         aria-label={`Trocar modelo e regerar ${item.nomeNegocio}`}
       >
         <div className={styles.inlinePanelHead}>
-          <strong>Trocar modelo e regerar: {item.nomeNegocio}</strong>
+          <div className="flex flex-wrap items-center gap-2">
+            <strong>
+              {hasRecoverable
+                ? isRepairMode
+                  ? `Corrigir site ou trocar modelo: ${item.nomeNegocio}`
+                  : `Recriar do zero com novo modelo: ${item.nomeNegocio}`
+                : `Trocar modelo e regerar: ${item.nomeNegocio}`}
+            </strong>
+            {hasRecoverable && (
+              <span className={styles.recoverableBadge}>
+                <Wrench className="size-3 shrink-0" aria-hidden="true" />
+                <span>HTML salvo para reparo</span>
+              </span>
+            )}
+          </div>
           <span className="text-xs text-[#a5b1a8]">
             Selecione um modelo compatível (ferramentas + visão) ou mantenha o padrão global.
           </span>
         </div>
+
+        {hasRecoverable && (
+          <div className={styles.retryModeField}>
+            <span className={styles.retryModeLabel}>Modo de recuperação</span>
+            <div
+              className={styles.retryModeGroup}
+              role="group"
+              aria-label={`Modo de recuperação de ${item.nomeNegocio}`}
+            >
+              {PREVIEW_RETRY_MODE_OPTIONS.map((option) => {
+                const selected = retryPanel.retryMode === option.id;
+                const OptionIcon = option.id === "repair" ? Wrench : RotateCcw;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    className={`${styles.retryModeOption} ${
+                      option.id === "rebuild" ? styles.retryModeOptionRebuild : ""
+                    }`}
+                    aria-pressed={selected}
+                    disabled={isBusy}
+                    onClick={() =>
+                      setRetryPanel((prev) =>
+                        prev ? { ...prev, retryMode: option.id } : prev,
+                      )
+                    }
+                  >
+                    <span className={styles.retryModeOptionTitle}>
+                      <OptionIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{option.label}</span>
+                    </span>
+                    <span className={styles.retryModeOptionDesc}>{option.description}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className={styles.inlinePanelControls}>
           <label className="sr-only" htmlFor={`hub-retry-model-${item.id}`}>
@@ -833,10 +910,12 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
           >
             {isBusy ? (
               <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : isRepairMode ? (
+              <Wrench className="size-4" aria-hidden="true" />
             ) : (
               <RotateCcw className="size-4" aria-hidden="true" />
             )}
-            <span>{isBusy ? "Regerando..." : "Regerar agora"}</span>
+            <span>{submitLabel}</span>
           </Button>
 
           <button
@@ -937,7 +1016,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
         <div>
           <h1>Central de Prévias</h1>
           <p>
-            Acompanhe gerações automáticas do WhatsApp e testes manuais, inspecione marca e QA, e baixe o ZIP offline pronto para edição.
+            Acompanhe gerações automáticas do WhatsApp e testes manuais, inspecione marca e check físico + Impeccable, e baixe o ZIP offline pronto para edição.
           </p>
         </div>
       </div>
@@ -1390,6 +1469,15 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                           Aguardando nova tentativa
                         </span>
                       )}
+                      {item.hasRecoverableHtml === true && (
+                        <span
+                          className={styles.recoverableBadge}
+                          title="Existe HTML salvo pronto para correção em-place sem recriar do zero."
+                        >
+                          <Wrench className="size-3 shrink-0" aria-hidden="true" />
+                          <span>HTML salvo para reparo</span>
+                        </span>
+                      )}
                     </div>
                     <div className={styles.activeRunMeta}>
                       <span>Tentativa {Math.max(1, item.attempts)}/3</span>
@@ -1650,7 +1738,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                   <th scope="col">Empresa &amp; Origem</th>
                   <th scope="col">Status</th>
                   <th scope="col">Marca</th>
-                  <th scope="col">QA</th>
+                  <th scope="col" title="Check físico + Impeccable">QA</th>
                   <th scope="col">Atualizado</th>
                   <th scope="col" className="text-right">Ações</th>
                 </tr>
@@ -1706,6 +1794,15 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                                 {item.origin === "whatsapp" ? "WhatsApp Auto" : "Manual"}
                               </span>
                               {item.testMode && <span className={styles.originTag}>Teste</span>}
+                              {item.hasRecoverableHtml === true && (
+                                <span
+                                  className={styles.recoverableBadge}
+                                  title="Existe HTML salvo pronto para correção em-place sem recriar do zero."
+                                >
+                                  <Wrench className="size-3 shrink-0" aria-hidden="true" />
+                                  <span>HTML salvo para reparo</span>
+                                </span>
+                              )}
                             </div>
                           </div>
                         </td>

@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 import JSZip from "jszip";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import {
@@ -17,6 +19,8 @@ import {
 export const PREVIEW_ZIP_BUCKET = "site-previews-zips";
 export const PREVIEW_ZIP_MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024;
 export const PREVIEW_ZIP_SIGNED_URL_TTL_SECONDS = 120;
+export const RECOVERABLE_HTML_MAX_BYTES = 5 * 1024 * 1024;
+export const RECOVERABLE_HTML_MIN_BYTES = 201;
 
 const EXPIRED_PREVIEW_ERROR_MESSAGE =
   "Esta prévia já expirou na Vercel e não possui ZIP salvo. Clique em Regerar prévia.";
@@ -133,11 +137,208 @@ function sanitizePathSegment(raw: string | number): string {
     .replace(/[^a-zA-Z0-9_-]/g, "");
 }
 
-function isSafeTenantArchivePath(archivePath: string, clientId: string): boolean {
+export function isSafeTenantArchivePath(archivePath: string, clientId: string): boolean {
+  const cleanClient = sanitizePathSegment(clientId);
+  if (!cleanClient || cleanClient !== String(clientId || "").trim()) return false;
   const normalized = archivePath.replace(/\\/g, "/");
-  if (!normalized || normalized.startsWith("/") || normalized.includes("\0")) return false;
-  if (normalized.split("/").some((segment) => segment === "." || segment === "..")) return false;
-  return normalized.startsWith(`${clientId}/`);
+  if (!normalized || normalized.startsWith("/") || normalized.includes("\0") || archivePath.includes("\\")) {
+    return false;
+  }
+  if (normalized.split("/").some((segment) => !segment || segment === "." || segment === "..")) {
+    return false;
+  }
+  return normalized.startsWith(`${cleanClient}/`);
+}
+
+/**
+ * Constrói o caminho multi-tenant seguro para o snapshot HTML recuperável no bucket `site-previews-zips`.
+ * Fica sob `${safeClientId}/lead-${safeLeadId}/` para limpeza automática em `deleteOrClearSitePreview`.
+ */
+export function buildRecoverableHtmlStoragePath(
+  clientId: string,
+  leadId: string | number
+): string {
+  const rawClient = String(clientId ?? "").trim();
+  const rawLead = String(leadId ?? "").trim();
+  const safeClientId = sanitizePathSegment(rawClient);
+  const safeLeadId = sanitizePathSegment(rawLead);
+
+  if (
+    !safeClientId ||
+    !safeLeadId ||
+    safeClientId !== rawClient ||
+    safeLeadId !== rawLead ||
+    rawClient.includes("..") ||
+    rawLead.includes("..")
+  ) {
+    throw new Error("clientId ou leadId inválido para snapshot HTML recuperável.");
+  }
+
+  const storagePath = `${safeClientId}/lead-${safeLeadId}/recoverable-index.html.gz`;
+  if (!isSafeTenantArchivePath(storagePath, safeClientId)) {
+    throw new Error("Caminho de snapshot HTML violou isolamento multi-tenant.");
+  }
+  return storagePath;
+}
+
+export interface SaveRecoverableHtmlBackupParams {
+  clientId: string;
+  leadId: string | number;
+  workspaceDir: string;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface SaveRecoverableHtmlBackupResult {
+  ok: boolean;
+  path?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+export interface RestoreRecoverableHtmlBackupParams {
+  clientId: string;
+  leadId: string | number;
+  workspaceDir: string;
+  storagePath?: string | null;
+  supabase?: typeof supabaseAdmin;
+}
+
+function isLikelyHtmlDocument(raw: string): boolean {
+  // Exige abertura E fechamento (</html> ou </body>) para não tratar HTML truncado por timeout como recuperável.
+  return /<(?:!doctype\s+html|html\b|body\b)/i.test(raw) && /<\/(?:html|body)\s*>/i.test(raw);
+}
+
+async function storagePayloadToBuffer(payload: unknown): Promise<Buffer | null> {
+  if (!payload) return null;
+  if (Buffer.isBuffer(payload)) return payload;
+  if (payload instanceof Uint8Array) return Buffer.from(payload);
+  if (payload instanceof ArrayBuffer) return Buffer.from(new Uint8Array(payload));
+  if (typeof (payload as { arrayBuffer?: unknown }).arrayBuffer === "function") {
+    const ab = await (payload as Blob).arrayBuffer();
+    return Buffer.from(new Uint8Array(ab));
+  }
+  if (typeof payload === "string") {
+    return Buffer.from(payload, "utf-8");
+  }
+  return null;
+}
+
+/**
+ * Lê `workspaceDir/index.html`, valida (> 200 bytes e <= 5 MB), compacta com gzip
+ * e sobe (fail-open) para `PREVIEW_ZIP_BUCKET` em `${clientId}/lead-${leadId}/recoverable-index.html.gz`.
+ */
+export async function saveRecoverableHtmlBackup(
+  params: SaveRecoverableHtmlBackupParams
+): Promise<SaveRecoverableHtmlBackupResult> {
+  try {
+    const db = params.supabase ?? supabaseAdmin;
+    if (!db) {
+      return { ok: false, error: "supabaseAdmin indisponível para snapshot HTML." };
+    }
+
+    const storagePath = buildRecoverableHtmlStoragePath(params.clientId, params.leadId);
+    const htmlPath = path.join(params.workspaceDir, "index.html");
+    const rawBuffer = await fs.readFile(htmlPath);
+
+    if (rawBuffer.byteLength <= 200 || rawBuffer.byteLength > RECOVERABLE_HTML_MAX_BYTES) {
+      return {
+        ok: false,
+        error: `Tamanho inválido para snapshot HTML (${rawBuffer.byteLength} bytes).`,
+      };
+    }
+
+    const htmlText = rawBuffer.toString("utf-8");
+    if (!isLikelyHtmlDocument(htmlText)) {
+      return { ok: false, error: "Conteúdo de index.html não parece um documento HTML válido." };
+    }
+
+    const compressed = zlib.gzipSync(rawBuffer);
+    await ensurePreviewZipBucket(db);
+
+    const bucket = db.storage.from(PREVIEW_ZIP_BUCKET);
+    // O bucket aceita apenas `application/zip` (allowedMimeTypes); envia direto nesse tipo para evitar 1 rejeição + retry.
+    const { error: uploadErr } = await bucket.upload(storagePath, compressed, {
+      contentType: "application/zip",
+      upsert: true,
+    });
+
+    if (uploadErr) {
+      return {
+        ok: false,
+        error: `Falha no upload do snapshot HTML: ${uploadErr.message}`,
+      };
+    }
+
+    return {
+      ok: true,
+      path: storagePath,
+      sizeBytes: compressed.byteLength,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err ?? "Erro ao salvar snapshot HTML."),
+    };
+  }
+}
+
+/**
+ * Baixa `recoverable-index.html.gz` do bucket privado com validação estrita de tenant/path,
+ * descompacta com limite seguro (`maxOutputLength: RECOVERABLE_HTML_MAX_BYTES`), valida conteúdo
+ * e grava em `path.join(workspaceDir, "index.html")`. Fail-open: retorna `false` em qualquer erro.
+ */
+export async function restoreRecoverableHtmlBackup(
+  params: RestoreRecoverableHtmlBackupParams
+): Promise<boolean> {
+  try {
+    const db = params.supabase ?? supabaseAdmin;
+    if (!db) return false;
+
+    const expectedPath = buildRecoverableHtmlStoragePath(params.clientId, params.leadId);
+    const cleanClientId = sanitizePathSegment(params.clientId);
+    const cleanLeadId = sanitizePathSegment(params.leadId);
+
+    const candidatePath =
+      typeof params.storagePath === "string" && params.storagePath.trim()
+        ? params.storagePath.trim()
+        : expectedPath;
+
+    if (
+      !isSafeTenantArchivePath(candidatePath, cleanClientId) ||
+      !candidatePath.startsWith(`${cleanClientId}/lead-${cleanLeadId}/`)
+    ) {
+      return false;
+    }
+
+    const bucket = db.storage.from(PREVIEW_ZIP_BUCKET);
+    const { data, error } = await bucket.download(candidatePath);
+    if (error || !data) {
+      return false;
+    }
+
+    const compressedBuffer = await storagePayloadToBuffer(data);
+    if (!compressedBuffer || compressedBuffer.byteLength === 0) {
+      return false;
+    }
+
+    const unzipped = zlib.gunzipSync(compressedBuffer, {
+      maxOutputLength: RECOVERABLE_HTML_MAX_BYTES,
+    });
+    if (unzipped.byteLength <= 200 || unzipped.byteLength > RECOVERABLE_HTML_MAX_BYTES) {
+      return false;
+    }
+
+    const html = unzipped.toString("utf-8");
+    if (!isLikelyHtmlDocument(html)) {
+      return false;
+    }
+
+    await fs.mkdir(params.workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(params.workspaceDir, "index.html"), html, "utf-8");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function buildReadmeContent(leadName?: string, locksStripped = true): string {

@@ -1199,12 +1199,199 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     expect(await drawer.findByText("Visualização direta indisponível")).toBeInTheDocument();
     expect(drawer.queryByText(/qa-browser-failed/i)).not.toBeInTheDocument();
 
-    // Violações desktop, mobile e detector exibidas na seção Auditoria QA
+    // Violações desktop, mobile e detector exibidas na seção Check físico + Impeccable
+    expect(drawer.getByText("Check físico + Impeccable")).toBeInTheDocument();
     expect(drawer.getByText("Violações Desktop (1)")).toBeInTheDocument();
     expect(drawer.getByText("stuck-invisible-content")).toBeInTheDocument();
     expect(drawer.getByText("Violações Mobile (1)")).toBeInTheDocument();
     expect(drawer.getByText("horizontal-overflow")).toBeInTheDocument();
     expect(drawer.getByText("Detector Impeccable (1)")).toBeInTheDocument();
     expect(drawer.getByText("overused-font")).toBeInTheDocument();
+  });
+
+  it("exibe seletor 'Corrigir site atual' vs 'Recriar do zero' no Hub quando hasRecoverableHtml=true e envia retryMode correto no POST", async () => {
+    const recoverableFailedItem: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 105,
+      nomeNegocio: "Café Floresta",
+      previaStatus: "PREVIA_FALHOU",
+      hasRecoverableHtml: true,
+      error: "Check físico detectou overflow horizontal no mobile",
+      targetUrl: null,
+      linkPrevia: null,
+    };
+    const plainFailedItem: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 106,
+      nomeNegocio: "Padaria Sem HTML",
+      previaStatus: "PREVIA_FALHOU",
+      hasRecoverableHtml: false,
+      error: "Falha antes de criar index.html",
+      targetUrl: null,
+      linkPrevia: null,
+    };
+
+    const retryBodies: Array<Record<string, unknown>> = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/105" && init?.method === "POST") {
+        retryBodies.push(JSON.parse(String(init.body || "{}")));
+        return Response.json({ ok: true, action: "retry", leadId: 105, message: "OK" });
+      }
+      return Response.json({
+        ok: true,
+        items: [recoverableFailedItem, plainFailedItem],
+        total: 2,
+        counts: { all: 2, active: 0, ready: 0, awaitingDelivery: 0, failed: 2, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+
+    // Badge discreto aparece apenas no item com hasRecoverableHtml=true
+    expect(await screen.findByText("Café Floresta")).toBeInTheDocument();
+    expect(screen.getAllByText("HTML salvo para reparo")).toHaveLength(1);
+
+    // Item sem hasRecoverableHtml mantém o fluxo direto sem poluir com o seletor
+    fireEvent.click(screen.getByRole("button", { name: /Trocar modelo e regerar Padaria Sem HTML/i }));
+    expect(screen.queryByRole("button", { name: /Corrigir site atual/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Recriar do zero/i })).not.toBeInTheDocument();
+
+    // Abre painel de retry do item com hasRecoverableHtml=true
+    fireEvent.click(screen.getByRole("button", { name: /Trocar modelo e regerar Café Floresta/i }));
+
+    const repairOption = await screen.findByRole("button", { name: /Corrigir site atual/i });
+    const rebuildOption = screen.getByRole("button", { name: /Recriar do zero/i });
+
+    expect(repairOption).toHaveAttribute("aria-pressed", "true");
+    expect(rebuildOption).toHaveAttribute("aria-pressed", "false");
+    expect(
+      screen.getByText("Mantém o site já gerado e corrige apenas os defeitos detectados."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Descarta o HTML atual e gera uma nova versão completa."),
+    ).toBeInTheDocument();
+
+    // Submete com padrão selecionado -> envia retryMode: "repair"
+    fireEvent.click(screen.getByRole("button", { name: /Corrigir com este modelo/i }));
+
+    await waitFor(() => {
+      expect(retryBodies).toHaveLength(1);
+      expect(retryBodies[0]).toMatchObject({
+        action: "retry",
+        retryMode: "repair",
+      });
+    });
+
+    // Reabre painel e troca para "Recriar do zero" -> envia retryMode: "rebuild"
+    fireEvent.click(screen.getByRole("button", { name: /Trocar modelo e regerar Café Floresta/i }));
+    const rebuildOptionAgain = await screen.findByRole("button", { name: /Recriar do zero/i });
+    fireEvent.click(rebuildOptionAgain);
+
+    expect(screen.getByRole("button", { name: /Corrigir site atual/i })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(rebuildOptionAgain).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: /Recriar agora/i }));
+
+    await waitFor(() => {
+      expect(retryBodies).toHaveLength(2);
+      expect(retryBodies[1]).toMatchObject({
+        action: "retry",
+        retryMode: "rebuild",
+      });
+    });
+  });
+
+  it("na Gaveta de Inspeção exibe seletor de reparo vs recriar quando hasRecoverableHtml=true e envia retryMode correto", async () => {
+    const retryBodies: Array<Record<string, unknown>> = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/42" && init?.method === "POST") {
+        retryBodies.push(JSON.parse(String(init.body || "{}")));
+        return Response.json({ ok: true, action: "retry", leadId: 42 });
+      }
+      if (url === "/api/sites/previews/42") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            previaStatus: "PREVIA_FALHOU",
+            hasRecoverableHtml: true,
+            targetUrl: null,
+            error: "Falha no check físico: imagem quebrada no hero",
+            qa: {
+              ...samplePreviewDetail.qa,
+              score: 45,
+              passed: false,
+              summary: "Check físico encontrou 1 imagem quebrada.",
+            },
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [
+          {
+            ...samplePreviewItem,
+            previaStatus: "PREVIA_FALHOU",
+            hasRecoverableHtml: true,
+            targetUrl: null,
+          },
+        ],
+        total: 1,
+        counts: { all: 1, active: 0, ready: 0, awaitingDelivery: 0, failed: 1, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Visualizar/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    expect(await drawer.findByText("Reprovado no check físico")).toBeInTheDocument();
+    expect(drawer.queryByText(/Reprovado na nota Vision/i)).not.toBeInTheDocument();
+
+    const repairOption = await drawer.findByRole("button", { name: /Corrigir site atual/i });
+    const rebuildOption = drawer.getByRole("button", { name: /Recriar do zero/i });
+    expect(repairOption).toHaveAttribute("aria-pressed", "true");
+    expect(rebuildOption).toHaveAttribute("aria-pressed", "false");
+
+    // Padrão envia retryMode: "repair"
+    fireEvent.click(drawer.getByRole("button", { name: /Corrigir \(Modo teste\)/i }));
+    await waitFor(() => {
+      expect(retryBodies).toHaveLength(1);
+      expect(retryBodies[0]).toMatchObject({
+        action: "retry",
+        retryMode: "repair",
+        testMode: true,
+      });
+    });
+
+    // Selecionar "Recriar do zero" envia retryMode: "rebuild"
+    fireEvent.click(drawer.getByRole("button", { name: /Recriar do zero/i }));
+    expect(drawer.getByRole("button", { name: /Recriar do zero/i })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(drawer.getByRole("button", { name: /Recriar \(Modo teste\)/i }));
+
+    await waitFor(() => {
+      expect(retryBodies).toHaveLength(2);
+      expect(retryBodies[1]).toMatchObject({
+        action: "retry",
+        retryMode: "rebuild",
+        testMode: true,
+      });
+    });
   });
 });

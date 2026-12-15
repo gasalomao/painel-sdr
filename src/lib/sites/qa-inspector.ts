@@ -134,8 +134,9 @@ export const HARDENED_CHROMIUM_ARGS: readonly string[] = [
   "--disable-gpu",
 ];
 
-const CHROMIUM_LAUNCH_TIMEOUT_MS = 20_000;
-const CHROMIUM_PROTOCOL_TIMEOUT_MS = 25_000;
+const CHROMIUM_LAUNCH_TIMEOUT_MS = 35_000;
+const CHROMIUM_PROTOCOL_TIMEOUT_MS = 45_000;
+export const CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS = 25_000;
 const CHROMIUM_CLOSE_TIMEOUT_MS = 5_000;
 const VISION_REQUEST_TIMEOUT_MS = 25_000;
 const VISION_MAX_TOKENS = 700;
@@ -248,7 +249,7 @@ export async function closeBrowserWithTimeout(
 /**
  * Lança Chromium headless usando `puppeteer-core` puro (ZERO `puppeteer-extra` / `StealthPlugin`)
  * endurecido para Docker Bookworm: `userDataDir` temporário isolado, `HOME`/`XDG_*` efêmeros,
- * `CHROME_CRASHPAD_PIPE_NAME=""`, `timeout: 20_000`, `protocolTimeout: 25_000` e cleanup garantido.
+ * `CHROME_CRASHPAD_PIPE_NAME=""`, `timeout: 35_000`, `protocolTimeout: 45_000` e cleanup garantido.
  */
 export async function launchHardenedChromium(opts?: {
   executablePath?: string;
@@ -333,9 +334,8 @@ type GeometryResult = Omit<ViewportAudit, "viewport" | "ok" | "screenshotBase64"
  * Script assíncrono executado DENTRO do browser (string de propósito para evitar `__name` do tsx/esbuild):
  * 1. Aguarda `document.fonts.ready` com limite <= 3s;
  * 2. Força `loading="eager"` em imagens visíveis + auto-scroll completo até o fundo + 700ms de assentamento;
- * 3. Detecta hard blockers geométricos reais (`stuck-invisible-content`, `broken-images`, `horizontal-overflow`,
- *    `missing-hero-or-cta`, e apenas `<button>` simples gigante) — ZERO falsos positivos (`body-padding`,
- *    `text-padding`, `oversized-control` em `<a>`).
+ * 3. Detecta APENAS hard blockers físicos objetivos (`stuck-invisible-content`, `broken-images`,
+ *    `horizontal-overflow` > 4px, e presença básica de `<h1>` visível + CTA/WhatsApp no documento).
  */
 export function buildGeometryScript(vw: number, vh: number): string {
   return `(async () => {
@@ -515,8 +515,9 @@ export function buildGeometryScript(vw: number, vh: number): string {
     add("broken-images", brokenImages.length + " imagem(ns) quebrada(s): " + brokenImages.slice(0, 5).join(", "));
   }
 
-  // 8. Blocker: missing-hero-or-cta (1ª dobra em scrollY = 0)
-  function isVisibleInFirstFold(el) {
+  // 8. Blocker: missing-hero-or-cta (presença básica de <h1> visível e CTA/WhatsApp no documento;
+  // relaxa cortes rígidos de pixel de dobra mobile y > 844 para layouts editoriais válidos)
+  function isVisiblyRendered(el) {
     if (!(el instanceof HTMLElement)) return false;
     if (isIntentionallyHidden(el)) return false;
     var cs = getComputedStyle(el);
@@ -524,44 +525,42 @@ export function buildGeometryScript(vw: number, vh: number): string {
     var opVal = parseFloat(cs.opacity);
     if (!Number.isNaN(opVal) && opVal < 0.1) return false;
     var r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    return r.top < vh && r.bottom > 0;
+    return r.width > 0 && r.height > 0;
   }
 
   var h1Nodes = Array.from(document.querySelectorAll("h1"));
-  var visibleFoldH1 = null;
+  var visibleH1 = null;
   for (var hi = 0; hi < h1Nodes.length; hi++) {
-    if (isVisibleInFirstFold(h1Nodes[hi])) {
-      visibleFoldH1 = h1Nodes[hi];
+    if (isVisiblyRendered(h1Nodes[hi])) {
+      visibleH1 = h1Nodes[hi];
       break;
     }
   }
 
   var heroIssues = [];
-  if (!visibleFoldH1) {
-    heroIssues.push("Sem <h1> visível na primeira dobra (" + vw + "x" + vh + ")");
+  if (!visibleH1) {
+    heroIssues.push("Sem <h1> visível no documento (" + vw + "x" + vh + ")");
   } else {
-    var h1Rect = visibleFoldH1.getBoundingClientRect();
+    var h1Rect = visibleH1.getBoundingClientRect();
     if (h1Rect.height > vh * 0.75) {
       heroIssues.push(
         "<h1> gigante ocupa " + Math.round(h1Rect.height) + "px (" +
-        Math.round((h1Rect.height / vh) * 100) + "% da dobra de " + vh + "px), cortando o CTA"
+        Math.round((h1Rect.height / vh) * 100) + "% da altura de " + vh + "px), cortando o CTA"
       );
     }
   }
 
   var ctaCandidates = Array.from(document.querySelectorAll('a[href], button:not([disabled]), [role="button"], input[type="submit"]:not([disabled])'));
-  var hasFoldCta = false;
+  var hasActionCta = false;
   for (var ci = 0; ci < ctaCandidates.length; ci++) {
     var cta = ctaCandidates[ci];
-    if (!isVisibleInFirstFold(cta)) continue;
+    if (!isVisiblyRendered(cta)) continue;
     var ctaCs = getComputedStyle(cta);
     if (ctaCs.pointerEvents === "none") continue;
     var ctaRect = cta.getBoundingClientRect();
     if (ctaRect.width < 36 || ctaRect.height < 24) continue;
-    if (ctaRect.top < -4 || ctaRect.bottom > vh + 24) continue;
 
-    // Evita confundir link simples de menu <nav> com CTA real da primeira dobra
+    // Evita confundir link simples de menu <nav> sem ação com CTA ou link de WhatsApp
     var inNav = Boolean(cta.closest("nav"));
     if (inNav && cta.tagName.toLowerCase() === "a") {
       var hrefAttr = (cta.getAttribute("href") || "").toLowerCase();
@@ -573,28 +572,25 @@ export function buildGeometryScript(vw: number, vh: number): string {
         /(?:btn|cta|button|action|whatsapp|agendar|orcamento)/.test(clsAttr);
       if (!isActionNavLink) continue;
     }
-    hasFoldCta = true;
+    hasActionCta = true;
     break;
   }
 
-  if (!hasFoldCta) {
-    heroIssues.push("Sem botão/link CTA visível e clicável na primeira dobra (" + vw + "x" + vh + ")");
+  if (!hasActionCta) {
+    var waFallback = document.querySelectorAll('a[href*="wa.me"], a[href*="whatsapp.com"]');
+    for (var wi = 0; wi < waFallback.length; wi++) {
+      if (isVisiblyRendered(waFallback[wi])) {
+        hasActionCta = true;
+        break;
+      }
+    }
+  }
+
+  if (!hasActionCta) {
+    heroIssues.push("Sem botão/link CTA ou WhatsApp visível e clicável no documento (" + vw + "x" + vh + ")");
   }
   if (heroIssues.length > 0) {
     add("missing-hero-or-cta", heroIssues.join("; ") + ".");
-  }
-
-  // 9. Controle gigante: checa SOMENTE <button> simples (nunca <a> nem cards clicáveis)
-  var simpleButtons = document.querySelectorAll("button");
-  for (var bi = 0; bi < simpleButtons.length; bi++) {
-    var btn = simpleButtons[bi];
-    if (!(btn instanceof HTMLElement) || isIntentionallyHidden(btn)) continue;
-    if (btn.querySelector("img, figure, section, article")) continue;
-    var br = btn.getBoundingClientRect();
-    if (br.width === 0 || br.height === 0) continue;
-    if (br.height > Math.max(140, vh * 0.3)) {
-      add("oversized-control", "Botão " + describe(btn) + " com altura excessiva " + Math.round(br.width) + "x" + Math.round(br.height) + "px.");
-    }
   }
 
   var keyframes = 0;
@@ -716,7 +712,7 @@ export async function auditSingleViewportOnPage(
       deviceScaleFactor: 1,
     });
 
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: CHROMIUM_LAUNCH_TIMEOUT_MS });
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS });
     opts?.signal?.throwIfAborted();
 
     const result = await page.evaluate<GeometryResult>(buildGeometryScript(spec.width, spec.height));
@@ -819,7 +815,7 @@ export async function auditViewports(
     try {
       handle = await launchHardenedChromium({ signal });
       const page = await handle.browser.newPage();
-      page.setDefaultTimeout?.(CHROMIUM_LAUNCH_TIMEOUT_MS);
+      page.setDefaultTimeout?.(CHROMIUM_PAGE_DEFAULT_TIMEOUT_MS);
 
       const audits: ViewportAudit[] = [];
       for (const viewport of viewports) {
@@ -992,6 +988,20 @@ function createLinkedTimeoutSignal(
       }
     },
   };
+}
+
+function isVisionProviderHttpFailure(status: number): boolean {
+  return (
+    status === 0 ||
+    status === 400 ||
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    status === 404 ||
+    status === 408 ||
+    status === 429 ||
+    status >= 500
+  );
 }
 
 function isTransientVisionInfraError(statusOrErr: unknown): boolean {
@@ -1204,6 +1214,8 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
                   : {}),
               };
             }
+            sawInfraFailure = true;
+            lastInfraError = "Bridge Vision retornou resposta não-JSON ou truncada.";
             break;
           }
 
@@ -1211,21 +1223,24 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
             const transient =
               isTransientVisionInfraError(bridgeRes.status) ||
               isTransientVisionInfraError(bridgeRes.error);
-            if (transient) {
+            if (transient || isVisionProviderHttpFailure(bridgeRes.status)) {
               sawInfraFailure = true;
               lastInfraError = `Bridge Vision HTTP ${bridgeRes.status}: ${bridgeRes.error || "indisponível"}`;
-              if (attempt === 0) {
+              if (transient && attempt === 0) {
                 await sleepAbortable(retryDelayMs, signal);
                 continue;
               }
+            } else {
+              sawInfraFailure = true;
+              lastInfraError = `Bridge Vision HTTP ${bridgeRes.status}: ${bridgeRes.error || "falha do provedor"}`;
             }
             break;
           }
         } catch (err) {
           if (signal?.aborted) throw err;
+          sawInfraFailure = true;
+          lastInfraError = err instanceof Error ? err.message : String(err);
           if (linked.didTimeout() || isTransientVisionInfraError(err)) {
-            sawInfraFailure = true;
-            lastInfraError = err instanceof Error ? err.message : String(err);
             if (attempt === 0) {
               await sleepAbortable(retryDelayMs, signal);
               continue;
@@ -1239,15 +1254,13 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
     }
   } catch (err) {
     if (signal?.aborted) throw err;
-    if (isTransientVisionInfraError(err)) {
-      sawInfraFailure = true;
-      lastInfraError = err instanceof Error ? err.message : String(err);
-    }
+    sawInfraFailure = true;
+    lastInfraError = err instanceof Error ? err.message : String(err);
   }
 
   signal?.throwIfAborted();
 
-  // 2. Fallback: Gemini Oficial (com timeout de 25s + AbortSignal + maxOutputTokens 700 + retry curto)
+  // 2. Fallback: Gemini Oficial (com timeout de 25s + AbortSignal + thinkingBudget: 0 + retry curto)
   try {
     const keys = await getAiKeys();
     const geminiKey = keys.gemini || process.env.GEMINI_API_KEY;
@@ -1255,12 +1268,14 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
     if (geminiKey) {
       const { GoogleGenerativeAI } = await import("@google/generative-ai");
       const genAI = new GoogleGenerativeAI(geminiKey);
+      const generationConfig = {
+        maxOutputTokens: VISION_MAX_TOKENS,
+        temperature: 0.2,
+        thinkingConfig: { thinkingBudget: 0 },
+      } as import("@google/generative-ai").GenerationConfig;
       const model = genAI.getGenerativeModel({
         model: "gemini-2.5-flash",
-        generationConfig: {
-          maxOutputTokens: VISION_MAX_TOKENS,
-          temperature: 0.2,
-        },
+        generationConfig,
       });
 
       const geminiParts: Array<string | { inlineData: { data: string; mimeType: string } }> = [
@@ -1299,18 +1314,20 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
                 : {}),
             };
           }
+          sawInfraFailure = true;
+          lastInfraError = "Gemini Vision retornou resposta não-JSON ou truncada.";
           break;
         } catch (err) {
           if (signal?.aborted) throw err;
+          sawInfraFailure = true;
+          lastInfraError = err instanceof Error ? err.message : String(err);
           if (linked.didTimeout() || isTransientVisionInfraError(err)) {
-            sawInfraFailure = true;
-            lastInfraError = err instanceof Error ? err.message : String(err);
             if (attempt === 0) {
               await sleepAbortable(retryDelayMs, signal);
               continue;
             }
           }
-          console.warn("[qa-inspector] Vision critique fallback falhou:", err instanceof Error ? err.message : String(err));
+          console.warn("[qa-inspector] Vision critique fallback falhou:", lastInfraError);
           break;
         } finally {
           linked.cleanup();
@@ -1331,14 +1348,10 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
     score: 0,
     strengths: [],
     weaknesses: [
-      sawInfraFailure
-        ? `Auditoria visual indisponível por infraestrutura (${lastInfraError || "429/503/timeout"})`
-        : "Falha na auditoria visual por IA (resposta inválida dos provedores)",
+      `Auditoria visual indisponível por infraestrutura (${lastInfraError || "provedor/parse falhou"})`,
     ],
-    summary: sawInfraFailure
-      ? `Auditoria visual degradada por infraestrutura (${lastInfraError || "API indisponível"}).`
-      : "Auditoria visual reprovada (fail-closed): provedor de visão falhou.",
-    infraDegraded: sawInfraFailure,
+    summary: `Auditoria visual degradada por infraestrutura (${lastInfraError || "API indisponível"}).`,
+    infraDegraded: true,
     ...(lastInfraError ? { infraError: lastInfraError } : {}),
   };
 }

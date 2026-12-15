@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import { resolveComboSteps } from "@/lib/ai-combos";
 import { EMPTY_KEYS, getAiKeys, type AiKeys } from "@/lib/ai-keys";
 import {
-  AI_CALL_TIMEOUT_MS,
   NVIDIA_BASE,
   ProviderHttpError,
   isFailoverableStatus,
@@ -36,6 +35,14 @@ import {
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const GEMINI_OPENAI_CHAT_URL =
   "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 90_000;
+
+export function getOpenCodeBridgeTimeoutMs(): number {
+  const raw = process.env.OPENCODE_BRIDGE_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS;
+}
 
 const PASSTHROUGH_FIELDS = [
   "messages",
@@ -520,7 +527,7 @@ async function fetchWithConnectTimeout(
     outerSignal.addEventListener("abort", onOuterAbort, { once: true });
   }
 
-  const timeoutMs = AI_CALL_TIMEOUT_MS;
+  const timeoutMs = getOpenCodeBridgeTimeoutMs();
   const timer = setTimeout(() => {
     controller.abort(new Error(`Upstream timeout após ${timeoutMs}ms`));
   }, timeoutMs);

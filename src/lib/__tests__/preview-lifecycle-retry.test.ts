@@ -516,11 +516,13 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
 
     const wsTmp = await fs.mkdtemp(path.join(os.tmpdir(), "retry-ws-"));
     createdDirs.push(wsTmp);
-    await fs.writeFile(path.join(wsTmp, "index.html"), "<html><body><h1>Site</h1></body></html>", "utf-8");
+    const recoverableHtmlSample =
+      '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Oficina Retry</title></head><body><main><h1>Oficina Retry</h1><p>Atendimento especializado em mecânica automotiva, freios, suspensão e revisão completa.</p><a href="https://wa.me/5511999990001">WhatsApp</a></main></body></html>';
+    await fs.writeFile(path.join(wsTmp, "index.html"), recoverableHtmlSample, "utf-8");
 
     provisionLeadWorkspaceMock.mockImplementation(async () => {
       await fs.mkdir(wsTmp, { recursive: true });
-      await fs.writeFile(path.join(wsTmp, "index.html"), "<html><body><h1>Site</h1></body></html>", "utf-8");
+      await fs.writeFile(path.join(wsTmp, "index.html"), recoverableHtmlSample, "utf-8");
       return {
         workspaceDir: wsTmp,
         photosDir: path.join(wsTmp, "fotos"),
@@ -647,7 +649,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(admJid).toBe("5511988887777@s.whatsapp.net");
     expect(admInst).toBe("wa-main");
     expect(String(admMsg)).toContain("Oficina Retry");
-    expect(String(admMsg)).toContain("0/100");
+    expect(String(admMsg)).toContain("Reparo cirúrgico em-place reprovou o site");
     expect(String(admMsg)).toContain("leadId=777");
     createdDirs.push(path.resolve(process.cwd(), "storage", "previews", "777"));
   });

@@ -24,6 +24,7 @@ import {
   Square,
   Tablet,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import styles from "@/app/sites/sites.module.css";
@@ -34,6 +35,7 @@ import {
   ACTIVE_PREVIEW_STATUSES,
   AWAITING_DELIVERY_PREVIEW_STATUSES,
   FAILED_PREVIEW_STATUSES,
+  PREVIEW_RETRY_MODE_OPTIONS,
   READY_PREVIEW_STATUSES,
   SitesApiError,
   extractErrorMessage,
@@ -52,6 +54,7 @@ import {
   sitesApiRequest,
   triggerZipDownload,
   type PreviewDetail,
+  type PreviewRetryMode,
 } from "./types";
 
 type ViewportKey = "desktop" | "tablet" | "mobile";
@@ -135,6 +138,10 @@ export function PreviewInspectorDrawer({
   const [regenConfirmOpen, setRegenConfirmOpen] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [selectedOverrideModel, setSelectedOverrideModel] = useState("");
+  const [retryModeSelection, setRetryModeSelection] = useState<{
+    detailKey: string;
+    mode: PreviewRetryMode;
+  } | null>(null);
   const [stopping, setStopping] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [protectedDeletePrompt, setProtectedDeletePrompt] = useState<string | null>(null);
@@ -191,6 +198,7 @@ export function PreviewInspectorDrawer({
       setFullscreen(false);
       setRegenConfirmOpen(false);
       setSelectedOverrideModel("");
+      setRetryModeSelection(null);
       setDeleteConfirmOpen(false);
       setProtectedDeletePrompt(null);
       void loadDetail(leadId, controller.signal);
@@ -299,12 +307,15 @@ export function PreviewInspectorDrawer({
     setRegenerating(true);
     try {
       const chosenModel = selectedOverrideModel.trim();
+      const hasRecoverable = detail?.hasRecoverableHtml === true;
+      const effectiveRetryMode = hasRecoverable ? retryMode : undefined;
       const res = await sitesApiRequest<{ ok: boolean; message?: string }>(
         `/api/sites/previews/${leadId}`,
         jsonInit(
           {
             action: "retry",
             ...(chosenModel ? { overrideModel: chosenModel } : {}),
+            ...(effectiveRetryMode ? { retryMode: effectiveRetryMode } : {}),
             testMode,
           },
           "POST",
@@ -312,9 +323,13 @@ export function PreviewInspectorDrawer({
       );
       toast.success(
         res.message ||
-          (testMode
-            ? "Regeração em Modo Teste enfileirada (sem envio no WhatsApp)."
-            : "Regeração enfileirada com entrega no WhatsApp ao aprovar."),
+          (effectiveRetryMode === "repair"
+            ? testMode
+              ? "Correção em-place em Modo Teste enfileirada (sem envio no WhatsApp)."
+              : "Correção em-place enfileirada com entrega no WhatsApp ao aprovar."
+            : testMode
+              ? "Regeração em Modo Teste enfileirada (sem envio no WhatsApp)."
+              : "Regeração enfileirada com entrega no WhatsApp ao aprovar."),
       );
       setRegenConfirmOpen(false);
       await loadDetail(leadId);
@@ -408,6 +423,72 @@ export function PreviewInspectorDrawer({
   const wasDelivered = Boolean(detail?.whatsapp?.delivered || deliveredAt);
   const visibleDetailError =
     isDetailReady || isDetailAwaiting ? null : (detail?.error ?? null);
+  const hasRecoverableHtml = detail?.hasRecoverableHtml === true;
+  const detailRetryKey = detail ? `${detail.id}:${hasRecoverableHtml ? "1" : "0"}` : null;
+  const retryMode: PreviewRetryMode =
+    retryModeSelection && detailRetryKey && retryModeSelection.detailKey === detailRetryKey
+      ? retryModeSelection.mode
+      : hasRecoverableHtml
+        ? "repair"
+        : "rebuild";
+  const isRepairRetryMode = hasRecoverableHtml && retryMode === "repair";
+  const retryTestActionLabel = hasRecoverableHtml
+    ? isRepairRetryMode
+      ? regenerating
+        ? "Corrigindo..."
+        : "Corrigir (Modo teste)"
+      : regenerating
+        ? "Recriando..."
+        : "Recriar (Modo teste)"
+    : regenerating
+      ? "Enfileirando..."
+      : "Regerar (Modo teste)";
+  const retryWhatsappActionLabel = hasRecoverableHtml
+    ? isRepairRetryMode
+      ? "Corrigir e enviar WhatsApp"
+      : "Recriar e enviar WhatsApp"
+    : "Regerar e enviar WhatsApp";
+
+  function renderRetryModeSelector(groupLabel: string): React.JSX.Element | null {
+    if (!hasRecoverableHtml) return null;
+    return (
+      <div className={styles.retryModeField}>
+        <span className={styles.retryModeLabel}>Modo de recuperação</span>
+        <div
+          className={`${styles.retryModeGroup} ${styles.retryModeGroupStacked}`}
+          role="group"
+          aria-label={groupLabel}
+        >
+          {PREVIEW_RETRY_MODE_OPTIONS.map((option) => {
+            const selected = retryMode === option.id;
+            const OptionIcon = option.id === "repair" ? Wrench : RotateCcw;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                className={`${styles.retryModeOption} ${
+                  option.id === "rebuild" ? styles.retryModeOptionRebuild : ""
+                }`}
+                aria-pressed={selected}
+                disabled={regenerating}
+                onClick={() => {
+                  if (detailRetryKey) {
+                    setRetryModeSelection({ detailKey: detailRetryKey, mode: option.id });
+                  }
+                }}
+              >
+                <span className={styles.retryModeOptionTitle}>
+                  <OptionIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span>{option.label}</span>
+                </span>
+                <span className={styles.retryModeOptionDesc}>{option.description}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
 
   const detailStatusClass = isDetailCancelled
     ? styles.statusCancelled
@@ -448,6 +529,15 @@ export function PreviewInspectorDrawer({
             {detail?.previaStatus && (
               <span className={`${styles.statusPill} ${detailStatusClass}`}>
                 {previewStatusLabel(detail.previaStatus, detail.testMode)}
+              </span>
+            )}
+            {hasRecoverableHtml && (
+              <span
+                className={styles.recoverableBadge}
+                title="Existe HTML salvo pronto para correção em-place sem recriar do zero."
+              >
+                <Wrench className="size-3 shrink-0" aria-hidden="true" />
+                <span>HTML salvo para reparo</span>
               </span>
             )}
           </div>
@@ -642,7 +732,7 @@ export function PreviewInspectorDrawer({
             </section>
 
             {!fullscreen && (
-              <aside className={styles.inspectorPane} aria-label="Detalhes, marca, auditoria e entrega">
+              <aside className={styles.inspectorPane} aria-label="Detalhes, marca, check físico e entrega">
                 {/* 1. Identidade da Marca */}
                 <section className={styles.inspectorSection}>
                   <h3>
@@ -734,11 +824,11 @@ export function PreviewInspectorDrawer({
                   )}
                 </section>
 
-                {/* 2. Auditoria QA */}
+                {/* 2. Check físico + Impeccable */}
                 <section className={styles.inspectorSection}>
                   <h3>
                     <ShieldCheck aria-hidden="true" />
-                    <span>Auditoria QA</span>
+                    <span>Check físico + Impeccable</span>
                   </h3>
 
                   {hasQaDetails && qa ? (
@@ -762,7 +852,7 @@ export function PreviewInspectorDrawer({
                               qa.passed === false ? styles.statusFailed : styles.statusReady
                             }`}
                           >
-                            {qa.passed === false ? "Reprovado no QA" : "Aprovado no QA"}
+                            {qa.passed === false ? "Reprovado no check físico" : "Aprovado no check físico"}
                           </span>
                         </div>
                       )}
@@ -901,7 +991,7 @@ export function PreviewInspectorDrawer({
                     </>
                   ) : (
                     <p className="m-0 text-xs text-[#a5b1a8]">
-                      Nenhuma auditoria QA registrada para esta prévia até o momento.
+                      Nenhum check físico + Impeccable registrado para esta prévia até o momento.
                     </p>
                   )}
                 </section>
@@ -972,13 +1062,21 @@ export function PreviewInspectorDrawer({
                         aria-label="Recuperar ou trocar modelo da prévia"
                       >
                         <div className={styles.inlinePanelHead}>
-                          <strong>
-                            {isDetailCancelled
-                              ? "Geração cancelada"
-                              : isDetailRetryPending
-                                ? "Aguardando nova tentativa"
-                                : "Falha na geração"}
-                          </strong>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <strong>
+                              {isDetailCancelled
+                                ? "Geração cancelada"
+                                : isDetailRetryPending
+                                  ? "Aguardando nova tentativa"
+                                  : "Falha na geração"}
+                            </strong>
+                            {hasRecoverableHtml && (
+                              <span className={styles.recoverableBadge}>
+                                <Wrench className="size-3 shrink-0" aria-hidden="true" />
+                                <span>HTML salvo para reparo</span>
+                              </span>
+                            )}
+                          </div>
                           <p className="m-0 text-xs leading-relaxed text-[#f3e4bd]">
                             {visibleDetailError ||
                               (isDetailCancelled
@@ -986,6 +1084,8 @@ export function PreviewInspectorDrawer({
                                 : "Escolha um modelo compatível e tente novamente.")}
                           </p>
                         </div>
+
+                        {renderRetryModeSelector("Modo de recuperação na gaveta")}
 
                         <div className={styles.field}>
                           <label htmlFor="drawer-recovery-model">Modelo para regeração</label>
@@ -1012,10 +1112,12 @@ export function PreviewInspectorDrawer({
                           >
                             {regenerating ? (
                               <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                            ) : isRepairRetryMode ? (
+                              <Wrench className="size-4" aria-hidden="true" />
                             ) : (
                               <RotateCcw className="size-4" aria-hidden="true" />
                             )}
-                            <span>{regenerating ? "Enfileirando..." : "Regerar (Modo teste)"}</span>
+                            <span>{retryTestActionLabel}</span>
                           </Button>
                           <Button
                             type="button"
@@ -1023,7 +1125,7 @@ export function PreviewInspectorDrawer({
                             disabled={regenerating || !hasWhatsApp}
                             onClick={() => void handleRegenerate(false)}
                           >
-                            Regerar e enviar WhatsApp
+                            {retryWhatsappActionLabel}
                           </Button>
                         </div>
                       </div>
@@ -1090,7 +1192,15 @@ export function PreviewInspectorDrawer({
                       type="button"
                       variant="outline"
                       disabled={regenerating}
-                      onClick={() => setRegenConfirmOpen((prev) => !prev)}
+                      onClick={() =>
+                        setRegenConfirmOpen((prev) => {
+                          const next = !prev;
+                          if (next) {
+                            setRetryModeSelection(null);
+                          }
+                          return next;
+                        })
+                      }
                     >
                       <RotateCcw className="size-4" aria-hidden="true" />
                       <span>Regerar prévia</span>
@@ -1101,6 +1211,7 @@ export function PreviewInspectorDrawer({
                         <p className="m-0 font-medium text-[#fef0c7]">
                           Como deseja regerar esta prévia?
                         </p>
+                        {renderRetryModeSelector("Modo de regeração na gaveta")}
                         <div className={styles.field}>
                           <label htmlFor="drawer-regen-model">Modelo para esta regeração</label>
                           <select
@@ -1120,7 +1231,7 @@ export function PreviewInspectorDrawer({
                             disabled={regenerating}
                             onClick={() => void handleRegenerate(true)}
                           >
-                            {regenerating ? "Enfileirando..." : "Regerar (Modo teste)"}
+                            {retryTestActionLabel}
                           </Button>
                           <Button
                             type="button"
@@ -1128,7 +1239,7 @@ export function PreviewInspectorDrawer({
                             disabled={regenerating || !hasWhatsApp}
                             onClick={() => void handleRegenerate(false)}
                           >
-                            Regerar e enviar WhatsApp
+                            {retryWhatsappActionLabel}
                           </Button>
                           <button
                             type="button"
