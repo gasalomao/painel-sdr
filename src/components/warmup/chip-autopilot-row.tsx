@@ -30,6 +30,7 @@ import {
   PURPOSE_METADATA,
   STAGE_DEFAULTS,
   type ChipCohort,
+  type ChipGovernorMode,
   type ExternalWarmupMode,
   type MmzapBrowserStatus,
   type WarmupConfig,
@@ -38,6 +39,7 @@ import {
 } from "@/lib/warmup/warmup-types";
 import {
   COHORT_UI,
+  GOVERNOR_MODE_UI,
   META_FSM_UI,
   computeChipColdReadiness,
   hasChipDatacenterWarning,
@@ -157,6 +159,7 @@ export interface ChipAutopilotRowProps {
   ) => Promise<void>;
   onReleaseQuarantine?: (instanceName: string, requiresBanConfirmation: boolean) => Promise<void> | void;
   onChangeCohort?: (instanceName: string, cohort: ChipCohort) => Promise<void>;
+  onChangeGovernorMode?: (instanceName: string, mode: ChipGovernorMode) => Promise<void>;
   onConfirmPhoneCheckin?: (instanceName: string) => Promise<void>;
   onRunCanaryProbe?: (instanceName: string) => Promise<void>;
   onOpenPreflight?: (instanceName: string) => void;
@@ -183,6 +186,7 @@ export function ChipAutopilotRow({
   onMmzapBrowserAction,
   onReleaseQuarantine,
   onChangeCohort,
+  onChangeGovernorMode,
   onConfirmPhoneCheckin,
   onRunCanaryProbe,
   onOpenPreflight,
@@ -194,7 +198,8 @@ export function ChipAutopilotRow({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [mtiOpen, setMtiOpen] = useState(false);
   const [mmzapBusy, setMmzapBusy] = useState(false);
-  const [metaBusy, setMetaBusy] = useState<"cohort" | "checkin" | "canary" | null>(null);
+  const [metaBusy, setMetaBusy] = useState<"cohort" | "checkin" | "canary" | "governor" | null>(null);
+  const [confirmFreeMode, setConfirmFreeMode] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
 
   const cfg = item.config;
@@ -220,6 +225,7 @@ export function ChipAutopilotRow({
   const fsmState = meta?.fsmState || cfg.meta_fsm_state || null;
   const fsmUi = fsmState ? META_FSM_UI[fsmState] : null;
   const cohort: ChipCohort = meta?.cohort || cfg.cohort || "virgin";
+  const governorMode: ChipGovernorMode = meta?.governorMode || "auto";
   const mti = meta?.mti || null;
   const coldCap = meta?.coldCap || null;
   const shadowban = meta?.shadowban || null;
@@ -230,6 +236,7 @@ export function ChipAutopilotRow({
       meta?.permanentlyBanned ||
       cfg.permanently_banned
   );
+  const isGovernorFree = governorMode === "free" && !isPermanentBan;
   const hasBanHistory = Boolean(
     isPermanentBan || (item.passport?.ban_count || 0) >= 1
   );
@@ -241,7 +248,7 @@ export function ChipAutopilotRow({
     fsmState === "D2_REHAB" ||
     cfg.career_mode === "rehab" ||
     (Number.isFinite(coldLockMs) && coldLockMs > Date.now());
-  const isPostQrQuarantine = fsmState === "S1_QR_QUARANTINE";
+  const isPostQrQuarantine = fsmState === "S1_QR_QUARANTINE" && !isGovernorFree;
   const isSuspectedShadowban = Boolean(shadowban?.suspectedShadowban);
 
   const canReleaseChip =
@@ -257,8 +264,8 @@ export function ChipAutopilotRow({
   const needsMmzapQrAttention = Boolean(isConnected && workerConfigured && isMmzapQrRequired);
   const hasCriticalRedState =
     isPostQrQuarantine ||
-    isRehab ||
-    isQuarantined ||
+    (isRehab && !isGovernorFree) ||
+    (isQuarantined && !isGovernorFree) ||
     isPermanentBan ||
     isSuspectedShadowban;
   const needsPhoneCheckinAttention = Boolean(
@@ -419,15 +426,39 @@ export function ChipAutopilotRow({
 
             <span
               title={
-                coldCap?.stepBlockers?.[0] || coldReadiness.detailLabel
+                isGovernorFree
+                  ? GOVERNOR_MODE_UI.free.description
+                  : coldCap?.stepBlockers?.[0] || coldReadiness.detailLabel
               }
               className={cn(
                 "inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums",
                 COLD_READINESS_CLS[coldReadiness.tier]
               )}
             >
-              Rampa segura: {safeRampValue} frios/dia
+              {isGovernorFree
+                ? "Disparo livre · Sem trava do aquecedor"
+                : `Rampa segura: ${safeRampValue} frios/dia`}
             </span>
+
+            {governorMode === "free" && !isPermanentBan && (
+              <span
+                title={GOVERNOR_MODE_UI.free.description}
+                className="inline-flex items-center gap-1 rounded-md border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-100"
+              >
+                <Unlock className="w-3 h-3 shrink-0" />
+                Trava desativada · Livre
+              </span>
+            )}
+
+            {governorMode === "mature_s6" && !isPermanentBan && (
+              <span
+                title={GOVERNOR_MODE_UI.mature_s6.description}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200"
+              >
+                <ShieldCheck className="w-3 h-3 shrink-0" />
+                Liberado S6
+              </span>
+            )}
 
             {item.orphan && (
               <span className="inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-200">
@@ -906,6 +937,121 @@ export function ChipAutopilotRow({
           )}
         </div>
       </div>
+
+      {/* Controle direto do Modo do Governador (Automático / Maduro S6 / Livre) */}
+      {!item.orphan && onChangeGovernorMode && (
+        <div className={styles.governorControlRow}>
+          <div className={styles.governorControlHeader}>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[#edf2ee]">
+                {governorMode === "free" ? (
+                  <Unlock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                )}
+                <span>Disparo / Governador</span>
+              </div>
+              <p className="text-[11px] text-[#a5b1a8] leading-snug mt-0.5">
+                {GOVERNOR_MODE_UI[governorMode].description}
+              </p>
+            </div>
+
+            <div
+              role="group"
+              aria-label={`Modo do governador para ${instName}`}
+              className={styles.governorSegmentGroup}
+            >
+              {(["auto", "mature_s6", "free"] as const).map((modeKey) => {
+                const isSelected = governorMode === modeKey;
+                const isDisabled =
+                  metaBusy === "governor" ||
+                  (isPermanentBan && modeKey !== "auto");
+                const activeClass =
+                  isSelected && modeKey === "free"
+                    ? styles.governorSegmentActiveFree
+                    : isSelected && modeKey === "mature_s6"
+                      ? styles.governorSegmentActiveMature
+                      : isSelected
+                        ? styles.governorSegmentActiveAuto
+                        : undefined;
+                return (
+                  <button
+                    key={modeKey}
+                    type="button"
+                    aria-pressed={isSelected}
+                    disabled={isDisabled}
+                    title={
+                      isPermanentBan && modeKey !== "auto"
+                        ? "Reabilite o chip banido (D4) antes de alterar o modo de disparo."
+                        : GOVERNOR_MODE_UI[modeKey].description
+                    }
+                    onClick={async () => {
+                      if (modeKey === governorMode || metaBusy === "governor") return;
+                      if (modeKey === "free") {
+                        setConfirmFreeMode(true);
+                        return;
+                      }
+                      setConfirmFreeMode(false);
+                      setMetaBusy("governor");
+                      try {
+                        await onChangeGovernorMode(instName, modeKey);
+                      } finally {
+                        setMetaBusy(null);
+                      }
+                    }}
+                    className={cn(styles.governorSegmentBtn, activeClass)}
+                  >
+                    {GOVERNOR_MODE_UI[modeKey].label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {confirmFreeMode && governorMode !== "free" && !isPermanentBan && (
+            <div
+              role="region"
+              aria-label={`Confirmar modo livre para ${instName}`}
+              className={styles.governorConfirmInline}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <p className="text-xs text-[#edf2ee] leading-snug">
+                  Desativar trava anti-ban em <strong>{instName}</strong>? Libera
+                  disparos frios, follow-ups e prévias na hora (mantém apenas trava
+                  para chip banido D4 e colisão com MMZap).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={metaBusy === "governor"}
+                  onClick={async () => {
+                    setMetaBusy("governor");
+                    try {
+                      await onChangeGovernorMode(instName, "free");
+                      setConfirmFreeMode(false);
+                    } finally {
+                      setMetaBusy(null);
+                    }
+                  }}
+                  className={styles.governorConfirmBtn}
+                >
+                  {metaBusy === "governor" ? "Aplicando..." : "Confirmar modo livre"}
+                </button>
+                <button
+                  type="button"
+                  disabled={metaBusy === "governor"}
+                  onClick={() => setConfirmFreeMode(false)}
+                  className={styles.governorCancelBtn}
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Aviso VERMELHO para S1 Quarentena QR / D2 Reabilitação / D3 / D4 Banido (403) / Shadowban Suspeito */}
       {hasCriticalRedState && (

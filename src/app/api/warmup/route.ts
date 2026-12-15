@@ -19,6 +19,7 @@ import {
   recordMessageAck,
 } from "@/lib/warmup/chip-reputation-governor";
 import {
+  VALID_GOVERNOR_MODES,
   computeMetaTrustIndex,
   confirmPhoneCheckin,
   evaluateMetaFsmState,
@@ -26,6 +27,7 @@ import {
   loadMetaChipState,
   recordMetaTelemetryEvent,
   setChipCohort,
+  setChipGovernorMode,
   updatePreflightChecklist,
 } from "@/lib/warmup/meta-trust-engine";
 import { requireWarmupAdminAccess } from "@/lib/warmup/warmup-admin-guard";
@@ -64,6 +66,7 @@ import {
 import {
   STAGE_DEFAULTS,
   type ChipCohort,
+  type ChipGovernorMode,
   type PreflightChecklist,
   type WarmupConfig,
   type WarmupLog,
@@ -572,6 +575,8 @@ export async function GET(req: NextRequest) {
 
         metaStatePayload = {
           cohort: loadedMeta.cohort,
+          governorMode: loadedMeta.governorMode || "auto",
+          governorModeUpdatedAt: loadedMeta.governorModeUpdatedAt ?? null,
           fsmState: evalResult.currentState,
           recommendedState: evalResult.recommendedState,
           shouldTransition: evalResult.shouldTransition,
@@ -837,6 +842,102 @@ export async function POST(req: NextRequest) {
 
       const metaState = await setChipCohort(clientId, instanceName, cohortRaw as ChipCohort);
       return NextResponse.json({ success: true, metaState });
+    }
+
+    // Alteração de Modo do Governador por Chip (auto | mature_s6 | free)
+    if (body.action === "set_governor_mode") {
+      const instanceName = typeof body.instance_name === "string" ? body.instance_name.trim() : "";
+      if (!instanceName) {
+        return NextResponse.json(
+          { success: false, error: "instance_name é obrigatório" },
+          { status: 400 }
+        );
+      }
+      const modeRaw = typeof body.mode === "string" ? body.mode.trim() : "";
+      if (!VALID_GOVERNOR_MODES.has(modeRaw as ChipGovernorMode)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Modo inválido. Valores aceitos: auto, mature_s6 ou free.",
+          },
+          { status: 400 }
+        );
+      }
+      const ownership = await checkInstanceOwnership(clientId, instanceName);
+      if (!ownership.owned) {
+        return NextResponse.json(
+          { success: false, error: "Instância não pertence a este cliente" },
+          { status: 403 }
+        );
+      }
+
+      // Garante hidratação prévia do estado Meta-Aware considerando passaporte de banimentos
+      const phoneMemoryMap = await readPhoneMemoryMap(clientId).catch(
+        () => ({}) as Record<string, WarmupPhoneMemoryEntry>
+      );
+      const memKey = canonicalBrazilPhoneKey(ownership.config?.phone_number);
+      const passportEntry =
+        (memKey && phoneMemoryMap[memKey]) ||
+        Object.values(phoneMemoryMap).find((e) => e.lastInstanceName === instanceName) ||
+        null;
+
+      await loadMetaChipState(clientId, instanceName, {
+        config: ownership.config,
+        connectionStatus: ownership.connectionStatus,
+        banCount: passportEntry?.banCount || 0,
+        lastBanReason: passportEntry?.lastBanReason || null,
+      });
+
+      const mode = modeRaw as ChipGovernorMode;
+      const result = await setChipGovernorMode({
+        clientId,
+        instanceName,
+        mode,
+      });
+
+      if (!result.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: result.error || "Não foi possível alterar o modo do governador.",
+          },
+          { status: result.status || 409 }
+        );
+      }
+
+      const modeHumanLabel =
+        mode === "free"
+          ? "Livre (travas de estágio/cotas desativadas)"
+          : mode === "mature_s6"
+            ? "Maduro S6 (promovido para S6_VETERAN_STEADY mantendo proteção)"
+            : "Automático (regras S0→S6 Meta-Aware ativas)";
+
+      await logWarmupAction({
+        client_id: clientId,
+        sender_instance: instanceName,
+        receiver_instance: instanceName,
+        receiver_phone: ownership.config?.phone_number || null,
+        message_text: `Modo do Governador de ${instanceName} alterado para: ${modeHumanLabel}.`,
+        action_type: "system",
+        details: {
+          governor_mode_change: true,
+          previous_mode: result.previousMode,
+          mode,
+        },
+      }).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        mode: result.mode,
+        previousMode: result.previousMode,
+        metaState: result.metaState,
+        message:
+          mode === "free"
+            ? `${instanceName} liberado em Modo Livre (travas do aquecedor desativadas para disparos).`
+            : mode === "mature_s6"
+              ? `${instanceName} promovido para Veterano S6 com disparos frios liberados.`
+              : `${instanceName} voltou para o modo Automático (proteção S0→S6 ativa).`,
+      });
     }
 
     // Atualização do Checklist Pré-Voo (S0_PREFLIGHT -> S1_QR_QUARANTINE ao completar)

@@ -57,6 +57,7 @@ import {
   toMmzapSessionView,
   type AnchorContact,
   type ChipCohort,
+  type ChipGovernorMode,
   type ExternalDiagnostic,
   type GlobalSettings,
   type InstanceItem,
@@ -587,6 +588,36 @@ export default function AquecerChipsPage() {
       await loadData(true);
     } catch {
       toast.error("Erro de rede ao alterar perfil do chip.");
+    }
+  };
+
+  const handleChangeGovernorMode = async (
+    instanceName: string,
+    mode: ChipGovernorMode
+  ) => {
+    try {
+      const res = await fetch("/api/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_governor_mode",
+          instance_name: instanceName,
+          mode,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Falha ao alterar o modo do governador.");
+        return;
+      }
+      toast.success(json.message || `Modo do governador de ${instanceName} atualizado.`);
+      await loadData(true);
+    } catch {
+      toast.error("Erro de rede ao alterar o modo do governador.");
     }
   };
 
@@ -1802,6 +1833,7 @@ export default function AquecerChipsPage() {
                         onMmzapBrowserAction={handleMmzapBrowserAction}
                         onReleaseQuarantine={handleReleaseQuarantine}
                         onChangeCohort={handleChangeCohort}
+                        onChangeGovernorMode={handleChangeGovernorMode}
                         onConfirmPhoneCheckin={handleConfirmPhoneCheckin}
                         onRunCanaryProbe={handleRunCanaryProbe}
                         onOpenPreflight={(name) => {

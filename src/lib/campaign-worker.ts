@@ -1904,18 +1904,32 @@ export async function resolveHealthyCampaignChip(
           : modeHourlyCap;
       const ddd = extractBrazilDdd(row.phone_number || connPhoneByInstance.get(inst) || null);
 
-      // A7: Travas duras INVIOLÁVEIS mesmo quando bypassColdShield === true (cold_shield = false)
+      // A7: Travas físicas INVIOLÁVEIS mesmo quando bypassColdShield === true ou modo Livre
       if (isPermanentlyBanned) {
         return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "chip_retired_banned" };
+      }
+      if (isMmzapRunning) {
+        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "mmzap_running" };
+      }
+      if (metaMap?.[inst]?.governorMode === "free") {
+        return {
+          eligible: true,
+          policy: {
+            ...policy,
+            allowed: true,
+            dailyColdCap: Math.max(policy.dailyColdCap, 1000),
+            hourlyColdCap: Math.max(policy.hourlyColdCap, 200),
+          },
+          hourlyCount,
+          dailyCount,
+          ddd,
+        };
       }
       if (isQuarantined || row.meta_fsm_state === "D3_QUARANTINED") {
         return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "quarantined" };
       }
       if (isRehab) {
         return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "d2_rehab" };
-      }
-      if (isMmzapRunning) {
-        return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "mmzap_running" };
       }
       if (normalizedStage <= 1) {
         return { eligible: false, hardBlocked: true, policy, hourlyCount, dailyCount, ddd, reason: "nursery_stage_1" };
@@ -2005,6 +2019,9 @@ export async function resolveHealthyCampaignChip(
           reason: decision.reason || ev.reason || "governor_blocked",
           decision,
         };
+      }
+      if (decision.governorBypassed) {
+        return { allowed: true, hardBlocked: false, decision };
       }
       // Anti-"Degrau Mortal": limita disparo frio diário ao teto seguro dinâmico do governador
       if (
@@ -2113,7 +2130,13 @@ export async function resolveHealthyCampaignChip(
       .filter((r: any) => {
         if (!r?.instance_name) return false;
         if (r.enabled === false && r.purpose !== "outbound") return false;
-        if (!bypassColdShield && String(r.external_warmup_mode || "").toLowerCase() === "receive_only") return false;
+        if (
+          !bypassColdShield &&
+          metaMap?.[r.instance_name]?.governorMode !== "free" &&
+          String(r.external_warmup_mode || "").toLowerCase() === "receive_only"
+        ) {
+          return false;
+        }
         if (hasConnInventory && !openSet.has(r.instance_name)) return false;
         return true;
       })

@@ -2,6 +2,7 @@ import type { MmzapWorkerSessionStatus } from "@/lib/warmup/mmzap-browser-client
 import type {
   AnchorContact,
   ChipCohort,
+  ChipGovernorMode,
   ExternalWarmupMode,
   GovernorBudgetSnapshot,
   MetaFsmState,
@@ -15,6 +16,8 @@ import type {
   WarmupPurpose,
   WarmupStage,
 } from "@/lib/warmup/warmup-types";
+
+export type { ChipGovernorMode };
 
 export interface MmzapWorkerSessionView extends MmzapWorkerSessionStatus {
   sessionLoggedOut?: boolean;
@@ -51,6 +54,8 @@ export interface SafeColdCapEvaluation {
 
 export interface ChipMetaStateView {
   cohort: ChipCohort;
+  governorMode?: ChipGovernorMode;
+  governorModeUpdatedAt?: string | null;
   fsmState: MetaFsmState;
   recommendedState?: MetaFsmState;
   shouldTransition?: boolean;
@@ -167,6 +172,31 @@ export const COHORT_UI: Record<
     shortLabel: "Veterano",
     label: "Veterano (6+ meses)",
     hint: "24h estável pós-QR para liberar inbound e rampa em 3–7 dias.",
+  },
+};
+
+export const GOVERNOR_MODE_UI: Record<
+  ChipGovernorMode,
+  {
+    label: string;
+    shortLabel: string;
+    description: string;
+  }
+> = {
+  auto: {
+    label: "Automático",
+    shortLabel: "Automático (Anti-Ban)",
+    description: "Segue os estágios S0→S6 e quarentena automática para proteger números novos.",
+  },
+  mature_s6: {
+    label: "Maduro (S6)",
+    shortLabel: "Maduro S6",
+    description: "Promove na hora para Veterano S6 (Fase 4), liberando disparos com proteção de ritmo.",
+  },
+  free: {
+    label: "Livre",
+    shortLabel: "Modo Livre",
+    description: "Desativa travas de estágio e cotas do aquecedor para disparos livres neste chip.",
   },
 };
 
@@ -292,6 +322,24 @@ export function computeChipColdReadiness(
         isMaturing: false,
         pillLabel: "Offline · 0 frios/dia",
         detailLabel: "Reconecte o chip no WhatsApp para liberar a cota de prospecção.",
+        daysActive,
+        stage,
+        healthScore,
+      };
+    }
+
+    if (meta.governorMode === "free") {
+      const freeCap = Math.max(meta.coldCap?.safeDailyColdCap || 0, 60);
+      return {
+        safeDailyCold: freeCap,
+        baseDailyCold: freeCap,
+        tier: "veteran",
+        isConnected: true,
+        isEligibleForCold: true,
+        isMaturing: false,
+        pillLabel: "Modo livre · Sem trava",
+        detailLabel:
+          "Travas do aquecedor desativadas manualmente para este chip (mantém apenas proteção contra ban D4 e colisão MMZap).",
         daysActive,
         stage,
         healthScore,

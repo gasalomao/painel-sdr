@@ -65,6 +65,7 @@ export interface CanDispatchDecision {
   mti: number;
   safeDailyColdCapacity: number;
   hardBlocked: boolean;
+  governorBypassed?: boolean;
   budget: GovernorBudgetSnapshot;
 }
 
@@ -661,18 +662,38 @@ export async function canDispatchOnInstance(
     return deny("Chip aposentado por banimento permanente (D4_RETIRED_BANNED).", true);
   }
 
-  // 2. Trava dura inviolável: D3 Quarentena Total ou is_quarantined ativo
+  // 2. Trava dura inviolável: MMZap Browser rodando (evita colisão dupla sessão Evolution + Chromium)
+  if (cfg?.mmzap_browser_status === "running") {
+    return deny("Sessão MMZap Browser ativa no chip (exclusão mútua estrita).", true);
+  }
+
+  // Modo Livre manual por chip: libera estágio, quarentena/rehab e cotas, mantendo apenas D4 e exclusão mútua MMZap
+  if (metaState.governorMode === "free") {
+    return {
+      allowed: true,
+      reason: null,
+      fsmState,
+      mti: mtiBreakdown.total,
+      safeDailyColdCapacity: Math.max(budget.safeDailyColdCapacity, 1000),
+      hardBlocked: false,
+      governorBypassed: true,
+      budget: {
+        ...budget,
+        coldCap: Math.max(budget.coldCap, 1000),
+        followupCap: Math.max(budget.followupCap, 1000),
+        hourlyCap: 0,
+        safeDailyColdCapacity: Math.max(budget.safeDailyColdCapacity, 1000),
+      },
+    };
+  }
+
+  // 3. Trava dura inviolável: D3 Quarentena Total ou is_quarantined ativo
   const quarantineActive = Boolean(
     cfg?.is_quarantined &&
       (!cfg.quarantine_until || new Date(cfg.quarantine_until).getTime() > nowMs)
   );
   if (fsmState === "D3_QUARANTINED" || quarantineActive) {
     return deny("Chip em quarentena total (D3_QUARANTINED).", true);
-  }
-
-  // 3. Trava dura inviolável: MMZap Browser rodando (evita colisão dupla sessão Evolution + Chromium)
-  if (cfg?.mmzap_browser_status === "running") {
-    return deny("Sessão MMZap Browser ativa no chip (exclusão mútua estrita).", true);
   }
 
   // 4. Trava dura inviolável: D2 Rehab só permite inbound_reply e anchor_reply
@@ -702,7 +723,7 @@ export async function canDispatchOnInstance(
   if (kind === "cold") {
     if (fsmState !== "S5_OUTBOUND_RAMP" && fsmState !== "S6_VETERAN_STEADY") {
       return deny(
-        `Disparo frio bloqueado: estágio atual (${fsmState}) é inferior a S5_OUTBOUND_RAMP (trava inviolável).`,
+        `Disparo frio bloqueado: estágio atual (${fsmState}) é inferior a S5_OUTBOUND_RAMP (trava inviolável). Para liberar este número agora, acesse Aquecer Chips e altere o Modo do Governador.`,
         true
       );
     }
@@ -886,7 +907,13 @@ export async function reserveOutboundSlot(
   const freshHourlyUsed = (record.hourlyTimestamps || []).filter((ts) => nowMs - ts < 3_600_000).length;
 
   // Revalida cotas após adquirir mutex distribuído (impede corrida entre web e autonomous-site-worker)
-  if (kind === "cold" && !bypassColdShield && decision.budget.coldCap > 0 && record.coldUsed >= decision.budget.coldCap) {
+  if (
+    !decision.governorBypassed &&
+    kind === "cold" &&
+    !bypassColdShield &&
+    decision.budget.coldCap > 0 &&
+    record.coldUsed >= decision.budget.coldCap
+  ) {
     releaseDistributedAndLocal();
     return {
       granted: false,
@@ -898,6 +925,7 @@ export async function reserveOutboundSlot(
     };
   }
   if (
+    !decision.governorBypassed &&
     kind === "followup" &&
     decision.budget.followupCap > 0 &&
     record.followupUsed >= decision.budget.followupCap
@@ -912,7 +940,12 @@ export async function reserveOutboundSlot(
       budget: { ...decision.budget, followupUsed: record.followupUsed, hourlyUsed: freshHourlyUsed },
     };
   }
-  if (!exemptFromHourlyBucket && decision.budget.hourlyCap > 0 && freshHourlyUsed >= decision.budget.hourlyCap) {
+  if (
+    !decision.governorBypassed &&
+    !exemptFromHourlyBucket &&
+    decision.budget.hourlyCap > 0 &&
+    freshHourlyUsed >= decision.budget.hourlyCap
+  ) {
     releaseDistributedAndLocal();
     return {
       granted: false,

@@ -3,6 +3,7 @@ export type WarmupPurpose = "contingency" | "inbound" | "outbound";
 export type WarmupCareerMode = "maturing" | "production_light" | "maintenance" | "rehab";
 export type ExternalWarmupMode = "off" | "receive_only" | "hybrid_quarantine";
 export type ChipCohort = "virgin" | "warm_existing" | "veteran";
+export type ChipGovernorMode = "auto" | "mature_s6" | "free";
 export type MetaFsmState =
   | "S0_PREFLIGHT"
   | "S1_QR_QUARANTINE"

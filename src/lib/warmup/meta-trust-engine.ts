@@ -15,12 +15,19 @@
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import type {
   ChipCohort,
+  ChipGovernorMode,
   MetaFsmState,
   MetaTrustBreakdown,
   PreflightChecklist,
   WarmupConfig,
   WarmupStage,
 } from "./warmup-types";
+
+export const VALID_GOVERNOR_MODES = new Set<ChipGovernorMode>([
+  "auto",
+  "mature_s6",
+  "free",
+]);
 
 export const META_STATE_SETTINGS_PREFIX = "meta_warmup_state:";
 export const OUTBOUND_RAMP_STEPS = [5, 10, 18, 28, 40, 60] as const;
@@ -44,6 +51,8 @@ export type DefenseMetaState =
 export interface MetaChipState {
   instanceName: string;
   cohort: ChipCohort;
+  governorMode?: ChipGovernorMode;
+  governorModeUpdatedAt?: string | null;
   fsmState: MetaFsmState;
   previousProgressionState: Exclude<MetaFsmState, DefenseMetaState>;
   fsmEnteredAt: string;
@@ -1577,6 +1586,146 @@ export async function setChipCohort(
     updatedAt: nowIso,
   };
   return saveMetaChipState(clientId, instanceName, next);
+}
+
+export interface SetChipGovernorModeResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  previousMode: ChipGovernorMode;
+  mode: ChipGovernorMode;
+  metaState?: MetaChipState;
+}
+
+async function syncMatureS6WarmupConfigBestEffort(
+  clientId: string,
+  instanceName: string,
+  nowIso: string
+): Promise<void> {
+  try {
+    let existingDays = 0;
+    try {
+      const { data: curRow } = await supabaseAdmin
+        .from("whatsapp_warmup_configs")
+        .select("days_active")
+        .eq("client_id", clientId)
+        .eq("instance_name", instanceName)
+        .maybeSingle();
+      existingDays = Math.max(0, Number((curRow as { days_active?: number } | null)?.days_active || 0));
+    } catch {
+      existingDays = 0;
+    }
+
+    const nextDays = Math.max(existingDays, 21);
+    const fullPayload: Record<string, unknown> = {
+      stage: 4,
+      days_active: nextDays,
+      is_quarantined: false,
+      quarantine_reason: null,
+      quarantine_until: null,
+      career_mode: "production_light",
+      rehab_until: null,
+      cold_outreach_locked_until: null,
+      cohort: "veteran",
+      meta_fsm_state: "S6_VETERAN_STEADY",
+      outbound_ramp_step: 4,
+      updated_at: nowIso,
+    };
+
+    const { error } = await supabaseAdmin
+      .from("whatsapp_warmup_configs")
+      .update(fullPayload)
+      .eq("client_id", clientId)
+      .eq("instance_name", instanceName);
+
+    if (error) {
+      const code = String((error as { code?: string }).code || "");
+      if (code === "PGRST204" || code === "42703") {
+        await supabaseAdmin
+          .from("whatsapp_warmup_configs")
+          .update({
+            stage: 4,
+            days_active: nextDays,
+            is_quarantined: false,
+            quarantine_reason: null,
+            quarantine_until: null,
+            updated_at: nowIso,
+          })
+          .eq("client_id", clientId)
+          .eq("instance_name", instanceName);
+      }
+    }
+  } catch {
+    /* persistência best-effort */
+  }
+}
+
+/**
+ * Alterna o modo operacional do Governador Anti-Ban por instância (`auto` | `mature_s6` | `free`).
+ * - `auto`: fluxo completo Meta-Aware (S0 -> S6).
+ * - `mature_s6`: promove imediatamente para S6_VETERAN_STEADY (Fase 4, 21+ dias) mantendo proteção do governador.
+ * - `free`: desativa travas de estágio/cotas no governador preservando apenas proteção D4 banido e mutex/colisão MMZap.
+ */
+export async function setChipGovernorMode(params: {
+  clientId: string;
+  instanceName: string;
+  mode: ChipGovernorMode;
+  nowIso?: string;
+}): Promise<SetChipGovernorModeResult> {
+  const { clientId, instanceName, mode, nowIso = new Date().toISOString() } = params;
+  const current = await loadMetaChipState(clientId, instanceName);
+  const previousMode: ChipGovernorMode = current.governorMode || "auto";
+
+  if ((current.permanentlyBanned || current.fsmState === "D4_RETIRED_BANNED") && mode !== "auto") {
+    return {
+      ok: false,
+      status: 409,
+      previousMode,
+      mode,
+      error:
+        "Chip banido permanentemente (D4_RETIRED_BANNED). Use primeiro 'Reabilitar chip banido' confirmando o desbanimento na Meta.",
+    };
+  }
+
+  if (mode === "mature_s6") {
+    const promoted = await saveMetaChipState(clientId, instanceName, {
+      ...current,
+      governorMode: "mature_s6",
+      governorModeUpdatedAt: nowIso,
+      cohort: "veteran",
+      fsmState: "S6_VETERAN_STEADY",
+      previousProgressionState: "S6_VETERAN_STEADY",
+      fsmEnteredAt: nowIso,
+      preflight: createDefaultPreflightChecklist(true, nowIso),
+      outboundRampStep: Math.max(current.outboundRampStep || 0, 4),
+      outboundRampStepSince: current.outboundRampStepSince || nowIso,
+      validDaysActive: Math.max(current.validDaysActive || 0, 21),
+      defenseUntil: null,
+      defenseReason: null,
+      updatedAt: nowIso,
+    });
+    await syncMatureS6WarmupConfigBestEffort(clientId, instanceName, nowIso);
+    return {
+      ok: true,
+      previousMode,
+      mode,
+      metaState: promoted,
+    };
+  }
+
+  const next = await saveMetaChipState(clientId, instanceName, {
+    ...current,
+    governorMode: mode,
+    governorModeUpdatedAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  return {
+    ok: true,
+    previousMode,
+    mode,
+    metaState: next,
+  };
 }
 
 export async function updatePreflightChecklist(
