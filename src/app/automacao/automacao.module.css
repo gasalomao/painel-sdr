@@ -42,6 +42,11 @@
 .page .dangerAction:hover { background: #422a30; color: #ffd3da; }
 .page .pauseAction { color: #f4d68e; border-color: #645735; }
 .page .startAction { color: #9ce9bc; border-color: #35634a; }
+.page .advanceAction { color: #9ce9bc; background: #1b2c22; border-color: #355844; font-variant-numeric: tabular-nums; transition: background-color 160ms ease-out, border-color 160ms ease-out, color 160ms ease-out; }
+.page .advanceAction:hover:not(:disabled) { background: #243d30; border-color: #4e7c62; color: #c9f7dc; }
+.page .advanceAction[data-prominent='true'] { background: #223b2c; border-color: #559270; color: #c7f7db; }
+.page .advanceAction[data-prominent='true']:hover:not(:disabled) { background: #2a4a37; border-color: #6ee7b7; color: #e2fcef; }
+.page .advanceAction:disabled { opacity: .55; cursor: not-allowed; }
 .overview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 20px 0; margin-bottom: 30px; border-block: 1px solid #303a32; }
 .overview > div { display: flex; flex-direction: column; gap: 10px; padding: 0 24px; border-right: 1px solid #303a32; }
 .overview > div:first-child { padding-left: 0; }
@@ -221,8 +226,11 @@
 .automationIdentity strong { display: block; font-size: 15px; line-height: 1.5; font-weight: 600; overflow-wrap: anywhere; }
 .automationIdentity > span { display: block; margin-top: 5px; color: #a5b1a8; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .automationIdentity b { color: #c2ddcc; font-weight: 500; font-variant-numeric: tabular-nums; }
+.originalGoalNote { color: #94a398; font-variant-numeric: tabular-nums; }
 .automationActions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.statusGroup { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .status { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid #465148; border-radius: 6px; background: #252d27; color: #c0c8c2; font-size: 11px; line-height: 1.5; }
+.territoryBadge { display: inline-flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid #645735; border-radius: 6px; background: #2c2415; color: #f4d68e; font-size: 11px; line-height: 1.5; }
 .status[data-phase='scraping'], .status[data-phase='dispatching'] { color: #a6c7f4; background: #202f43; border-color: #3e5574; }
 .status[data-phase='following'] { color: #d1b9f2; background: #31253e; border-color: #5f4977; }
 .status[data-phase='done'] { color: #9ce9bc; background: #1e3829; border-color: #35634a; }
@@ -235,6 +243,24 @@
 .stat p:last-child { margin-top: 4px; font-size: 12px; line-height: 1.6; color: #edf2ee; overflow-wrap: anywhere; }
 .intelligenceBatch { border-block: 1px solid #303a32; padding: 18px 0; }
 .intelligenceBatch > * + * { margin-top: 10px; }
+.territoryBanner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 16px; border: 1px solid #645735; border-radius: 8px; background: #231e14; color: #f4d68e; }
+.territoryBannerCopy { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 220px; }
+.territoryBannerCopy > svg { color: #f4d68e; flex-shrink: 0; margin-top: 2px; }
+.territoryBannerTitle { font-size: 13px; font-weight: 600; line-height: 1.45; color: #f4d68e; }
+.territoryBannerDesc { margin-top: 4px; max-width: 65ch; font-size: 12px; line-height: 1.65; color: #dfd2b1; font-variant-numeric: tabular-nums; }
+.dialogBackdrop { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(8, 12, 9, 0.78); }
+.dialogPanel { width: 100%; max-width: 480px; max-height: calc(100dvh - 32px); overflow-y: auto; border: 1px solid #3a4c40; border-radius: 12px; background: #181d19; color: #edf2ee; scrollbar-width: thin; scrollbar-color: #526356 #181d19; }
+.dialogHeader { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 20px 22px 16px; border-bottom: 1px solid #303a32; }
+.dialogTitle { font-size: 17px; font-weight: 600; line-height: 1.4; letter-spacing: -.02em; color: #edf2ee; text-wrap: balance; }
+.dialogBody { padding: 18px 22px 20px; display: flex; flex-direction: column; gap: 16px; }
+.dialogSummary { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid #2d3830; border-radius: 8px; background: #111813; }
+.dialogSummary > div { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; font-size: 13px; line-height: 1.5; }
+.dialogSummary dt { color: #a5b1a8; flex-shrink: 0; }
+.dialogSummary dd { color: #edf2ee; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dialogSummary .dialogSummaryHighlight { color: #9ce9bc; }
+.dialogDesc { max-width: 65ch; font-size: 13px; line-height: 1.65; color: #a5b1a8; }
+.dialogError { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid #794650; border-radius: 8px; background: #321d22; color: #f5bcc6; font-size: 12px; line-height: 1.55; }
+.dialogFooter { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; padding: 16px 22px; border-top: 1px solid #303a32; background: #151c17; }
 .empty { display: flex; flex-direction: column; align-items: center; gap: 18px; padding: 52px 24px; border: 1px dashed #3b483e; border-radius: 12px; background: #151c17; text-align: center; }
 .empty > svg { color: #9ce9bc; }
 .empty h3 { font-size: 21px; line-height: 1.5; font-weight: 600; letter-spacing: -.02em; }
@@ -300,9 +326,19 @@
   .automationContent { padding: 16px; }
   .automationToggle { min-width: 0; width: 100%; flex-basis: 100%; }
   .automationActions { display: grid; grid-template-columns: minmax(0, 1fr) 44px 44px; width: 100%; gap: 6px; }
-  .automationActions .status { grid-column: 1 / -1; justify-self: start; margin-bottom: 4px; }
+  .automationActions .statusGroup { grid-column: 1 / -1; justify-self: start; margin-bottom: 4px; }
+  .page .automationActions .advanceAction { grid-column: 1 / -1; width: 100%; min-height: 44px; font-size: 12.5px; padding-inline: 12px; }
   .page .automationActions .secondaryAction { min-height: 44px; font-size: 12px; padding-inline: 8px; }
   .page .automationActions .iconAction { width: 44px; min-height: 44px; padding-inline: 10px; }
+  .territoryBanner { padding: 14px; }
+  .territoryBannerCopy { min-width: 0; width: 100%; }
+  .territoryBanner > button { width: 100%; min-height: 44px; }
+  .dialogHeader { padding: 18px 16px 14px; }
+  .dialogBody { padding: 16px; }
+  .dialogSummary > div { flex-direction: column; gap: 2px; }
+  .dialogSummary dd { text-align: left; }
+  .dialogFooter { padding: 14px 16px; flex-direction: column-reverse; align-items: stretch; }
+  .dialogFooter > button { width: 100%; min-height: 44px; }
   .empty { padding: 36px 18px; }
   .empty h3 { font-size: 19px; }
   .emptyFlow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); text-align: left; }

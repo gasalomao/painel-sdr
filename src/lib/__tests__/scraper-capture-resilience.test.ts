@@ -34,6 +34,8 @@ let closeBrowser: () => Promise<void>;
 let failNavigation: boolean;
 let noFeed: boolean;
 let explicitEmpty: boolean;
+let feedReachedEnd: boolean;
+let sleepDelays: number[];
 let searchTerms: string[];
 let detailVisits: string[];
 let rejectWithWebsite: boolean;
@@ -105,7 +107,7 @@ beforeEach(() => {
   mocks.markMemory.mockReset().mockResolvedValue(true);
   mocks.expand.mockReset().mockReturnValue([]);
   insertError = false; checkpointError = false; duplicateError = false; failNavigation = false; noFeed = false;
-  singlePlaceMock = null; explicitEmpty = true;
+  singlePlaceMock = null; explicitEmpty = true; feedReachedEnd = true; sleepDelays = [];
   afterInsert = undefined;
   closeBrowser = async () => {};
   mocks.from.mockReset().mockImplementation(query);
@@ -117,7 +119,9 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   const realTimeout = globalThis.setTimeout;
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback, delay, ...args) => {
-    return realTimeout(callback, /at sleep \([^\n]*scraper-engine\.ts:/.test(new Error().stack || "") ? 0 : delay, ...args);
+    const fromSleep = /at sleep \([^\n]*scraper-engine\.ts:/.test(new Error().stack || "");
+    if (fromSleep && typeof delay === "number") sleepDelays.push(delay);
+    return realTimeout(callback, fromSleep ? 0 : delay, ...args);
   }) as typeof setTimeout);
   mocks.launch.mockImplementation(async () => ({
     newPage: async () => {
@@ -133,7 +137,7 @@ beforeEach(() => {
         if (source.includes("const leadName") || typeof arg === "string" && places.includes(arg)) return { name: arg, fullAddress: "Rua Offline, 1", categories: "Dentista", averageRating: "4.9", reviewCount: "100", reviewCountSources: ["100 avaliações"], website: "" };
         if (source.includes("const items = Array.from(document.querySelectorAll(\".Nv2PK\"))")) return places.map(name => ({ name, url: `https://www.google.com/maps/place/${name}` }));
         if (source.includes("const redesAdicionais")) return { phone: `(11) 99999-${String(places.indexOf(detailName)).padStart(4, "0")}`, website: rejectWithWebsite ? "https://offline.test" : "", instagram: "", facebook: "", instagramLinks: [], reviews: Array.from({ length: 50 }, () => ({ texto: "offline" })), businessDetails: { about: "Preservar detalhes" }, reviewCountSources: ["100 avaliações"], placeId: "", mapsUrl: "" };
-        if (source.includes("Você chegou ao final")) return true;
+        if (source.includes("Você chegou ao final")) return feedReachedEnd;
         if (/nenhum resultado|no results/i.test(source)) return noFeed && explicitEmpty;
         return undefined;
       },
@@ -448,6 +452,110 @@ describe("descoberta recuperável e memória por nicho", () => {
     await run({ mode: "batch", webhookEnabled: true, webhookUrl: "https://offline.test" });
     expect(getLeads(clientId).count).toBe(0);
     expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it("turboMode sem fim real do feed faz espera progressiva, avança região e NÃO bloqueia por 7 dias em markSearchExhausted", async () => {
+    seed(0, 5);
+    feedReachedEnd = false;
+    places = ["lead-turbo-1"];
+    await run({ ...autoOpts, maxLeads: 5, turboMode: true });
+    expect(automation().scraped_count).toBe(1);
+    expect(mocks.markMemory).not.toHaveBeenCalled();
+    expect(sleepDelays).toEqual(expect.arrayContaining([900, 1600, 2500]));
+    expect(searchTerms).toContain("dentista perto de Offline");
+    expect(
+      tables.automation_logs.some(log =>
+        String(log.message).includes("sem bloquear por 7 dias"),
+      ),
+    ).toBe(true);
+  });
+
+  it("escala em camadas ordenadas: mesmo UF -> fallback de bairros do UF -> proximidade -> anéis cross-UF (até 400 km)", async () => {
+    seed(0, 5);
+    noFeed = true;
+    const { getStateNeighborhoodExpansionQueries } = await vi.importActual<typeof import("@/lib/geo-regions")>("@/lib/geo-regions");
+    const allEsNeighborhoods = getStateNeighborhoodExpansionQueries(["Espirito Santo"], undefined, undefined, 50);
+    // Mantém só 1 bairro elegível no ES para testar a transição completa de camadas dentro do orçamento de 20 buscas
+    const keepNeighborhood = allEsNeighborhoods[0];
+    const exhaustedNeighborhoodKeys = allEsNeighborhoods
+      .slice(1)
+      .map(b => `locacao:${b}`);
+    mocks.loadMemory.mockResolvedValue(new Set(exhaustedNeighborhoodKeys));
+    mocks.expand.mockImplementation(
+      ({ alreadySearched, allowCrossUf, maxDistanceKm }: { alreadySearched: Set<string>; allowCrossUf?: boolean; maxDistanceKm?: number }) => {
+        if (allowCrossUf) {
+          expect(maxDistanceKm).toBe(400);
+          return alreadySearched.has("aimores mg") ? [] : ["Aimorés - MG"];
+        }
+        return alreadySearched.has("vitoria es") ? [] : ["Vitória - ES"];
+      },
+    );
+
+    await run({ ...autoOpts, niches: ["locacao"], regions: ["Espirito Santo"], maxLeads: 5, mode: "batch" });
+
+    expect(searchTerms).toEqual([
+      "locacao Espirito Santo",
+      "locacao Vitória - ES",
+      `locacao ${keepNeighborhood}`,
+      "locacao perto de Espirito Santo",
+      "locacao Aimorés - MG",
+    ]);
+    expect(
+      tables.automation_logs.some(log =>
+        String(log.message).includes("cidades do estado esgotadas; expandindo em anéis ao redor (até 400 km): Aimorés - MG"),
+      ),
+    ).toBe(true);
+  });
+
+  it("grava territory_exhausted sem _captureRetryAt e notifica onComplete quando todas as camadas têm 0 buscas elegíveis", async () => {
+    seed(24, 30);
+    mocks.loadMemory.mockResolvedValue(new Set([
+      "dentista:Offline",
+      "dentista:Vizinha - SP",
+      "dentista:perto de Offline",
+      "dentista:Aimorés - MG",
+    ]));
+    mocks.expand.mockImplementation(
+      ({ alreadySearched, allowCrossUf }: { alreadySearched: Set<string>; allowCrossUf?: boolean }) => {
+        if (allowCrossUf) return alreadySearched.has("aimores mg") ? [] : ["Aimorés - MG"];
+        return alreadySearched.has("vizinha sp") ? [] : ["Vizinha - SP"];
+      },
+    );
+    const completed = vi.fn();
+
+    await run({ ...autoOpts, maxLeads: 6, onComplete: completed });
+
+    expect(searchTerms).toEqual([]);
+    expect(automation().scraped_count).toBe(24);
+    expect(filters()).toMatchObject({
+      _captureAttemptId: null,
+      _captureLeaseUntil: null,
+      _captureLastOutcome: "territory_exhausted",
+      _captureTerritoryExhaustedAt: expect.any(String),
+      _captureRetryAt: null,
+      _scrapeFinishedAt: null,
+    });
+    expect(completed).toHaveBeenCalledWith(expect.objectContaining({
+      goalReached: false,
+      totalLeads: 0,
+      territoryExhausted: true,
+    }));
+  });
+
+  it("captura manual com território esgotado (0 buscas elegíveis) não faz retries inúteis e sinaliza territoryExhausted", async () => {
+    mocks.loadMemory.mockResolvedValue(new Set(["dentista:Offline", "dentista:perto de Offline"]));
+    mocks.expand.mockReturnValue([]);
+    const completed = vi.fn();
+
+    await run({ maxLeads: 5, onComplete: completed });
+
+    expect(searchTerms).toEqual([]);
+    expect(mocks.launch).toHaveBeenCalledOnce();
+    expect(completed).toHaveBeenCalledWith(expect.objectContaining({
+      goalReached: false,
+      totalLeads: 0,
+      territoryExhausted: true,
+    }));
   });
 });
 

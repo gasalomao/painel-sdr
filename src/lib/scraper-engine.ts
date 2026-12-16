@@ -17,7 +17,7 @@ import { readCaptureIds, readRejectedCaptureIds, updateAutomationCapture, type A
 import { getEvolutionConfig } from "@/lib/evolution";
 import { summarizeReviewsForLead } from "@/lib/reviews-ai";
 import { extractLocation } from "@/lib/lead-intelligence";
-import { isValidCityName, ufFromCep, computeExpansionCandidates, getNeighborhoodExpansionQueries, proximitySearchTerm, normRegionName } from "@/lib/geo-regions";
+import { isValidCityName, ufFromCep, computeExpansionCandidates, getStateNeighborhoodExpansionQueries, proximitySearchTerm, normRegionName } from "@/lib/geo-regions";
 import { fetchPublicHttpUrl } from "@/lib/safe-url";
 import { extractGoogleReviewCount, parseGoogleReviewCount, parseMinReviews, reviewCountFilterReason } from "@/lib/scraper-review-count";
 import {
@@ -242,7 +242,7 @@ export interface ScraperSettings {
   /** Run de REPOSIÇÃO (automation-worker): usa o mesmo checkpoint, excluindo IDs rejeitados da meta. */
   topup?: boolean;
   /** Callback opcional chamado no encerramento do run (sucesso ou déficit) */
-  onComplete?: (result: { goalReached: boolean; totalLeads: number; error?: string }) => void;
+  onComplete?: (result: { goalReached: boolean; totalLeads: number; error?: string; territoryExhausted?: boolean }) => void;
 }
 
 type CaptureSearchCursor = { key: string; seenURLs: string[] };
@@ -1100,6 +1100,8 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let heartbeatPending: Promise<void> | undefined;
   let transientDetailError = false;
+  let queriesExecuted = 0;
+  let enteredQueueLoop = false;
   try {
     if (!await checkpointCapture(run)) return;
     if (!run.keepRunning || !isCurrentRun()) return;
@@ -1330,9 +1332,9 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
     // ponytail: limita custo por tentativa, não o alcance geográfico; memória durável avança no retry.
     const queryBudget = 20;
     const attemptDeadline = Date.now() + 20 * 60_000;
-    let queriesExecuted = 0;
     // Semeadura de proximidade (expansão universal pra lugar não mapeado): 1x por região por run.
     const proximitySeededRegions = new Set<string>();
+    enteredQueueLoop = true;
 
     outer: for (let i = 0; i < queue.length; i++) {
       if (!run.keepRunning || !isCurrentRun()) {
@@ -1529,9 +1531,15 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
         if (hasFeed) {
           await page.evaluate(() => {
             const feed = document.querySelector('[role="feed"]');
-            if (feed) feed.scrollBy(0, 1000);
+            if (feed) {
+              feed.scrollTop = feed.scrollHeight;
+              feed.scrollBy(0, 1000);
+            }
           });
-          await sleep(settings.turboMode && previousCardsInDom > 0 ? 900 : 2000);
+          const scrollWaitMs = settings.turboMode && previousCardsInDom > 0
+            ? (emptyScrolls === 0 ? 900 : emptyScrolls <= 2 ? 1600 : 2500)
+            : 2000;
+          await sleep(scrollWaitMs);
 
           newLeads = await page.evaluate(() => {
             const items = Array.from(document.querySelectorAll(".Nv2PK"));
@@ -3327,10 +3335,13 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
             const madeProgress = extractedPlaces.size > previousExtractedSize || newLeads.length > previousCardsInDom;
             emptyScrolls = madeProgress ? 0 : emptyScrolls + 1;
             previousCardsInDom = newLeads.length;
-            if (settings.turboMode && emptyScrolls >= 5 && extractedPlaces.size > 0) {
-              explicitlyExhausted = true;
+            if (settings.turboMode && emptyScrolls >= 6 && extractedPlaces.size > 0) {
               scrolling = false;
-              sendRunLog(run, `Fim natural dos resultados em "${searchTerm}" (${extractedPlaces.size} verificados).`, "info");
+              sendRunLog(
+                run,
+                `Scroll sem novos cartões em "${searchTerm}" (${extractedPlaces.size} verificados no modo turbo); seguindo para próximas regiões sem bloquear por 7 dias.`,
+                "info",
+              );
             } else if (emptyScrolls >= 10) {
               throw new Error(`Resultados sem progresso para "${searchTerm}"; retomar após espera.`);
             }
@@ -3364,77 +3375,133 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
 
       // ─── PONTO DE EXPANSÃO ───
       // Roda SÓ na última busca da fila: se ainda falta lead pro limite e
-      // há orçamento nesta tentativa, aprofunda por bairros (quando habilitado)
-      // antes de expandir o nicho nas cidades vizinhas reais.
+      // há orçamento nesta tentativa, escala em camadas ordenadas:
+      // (1) bairros (se expandNeighborhoods ativo),
+      // (2) cidades do mesmo UF (incluindo capital quando origem é estado),
+      // (3) fallback automático de bairros das cidades principais da região/UF,
+      // (4) semeadura de proximidade ("perto de <region>"),
+      // (5) anéis reais ao redor fora do UF (até 400 km).
       if (
         i === queue.length - 1 &&
         maxLeads > 0 &&
         leadsStore.length < maxLeads &&
+        !reachedLimit() &&
         run.keepRunning &&
         queriesExecuted < queryBudget
       ) {
-        const additions: { niche: string; region: string }[] = [];
-        let expansionKind: "bairros" | "cidades" = "cidades";
+        const trimmedNiches = niches.map(value => value.trim());
+        const additions: { niche: string; region: string; proximity?: boolean }[] = [];
+        let expansionKind: "bairros" | "cidades" | "bairros_fallback" | "proximidade" | "cross_uf" = "cidades";
 
-        if (settings.expandNeighborhoods) {
-          for (const niche of niches.map(value => value.trim())) {
+        const collectNeighborhoodAdditions = (limitPerNiche: number): boolean => {
+          let addedAny = false;
+          for (const niche of trimmedNiches) {
             const searchedRegions = searchedByNiche.get(niche)!;
-            for (const originRegion of regions) {
-              const bairros = getNeighborhoodExpansionQueries(originRegion, neighborhoodCounts, searchedRegions, 4);
+            let addedForNiche = 0;
+            for (let scanned = 0; scanned < 200 && addedForNiche < limitPerNiche; scanned += limitPerNiche) {
+              const bairros = getStateNeighborhoodExpansionQueries(
+                regions,
+                neighborhoodCounts,
+                searchedRegions,
+                limitPerNiche,
+              );
+              if (!bairros.length) break;
               for (const region of bairros) {
                 searchedRegions.add(norm(region));
                 if (exhaustedSearches.has(makeSearchKey(niche, region, effectiveFilters))) continue;
                 additions.push({ niche, region });
+                addedForNiche++;
+                addedAny = true;
+                if (addedForNiche >= limitPerNiche) break;
               }
             }
           }
-          if (additions.length > 0) expansionKind = "bairros";
-        }
+          return addedAny;
+        };
 
-        if (additions.length === 0) {
-          for (const niche of niches.map(value => value.trim())) {
+        const collectCityAdditions = (allowCrossUf: boolean): boolean => {
+          let addedAny = false;
+          for (const niche of trimmedNiches) {
             const searchedRegions = searchedByNiche.get(niche)!;
             // Sempre usa a origem, nunca a última cidade expandida (evita deriva geográfica).
             for (let scanned = 0; scanned < 6000; scanned += 5) {
-              const candidates = computeExpansionCandidates({ regions, cityCounts, alreadySearched: searchedRegions, limit: 5 });
+              const batchSize = scanned === 0 ? 5 : 25;
+              const candidates = computeExpansionCandidates(
+                allowCrossUf
+                  ? { regions, cityCounts, alreadySearched: searchedRegions, limit: batchSize, allowCrossUf: true, maxDistanceKm: 400 }
+                  : { regions, cityCounts, alreadySearched: searchedRegions, limit: batchSize },
+              );
               if (!candidates.length) break;
-              let added = false;
+              let addedCount = 0;
               for (const region of candidates) {
                 searchedRegions.add(norm(region));
                 if (exhaustedSearches.has(makeSearchKey(niche, region, effectiveFilters))) continue;
                 additions.push({ niche, region });
-                added = true;
+                addedCount++;
+                addedAny = true;
+                if (addedCount >= 5) break;
               }
-              if (added) break;
+              if (addedCount > 0) break;
             }
           }
+          return addedAny;
+        };
+
+        // Camada (1): bairros quando expandNeighborhoods está ativo
+        if (settings.expandNeighborhoods && collectNeighborhoodAdditions(4)) {
+          expansionKind = "bairros";
         }
-        if (additions.length > 0) {
-          queue.push(...additions);
-          sendRunLog(
-            run,
-            `🧭 ${leadsStore.length}/${maxLeads} leads — ${expansionKind === "bairros" ? "busca profunda nos bairros" : "expandindo nas proximidades"}: ${[...new Set(additions.map(item => item.region))].join(", ")}.`,
-            "info",
-          );
-        } else {
-          // Sem candidato conhecido — semeia UMA busca de proximidade por região,
-          // cujos resultados (endereços reais do painel de detalhes) colhem as
-          // cidades vizinhas pra expansão na próxima passada. Universal: cobre
-          // até cidades minúsculas não mapeadas.
+
+        // Camada (2): cidades do mesmo UF (inclui capital quando região é estado)
+        if (additions.length === 0 && collectCityAdditions(false)) {
+          expansionKind = "cidades";
+        }
+
+        // Camada (3): fallback automático de bairros das principais cidades da região/UF
+        if (additions.length === 0 && collectNeighborhoodAdditions(4)) {
+          expansionKind = "bairros_fallback";
+        }
+
+        // Camada (4): semeadura de proximidade ("perto de <region>") se ainda não feita/esgotada
+        if (additions.length === 0) {
           const toSeed = regions.filter(r => !proximitySeededRegions.has(norm(r)));
           if (toSeed.length > 0) {
             for (const r of toSeed) proximitySeededRegions.add(norm(r));
-            for (const n of niches) {
-              for (const r of toSeed) if (!exhaustedSearches.has(makeSearchKey(n.trim(), `perto de ${r}`, effectiveFilters))) queue.push({ niche: n.trim(), region: r, proximity: true });
+            for (const niche of trimmedNiches) {
+              for (const r of toSeed) {
+                if (exhaustedSearches.has(makeSearchKey(niche, `perto de ${r}`, effectiveFilters))) continue;
+                additions.push({ niche, region: r, proximity: true });
+              }
             }
-            sendRunLog(run,
-              `🧭 ${leadsStore.length}/${maxLeads} leads e fila esgotada — buscando nas cercanias de ${toSeed.join(", ")} pra descobrir cidades vizinhas.`,
-              "info"
-            );
-            // Semeadura também consome o orçamento de consultas desta tentativa.
-          } else {
-            sendRunLog(run, `🧭 Fila esgotada: ${leadsStore.length}/${maxLeads} leads e nenhuma cidade vizinha nova pra expandir. Encerrando.`, "info");
+            if (additions.length > 0) expansionKind = "proximidade";
           }
+        }
+
+        // Camada (5): expansão em anéis reais ao redor fora do UF (até 400 km)
+        if (additions.length === 0 && collectCityAdditions(true)) {
+          expansionKind = "cross_uf";
+        }
+
+        if (additions.length > 0) {
+          queue.push(...additions);
+          const uniqueRegions = [...new Set(additions.map(item => item.region))].join(", ");
+          const logMsg =
+            expansionKind === "bairros"
+              ? `🧭 ${leadsStore.length}/${maxLeads} leads — busca profunda nos bairros: ${uniqueRegions}.`
+              : expansionKind === "bairros_fallback"
+                ? `🧭 ${leadsStore.length}/${maxLeads} leads — cidades do estado esgotadas; expandindo nos bairros principais: ${uniqueRegions}.`
+                : expansionKind === "proximidade"
+                  ? `🧭 ${leadsStore.length}/${maxLeads} leads e fila esgotada — buscando nas cercanias de ${uniqueRegions} pra descobrir cidades vizinhas.`
+                  : expansionKind === "cross_uf"
+                    ? `🧭 ${leadsStore.length}/${maxLeads} leads — cidades do estado esgotadas; expandindo em anéis ao redor (até 400 km): ${uniqueRegions}.`
+                    : `🧭 ${leadsStore.length}/${maxLeads} leads — expandindo nas proximidades: ${uniqueRegions}.`;
+          sendRunLog(run, logMsg, "info");
+        } else {
+          sendRunLog(
+            run,
+            `🧭 Fila esgotada: ${leadsStore.length}/${maxLeads} leads e nenhuma região, bairro ou cidade ao redor (até 400 km) nova pra expandir. Encerrando.`,
+            "info",
+          );
         }
       }
     }
@@ -3462,7 +3529,18 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
     scraperError = (err as Error).message || String(err);
     sendRunLog(run, `❌ Erro no scraper: ${scraperError}`, "error");
   } finally {
-    const canRetryManual = !run.automationId && manualGoal > leadsStore.length && run.keepRunning && isCurrentRun();
+    const goalReachedAtFinish = run.automationId
+      ? run.captureGoal > 0 && run.captureCount >= run.captureGoal
+      : manualGoal > 0 && leadsStore.length >= manualGoal;
+    let territoryExhausted =
+      enteredQueueLoop &&
+      queriesExecuted === 0 &&
+      run.keepRunning &&
+      !scraperError &&
+      !run.checkpointFailed &&
+      !transientDetailError &&
+      !goalReachedAtFinish;
+    const canRetryManual = !run.automationId && !territoryExhausted && manualGoal > leadsStore.length && run.keepRunning && isCurrentRun();
     const retryManual = canRetryManual && manualRetries < MAX_MANUAL_RETRIES;
     if (!retryManual) run.isStopping = true;
     if (heartbeat) clearInterval(heartbeat);
@@ -3488,7 +3566,24 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
           const total = run.checkpointFailed ? Math.max(0, Number(current.scraped_count) || 0) : captureCount(current);
           const goal = Number(current.scrape_max_leads) || 0;
           const reached = run.keepRunning && !scraperError && !run.checkpointFailed && !transientDetailError && goal > 0 && total >= goal;
-          const outcome = scraperError || transientDetailError ? "error" : !run.keepRunning ? "stopped" : reached ? "goal_reached" : "exhausted";
+          const isTerritoryExhausted =
+            enteredQueueLoop &&
+            queriesExecuted === 0 &&
+            run.keepRunning &&
+            !scraperError &&
+            !run.checkpointFailed &&
+            !transientDetailError &&
+            !reached;
+          territoryExhausted = isTerritoryExhausted;
+          const outcome = scraperError || transientDetailError
+            ? "error"
+            : !run.keepRunning
+              ? "stopped"
+              : reached
+                ? "goal_reached"
+                : isTerritoryExhausted
+                  ? "territory_exhausted"
+                  : "exhausted";
           const madeProgress = leadsStore.length > 0;
           const failures = reached || madeProgress ? 0 : (Number(current.scrape_filters._captureFailures) || 0) + 1;
           const retryDelay = madeProgress ? 5_000 : Math.min(15 * 60_000, 15_000 * 2 ** Math.min(failures - 1, 5));
@@ -3496,10 +3591,17 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
           return {
             scraped_count: total,
             ...(scraperError ? { last_error: `Scraper falhou: ${scraperError}`.slice(0, 500), last_error_at: new Date(now).toISOString() } : {}),
-            scrape_filters: { ...current.scrape_filters, _captureAttemptId: null, _captureLeaseUntil: null,
-              _captureFinishedAt: new Date(now).toISOString(), _captureLastOutcome: outcome,
-              _captureFailures: failures, _captureRetryAt: reached || outcome === "stopped" ? null : retryAt,
-              _scrapeFinishedAt: reached ? new Date(now).toISOString() : null },
+            scrape_filters: {
+              ...current.scrape_filters,
+              _captureAttemptId: null,
+              _captureLeaseUntil: null,
+              _captureFinishedAt: new Date(now).toISOString(),
+              _captureLastOutcome: outcome,
+              ...(isTerritoryExhausted ? { _captureTerritoryExhaustedAt: new Date(now).toISOString() } : {}),
+              _captureFailures: failures,
+              _captureRetryAt: reached || outcome === "stopped" || isTerritoryExhausted ? null : retryAt,
+              _scrapeFinishedAt: reached ? new Date(now).toISOString() : null,
+            },
           };
         });
       } catch (error) {
@@ -3526,7 +3628,15 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
       : manualGoal > 0 && leadsStore.length >= manualGoal;
     const completed = !scraperError && !run.checkpointFailed && run.keepRunning &&
       (goalReached || !run.automationId && manualGoal <= 0 && !searchFailed && !transientDetailError);
-    sendRunLog(run, completed ? "🏁 Captação concluída" : "Captação encerrada sem concluir a meta; progresso preservado.", completed ? "success" : "warning");
+    sendRunLog(
+      run,
+      completed
+        ? "🏁 Captação concluída"
+        : territoryExhausted
+          ? "🧭 Território esgotado sem novas buscas elegíveis; progresso preservado."
+          : "Captação encerrada sem concluir a meta; progresso preservado.",
+      completed ? "success" : "warning",
+    );
     sendRunLog(run, `   ${leadsStore.length} lead(s) novo(s) confirmado(s)`, leadsStore.length > 0 ? "success" : "info");
     if (crmSkipped > 0) sendRunLog(run, `   ⏭️ ${crmSkipped} lead(s) pulado(s) (já no CRM)`, "info");
     sendRunLog(run, `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`, "info");
@@ -3537,6 +3647,7 @@ async function runScraper(niches: string[], regions: string[], rawSettings: Scra
           goalReached: completed && goalReached,
           totalLeads: leadsStore.length,
           error: scraperError || undefined,
+          territoryExhausted,
         });
       } catch (err) {
         console.warn("[SCRAPER-ENGINE] onComplete falhou:", err);
@@ -3611,7 +3722,7 @@ export interface StartOpts {
   /** Se true, reseta qualquer captura travada anterior e força o início limpo. */
   forceRestart?: boolean;
   /** Callback opcional no término do run (sucesso, stop ou erro) */
-  onComplete?: (result: { goalReached: boolean; totalLeads: number; error?: string }) => void;
+  onComplete?: (result: { goalReached: boolean; totalLeads: number; error?: string; territoryExhausted?: boolean }) => void;
 }
 
 /**

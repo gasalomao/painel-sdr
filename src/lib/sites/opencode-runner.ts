@@ -177,7 +177,7 @@ export function buildWorkspaceOpencodeConfig(
       name,
       attachment: true,
       modalities: { input: ["text", "image"], output: ["text"] },
-      limit: { context: 200000, output: 65536 },
+      limit: { context: 200000, output: 16384 },
     });
     return {
       $schema: "https://opencode.ai/config.json",

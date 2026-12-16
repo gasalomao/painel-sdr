@@ -30,7 +30,7 @@ import {
 } from "@/lib/scraper-lead-filters";
 import type { SiteFilterMode } from "@/lib/scraper-lead-enrichment";
 import {
-  Play, Pause, Trash2, Plus, Loader2, ChevronDown, ChevronRight, ChevronLeft, X,
+  Play, Pause, Trash2, Plus, Loader2, ChevronDown, ChevronRight, ChevronLeft, X, ArrowRight,
   CheckCircle2, XCircle, Bot, MapPin, Zap, Repeat, Clock, Save, AlertTriangle, Pencil,
   Workflow, Sparkles, Target, MessageSquareText, Paperclip, ShieldCheck, LockKeyhole, Globe, Info, type LucideIcon,
 } from "lucide-react";
@@ -170,6 +170,11 @@ export default function AutomacaoPage() {
   const [creating, setCreating] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [advanceTarget, setAdvanceTarget] = useState<Automation | null>(null);
+  const [advancingId, setAdvancingId] = useState<string | null>(null);
+  const [advanceError, setAdvanceError] = useState<string | null>(null);
+  const advanceDialogRef = useRef<HTMLDivElement>(null);
+  const advanceTriggerRef = useRef<HTMLElement | null>(null);
 
   // Form state pra criar/editar automação. editingId=null → modo "criar".
   const [showForm, setShowForm] = useState(false);
@@ -823,6 +828,81 @@ export default function AutomacaoPage() {
       toast.error("Erro de rede ao apagar automação: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setBusyId(null);
+    }
+  }
+
+  function openAdvanceDialog(a: Automation) {
+    advanceTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setAdvanceError(null);
+    setAdvanceTarget(a);
+  }
+
+  const closeAdvanceDialog = useCallback(() => {
+    if (advancingId) return;
+    setAdvanceTarget(null);
+    setAdvanceError(null);
+    requestAnimationFrame(() => {
+      advanceTriggerRef.current?.focus({ preventScroll: true });
+      advanceTriggerRef.current = null;
+    });
+  }, [advancingId]);
+
+  useEffect(() => {
+    if (!advanceTarget) return;
+    const frame = requestAnimationFrame(() => {
+      advanceDialogRef.current?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeAdvanceDialog();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [advanceTarget, closeAdvanceDialog]);
+
+  const activeAdvanceTarget = advanceTarget
+    ? (automations.find(item => item.id === advanceTarget.id) ?? advanceTarget)
+    : null;
+
+  async function confirmAdvanceToDispatch() {
+    if (!activeAdvanceTarget || advancingId) return;
+    const target = activeAdvanceTarget;
+    setAdvancingId(target.id);
+    setAdvanceError(null);
+    try {
+      const r = await fetch(
+        `/api/automations/${encodeURIComponent(target.id)}/advance-to-dispatch`,
+        { method: "POST" },
+      );
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d?.ok) {
+        const msg =
+          (typeof d?.error === "string" && d.error.trim()) ||
+          `Não foi possível encerrar a captação e iniciar o disparo (HTTP ${r.status}).`;
+        setAdvanceError(msg);
+        toast.error(msg);
+        return;
+      }
+      const dispatchedCount =
+        typeof d.leadCount === "number" ? d.leadCount : (target.scraped_count || 0);
+      setAdvanceTarget(null);
+      setAdvanceError(null);
+      setExpanded(target.id);
+      toast.success(
+        `Captação encerrada. Disparo iniciado com ${dispatchedCount} ${dispatchedCount === 1 ? "lead" : "leads"}.`,
+      );
+      await loadAll(false);
+    } catch (e: unknown) {
+      const msg = `Falha de rede ao avançar para o disparo: ${e instanceof Error ? e.message : String(e)}`;
+      setAdvanceError(msg);
+      toast.error(msg);
+    } finally {
+      setAdvancingId(null);
     }
   }
 
@@ -2215,6 +2295,28 @@ export default function AutomacaoPage() {
               const ph = PHASE_LABEL[a.phase] || PHASE_LABEL.idle;
               const PhaseIcon = ph.icon;
               const isOpen = expanded === a.id;
+              const scrapedCount = a.scraped_count || 0;
+              const scrapeGoal = typeof a.scrape_max_leads === "number" && a.scrape_max_leads > 0 ? a.scrape_max_leads : null;
+              const originalGoal =
+                a.scrape_filters?._captureClosedEarly === true &&
+                typeof a.scrape_filters?._originalScrapeMaxLeads === "number" &&
+                a.scrape_filters._originalScrapeMaxLeads > 0 &&
+                a.scrape_filters._originalScrapeMaxLeads !== a.scrape_max_leads
+                  ? a.scrape_filters._originalScrapeMaxLeads
+                  : null;
+              const isTerritoryExhausted =
+                a.phase === "scraping" && a.scrape_filters?._captureLastOutcome === "territory_exhausted";
+              const isScrapingPhase =
+                a.phase === "scraping" ||
+                (a.phase === "error" && a.scrape_filters?._resumePhase === "scraping");
+              const canAdvanceToDispatch =
+                isScrapingPhase &&
+                !a.campaign_id &&
+                !a.followup_campaign_id &&
+                scrapedCount > 0 &&
+                ["running", "paused", "error"].includes(a.status);
+              const isRowBusy = busyId === a.id || advancingId === a.id;
+              const advanceAriaLabel = `Encerrar captação e avançar para disparo com ${scrapedCount} ${scrapedCount === 1 ? "lead" : "leads"}`;
               return (
                 <Card key={a.id} className={styles.automation} data-state={a.status}>
                   <CardContent className={styles.automationContent}>
@@ -2224,24 +2326,58 @@ export default function AutomacaoPage() {
                         {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
                         <span className={styles.automationIdentity}>
                           <strong>{a.name}</strong>
-                          <span>{formatInstanceLabel(a.instance_name)} · agente {a.agent_id ?? "—"} · <b>{a.scraped_count || 0}</b> {a.scraped_count === 1 ? "lead captado" : "leads captados"}</span>
+                          <span>
+                            {formatInstanceLabel(a.instance_name)} · agente {a.agent_id ?? "—"} ·{" "}
+                            <b>{scrapedCount}{scrapeGoal ? `/${scrapeGoal}` : ""}</b>{" "}
+                            {scrapedCount === 1 ? "lead captado" : "leads captados"}
+                            {originalGoal !== null && (
+                              <span className={styles.originalGoalNote}> (meta original: {originalGoal})</span>
+                            )}
+                          </span>
                         </span>
                       </button>
                       <div className={styles.automationActions}>
-                        <span className={styles.status} data-phase={a.phase}><PhaseIcon className="w-3.5 h-3.5" />{ph.label}</span>
+                        <div className={styles.statusGroup}>
+                          <span className={styles.status} data-phase={a.phase}><PhaseIcon className="w-3.5 h-3.5" aria-hidden="true" />{ph.label}</span>
+                          {isTerritoryExhausted && (
+                            <span className={styles.territoryBadge}>
+                              <AlertTriangle className="w-3 h-3" aria-hidden="true" /> Território esgotado
+                            </span>
+                          )}
+                        </div>
+                        {canAdvanceToDispatch && (
+                          <Button
+                            type="button"
+                            onClick={() => openAdvanceDialog(a)}
+                            disabled={isRowBusy}
+                            size="sm"
+                            variant="ghost"
+                            data-prominent={isTerritoryExhausted ? "true" : undefined}
+                            className={cn(styles.secondaryAction, styles.advanceAction)}
+                            title={advanceAriaLabel}
+                            aria-label={advanceAriaLabel}
+                          >
+                            {advancingId === a.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            Avançar ({scrapedCount})
+                          </Button>
+                        )}
                         {a.status === "running" ? (
-                          <Button onClick={() => pauseAutomation(a.id)} disabled={busyId === a.id} size="sm" variant="ghost" className={cn(styles.secondaryAction, styles.pauseAction)}>
+                          <Button onClick={() => pauseAutomation(a.id)} disabled={isRowBusy} size="sm" variant="ghost" className={cn(styles.secondaryAction, styles.pauseAction)}>
                             {busyId === a.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Pause className="w-3 h-3" />} Pausar
                           </Button>
                         ) : (
-                          <Button onClick={() => startAutomation(a.id)} disabled={busyId === a.id} size="sm" variant="ghost" className={cn(styles.secondaryAction, styles.startAction)}>
+                          <Button onClick={() => startAutomation(a.id)} disabled={isRowBusy} size="sm" variant="ghost" className={cn(styles.secondaryAction, styles.startAction)}>
                             {busyId === a.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />} {a.status === "done" || a.status === "error" ? "Rodar de novo" : "Iniciar"}
                           </Button>
                         )}
                         <Button onClick={() => openEditForm(a)} size="icon" variant="ghost" className={styles.iconAction} title="Editar automação" aria-label={`Editar automação ${a.name}`}>
                           <Pencil className="w-3.5 h-3.5" />
                         </Button>
-                        <Button onClick={() => deleteAutomation(a.id)} disabled={busyId === a.id} size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} title="Apagar automação" aria-label={`Apagar automação ${a.name}`}>
+                        <Button onClick={() => deleteAutomation(a.id)} disabled={isRowBusy} size="icon" variant="ghost" className={cn(styles.iconAction, styles.dangerAction)} title="Apagar automação" aria-label={`Apagar automação ${a.name}`}>
                           <Trash2 className="w-3.5 h-3.5" />
                         </Button>
                       </div>
@@ -2276,6 +2412,38 @@ export default function AutomacaoPage() {
                           <AutomationLeadIntelBatch automationId={a.id} startedAt={a.started_at} scrapedCount={a.scraped_count} />
                         )}
 
+                        {isTerritoryExhausted && (
+                          <div className={styles.territoryBanner} role="status">
+                            <div className={styles.territoryBannerCopy}>
+                              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+                              <div>
+                                <p className={styles.territoryBannerTitle}>Território esgotado</p>
+                                <p className={styles.territoryBannerDesc}>
+                                  {scrapedCount > 0
+                                    ? `Todas as cidades, bairros e regiões do entorno já foram varridos com ${scrapedCount}${scrapeGoal ? `/${scrapeGoal}` : ""} ${scrapedCount === 1 ? "lead captado" : "leads captados"}. Você pode encerrar a captação agora e iniciar o disparo com os leads já encontrados.`
+                                    : `Todas as cidades, bairros e regiões do entorno já foram varridos (${scrapedCount}${scrapeGoal ? `/${scrapeGoal}` : ""} leads captados) sem novos resultados elegíveis. Revise os nichos, regiões ou filtros para tentar novamente.`}
+                                </p>
+                              </div>
+                            </div>
+                            {canAdvanceToDispatch && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                onClick={() => openAdvanceDialog(a)}
+                                disabled={isRowBusy}
+                                className={styles.primaryAction}
+                              >
+                                {advancingId === a.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                )}
+                                Avançar para disparo
+                              </Button>
+                            )}
+                          </div>
+                        )}
+
                         {/* Painel de logs ao vivo */}
                         <AutomationLogs
                           automationId={a.id}
@@ -2293,6 +2461,119 @@ export default function AutomacaoPage() {
           </section>
         )}
       </main>
+
+      {activeAdvanceTarget && (() => {
+        const count = activeAdvanceTarget.scraped_count || 0;
+        const goal =
+          typeof activeAdvanceTarget.scrape_max_leads === "number" &&
+          activeAdvanceTarget.scrape_max_leads > 0
+            ? activeAdvanceTarget.scrape_max_leads
+            : null;
+        const startHour = String(activeAdvanceTarget.allowed_start_hour ?? 9).padStart(2, "0");
+        const endHour = String(activeAdvanceTarget.allowed_end_hour ?? 20).padStart(2, "0");
+        const hasFollowup =
+          Boolean(activeAdvanceTarget.followup_enabled) &&
+          (!Array.isArray(activeAdvanceTarget.followup_steps) ||
+            activeAdvanceTarget.followup_steps.length > 0);
+        const isAdvancing = advancingId === activeAdvanceTarget.id;
+        const leadNoun = count === 1 ? "lead" : "leads";
+        return (
+          <div
+            className={styles.dialogBackdrop}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeAdvanceDialog();
+            }}
+          >
+            <div
+              ref={advanceDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="advance-dialog-title"
+              aria-describedby="advance-dialog-description"
+              tabIndex={-1}
+              className={styles.dialogPanel}
+            >
+              <div className={styles.dialogHeader}>
+                <h3 id="advance-dialog-title" className={styles.dialogTitle}>
+                  Encerrar captação e iniciar disparo?
+                </h3>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  onClick={closeAdvanceDialog}
+                  disabled={isAdvancing}
+                  className={styles.iconAction}
+                  aria-label="Fechar diálogo"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </Button>
+              </div>
+              <div className={styles.dialogBody}>
+                <dl className={styles.dialogSummary}>
+                  <div>
+                    <dt>Automação</dt>
+                    <dd>{activeAdvanceTarget.name}</dd>
+                  </div>
+                  <div>
+                    <dt>Progresso atual</dt>
+                    <dd className={styles.dialogSummaryHighlight}>
+                      {goal
+                        ? `${count} de ${goal} leads captados`
+                        : `${count} ${count === 1 ? "lead captado" : "leads captados"}`}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Horário de envio</dt>
+                    <dd>{startHour}h–{endHour}h</dd>
+                  </div>
+                  <div>
+                    <dt>Próxima etapa</dt>
+                    <dd>{hasFollowup ? "Disparo inicial e follow-up" : "Disparo inicial"}</dd>
+                  </div>
+                </dl>
+
+                <p id="advance-dialog-description" className={styles.dialogDesc}>
+                  O robô de captação será parado com segurança e a automação seguirá direto para o{" "}
+                  {hasFollowup ? "disparo e follow-up" : "disparo"} com os{" "}
+                  <strong>{count}</strong> {count === 1 ? "lead já captado" : "leads já captados"}.
+                </p>
+
+                {advanceError && (
+                  <div role="alert" className={styles.dialogError}>
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{advanceError}</span>
+                  </div>
+                )}
+              </div>
+              <div className={styles.dialogFooter}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={closeAdvanceDialog}
+                  disabled={isAdvancing}
+                  className={styles.secondaryAction}
+                >
+                  Continuar captando
+                </Button>
+                <Button
+                  type="button"
+                  onClick={confirmAdvanceToDispatch}
+                  disabled={isAdvancing}
+                  className={styles.primaryAction}
+                >
+                  {isAdvancing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  {isAdvancing ? "Avançando…" : `Disparar ${count} ${leadNoun}`}
+                </Button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

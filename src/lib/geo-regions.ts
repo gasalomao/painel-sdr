@@ -167,7 +167,10 @@ export function proximitySearchTerm(niche: string, region: string): string {
 
 /**
  * API pura preservada. `regions` são as origens solicitadas, nunca os destinos expandidos.
- * Ranking: menor distância a uma origem do próprio UF; empate por nome canônico + UF.
+ * Ranking: menor distância a uma origem elegível (mesmo UF por padrão, ou qualquer UF até
+ * `maxDistanceKm` quando `allowCrossUf: true`); empate por nome canônico + UF.
+ * Quando a região é um estado explícito (ex.: "Espírito Santo"), a capital serve como âncora
+ * de coordenadas sem ser marcada como já buscada, vindo como 1ª candidata da expansão.
  * `cityCounts` permanece compatível, mas frequência/endereço não comprova proximidade
  * nem autoriza uma origem ambígua. Sem resolução segura, o engine usa proximidade.
  */
@@ -176,26 +179,42 @@ export function computeExpansionCandidates(opts: {
   cityCounts: Map<string, number>;
   alreadySearched: Set<string>;
   limit: number;
+  allowCrossUf?: boolean;
+  maxDistanceKm?: number;
 }): string[] {
   const { regions, alreadySearched, limit } = opts;
+  const allowCrossUf = opts.allowCrossUf === true;
   if (!Number.isFinite(limit) || limit < 1) return [];
+  if (opts.maxDistanceKm !== undefined && (!Number.isFinite(opts.maxDistanceKm) || opts.maxDistanceKm < 0)) {
+    return [];
+  }
+  const effectiveMaxDistanceKm = opts.maxDistanceKm !== undefined
+    ? opts.maxDistanceKm
+    : (allowCrossUf ? 400 : Infinity);
+
   const origins = new Map<string, Municipality>();
+  const explicitCityOriginKeys = new Set<string>();
   for (const region of regions) {
-    let city = resolveMunicipality(region);
-    if (!city) {
-      const clean = normalizeKey(region);
-      const isExplicitState = STATE_NAMES[clean] || BRAZIL_UFS.some(u => u.toLowerCase() === clean);
-      if (isExplicitState) {
-        const uf = STATE_NAMES[clean] || clean.toUpperCase();
-        const cap = STATE_CAPITALS[uf];
-        if (cap) city = resolveMunicipality(`${cap} ${uf}`);
-      }
+    const explicitCity = resolveMunicipality(region);
+    if (explicitCity) {
+      const key = cityKey(explicitCity);
+      origins.set(key, explicitCity);
+      explicitCityOriginKeys.add(key);
+      continue;
     }
-    if (city) origins.set(cityKey(city), city);
+    const clean = normalizeKey(region);
+    const isExplicitState = Boolean(STATE_NAMES[clean]) || BRAZIL_UFS.some(u => u.toLowerCase() === clean);
+    if (isExplicitState) {
+      const uf = STATE_NAMES[clean] || clean.toUpperCase();
+      const cap = STATE_CAPITALS[uf];
+      const capitalCity = cap ? resolveMunicipality(`${cap} ${uf}`) : null;
+      if (capitalCity) origins.set(cityKey(capitalCity), capitalCity);
+    }
   }
   if (!origins.size) return [];
-  const originUFs = new Set([...origins.values()].map(city => city[1]));
-  const searched = new Set(origins.keys());
+  const originList = [...origins.values()];
+  const originUFs = new Set(originList.map(city => city[1]));
+  const searched = new Set(explicitCityOriginKeys);
   for (const label of [...regions, ...alreadySearched]) {
     const city = resolveMunicipality(label);
     if (city) searched.add(cityKey(city));
@@ -207,12 +226,18 @@ export function computeExpansionCandidates(opts: {
     }
   }
   return MUNICIPALITIES
-    .filter(city => originUFs.has(city[1]) && !searched.has(cityKey(city)))
-    .map(city => ({
-      city,
-      key: cityKey(city),
-      distance: Math.min(...[...origins.values()].filter(origin => origin[1] === city[1]).map(origin => distanceKm(origin, city))),
-    }))
+    .filter(city => (allowCrossUf || originUFs.has(city[1])) && !searched.has(cityKey(city)))
+    .map(city => {
+      const distanceOrigins = allowCrossUf
+        ? originList
+        : originList.filter(origin => origin[1] === city[1]);
+      return {
+        city,
+        key: cityKey(city),
+        distance: Math.min(...distanceOrigins.map(origin => distanceKm(origin, city))),
+      };
+    })
+    .filter(item => item.distance <= effectiveMaxDistanceKm)
     .sort((a, b) => a.distance - b.distance || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
     .slice(0, Math.floor(limit))
     .map(({ city }) => `${city[0]} - ${city[1]}`);
@@ -270,18 +295,139 @@ export function getNeighborhoodExpansionQueries(
         .map(([b]) => b.trim())
     : [];
 
+  const normalizedSearched = new Set<string>();
+  if (alreadySearched) {
+    for (const item of alreadySearched) normalizedSearched.add(normalizeKey(item));
+  }
+
   const candidates: string[] = [];
   const seenBairros = new Set<string>();
   for (const bairro of [...dynamicSorted, ...preset]) {
     const bNorm = normalizeKey(bairro);
-    if (!bNorm || bNorm === "centro" && seenBairros.has("centro")) continue;
+    if (!bNorm) continue;
     if (seenBairros.has(bNorm)) continue;
     seenBairros.add(bNorm);
     const fullRegion = `${bairro}, ${canonicalCity}`;
-    if (alreadySearched?.has(normalizeKey(fullRegion))) continue;
+    if (normalizedSearched.has(normalizeKey(fullRegion))) continue;
     candidates.push(fullRegion);
     if (candidates.length >= Math.floor(limit)) break;
   }
 
   return candidates;
+}
+
+/**
+ * Expande sub-regiões por bairros para uma lista de regiões que pode conter cidades explícitas
+ * e/ou estados (ex.: "Espírito Santo" -> bairros mapeados de Vitória, Vila Velha e Serra
+ * combinados com bairros descobertos dinamicamente em `neighborhoodCounts`).
+ */
+export function getStateNeighborhoodExpansionQueries(
+  regions: readonly string[],
+  neighborhoodCounts?: ReadonlyMap<string, number>,
+  alreadySearched?: ReadonlySet<string>,
+  limit = 6,
+): string[] {
+  if (!Number.isFinite(limit) || limit < 1) return [];
+  const maxItems = Math.floor(limit);
+  const normalizedSearched = new Set<string>();
+  if (alreadySearched) {
+    for (const item of alreadySearched) normalizedSearched.add(normalizeKey(item));
+  }
+
+  type TargetCity = { city: Municipality; key: string; includeDynamic: boolean; excludeDynamicBairros?: Set<string> };
+  const targets: TargetCity[] = [];
+  const seenCityKeys = new Set<string>();
+
+  const addTarget = (target: TargetCity): void => {
+    if (seenCityKeys.has(target.key)) return;
+    seenCityKeys.add(target.key);
+    targets.push(target);
+  };
+
+  for (const region of regions) {
+    const explicitCity = resolveMunicipality(region);
+    if (explicitCity) {
+      addTarget({ city: explicitCity, key: cityKey(explicitCity), includeDynamic: true });
+      continue;
+    }
+    const clean = normalizeKey(region);
+    const isExplicitState = Boolean(STATE_NAMES[clean]) || BRAZIL_UFS.some(u => u.toLowerCase() === clean);
+    if (!isExplicitState) continue;
+    const uf = STATE_NAMES[clean] || clean.toUpperCase();
+    const ufSuffix = ` ${uf.toLowerCase()}`;
+
+    const majorStateCityKeys = Object.keys(MAJOR_CITY_NEIGHBORHOODS).filter(k => k.endsWith(ufSuffix));
+    const cap = STATE_CAPITALS[uf];
+    const capitalCity = cap ? resolveMunicipality(`${cap} ${uf}`) : null;
+    const capitalKey = capitalCity ? cityKey(capitalCity) : "";
+
+    const otherCitiesPresetBairros = new Set<string>();
+    for (const key of majorStateCityKeys) {
+      if (key === capitalKey) continue;
+      for (const bairro of MAJOR_CITY_NEIGHBORHOODS[key] || []) {
+        otherCitiesPresetBairros.add(normalizeKey(bairro));
+      }
+    }
+
+    if (capitalCity) {
+      addTarget({
+        city: capitalCity,
+        key: capitalKey,
+        includeDynamic: true,
+        excludeDynamicBairros: otherCitiesPresetBairros,
+      });
+    }
+    for (const key of majorStateCityKeys) {
+      const city = citiesByKey.get(key);
+      if (city) {
+        addTarget({ city, key, includeDynamic: false });
+      }
+    }
+  }
+
+  if (!targets.length) return [];
+
+  const queues: string[][] = targets.map(target => {
+    let scopedDynamic: ReadonlyMap<string, number> | undefined;
+    if (target.includeDynamic && neighborhoodCounts && neighborhoodCounts.size > 0) {
+      if (target.excludeDynamicBairros && target.excludeDynamicBairros.size > 0) {
+        const filtered = new Map<string, number>();
+        for (const [bairro, count] of neighborhoodCounts.entries()) {
+          if (!target.excludeDynamicBairros.has(normalizeKey(bairro))) {
+            filtered.set(bairro, count);
+          }
+        }
+        scopedDynamic = filtered;
+      } else {
+        scopedDynamic = neighborhoodCounts;
+      }
+    }
+    const cityLabel = `${target.city[0]} - ${target.city[1]}`;
+    const maxPerCity = (MAJOR_CITY_NEIGHBORHOODS[target.key]?.length ?? 0) + (scopedDynamic?.size ?? 0);
+    if (maxPerCity < 1) return [];
+    return getNeighborhoodExpansionQueries(cityLabel, scopedDynamic, normalizedSearched, maxPerCity);
+  });
+
+  const result: string[] = [];
+  const emitted = new Set<string>();
+  const cursors = queues.map(() => 0);
+
+  while (result.length < maxItems) {
+    let progressed = false;
+    for (let idx = 0; idx < queues.length && result.length < maxItems; idx++) {
+      const q = queues[idx];
+      while (cursors[idx] < q.length) {
+        const candidate = q[cursors[idx]++];
+        const normCandidate = normalizeKey(candidate);
+        if (emitted.has(normCandidate) || normalizedSearched.has(normCandidate)) continue;
+        emitted.add(normCandidate);
+        result.push(candidate);
+        progressed = true;
+        break;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  return result;
 }

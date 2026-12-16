@@ -1,6 +1,14 @@
 import { describe, it, expect } from "vitest";
 import { extractLocation } from "@/lib/lead-intelligence";
-import { getNeighboringCities, isValidCityName, extractUFFromText, ufFromCep, computeExpansionCandidates, proximitySearchTerm } from "@/lib/geo-regions";
+import {
+  getNeighboringCities,
+  isValidCityName,
+  extractUFFromText,
+  ufFromCep,
+  computeExpansionCandidates,
+  getStateNeighborhoodExpansionQueries,
+  proximitySearchTerm,
+} from "@/lib/geo-regions";
 
 describe("geo-regions & extractLocation — Expansão municipal offline no Brasil", () => {
   it("extractUFFromText identifica corretamente as siglas de estado", () => {
@@ -194,7 +202,7 @@ describe("geo-regions & extractLocation — Expansão municipal offline no Brasi
     expect(out.length).toBeLessThanOrEqual(2);
   });
 
-  it("computeExpansionCandidates: estado por extenso expande ancorado pela capital", () => {
+  it("computeExpansionCandidates: estado por extenso expande ancorado pela capital sem pulá-la", () => {
     const out = computeExpansionCandidates({
       regions: ["Minas Gerais"],
       cityCounts: new Map(),
@@ -202,11 +210,172 @@ describe("geo-regions & extractLocation — Expansão municipal offline no Brasi
       limit: 5,
     });
     expect(out.length).toBe(5);
+    expect(out[0]).toBe("Belo Horizonte - MG");
     for (const city of out) {
       expect(city).toMatch(/- MG$/);
     }
     // Proximidade da capital Belo Horizonte
     expect(out).toContain("Nova Lima - MG");
     expect(out).toContain("Sabará - MG");
+  });
+
+  it("computeExpansionCandidates: estado 'Espirito Santo' ou sigla 'ES' traz Vitória - ES como 1ª candidata, mas exclui quando digitada explicitamente", () => {
+    const byStateName = computeExpansionCandidates({
+      regions: ["Espirito Santo"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(["espirito santo"]),
+      limit: 5,
+    });
+    expect(byStateName[0]).toBe("Vitória - ES");
+    expect(byStateName).toContain("Vila Velha - ES");
+    expect(byStateName).toContain("Cariacica - ES");
+    expect(byStateName.every(city => city.endsWith(" - ES"))).toBe(true);
+
+    const byStateUf = computeExpansionCandidates({
+      regions: ["ES"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(["es"]),
+      limit: 3,
+    });
+    expect(byStateUf[0]).toBe("Vitória - ES");
+
+    // Após buscar Vitória - ES, ela não se repete
+    const afterCapital = computeExpansionCandidates({
+      regions: ["Espirito Santo"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(["espirito santo", "vitoria es"]),
+      limit: 5,
+    });
+    expect(afterCapital).not.toContain("Vitória - ES");
+    expect(afterCapital[0]).toBe("Vila Velha - ES");
+
+    // Cidade explícita preserva exclusão normal da origem
+    const explicitCapital = computeExpansionCandidates({
+      regions: ["Vitória - ES"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(),
+      limit: 5,
+    });
+    expect(explicitCapital).not.toContain("Vitória - ES");
+    expect(explicitCapital[0]).toBe("Vila Velha - ES");
+
+    // Estado + capital explícita também exclui a capital já informada
+    const mixed = computeExpansionCandidates({
+      regions: ["Espirito Santo", "Vitória - ES"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(),
+      limit: 5,
+    });
+    expect(mixed).not.toContain("Vitória - ES");
+    expect(mixed[0]).toBe("Vila Velha - ES");
+  });
+
+  it("computeExpansionCandidates: allowCrossUf expande em anéis por distância (km) sem quebrar default same-UF", () => {
+    // Default (allowCrossUf=false) continua estritamente no mesmo UF
+    expect(
+      computeExpansionCandidates({
+        regions: ["Petrolina - PE"],
+        cityCounts: new Map(),
+        alreadySearched: new Set(),
+        limit: 5,
+      }),
+    ).not.toContain("Juazeiro - BA");
+    expect(
+      computeExpansionCandidates({
+        regions: ["Brasília - DF"],
+        cityCounts: new Map(),
+        alreadySearched: new Set(),
+        limit: 5,
+      }),
+    ).toEqual([]);
+
+    // Com allowCrossUf=true, vizinho imediato de outro UF vem primeiro
+    const petrolinaCross = computeExpansionCandidates({
+      regions: ["Petrolina - PE"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(),
+      limit: 3,
+      allowCrossUf: true,
+    });
+    expect(petrolinaCross[0]).toBe("Juazeiro - BA");
+
+    // Brasília - DF com allowCrossUf=true expande pelo entorno em GO
+    const brasiliaCross = computeExpansionCandidates({
+      regions: ["Brasília - DF"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(["brasilia df"]),
+      limit: 5,
+      allowCrossUf: true,
+    });
+    expect(brasiliaCross.length).toBe(5);
+    expect(brasiliaCross[0]).toBe("Valparaíso de Goiás - GO");
+    expect(brasiliaCross.every(city => city.endsWith(" - GO"))).toBe(true);
+
+    // Após esgotar todos os municípios do ES, allowCrossUf expande para MG/RJ/BA dentro de maxDistanceKm
+    const allEsCities = computeExpansionCandidates({
+      regions: ["Espirito Santo"],
+      cityCounts: new Map(),
+      alreadySearched: new Set(["espirito santo"]),
+      limit: 500,
+    });
+    expect(allEsCities[0]).toBe("Vitória - ES");
+    const searchedAllEs = new Set(["espirito santo", ...allEsCities]);
+
+    const cross400 = computeExpansionCandidates({
+      regions: ["Espirito Santo"],
+      cityCounts: new Map(),
+      alreadySearched: searchedAllEs,
+      limit: 10,
+      allowCrossUf: true,
+      maxDistanceKm: 400,
+    });
+    expect(cross400.length).toBe(10);
+    expect(cross400.every(city => !city.endsWith(" - ES"))).toBe(true);
+    expect(cross400[0]).toBe("Aimorés - MG");
+    expect(cross400[1]).toBe("Mutum - MG");
+    expect(cross400).not.toContain("Manaus - AM");
+
+    // Limite de raio estrito (135 km: Aimorés ~120.6km, Mutum ~130.4km; Itueta ~136km fica de fora)
+    const cross135 = computeExpansionCandidates({
+      regions: ["Espirito Santo"],
+      cityCounts: new Map(),
+      alreadySearched: searchedAllEs,
+      limit: 10,
+      allowCrossUf: true,
+      maxDistanceKm: 135,
+    });
+    expect(cross135).toEqual(["Aimorés - MG", "Mutum - MG"]);
+  });
+
+  it("getStateNeighborhoodExpansionQueries expande bairros de cidades principais do UF e bairros dinâmicos", () => {
+    const esBairros = getStateNeighborhoodExpansionQueries(
+      ["Espirito Santo"],
+      new Map([["Mata da Praia", 5], ["Praia da Costa", 3]]),
+      new Set(),
+      15,
+    );
+    expect(esBairros.some(b => b.includes("Vitória - ES"))).toBe(true);
+    expect(esBairros.some(b => b.includes("Vila Velha - ES"))).toBe(true);
+    expect(esBairros.some(b => b.includes("Serra - ES"))).toBe(true);
+    expect(esBairros).toContain("Mata da Praia, Vitória - ES");
+    // Praia da Costa é preset de Vila Velha e não deve ser atribuída erroneamente à Vitória
+    expect(esBairros).toContain("Praia da Costa, Vila Velha - ES");
+    expect(esBairros).not.toContain("Praia da Costa, Vitória - ES");
+
+    // Respeita alreadySearched (normalizado ou com pontuação/acentos) e limit
+    const filtered = getStateNeighborhoodExpansionQueries(
+      ["ES"],
+      new Map(),
+      new Set(["Praia do Canto, Vitória - ES", "praia da costa vila velha es"]),
+      4,
+    );
+    expect(filtered).toHaveLength(4);
+    expect(filtered).not.toContain("Praia do Canto, Vitória - ES");
+    expect(filtered).not.toContain("Praia da Costa, Vila Velha - ES");
+
+    // Cidade explícita continua funcionando e região desconhecida retorna vazio
+    const campinas = getStateNeighborhoodExpansionQueries(["Campinas - SP"], new Map([["Nova Campinas", 2]]), new Set(), 3);
+    expect(campinas[0]).toBe("Nova Campinas, Campinas - SP");
+    expect(getStateNeighborhoodExpansionQueries(["Cidade Inexistente"], new Map([["Centro", 1]]), new Set(), 5)).toEqual([]);
   });
 });

@@ -1083,6 +1083,54 @@ describe("Central Sites IA APIs", () => {
       expect(visionErrRes.error.toLowerCase()).toContain("imagens");
       expect(visionErrRes.hint.toLowerCase()).toContain("multimodal");
     });
+
+    it("passa allowFreeEmergencyFallback=false e humaniza 'unavailable for free' e HTTP 503", async () => {
+      mocks.executeOpenCodeBridgeChat.mockClear();
+      mocks.executeOpenCodeBridgeChat.mockResolvedValueOnce({
+        ok: false,
+        stream: false,
+        status: 400,
+        providerLabel: "OpenRouter",
+        modelUsed: "openrouter:meta/muse-ember-1.1:free",
+        error: "This model is unavailable for free. The paid version is available now.",
+      });
+
+      const freeGoneRes = await (
+        await postTestModel(
+          makeReq("/api/sites/test-model", {
+            method: "POST",
+            body: { modelRef: "openrouter:meta/muse-ember-1.1:free", role: "build" },
+          }),
+        )
+      ).json();
+
+      expect(freeGoneRes.ok).toBe(false);
+      expect(freeGoneRes.error.toLowerCase()).toContain("saiu do plano gratuito");
+      const [probePayload, probeOpts] = mocks.executeOpenCodeBridgeChat.mock.calls[0];
+      expect(probePayload.max_tokens).toBe(32);
+      expect(probeOpts.allowFreeEmergencyFallback).toBe(false);
+
+      mocks.executeOpenCodeBridgeChat.mockResolvedValueOnce({
+        ok: false,
+        stream: false,
+        status: 503,
+        providerLabel: "NVIDIA NIM",
+        modelUsed: "nvidia:z-ai/glm-5.3-flash",
+        error: "Service overloaded, try again later",
+      });
+
+      const overloadedRes = await (
+        await postTestModel(
+          makeReq("/api/sites/test-model", {
+            method: "POST",
+            body: { modelRef: "nvidia:z-ai/glm-5.3-flash", role: "build" },
+          }),
+        )
+      ).json();
+
+      expect(overloadedRes.ok).toBe(false);
+      expect(overloadedRes.error.toLowerCase()).toContain("sobrecarregado");
+    });
   });
 
   describe("GET /api/sites/previews e GET /api/sites/previews/[leadId]", () => {

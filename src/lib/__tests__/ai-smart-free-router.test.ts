@@ -5,10 +5,12 @@ import {
   AUTO_FREE_MODEL_REF,
   areAllOpenRouterKeysFreeOnly,
   extractModelParameterBillions,
+  hydrateSiteBuilderHealthFromDb,
   isModelQuarantined,
   rankFreeModelsFromCatalogs,
   recordModelFailure,
   recordModelSuccess,
+  recordSiteBuilderOutcome,
   resetSmartRouterHealth,
   scoreFreeModelCandidate,
 } from "@/lib/ai-smart-free-router";
@@ -56,9 +58,36 @@ vi.mock("@/lib/gateway-proxy-manager", () => ({
   ensureProxyRunning: async () => ({ running: false, installed: false }),
 }));
 
+const mockAppSettingsStore = vi.hoisted(() => new Map<string, string>());
+
+vi.mock("@/lib/supabase_admin", () => ({
+  supabaseAdmin: {
+    from: (table: string) => {
+      if (table !== "app_settings") {
+        throw new Error(`Unexpected table ${table}`);
+      }
+      return {
+        upsert: async (row: { key: string; value: string }) => {
+          mockAppSettingsStore.set(row.key, row.value);
+          return { data: row, error: null };
+        },
+        select: () => ({
+          eq: (_col: string, key: string) => ({
+            maybeSingle: async () => {
+              const val = mockAppSettingsStore.get(key);
+              return { data: val ? { value: val } : null, error: null };
+            },
+          }),
+        }),
+      };
+    },
+  },
+}));
+
 const realFetch = global.fetch;
 
 beforeEach(() => {
+  mockAppSettingsStore.clear();
   resetGatewayCooldown();
   resetSmartRouterHealth();
   invalidateOpenRouterModelsCache();
@@ -682,6 +711,105 @@ describe("ai-provider + Smart Free Router — Soberania do Seletor, Quarentena e
       "text",
       "image",
     ]);
+  });
+
+  it("perfil site_builder prioriza VLM + tools + porte grande e persiste histórico QA entre restarts", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const vlmSiteScore = scoreFreeModelCandidate(
+      {
+        provider: "nvidia",
+        rawId: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        name: "Nemotron 3.5 Super VL 120B",
+        contextLength: 131_072,
+        supportsTools: true,
+        inputModalities: ["text", "image"],
+        outputModalities: ["text"],
+        created: nowSec - 10 * 86_400,
+      },
+      { profile: "site_builder", requireTools: true, nowSec },
+    );
+
+    const smallTextScore = scoreFreeModelCandidate(
+      {
+        provider: "openrouter",
+        rawId: "small-labs/mini-text-8b:free",
+        name: "Mini Text 8B",
+        contextLength: 16_384,
+        supportsTools: true,
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        created: nowSec - 10 * 86_400,
+      },
+      { profile: "site_builder", requireTools: true, nowSec },
+    );
+
+    expect(vlmSiteScore).toBeGreaterThan(smallTextScore + 40);
+
+    seedNvidiaModelsCache([
+      {
+        id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        name: "Nemotron 3.5 Super VL 120B",
+        contextLength: 131_072,
+        supportsTools: true,
+        supportsVision: true,
+        supportsStructuredOutputs: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+      },
+      {
+        id: "qwen/qwen3-coder-480b-instruct",
+        name: "Qwen3 Coder 480B",
+        contextLength: 131_072,
+        supportsTools: true,
+        supportsVision: true,
+        supportsStructuredOutputs: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+      },
+      {
+        id: "meta/llama-4-maverick-17b-128e-instruct",
+        name: "Llama 4 Maverick 17B",
+        contextLength: 131_072,
+        supportsTools: true,
+        supportsVision: true,
+        supportsStructuredOutputs: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+      },
+    ]);
+
+    await recordSiteBuilderOutcome("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", {
+      ok: true,
+      qaScore: 94,
+      latencyMs: 2500,
+      persist: true,
+    });
+    await recordSiteBuilderOutcome("nvidia:qwen/qwen3-coder-480b-instruct", {
+      ok: false,
+      reason: "timeout stream SSE",
+      persist: true,
+    });
+
+    expect(mockAppSettingsStore.has("site_builder_model_health_v1")).toBe(true);
+
+    // Simula reinício do processo limpando memória e reidratando do banco
+    resetSmartRouterHealth();
+    await hydrateSiteBuilderHealthFromDb(true);
+
+    const ranked = await rankFreeModelsFromCatalogs({
+      profile: "site_builder",
+      requireTools: true,
+      hasOpenRouter: false,
+      hasNvidia: true,
+      hasGateway: false,
+    });
+
+    expect(ranked[0]?.modelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+    expect(ranked[0]?.liveHealthDelta).toBeGreaterThan(ranked[1]?.liveHealthDelta ?? -999);
   });
 });
 

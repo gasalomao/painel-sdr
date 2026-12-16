@@ -44,7 +44,7 @@ export const AUTO_FREE_PREFIX = "auto:";
 export const AUTO_FREE_MODEL_REF = "auto:free";
 export const AUTO_FREE_FAST_MODEL_REF = "auto:free-fast";
 
-export type AiTaskProfile = "agent" | "general" | "fast";
+export type AiTaskProfile = "agent" | "general" | "fast" | "site_builder";
 
 export type FreeSourceProvider = "openrouter" | "nvidia" | "gateway";
 
@@ -83,6 +83,9 @@ interface ModelLiveHealth {
   failureCount: number;
   consecutiveFailures: number;
   emptyResponseCount: number;
+  siteSuccessCount: number;
+  siteFailureCount: number;
+  siteLastQaScore: number | null;
   lastUpdatedAt: number;
 }
 
@@ -325,6 +328,41 @@ export function scoreFreeModelCandidate(
     if (/\b(flash|lightning|small|mini|haiku|instant|instruct|it)\b/i.test(combinedId) && !reasoningHeavy) {
       score += 8;
     }
+  } else if (profile === "site_builder") {
+    // Construção de sites com OpenCode exige VLM (visão), tool-calling estável, contexto longo e bom porte
+    const supportsVision =
+      Boolean(candidate.inputModalities?.includes("image")) ||
+      /\b(vl|vlm|vision|gemma-3|gemma-4|llama-4|pixtral|kimi-k2\.5|mistral-small-3\.1|mistral-medium-3)\b/i.test(
+        combinedId,
+      );
+
+    if (supportsVision) score += 22;
+    else score -= 10;
+
+    if (candidate.supportsTools) score += 10;
+    else score -= 24;
+
+    if (ctx >= 128_000) score += 8;
+    else if (ctx > 0 && ctx < 32_000) score -= 14;
+
+    if (totalBillions >= 70) score += 16;
+    else if (totalBillions >= 30) score += 10;
+    else if (totalBillions >= 12) score += 5;
+    else score -= 24;
+
+    if (
+      /(coder|qwen-?3|qwen2\.5-coder|deepseek-v3|glm-4|glm-5|kimi-k2|nemotron-3\.5-super|llama-4|gemma-4|gemma-3|mistral-large|devstral|codestral|sonnet|claude)/i.test(
+        combinedId,
+      )
+    ) {
+      score += 12;
+    }
+
+    if (reasoningHeavy && !candidate.supportsTools) {
+      score -= 24;
+    } else if (reasoningHeavy && candidate.supportsTools) {
+      score += 2;
+    }
   } else {
     // Em atendimento comercial com ferramentas, modelos puramente "R1" sem suporte a tools já perdem pontos;
     // modelos híbridos grandes ganham leve bônus de raciocínio
@@ -393,6 +431,9 @@ function getOrCreateHealth(provider: string, rawModel: string): ModelLiveHealth 
       failureCount: 0,
       consecutiveFailures: 0,
       emptyResponseCount: 0,
+      siteSuccessCount: 0,
+      siteFailureCount: 0,
+      siteLastQaScore: null,
       lastUpdatedAt: Date.now(),
     };
     MODEL_HEALTH.set(key, entry);
@@ -505,7 +546,212 @@ export function computeLiveHealthDelta(
   if (h.emptyResponseCount > 0) {
     delta -= Math.min(20, h.emptyResponseCount * 6);
   }
+  if (profile === "site_builder") {
+    if (h.siteSuccessCount > 0) {
+      delta += Math.min(18, h.siteSuccessCount * 6);
+    }
+    if (typeof h.siteLastQaScore === "number") {
+      if (h.siteLastQaScore >= 85) delta += 10;
+      else if (h.siteLastQaScore >= 70) delta += 4;
+      else if (h.siteLastQaScore < 60) delta -= 8;
+    }
+    if (h.siteFailureCount > 0) {
+      delta -= Math.min(36, h.siteFailureCount * 14);
+    }
+  }
   return delta;
+}
+
+const SITE_BUILDER_HEALTH_KEY = "site_builder_model_health_v1";
+const SITE_BUILDER_HEALTH_TTL_MS = 6 * 60 * 60 * 1000;
+let siteHealthHydrated = false;
+let siteHealthHydratingPromise: Promise<void> | null = null;
+
+function parseProviderAndRawModel(modelRef: string): { provider: string; rawModel: string } {
+  const clean = (modelRef || "").trim();
+  if (!clean) return { provider: "openrouter", rawModel: "" };
+  const lower = clean.toLowerCase();
+  if (lower.startsWith("openrouter:")) {
+    return { provider: "openrouter", rawModel: clean.slice("openrouter:".length).trim() };
+  }
+  if (lower.startsWith("nvidia:")) {
+    return { provider: "nvidia", rawModel: clean.slice("nvidia:".length).trim() };
+  }
+  if (lower.startsWith("gateway:")) {
+    return { provider: "gateway", rawModel: clean.slice("gateway:".length).trim() };
+  }
+  const idx = clean.indexOf(":");
+  if (idx > 0 && idx < 24 && !clean.slice(0, idx).includes("/")) {
+    return {
+      provider: clean.slice(0, idx).trim().toLowerCase(),
+      rawModel: clean.slice(idx + 1).trim(),
+    };
+  }
+  return { provider: "openrouter", rawModel: clean };
+}
+
+interface PersistedSiteBuilderHealthEntry {
+  siteSuccessCount: number;
+  siteFailureCount: number;
+  siteLastQaScore: number | null;
+  consecutiveFailures: number;
+  ewmaLatencyMs: number | null;
+  quarantinedUntil: number;
+  cooldownUntil: number;
+  lastUpdatedAt: number;
+}
+
+async function persistSiteBuilderHealthToDb(): Promise<void> {
+  try {
+    const { supabaseAdmin } = await import("@/lib/supabase_admin");
+    const now = Date.now();
+    const payload: Record<string, PersistedSiteBuilderHealthEntry> = {};
+
+    for (const [key, entry] of MODEL_HEALTH.entries()) {
+      if (now - entry.lastUpdatedAt > SITE_BUILDER_HEALTH_TTL_MS) continue;
+      if (
+        entry.siteSuccessCount === 0 &&
+        entry.siteFailureCount === 0 &&
+        entry.siteLastQaScore === null &&
+        entry.consecutiveFailures === 0
+      ) {
+        continue;
+      }
+      payload[key] = {
+        siteSuccessCount: entry.siteSuccessCount,
+        siteFailureCount: entry.siteFailureCount,
+        siteLastQaScore: entry.siteLastQaScore,
+        consecutiveFailures: entry.consecutiveFailures,
+        ewmaLatencyMs: entry.ewmaLatencyMs,
+        quarantinedUntil: entry.quarantinedUntil,
+        cooldownUntil: entry.cooldownUntil,
+        lastUpdatedAt: entry.lastUpdatedAt,
+      };
+    }
+
+    await supabaseAdmin
+      .from("app_settings")
+      .upsert(
+        {
+          key: SITE_BUILDER_HEALTH_KEY,
+          value: JSON.stringify({ updatedAt: now, entries: payload }),
+        },
+        { onConflict: "key" },
+      );
+  } catch {
+    // Fail-soft: saúde em memória continua ativa mesmo sem persistência
+  }
+}
+
+export async function hydrateSiteBuilderHealthFromDb(force = false): Promise<void> {
+  if (process.env.VITEST === "true" && !force) return;
+  if (siteHealthHydrated && !force) return;
+  if (siteHealthHydratingPromise && !force) return siteHealthHydratingPromise;
+
+  const task = (async () => {
+    try {
+      const { supabaseAdmin } = await import("@/lib/supabase_admin");
+      const { data, error } = await supabaseAdmin
+        .from("app_settings")
+        .select("value")
+        .eq("key", SITE_BUILDER_HEALTH_KEY)
+        .maybeSingle();
+
+      if (error || !data?.value) {
+        siteHealthHydrated = true;
+        return;
+      }
+
+      const parsed = JSON.parse(String(data.value)) as {
+        updatedAt?: number;
+        entries?: Record<string, Partial<PersistedSiteBuilderHealthEntry>>;
+      };
+
+      const now = Date.now();
+      if (!parsed || typeof parsed !== "object" || !parsed.entries) {
+        siteHealthHydrated = true;
+        return;
+      }
+
+      for (const [key, item] of Object.entries(parsed.entries)) {
+        if (!item || typeof item !== "object") continue;
+        const lastUpdatedAt = typeof item.lastUpdatedAt === "number" ? item.lastUpdatedAt : 0;
+        if (!lastUpdatedAt || now - lastUpdatedAt > SITE_BUILDER_HEALTH_TTL_MS) continue;
+
+        const sepLen = key.includes("::") ? 2 : 1;
+        const sepIdx = sepLen === 2 ? key.indexOf("::") : key.indexOf(":");
+        if (sepIdx <= 0) continue;
+        const provider = key.slice(0, sepIdx);
+        const rawModel = key.slice(sepIdx + sepLen);
+        const entry = getOrCreateHealth(provider, rawModel);
+        entry.siteSuccessCount = Math.max(entry.siteSuccessCount, Number(item.siteSuccessCount) || 0);
+        entry.siteFailureCount = Math.max(entry.siteFailureCount, Number(item.siteFailureCount) || 0);
+        if (typeof item.siteLastQaScore === "number") {
+          entry.siteLastQaScore = item.siteLastQaScore;
+        }
+        entry.consecutiveFailures = Math.max(
+          entry.consecutiveFailures,
+          Number(item.consecutiveFailures) || 0,
+        );
+        if (typeof item.ewmaLatencyMs === "number" && entry.ewmaLatencyMs === null) {
+          entry.ewmaLatencyMs = item.ewmaLatencyMs;
+        }
+        if (typeof item.quarantinedUntil === "number" && item.quarantinedUntil > now) {
+          entry.quarantinedUntil = Math.max(entry.quarantinedUntil, item.quarantinedUntil);
+        }
+        if (typeof item.cooldownUntil === "number" && item.cooldownUntil > now) {
+          entry.cooldownUntil = Math.max(entry.cooldownUntil, item.cooldownUntil);
+        }
+        entry.lastUpdatedAt = Math.max(entry.lastUpdatedAt, lastUpdatedAt);
+      }
+      siteHealthHydrated = true;
+    } catch {
+      siteHealthHydrated = true;
+    } finally {
+      siteHealthHydratingPromise = null;
+    }
+  })();
+
+  siteHealthHydratingPromise = task;
+  return task;
+}
+
+export async function recordSiteBuilderOutcome(
+  modelRef: string,
+  outcome: {
+    ok: boolean;
+    qaScore?: number | null;
+    latencyMs?: number;
+    fatal?: boolean;
+    reason?: string;
+    persist?: boolean;
+  },
+): Promise<void> {
+  const { provider, rawModel } = parseProviderAndRawModel(modelRef);
+  if (!rawModel) return;
+
+  const entry = getOrCreateHealth(provider, rawModel);
+  if (outcome.ok) {
+    entry.siteSuccessCount += 1;
+    if (typeof outcome.qaScore === "number" && Number.isFinite(outcome.qaScore)) {
+      entry.siteLastQaScore = outcome.qaScore;
+    }
+    recordModelSuccess(provider, rawModel, outcome.latencyMs ?? 3000);
+  } else {
+    entry.siteFailureCount += 1;
+    if (outcome.fatal) {
+      markModelQuarantined(provider, rawModel, outcome.reason);
+    }
+    recordModelFailure(provider, rawModel, {
+      message: outcome.reason,
+      isTimeout: /timeout|excedido|aborted/i.test(outcome.reason || ""),
+    });
+  }
+  entry.lastUpdatedAt = Date.now();
+
+  if (outcome.persist === true || (outcome.persist !== false && process.env.VITEST !== "true")) {
+    await persistSiteBuilderHealthToDb();
+  }
 }
 
 export function markKeyFreeOnly(rawKey: string, ttlMs = FREE_ONLY_KEY_TTL_MS): void {
@@ -554,6 +800,8 @@ export function resetSmartRouterHealth(): void {
   MODEL_HEALTH.clear();
   FREE_ONLY_KEYS.clear();
   PROVIDER_UNREACHABLE.clear();
+  siteHealthHydrated = false;
+  siteHealthHydratingPromise = null;
 }
 
 const RESET_HOOKS_SYM = Symbol.for("painel_sdr.ai_cooldown_reset_hooks");
@@ -704,6 +952,9 @@ export async function rankFreeModelsFromCatalogs(
   opts: RankFreeModelsOptions = {},
 ): Promise<RankedFreeCandidate[]> {
   const profile = opts.profile || "general";
+  if (profile === "site_builder") {
+    await hydrateSiteBuilderHealthFromDb();
+  }
   const maxResults = Math.max(1, Math.min(12, opts.maxResults ?? 5));
   const isVitest = process.env.VITEST === "true";
   const shouldFetchLive = opts.allowLiveFetch ?? !isVitest;

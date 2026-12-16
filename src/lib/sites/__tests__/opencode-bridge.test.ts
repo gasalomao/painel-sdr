@@ -50,7 +50,17 @@ import {
   resolveAutonomousPreviewModels,
   resolveInternalBridgeBaseUrl,
 } from "../autonomous-models";
-import { executeOpenCodeBridgeChat } from "../opencode-bridge";
+import {
+  clearOpenCodeBridgeSession,
+  executeOpenCodeBridgeChat,
+  getOpenCodeBridgeSessionSummary,
+  isFreeModelRef,
+} from "../opencode-bridge";
+import { invalidateNvidiaModelsCache, seedNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
+import {
+  invalidateOpenRouterModelsCache,
+  seedOpenRouterModelsCache,
+} from "@/lib/openrouter-model-discovery";
 import { POST as chatCompletionsPost } from "@/app/api/internal/opencode-ai/v1/chat/completions/route";
 import { GET as modelsGet } from "@/app/api/internal/opencode-ai/v1/models/route";
 import { proxy } from "@/proxy";
@@ -116,7 +126,9 @@ describe("OpenCode Bridge Core", () => {
     mockWebsiteSettingsRow(null);
   });
 
-  afterEach(() => {
+    afterEach(() => {
+    invalidateNvidiaModelsCache();
+    invalidateOpenRouterModelsCache();
     process.env = { ...originalEnv };
     globalThis.fetch = originalFetch;
     vi.restoreAllMocks();
@@ -707,6 +719,226 @@ describe("OpenCode Bridge Core", () => {
         if (prevPort === undefined) delete process.env.PORT;
         else process.env.PORT = prevPort;
       }
+    });
+
+    it("mantém continuidade free->free sem retrabalho com sticky session e higienização cross-model", async () => {
+      process.env.INTERNAL_SECRET = "bridge-test-secret";
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-test-1",
+          openrouterKeys: ["sk-or-test-1"],
+          nvidia: "nvapi-test-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-test-1" }],
+        }),
+      );
+
+      seedOpenRouterModelsCache([]);
+      seedNvidiaModelsCache([
+        {
+          id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          name: "Nemotron 3.5 Super VL 120B",
+          contextLength: 131_072,
+          supportsTools: true,
+          supportsVision: true,
+          supportsStructuredOutputs: true,
+          inputModalities: ["text", "image"],
+          isFreeEndpoint: true,
+          available: true,
+        },
+      ]);
+
+      const token = signOpenCodeBridgeToken({
+        jobId: "job-cont-1",
+        clientId: "tenant-1",
+        models: {
+          build: "openrouter:meta/muse-ember-1.1:free",
+          repair: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+          small: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+        },
+      });
+
+      let openRouterCalls = 0;
+      const nvidiaPayloads: Array<Record<string, unknown>> = [];
+
+      globalThis.fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        if (url.includes("openrouter.ai")) {
+          openRouterCalls += 1;
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "This model is unavailable for free. The paid version is available now - use this slug instead: meta/muse-ember-1.1",
+              },
+            }),
+            { status: 400 },
+          );
+        }
+        nvidiaPayloads.push(body);
+        return Response.json({
+          id: `chatcmpl-nv-${nvidiaPayloads.length}`,
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "OK" } }],
+        });
+      }) as typeof fetch;
+
+      // Turno 1: modelo gratuito escolhido saiu do free -> migra automaticamente para VLM gratuito saudável e limpa campos de raciocínio
+      const turn1Req = new NextRequest(
+        "http://127.0.0.1:3000/api/internal/opencode-ai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            model: "painel-sdr/build",
+            tools: [{ type: "function", function: { name: "write", parameters: {} } }],
+            messages: [
+              { role: "user", content: "Crie seção hero" },
+              {
+                role: "assistant",
+                content: [{ type: "thinking", text: "raciocínio antigo" }, { type: "text", text: "passo 1" }],
+                reasoning_content: "pensamento proprietário",
+                reasoning_details: [{ type: "reasoning.text" }],
+                thought_signature: "sig-xyz",
+              },
+              { role: "user", content: "Agora crie serviços" },
+            ],
+          }),
+        },
+      );
+
+      const turn1Res = await chatCompletionsPost(turn1Req);
+      expect(turn1Res.status).toBe(200);
+      expect(turn1Res.headers.get("X-Painel-Model")).toBe(
+        "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      );
+      expect(openRouterCalls).toBe(1);
+      expect(nvidiaPayloads).toHaveLength(1);
+
+      const sanitizedAssistant = (nvidiaPayloads[0].messages as Array<Record<string, unknown>>)[1];
+      expect(sanitizedAssistant.reasoning_content).toBeUndefined();
+      expect(sanitizedAssistant.reasoning_details).toBeUndefined();
+      expect(sanitizedAssistant.thought_signature).toBeUndefined();
+      expect(sanitizedAssistant.content).toEqual([{ type: "text", text: "passo 1" }]);
+
+      // Turno 2 no mesmo jobId: usa sticky model direto, sem repetir chamada ao OpenRouter morto
+      const turn2Req = new NextRequest(
+        "http://127.0.0.1:3000/api/internal/opencode-ai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            model: "painel-sdr/build",
+            tools: [{ type: "function", function: { name: "write", parameters: {} } }],
+            messages: [{ role: "user", content: "Finalize footer" }],
+          }),
+        },
+      );
+
+      const turn2Res = await chatCompletionsPost(turn2Req);
+      expect(turn2Res.status).toBe(200);
+      expect(openRouterCalls).toBe(1);
+      expect(nvidiaPayloads).toHaveLength(2);
+
+      const summary = getOpenCodeBridgeSessionSummary("job-cont-1:build");
+      expect(summary?.failoverCount).toBe(1);
+      expect(summary?.requestedModelRef).toBe("openrouter:meta/muse-ember-1.1:free");
+      expect(summary?.activeModelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+      clearOpenCodeBridgeSession("job-cont-1:build");
+      expect(getOpenCodeBridgeSessionSummary("job-cont-1:build")).toBeNull();
+    });
+
+    it("nunca rebaixa modelo pago pinado para gratuito mesmo com allowFreeEmergencyFallback=true", async () => {
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-test-1",
+          openrouterKeys: ["sk-or-test-1"],
+          nvidia: "nvapi-test-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-test-1" }],
+        }),
+      );
+      seedNvidiaModelsCache([
+        {
+          id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          name: "Nemotron 3.5 Super VL 120B",
+          contextLength: 131_072,
+          supportsTools: true,
+          supportsVision: true,
+          supportsStructuredOutputs: true,
+          inputModalities: ["text", "image"],
+          isFreeEndpoint: true,
+          available: true,
+        },
+      ]);
+
+      expect(isFreeModelRef("openrouter:anthropic/claude-sonnet-4")).toBe(false);
+      expect(isFreeModelRef("openrouter:meta/muse-ember-1.1:free")).toBe(true);
+      expect(isFreeModelRef("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b")).toBe(true);
+      expect(isFreeModelRef("auto:free")).toBe(true);
+      expect(isFreeModelRef("combo:auto-free")).toBe(true);
+
+      const calledUrls: string[] = [];
+      globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+        calledUrls.push(String(input));
+        return new Response(JSON.stringify({ error: { message: "Overloaded" } }), { status: 503 });
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { messages: [{ role: "user", content: "Olá" }] },
+        {
+          resolvedModelRef: "openrouter:anthropic/claude-sonnet-4",
+          sessionKey: "paid-job:build",
+          allowFreeEmergencyFallback: true,
+          taskProfile: "site_builder",
+        },
+      );
+
+      expect(res.ok).toBe(false);
+      expect(calledUrls.every((u) => u.includes("openrouter.ai"))).toBe(true);
+    });
+
+    it("aborta stream SSE ocioso após OPENCODE_BRIDGE_STREAM_IDLE_MS sem hang eterno", async () => {
+      process.env.OPENCODE_BRIDGE_STREAM_IDLE_MS = "60";
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          nvidia: "nvapi-test-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-test-1" }],
+        }),
+      );
+
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": ping\n\n"));
+          // Fica ocioso propositalmente sem emitir novos chunks
+        },
+      });
+
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response(stalledStream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+      ) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: true, messages: [{ role: "user", content: "Stream" }] },
+        {
+          resolvedModelRef: "nvidia:z-ai/glm-5.3-flash",
+          sessionKey: "idle-job:build",
+        },
+      );
+
+      expect(res.ok).toBe(true);
+      if (res.ok && res.stream) {
+        await expect(readStreamText(res.body)).rejects.toThrow(/ocioso/i);
+      }
+      clearOpenCodeBridgeSession("idle-job:build");
     });
   });
 });

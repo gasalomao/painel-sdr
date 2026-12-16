@@ -7,10 +7,20 @@ import { authenticateOpenCodeBridgeHeader } from "@/lib/sites/opencode-bridge-au
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
+type TargetModelResolution =
+  | {
+      ok: true;
+      modelRef: string;
+      sessionKey?: string;
+      allowFreeEmergencyFallback?: boolean;
+      taskProfile?: "agent" | "general" | "fast" | "site_builder";
+    }
+  | { ok: false; status: number; message: string };
+
 function resolveTargetModelRef(
   requestedModel: string,
   auth: Extract<ReturnType<typeof authenticateOpenCodeBridgeHeader>, { ok: true }>,
-): { ok: true; modelRef: string } | { ok: false; status: number; message: string } {
+): TargetModelResolution {
   const clean = requestedModel.trim();
   const lower = clean.toLowerCase();
 
@@ -28,12 +38,16 @@ function resolveTargetModelRef(
 
   if (auth.kind === "bridge_token") {
     let mapped = "";
+    let roleKey: "build" | "repair" | "small";
     if (clean === "painel-sdr/build" || clean === "build") {
       mapped = auth.payload.models.build;
+      roleKey = "build";
     } else if (clean === "painel-sdr/repair" || clean === "repair") {
       mapped = auth.payload.models.repair;
+      roleKey = "repair";
     } else if (clean === "painel-sdr/small" || clean === "small") {
       mapped = auth.payload.models.small;
+      roleKey = "small";
     } else {
       return {
         ok: false,
@@ -50,7 +64,13 @@ function resolveTargetModelRef(
         message: compat.reason || `Modelo "${mapped}" incompatível com o OpenCode bridge.`,
       };
     }
-    return { ok: true, modelRef: mapped };
+    return {
+      ok: true,
+      modelRef: mapped,
+      sessionKey: `${auth.payload.jobId}:${roleKey}`,
+      allowFreeEmergencyFallback: true,
+      taskProfile: roleKey === "small" ? "fast" : "site_builder",
+    };
   }
 
   if (!clean) {
@@ -113,6 +133,13 @@ export async function POST(req: NextRequest): Promise<Response> {
     const result = await executeOpenCodeBridgeChat(reqBody, {
       resolvedModelRef: target.modelRef,
       signal: req.signal,
+      ...(target.sessionKey
+        ? {
+            sessionKey: target.sessionKey,
+            allowFreeEmergencyFallback: target.allowFreeEmergencyFallback,
+            taskProfile: target.taskProfile,
+          }
+        : {}),
     });
 
     if (!result.ok) {

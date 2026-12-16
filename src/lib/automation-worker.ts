@@ -175,7 +175,7 @@ async function reconcileCapture(a: AutomationRow): Promise<AutomationCaptureRow 
   const clientId = requireAutomationClientId(a);
   const session = a.scrape_filters?._captureSessionId;
   const recovered: number[] = [];
-  if (typeof session === "string") {
+  if (typeof session === "string" && a.scrape_filters?._captureClosedEarly !== true) {
     // ponytail: recuperação limitada à meta; paginação por ID evita o teto de 1000 do PostgREST.
     let cursor = 0;
     const maximum = captureGoal(a);
@@ -417,8 +417,18 @@ async function startDispatchPhase(
   a = claimed;
   let leads = (await selectCapturedLeads(a)).slice(0, captureGoal(a));
   if (leads.length !== captureGoal(a)) {
-    await topUpInvalidLeads(a, leads);
-    return;
+    if (a.scrape_filters?._captureClosedEarly === true) {
+      if (leads.length === 0) {
+        await markError(a.id, "Nenhum dos leads captados passou na validação final do canal para disparo.");
+        return;
+      }
+      const shrunk = await shrinkClosedEarlyGoal(a, leads);
+      if (!shrunk) return;
+      a = shrunk;
+    } else {
+      await topUpInvalidLeads(a, leads);
+      return;
+    }
   }
   await log(a.id, "scrape", "success",
     `✅ Captação concluída · ${leads.length} lead(s) novo(s)`,
@@ -535,7 +545,19 @@ async function startDispatchPhase(
   // ───────── VALIDAÇÃO WHATSAPP + REPOSIÇÃO DOS INVÁLIDOS ─────────
   const validated = await canonicalizeAndFilterLeads(a, leads);
   leads = validated.leads;
-  if (await topUpInvalidLeads(a, leads)) return;
+  if (leads.length !== captureGoal(a)) {
+    if (a.scrape_filters?._captureClosedEarly === true) {
+      if (leads.length === 0) {
+        await markError(a.id, "Nenhum dos leads captados passou na validação final do canal para disparo.");
+        return;
+      }
+      const shrunk = await shrinkClosedEarlyGoal(a, leads, validated.removed);
+      if (!shrunk) return;
+      a = shrunk;
+    } else if (await topUpInvalidLeads(a, leads)) {
+      return;
+    }
+  }
 
   // ───────── LEAD INTELLIGENCE (opcional, antes do disparo) ─────────
   // Fluxo certo da automação: extrair → analisar (se ligado) → disparar.
@@ -999,6 +1021,7 @@ async function canonicalizeAndFilterLeads(
 /** Reposição persistida para o próximo tick; nunca bloqueia o scheduler esperando navegador. */
 async function topUpInvalidLeads(a: AutomationRow, leads: CapturedLead[]): Promise<boolean> {
   if (leads.length === captureGoal(a)) return false;
+  if (a.scrape_filters?._captureClosedEarly === true) return false;
   const valid = new Set(leads.map(lead => lead.id));
   const row = await updateAutomationCapture(requireAutomationClientId(a), a.id, current => {
     if (current.status !== "running" || current.phase !== "dispatching" || current.campaign_id ||
@@ -1016,6 +1039,57 @@ async function topUpInvalidLeads(a: AutomationRow, leads: CapturedLead[]): Promi
   });
   if (row) await log(a.id, "scrape", "warning", `Reposição agendada: ${leads.length}/${captureGoal(a)} válidos. Nenhum disparo iniciado.`);
   return true;
+}
+
+/**
+ * Quando o usuário encerrou a captação manualmente (_captureClosedEarly === true) e a pré-validação
+ * removeu parte dos leads, ajusta a meta efetiva atomicamente em vez de devolver para scraping.
+ */
+async function shrinkClosedEarlyGoal(
+  a: AutomationRow,
+  leads: CapturedLead[],
+  removedCount?: number,
+): Promise<AutomationCaptureRow | null> {
+  const clientId = requireAutomationClientId(a);
+  const valid = new Set(leads.map(lead => lead.id));
+  const previousGoal = captureGoal(a);
+  const discarded =
+    typeof removedCount === "number" && removedCount > 0
+      ? removedCount
+      : Math.max(0, previousGoal - leads.length);
+  const updated = await updateAutomationCapture(clientId, a.id, current => {
+    if (
+      current.status !== "running" ||
+      current.phase !== "dispatching" ||
+      current.campaign_id ||
+      current.scrape_filters._captureSessionId !== a.scrape_filters?._captureSessionId
+    ) {
+      return null;
+    }
+    const rejected = [
+      ...new Set([
+        ...readRejectedCaptureIds(current.scrape_filters),
+        ...readCaptureIds(current.scrape_filters).filter(id => !valid.has(id)),
+      ]),
+    ];
+    return {
+      scrape_max_leads: leads.length,
+      scraped_count: leads.length,
+      scrape_filters: {
+        ...current.scrape_filters,
+        _rejectedLeadIds: rejected,
+      },
+    };
+  });
+  if (!updated) return null;
+  await log(
+    a.id,
+    "scrape",
+    "warning",
+    `⚠️ ${discarded} lead(s) inválido(s) descartado(s) na pré-validação; seguindo disparo com ${leads.length} válido(s).`,
+    { metadata: { discarded, validCount: leads.length, previousGoal } },
+  );
+  return updated;
 }
 
 
@@ -1318,6 +1392,53 @@ async function tickOne(a: AutomationRow) {
       const filters = checkpoint.scrape_filters;
       const localActive = getScraperStatus(clientId, a.id).isScraping;
       if (hasCaptureLease(filters) || (localActive && !filters._scrapeFinishedAt)) return;
+      if (
+        !localActive &&
+        !hasCaptureLease(filters) &&
+        filters._captureLastOutcome === "territory_exhausted" &&
+        !filters._captureRetryAt
+      ) {
+        const paused = await updateAutomationCapture(clientId, a.id, current => {
+          const curFilters = current.scrape_filters;
+          if (
+            current.status !== "running" ||
+            current.phase !== "scraping" ||
+            curFilters._captureSessionId !== checkpoint.scrape_filters._captureSessionId ||
+            hasCaptureLease(curFilters) ||
+            curFilters._captureLastOutcome !== "territory_exhausted" ||
+            curFilters._captureRetryAt
+          ) {
+            return null;
+          }
+          return {
+            status: "paused",
+            phase: "scraping",
+            scrape_filters: {
+              ...curFilters,
+              _resumePhase: "scraping",
+              _captureLastOutcome: "territory_exhausted",
+              _captureAttemptId: null,
+              _captureLeaseUntil: null,
+              _captureRetryAt: null,
+            },
+          };
+        });
+        if (paused) {
+          lastStartAt.delete(a.id);
+          const count = paused.scraped_count || 0;
+          const goal = captureGoal(paused);
+          await log(
+            a.id,
+            "scrape",
+            "warning",
+            count > 0
+              ? `🗺️ Território esgotado com ${count}/${goal} lead(s) captado(s). Todas as camadas de busca foram varridas — captação pausada. Use "Avançar para disparo" para iniciar o envio com os leads já captados.`
+              : `🗺️ Território esgotado com 0/${goal} lead(s) captado(s). Todas as camadas de busca foram varridas — captação pausada. Ajuste nichos, regiões ou filtros antes de tentar novamente.`,
+            { metadata: { outcome: "territory_exhausted", scraped_count: count, goal } },
+          );
+        }
+        return;
+      }
       if (!filters._captureRetryAt) {
         await scheduleCaptureRetry(checkpoint, "Tentativa encerrada ou indisponível abaixo da meta.");
       } else if (Date.parse(String(filters._captureRetryAt)) <= Date.now() && !localActive && !scrapeStartInFlight.has(a.id)) {
@@ -1469,12 +1590,17 @@ export async function startAutomation(id: string, clientIdInput: string): Promis
       if (phase === "following" && !current.followup_campaign_id) {
         throw new Error("Follow-up interrompido sem vínculo de campanha. Revise a campanha antes de retomar para evitar duplicidade.");
       }
+      const clearTerritoryExhausted =
+        filters._captureLastOutcome === "territory_exhausted"
+          ? { _captureLastOutcome: null, _captureTerritoryExhaustedAt: null }
+          : {};
       return {
         status: "running", phase,
         started_at: current.started_at || new Date().toISOString(),
         last_error: null, last_error_at: null,
         scrape_filters: {
           ...filters, _resumePhase: phase,
+          ...clearTerritoryExhausted,
           ...(phase === "scraping" ? {
             _captureSessionId: filters._captureSessionId || randomUUID(),
             _capturedLeadIds: readCaptureIds(filters), _rejectedLeadIds: readRejectedCaptureIds(filters),
@@ -1584,4 +1710,184 @@ export async function pauseAutomation(id: string, clientIdInput: string): Promis
   );
 
   return { ok: !pauseError, ...(pauseError ? { error: pauseError } : {}), stopped };
+}
+
+export type AdvanceAutomationToDispatchResult = {
+  ok: boolean;
+  error?: string;
+  phase?: string;
+  leadCount?: number;
+  originalGoal?: number;
+};
+
+/**
+ * Encerra manualmente a fase de captação com os leads já confirmados
+ * e avança imediatamente para o disparo sem aguardar o restante da meta.
+ */
+export async function advanceAutomationToDispatch(
+  id: string,
+  clientIdInput: string,
+): Promise<AdvanceAutomationToDispatchResult> {
+  const clientId = requireClientId(clientIdInput);
+
+  const { data: a, error: fetchError } = await supabase
+    .from("automations")
+    .select("*")
+    .eq("id", id)
+    .eq("client_id", clientId)
+    .maybeSingle();
+  if (fetchError) {
+    return { ok: false, error: `Falha ao buscar automação: ${fetchError.message}` };
+  }
+  if (!a) return { ok: false, error: "Automação não encontrada." };
+  automationTenantCache.set(id, clientId);
+
+  const fail = async (msg: string): Promise<AdvanceAutomationToDispatchResult> => {
+    await log(id, "error", "error", `❌ Não foi possível avançar para o disparo: ${msg}`);
+    return { ok: false, error: msg };
+  };
+
+  if (a.campaign_id || a.followup_campaign_id) {
+    return fail("Esta automação já possui campanha criada e não pode encerrar a captação novamente.");
+  }
+  if (["dispatching", "following", "done"].includes(a.phase) || ["done", "completed"].includes(a.status)) {
+    return fail("Esta automação já avançou além da fase de captação.");
+  }
+  const currentFilters = (a.scrape_filters || {}) as Record<string, unknown>;
+  const isScrapingPhase =
+    a.phase === "scraping" ||
+    (a.phase === "error" && currentFilters._resumePhase === "scraping");
+  const isAllowedStatus = ["running", "paused", "error"].includes(a.status);
+  if (!isScrapingPhase || !isAllowedStatus) {
+    return fail("A automação precisa estar na fase de captação para avançar para o disparo.");
+  }
+
+  const outreachChannel = resolveAutomationOutreachChannel(a);
+  if (outreachChannel !== "instagram" && !String(a.instance_name || "").trim()) {
+    return fail("Selecione uma instância WhatsApp antes de avançar para o disparo.");
+  }
+  if (!String(a.dispatch_template || "").trim()) {
+    return fail("Template de disparo está vazio.");
+  }
+
+  try {
+    const reconciled = await reconcileCapture(a);
+    if (!reconciled) {
+      return fail("Estado alterado durante o avanço. Atualize e tente novamente.");
+    }
+    const leads = await selectCapturedLeads(reconciled);
+    if (leads.length === 0) {
+      return fail("Ainda não há leads captados confirmados para iniciar o disparo.");
+    }
+
+    const selectedIds = new Set(leads.map(lead => lead.id));
+    const validCount = leads.length;
+    const now = new Date().toISOString();
+    let originalGoal = captureGoal(reconciled);
+
+    const updated = await updateAutomationCapture(clientId, id, current => {
+      const filters = current.scrape_filters;
+      if (
+        current.campaign_id ||
+        current.followup_campaign_id ||
+        !["running", "paused", "error"].includes(current.status) ||
+        !(current.phase === "scraping" || (current.phase === "error" && filters._resumePhase === "scraping"))
+      ) {
+        return null;
+      }
+      const rejected = [
+        ...new Set([
+          ...readRejectedCaptureIds(filters),
+          ...readCaptureIds(filters).filter(leadId => !selectedIds.has(leadId)),
+        ]),
+      ];
+      const existingOriginal = Number(filters._originalScrapeMaxLeads);
+      const nextOriginalGoal =
+        Number.isSafeInteger(existingOriginal) && existingOriginal > 0
+          ? existingOriginal
+          : captureGoal(current);
+      const nextFilters: Record<string, unknown> = {
+        ...filters,
+        _rejectedLeadIds: rejected,
+        _originalScrapeMaxLeads: nextOriginalGoal,
+        _captureClosedEarly: true,
+        _captureClosedEarlyAt: now,
+        _scrapeFinishedAt: now,
+        _captureLastOutcome: "closed_early",
+        _captureAttemptId: null,
+        _captureLeaseUntil: null,
+        _captureRetryAt: null,
+        _captureFailures: 0,
+        _resumePhase: "scraping",
+      };
+      if (validCaptureIds(nextFilters).length !== validCount) {
+        return null;
+      }
+      originalGoal = nextOriginalGoal;
+      return {
+        status: "running",
+        phase: "scraping",
+        scraped_count: validCount,
+        scrape_max_leads: validCount,
+        last_error: null,
+        last_error_at: null,
+        started_at: current.started_at || now,
+        scrape_filters: nextFilters,
+      };
+    });
+
+    if (!updated) {
+      return fail("A automação mudou de fase ou foi alterada concorrentemente.");
+    }
+
+    // Revoga o token no banco antes de parar o scraper, impedindo que o finally
+    // do scraper sobrescreva _captureLastOutcome="closed_early".
+    lastStartAt.delete(id);
+    try {
+      const sc = getScraperStatus(clientId, id);
+      if (sc.isScraping && (!sc.automationId || sc.automationId === id)) {
+        stopScraper(clientId, id);
+      }
+    } catch (e) {
+      console.warn("[AUTOMATION] erro parando scraper ao avançar para disparo:", (e as Error).message);
+    }
+
+    await log(
+      id,
+      "state",
+      "info",
+      `⏭️ Captação encerrada manualmente pelo usuário com ${validCount}/${originalGoal} lead(s). Avançando para o próximo passo…`,
+      { metadata: { validCount, originalGoal, closedEarly: true } },
+    );
+
+    try {
+      await startDispatchPhase(updated, {
+        reason: `captação encerrada manualmente (${validCount}/${originalGoal})`,
+        scrapedNow: validCount,
+      });
+    } catch (error) {
+      await markError(id, error instanceof Error ? error.message : String(error));
+    }
+
+    const { data: after, error: afterError } = await supabase
+      .from("automations")
+      .select("phase, status, last_error, scraped_count")
+      .eq("id", id)
+      .eq("client_id", clientId)
+      .maybeSingle();
+    if (afterError) {
+      return fail(`Falha lendo status final: ${afterError.message}`);
+    }
+    if (after?.status === "error") {
+      return { ok: false, error: after.last_error || "Falha ao avançar para o disparo." };
+    }
+    return {
+      ok: true,
+      phase: after?.phase || updated.phase,
+      leadCount: typeof after?.scraped_count === "number" ? after.scraped_count : validCount,
+      originalGoal,
+    };
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
 }

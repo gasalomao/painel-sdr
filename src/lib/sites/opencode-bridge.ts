@@ -10,14 +10,19 @@ import {
   resolveGatewayCreds,
 } from "@/lib/ai-provider";
 import {
+  AUTO_FREE_MODEL_REF,
   isAutoFreeModelRef,
   isModelLevelFatalError,
   isModelQuarantined,
+  markModelQuarantined,
   profileFromAutoModelRef,
   rankFreeModelsFromCatalogs,
   recordModelFailure,
   recordModelSuccess,
+  type AiTaskProfile,
 } from "@/lib/ai-smart-free-router";
+import { invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
+import { invalidateOpenRouterModelsCache } from "@/lib/openrouter-model-discovery";
 import {
   clearEndpointCooldown,
   isEndpointDead,
@@ -35,13 +40,21 @@ import {
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const GEMINI_OPENAI_CHAT_URL =
   "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 90_000;
+const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 45_000;
+const DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS = 45_000;
 
 export function getOpenCodeBridgeTimeoutMs(): number {
   const raw = process.env.OPENCODE_BRIDGE_TIMEOUT_MS?.trim();
   if (!raw) return DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS;
+}
+
+export function getOpenCodeBridgeStreamIdleMs(): number {
+  const raw = process.env.OPENCODE_BRIDGE_STREAM_IDLE_MS?.trim();
+  if (!raw) return DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS;
 }
 
 const PASSTHROUGH_FIELDS = [
@@ -95,9 +108,101 @@ export type OpenCodeBridgeUpstreamResult =
       error: string;
     };
 
+export interface OpenCodeBridgeSessionSwitch {
+  from: string;
+  to: string;
+  reason: string;
+  at: number;
+}
+
+export interface OpenCodeBridgeSessionSummary {
+  sessionKey: string;
+  requestedModelRef: string;
+  activeModelRef: string;
+  failoverCount: number;
+  switches: OpenCodeBridgeSessionSwitch[];
+  lastError?: string;
+  updatedAt: number;
+}
+
 export interface ExecuteOpenCodeBridgeChatOptions {
   resolvedModelRef: string;
   signal?: AbortSignal;
+  sessionKey?: string;
+  allowFreeEmergencyFallback?: boolean;
+  taskProfile?: AiTaskProfile;
+}
+
+const BRIDGE_SESSION_STATE = new Map<string, OpenCodeBridgeSessionSummary>();
+const BRIDGE_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+function pruneExpiredBridgeSessions(): void {
+  const now = Date.now();
+  for (const [key, entry] of BRIDGE_SESSION_STATE.entries()) {
+    if (now - entry.updatedAt > BRIDGE_SESSION_TTL_MS) {
+      BRIDGE_SESSION_STATE.delete(key);
+    }
+  }
+}
+
+export function getOpenCodeBridgeSessionSummary(
+  sessionKey: string,
+): OpenCodeBridgeSessionSummary | null {
+  const key = (sessionKey || "").trim();
+  if (!key) return null;
+  const entry = BRIDGE_SESSION_STATE.get(key);
+  if (!entry) return null;
+  return {
+    ...entry,
+    switches: entry.switches.map((s) => ({ ...s })),
+  };
+}
+
+export function clearOpenCodeBridgeSession(sessionKey: string): void {
+  const key = (sessionKey || "").trim();
+  if (!key) return;
+  BRIDGE_SESSION_STATE.delete(key);
+}
+
+export function resetOpenCodeBridgeSessionsForTests(): void {
+  BRIDGE_SESSION_STATE.clear();
+}
+
+const RESET_HOOKS_SYM = Symbol.for("painel_sdr.ai_cooldown_reset_hooks");
+const gResetHooks = globalThis as Record<symbol, unknown>;
+if (!(gResetHooks[RESET_HOOKS_SYM] instanceof Set)) {
+  gResetHooks[RESET_HOOKS_SYM] = new Set<() => void>();
+}
+(gResetHooks[RESET_HOOKS_SYM] as Set<() => void>).add(resetOpenCodeBridgeSessionsForTests);
+
+/**
+ * Indica se a referência de modelo pertence estritamente ao tier gratuito (NVIDIA NIM,
+ * OpenRouter `:free`, `combo:auto-free*` ou combo composto apenas por modelos gratuitos).
+ * Modelos pagos explicitamente selecionados nunca retornam `true` aqui.
+ */
+export function isFreeModelRef(
+  modelRef: string,
+  customCombos: AiKeys["aiCombos"] = [],
+): boolean {
+  const clean = (modelRef || "").trim();
+  if (!clean) return false;
+  if (isAutoFreeModelRef(clean)) return true;
+  const parsed = parseModelRef(clean);
+  if (parsed.provider === "combo") {
+    if (
+      isAutoFreeModelRef(parsed.model) ||
+      /^auto-free(?:-fast)?$/i.test(parsed.model.trim())
+    ) {
+      return true;
+    }
+    const steps = resolveComboSteps(parsed.model, customCombos ?? []);
+    return steps.length > 0 && steps.every((s) => isFreeModelRef(s, customCombos));
+  }
+  if (parsed.provider === "nvidia") return true;
+  if (parsed.provider === "openrouter") {
+    return /:free$/i.test(parsed.model.trim());
+  }
+  return false;
 }
 
 type BridgeProviderKind = "openrouter" | "gemini" | "nvidia" | "gateway";
@@ -128,7 +233,7 @@ function isDeepSeekInternalEndpoint(endpointId: string | undefined, baseUrl: str
 }
 
 const KNOWN_VISION_MODEL_RE =
-  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1)(?:$|[\/\-_:.])/i;
+  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1|qwen3-vl|qwen2\.5-vl|nemotron-3\.5-super-vl|glm-4\.5v|glm-4\.6v)(?:$|[\/\-_:.])/i;
 
 function isStepIncompatible(stepRef: string): boolean {
   if (isKnownBrokenOrTextOnlyAutonomousModel(stepRef)) return true;
@@ -213,9 +318,11 @@ async function expandAutoFreeModelRef(
   keys: AiKeys,
   requireTools: boolean,
   requireVision: boolean,
+  profileOverride?: AiTaskProfile,
 ): Promise<string[]> {
   const parsed = parseModelRef(modelRef);
-  const profile = profileFromAutoModelRef(parsed.model, requireTools ? "agent" : "general");
+  const profile =
+    profileOverride || profileFromAutoModelRef(parsed.model, requireTools ? "agent" : "general");
   const hasOpenRouter = keys.openrouterKeys.length > 0 || Boolean(keys.openrouter?.trim());
   const hasNvidia = keys.nvidiaAccounts.length > 0 || Boolean(keys.nvidia?.trim());
   const hasGateway = hasUsableGatewayEndpoint(keys);
@@ -243,20 +350,30 @@ async function expandResolvedModelSteps(
   keys: AiKeys,
   requireTools: boolean,
   requireVision: boolean,
+  taskProfile?: AiTaskProfile,
+  allowFreeEmergencyFallback = false,
 ): Promise<string[]> {
   const parsed = parseModelRef(resolvedModelRef);
   let rawSteps: string[];
 
   if (parsed.provider === "combo") {
     if (isAutoFreeModelRef(parsed.model)) {
-      rawSteps = await expandAutoFreeModelRef(resolvedModelRef, keys, requireTools, requireVision);
+      rawSteps = await expandAutoFreeModelRef(
+        resolvedModelRef,
+        keys,
+        requireTools,
+        requireVision,
+        taskProfile,
+      );
     } else {
       const comboSteps = resolveComboSteps(parsed.model, keys.aiCombos);
       rawSteps = [];
       for (const step of comboSteps) {
         const stepParsed = parseModelRef(step);
         if (stepParsed.provider === "combo" && isAutoFreeModelRef(stepParsed.model)) {
-          rawSteps.push(...(await expandAutoFreeModelRef(step, keys, requireTools, requireVision)));
+          rawSteps.push(
+            ...(await expandAutoFreeModelRef(step, keys, requireTools, requireVision, taskProfile)),
+          );
         } else {
           rawSteps.push(step);
         }
@@ -264,6 +381,21 @@ async function expandResolvedModelSteps(
     }
   } else {
     rawSteps = [resolvedModelRef];
+  }
+
+  if (
+    allowFreeEmergencyFallback &&
+    isFreeModelRef(resolvedModelRef, keys.aiCombos) &&
+    !(parsed.provider === "combo" && isAutoFreeModelRef(parsed.model))
+  ) {
+    const emergencySteps = await expandAutoFreeModelRef(
+      AUTO_FREE_MODEL_REF,
+      keys,
+      requireTools,
+      requireVision,
+      taskProfile || "site_builder",
+    ).catch(() => []);
+    rawSteps.push(...emergencySteps);
   }
 
   const deduped: string[] = [];
@@ -432,10 +564,74 @@ async function buildStepCandidates(
   return candidates;
 }
 
+const CROSS_MODEL_STRIPPED_MSG_FIELDS = [
+  "reasoning_content",
+  "reasoning_details",
+  "reasoning",
+  "thinking",
+  "thought",
+  "thought_signature",
+  "thoughtSignature",
+  "thinking_blocks",
+  "provider_specific_fields",
+] as const;
+
+export function sanitizeMessagesForModelSwitch(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+
+  return messages.map((rawMsg) => {
+    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+      return rawMsg;
+    }
+    const copy: Record<string, unknown> = { ...(rawMsg as Record<string, unknown>) };
+    for (const field of CROSS_MODEL_STRIPPED_MSG_FIELDS) {
+      if (field in copy) {
+        delete copy[field];
+      }
+    }
+
+    if (Array.isArray(copy.content)) {
+      const filteredParts = copy.content
+        .filter((rawPart) => {
+          if (!rawPart || typeof rawPart !== "object" || Array.isArray(rawPart)) return true;
+          const partType = String((rawPart as Record<string, unknown>).type || "")
+            .trim()
+            .toLowerCase();
+          return (
+            partType !== "thinking" &&
+            partType !== "redacted_thinking" &&
+            partType !== "reasoning"
+          );
+        })
+        .map((rawPart) => {
+          if (!rawPart || typeof rawPart !== "object" || Array.isArray(rawPart)) return rawPart;
+          const partObj = rawPart as Record<string, unknown>;
+          if (
+            "thought" in partObj ||
+            "thought_signature" in partObj ||
+            "thoughtSignature" in partObj
+          ) {
+            const cleanedPart: Record<string, unknown> = { ...partObj };
+            delete cleanedPart.thought;
+            delete cleanedPart.thought_signature;
+            delete cleanedPart.thoughtSignature;
+            return cleanedPart;
+          }
+          return rawPart;
+        });
+
+      copy.content = filteredParts.length > 0 ? filteredParts : "";
+    }
+
+    return copy;
+  });
+}
+
 function buildUpstreamChatPayload(
   reqBody: Record<string, unknown>,
   upstreamModel: string,
   includeAutoStreamOptions: boolean,
+  sanitizeCrossModel = false,
 ): { payload: Record<string, unknown>; hasAutoStreamOptions: boolean } {
   const payload: Record<string, unknown> = {
     model: upstreamModel,
@@ -443,7 +639,10 @@ function buildUpstreamChatPayload(
 
   for (const field of PASSTHROUGH_FIELDS) {
     if (reqBody[field] !== undefined) {
-      payload[field] = reqBody[field];
+      payload[field] =
+        field === "messages" && sanitizeCrossModel
+          ? sanitizeMessagesForModelSwitch(reqBody[field])
+          : reqBody[field];
     }
   }
 
@@ -560,10 +759,136 @@ interface CandidateAttemptFailure {
   modelFatal: boolean;
 }
 
+function wrapStreamWithIdleTimeout(
+  body: ReadableStream<Uint8Array>,
+  idleMs: number,
+  candidate: BridgeUpstreamCandidate,
+  sessionKey?: string,
+  outerSignal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  const clearIdleTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const cleanupAll = (): void => {
+    clearIdleTimer();
+    if (outerSignal) {
+      outerSignal.removeEventListener("abort", onOuterAbort);
+    }
+  };
+
+  let onOuterAbort: () => void = () => {};
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      onOuterAbort = () => {
+        if (closed) return;
+        closed = true;
+        cleanupAll();
+        void reader.cancel(outerSignal?.reason).catch(() => {});
+        try {
+          controller.error(
+            outerSignal?.reason instanceof Error
+              ? outerSignal.reason
+              : new Error("Requisição SSE abortada."),
+          );
+        } catch {
+          // Stream já encerrado
+        }
+      };
+
+      if (outerSignal) {
+        if (outerSignal.aborted) {
+          onOuterAbort();
+          return;
+        }
+        outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+
+      const armIdleTimer = (): void => {
+        clearIdleTimer();
+        timer = setTimeout(() => {
+          if (closed) return;
+          closed = true;
+          cleanupAll();
+          const msg = `${candidate.providerLabel}: Stream SSE ocioso por ${idleMs}ms em ${candidate.modelRef}`;
+          recordModelFailure(candidate.provider, candidate.upstreamModel, {
+            isTimeout: true,
+            message: msg,
+          });
+          markEndpointCooldown(candidate.coolId);
+          if (sessionKey) {
+            const existing = BRIDGE_SESSION_STATE.get(sessionKey);
+            if (existing) {
+              existing.lastError = msg;
+              existing.updatedAt = Date.now();
+            }
+          }
+          void reader.cancel(new Error(msg)).catch(() => {});
+          try {
+            controller.error(new Error(msg));
+          } catch {
+            // Stream já encerrado
+          }
+        }, idleMs);
+        timer.unref?.();
+      };
+
+      const pump = (): void => {
+        if (closed) return;
+        armIdleTimer();
+        reader
+          .read()
+          .then(({ done, value }) => {
+            if (closed) return;
+            clearIdleTimer();
+            if (done) {
+              closed = true;
+              cleanupAll();
+              controller.close();
+              return;
+            }
+            if (value) {
+              controller.enqueue(value);
+            }
+            pump();
+          })
+          .catch((err) => {
+            if (closed) return;
+            closed = true;
+            cleanupAll();
+            try {
+              controller.error(err);
+            } catch {
+              // Stream já encerrado
+            }
+          });
+      };
+
+      pump();
+    },
+    cancel(reason) {
+      if (closed) return;
+      closed = true;
+      cleanupAll();
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
 async function tryCandidate(
   candidate: BridgeUpstreamCandidate,
   reqBody: Record<string, unknown>,
   signal?: AbortSignal,
+  sanitizeCrossModel = false,
+  sessionKey?: string,
 ): Promise<CandidateAttemptOutcome | CandidateAttemptFailure> {
   const isStream = reqBody.stream === true;
   const startedAt = Date.now();
@@ -571,6 +896,7 @@ async function tryCandidate(
     reqBody,
     candidate.upstreamModel,
     true,
+    sanitizeCrossModel,
   );
 
   let res: Response;
@@ -648,7 +974,14 @@ async function tryCandidate(
       "X-Painel-Provider": candidate.providerLabel,
       "X-Painel-Model": candidate.modelRef,
     };
-    const response = new Response(res.body, {
+    const watchedBody = wrapStreamWithIdleTimeout(
+      res.body,
+      getOpenCodeBridgeStreamIdleMs(),
+      candidate,
+      sessionKey,
+      signal,
+    );
+    const response = new Response(watchedBody, {
       status: res.status,
       headers: sseHeaders,
     });
@@ -659,7 +992,7 @@ async function tryCandidate(
         ok: true,
         stream: true,
         status: res.status,
-        body: response.body ?? res.body,
+        body: response.body ?? watchedBody,
         response,
         headers: sseHeaders,
         provider: candidate.providerLabel,
@@ -738,8 +1071,14 @@ function handleHttpFailure(
   if ((status === 401 || status === 403) && !modelFatal) {
     markEndpointDead(candidate.endpointId);
   } else if (modelFatal) {
+    markModelQuarantined(candidate.provider, candidate.upstreamModel, message);
     recordModelFailure(candidate.provider, candidate.upstreamModel, { status, message });
     markEndpointCooldown(candidate.coolId);
+    if (candidate.provider === "openrouter") {
+      invalidateOpenRouterModelsCache();
+    } else if (candidate.provider === "nvidia") {
+      invalidateNvidiaModelsCache();
+    }
   } else if (status === 402 || status === 408 || status === 429 || status >= 500 || isFailoverableStatus(status, message)) {
     recordModelFailure(candidate.provider, candidate.upstreamModel, { status, message });
     markEndpointCooldown(candidate.coolId);
@@ -763,15 +1102,41 @@ export async function executeOpenCodeBridgeChat(
 ): Promise<OpenCodeBridgeUpstreamResult> {
   opts.signal?.throwIfAborted();
 
+  pruneExpiredBridgeSessions();
+  const sessionKey = opts.sessionKey?.trim() || undefined;
+  const existingSession = sessionKey ? BRIDGE_SESSION_STATE.get(sessionKey) : undefined;
+
   const keys = await getAiKeys().catch(() => ({ ...EMPTY_KEYS }));
   const requireTools = Array.isArray(reqBody.tools) && reqBody.tools.length > 0;
   const requireVision = requestRequiresVision(reqBody);
-  const steps = await expandResolvedModelSteps(
+  const expandedSteps = await expandResolvedModelSteps(
     opts.resolvedModelRef,
     keys,
     requireTools,
     requireVision,
+    opts.taskProfile,
+    Boolean(opts.allowFreeEmergencyFallback),
   );
+
+  // Sticky session: se esta execução já migrou para outro modelo saudável, começa direto por ele
+  const steps = [...expandedSteps];
+  if (existingSession?.activeModelRef) {
+    const stickyRef = existingSession.activeModelRef.trim();
+    const stickyParsed = parseModelRef(stickyRef);
+    const stickyAllowed =
+      stickyRef &&
+      !isStepIncompatible(stickyRef) &&
+      !isModelQuarantined(stickyParsed.provider, stickyParsed.model);
+    if (stickyAllowed) {
+      const idx = steps.findIndex((s) => s.toLowerCase() === stickyRef.toLowerCase());
+      if (idx > 0) {
+        steps.splice(idx, 1);
+        steps.unshift(stickyRef);
+      } else if (idx === -1) {
+        steps.unshift(stickyRef);
+      }
+    }
+  }
 
   if (steps.length === 0) {
     return {
@@ -783,6 +1148,51 @@ export async function executeOpenCodeBridgeChat(
       error: `Nenhum modelo compatível encontrado para "${opts.resolvedModelRef}".`,
     };
   }
+
+  const recordSessionSuccess = (chosenRef: string, switchReason?: string): void => {
+    if (!sessionKey) return;
+    const now = Date.now();
+    const current = BRIDGE_SESSION_STATE.get(sessionKey) ?? {
+      sessionKey,
+      requestedModelRef: opts.resolvedModelRef,
+      activeModelRef: steps[0],
+      failoverCount: 0,
+      switches: [],
+      updatedAt: now,
+    };
+    const prevRef = current.activeModelRef;
+    if (prevRef && prevRef.toLowerCase() !== chosenRef.toLowerCase()) {
+      current.failoverCount += 1;
+      current.switches.push({
+        from: prevRef,
+        to: chosenRef,
+        reason: switchReason || "Failover automático entre modelos gratuitos",
+        at: now,
+      });
+      if (current.switches.length > 20) {
+        current.switches.splice(0, current.switches.length - 20);
+      }
+    }
+    current.activeModelRef = chosenRef;
+    current.updatedAt = now;
+    BRIDGE_SESSION_STATE.set(sessionKey, current);
+  };
+
+  const recordSessionFailure = (errMsg: string): void => {
+    if (!sessionKey) return;
+    const now = Date.now();
+    const current = BRIDGE_SESSION_STATE.get(sessionKey) ?? {
+      sessionKey,
+      requestedModelRef: opts.resolvedModelRef,
+      activeModelRef: opts.resolvedModelRef,
+      failoverCount: 0,
+      switches: [],
+      updatedAt: now,
+    };
+    current.lastError = errMsg;
+    current.updatedAt = now;
+    BRIDGE_SESSION_STATE.set(sessionKey, current);
+  };
 
   let lastError: Error | null = null;
   let lastFailProvider: string = formatAutonomousProviderLabel(opts.resolvedModelRef);
@@ -815,14 +1225,29 @@ export async function executeOpenCodeBridgeChat(
       continue;
     }
 
+    const sanitizeCrossModel =
+      Boolean(existingSession && existingSession.failoverCount > 0) ||
+      stepRef.toLowerCase() !== steps[0].toLowerCase() ||
+      (lastError !== null && stepRef.toLowerCase() !== opts.resolvedModelRef.toLowerCase());
+
     for (const candidate of activeCandidates) {
-      const outcome = await tryCandidate(candidate, reqBody, opts.signal);
-      if (outcome.ok) return outcome.result;
+      const outcome = await tryCandidate(
+        candidate,
+        reqBody,
+        opts.signal,
+        sanitizeCrossModel,
+        sessionKey,
+      );
+      if (outcome.ok) {
+        recordSessionSuccess(candidate.modelRef, lastError?.message);
+        return outcome.result;
+      }
       lastError = outcome.error;
       lastFailProvider = candidate.providerLabel;
       lastFailModel = candidate.modelRef;
       if (!outcome.failoverable) {
         const status = outcome.error instanceof ProviderHttpError ? outcome.error.status : 400;
+        recordSessionFailure(outcome.error.message);
         return {
           ok: false,
           stream: false,
@@ -838,13 +1263,26 @@ export async function executeOpenCodeBridgeChat(
 
   if (!lastError && probeFallbacks.length > 0) {
     for (const candidate of probeFallbacks) {
-      const outcome = await tryCandidate(candidate, reqBody, opts.signal);
-      if (outcome.ok) return outcome.result;
+      const sanitizeCrossModel =
+        Boolean(existingSession && existingSession.failoverCount > 0) ||
+        candidate.modelRef.toLowerCase() !== steps[0].toLowerCase();
+      const outcome = await tryCandidate(
+        candidate,
+        reqBody,
+        opts.signal,
+        sanitizeCrossModel,
+        sessionKey,
+      );
+      if (outcome.ok) {
+        recordSessionSuccess(candidate.modelRef, lastError?.message);
+        return outcome.result;
+      }
       lastError = outcome.error;
       lastFailProvider = candidate.providerLabel;
       lastFailModel = candidate.modelRef;
       if (!outcome.failoverable) {
         const status = outcome.error instanceof ProviderHttpError ? outcome.error.status : 400;
+        recordSessionFailure(outcome.error.message);
         return {
           ok: false,
           stream: false,
@@ -858,6 +1296,7 @@ export async function executeOpenCodeBridgeChat(
   }
 
   if (lastError) {
+    recordSessionFailure(lastError.message);
     const status = lastError instanceof ProviderHttpError ? lastError.status : 502;
     return {
       ok: false,
@@ -870,22 +1309,26 @@ export async function executeOpenCodeBridgeChat(
   }
 
   if (!anyCandidateBuilt) {
+    const errMsg = `Nenhuma credencial configurada para o modelo "${opts.resolvedModelRef}".`;
+    recordSessionFailure(errMsg);
     return {
       ok: false,
       stream: false,
       status: 503,
       providerLabel: lastFailProvider,
       modelUsed: lastFailModel,
-      error: `Nenhuma credencial configurada para o modelo "${opts.resolvedModelRef}".`,
+      error: errMsg,
     };
   }
 
+  const errMsg = `Todas as credenciais para "${opts.resolvedModelRef}" estão indisponíveis ou em cooldown.`;
+  recordSessionFailure(errMsg);
   return {
     ok: false,
     stream: false,
     status: 503,
     providerLabel: lastFailProvider,
     modelUsed: lastFailModel,
-    error: `Todas as credenciais para "${opts.resolvedModelRef}" estão indisponíveis ou em cooldown.`,
+    error: errMsg,
   };
 }

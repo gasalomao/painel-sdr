@@ -39,7 +39,30 @@ import {
   type WorkerPreflightSnapshot,
 } from "./worker-telemetry";
 import { signOpenCodeBridgeToken } from "./opencode-bridge-auth";
+import * as opencodeBridge from "./opencode-bridge";
+import type { OpenCodeBridgeSessionSummary } from "./opencode-bridge";
+import { isModelLevelFatalError, recordSiteBuilderOutcome } from "@/lib/ai-smart-free-router";
 import type { OpenCodeBridgeConfig } from "./opencode-runner";
+
+function safeGetBridgeSessionSummary(sessionKey: string): OpenCodeBridgeSessionSummary | null {
+  try {
+    return typeof opencodeBridge.getOpenCodeBridgeSessionSummary === "function"
+      ? opencodeBridge.getOpenCodeBridgeSessionSummary(sessionKey)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeClearBridgeSession(sessionKey: string): void {
+  try {
+    if (typeof opencodeBridge.clearOpenCodeBridgeSession === "function") {
+      opencodeBridge.clearOpenCodeBridgeSession(sessionKey);
+    }
+  } catch {
+    // Compatível com mocks parciais em testes unitários
+  }
+}
 import { renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
 import { isSitePreviewAllowedForLead, resolveSitePreviewPolicyForLeads } from "./preview-policy";
@@ -1679,6 +1702,8 @@ export async function processSingleLeadPreview(
     : [];
   let snapshotPersistedForWorkspace = false;
   let resolvedBuildModelForHistory: string | null = compatibleOverrideModel || null;
+  let activeBridgeJobId: string | null = null;
+  let activeBridgeBuildSummary: OpenCodeBridgeSessionSummary | null = null;
   const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
@@ -1710,11 +1735,12 @@ export async function processSingleLeadPreview(
 
     let bridgeConfig: OpenCodeBridgeConfig | undefined;
     if (autonomousModels.compatible) {
+      activeBridgeJobId = `${String(leadId)}-${attemptNumber}`;
       bridgeConfig = {
         baseUrl: resolveInternalBridgeBaseUrl(),
         token: signOpenCodeBridgeToken(
           {
-            jobId: `${String(leadId)}-${attemptNumber}`,
+            jobId: activeBridgeJobId,
             clientId: policyClientId,
             models: {
               build: autonomousModels.buildModelRef,
@@ -2111,9 +2137,56 @@ export async function processSingleLeadPreview(
         lastDefects = [];
       }
 
+      const buildSummary = activeBridgeJobId
+        ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
+        : null;
+      const repairSummary = activeBridgeJobId
+        ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:repair`)
+        : null;
+      if (buildSummary) {
+        activeBridgeBuildSummary = buildSummary;
+        if (buildSummary.failoverCount > 0 && buildSummary.switches.length > 0) {
+          const switchesDesc = buildSummary.switches
+            .map((s) => `${s.from} -> ${s.to} (${s.reason.slice(0, 80)})`)
+            .join(" | ");
+          console.log(
+            `[autonomous-worker] 🔀 #${leadId} Failover de continuidade OpenCode (${buildSummary.failoverCount}x): ${switchesDesc}`,
+          );
+          await logAutonomousSiteEvent(
+            lead,
+            `[Site IA] 🔀 Failover contínuo sem retrabalho (${buildSummary.failoverCount}x): ${switchesDesc}`,
+            "warning",
+            {
+              failoverCount: buildSummary.failoverCount,
+              requestedModel: buildSummary.requestedModelRef,
+              activeModel: buildSummary.activeModelRef,
+            },
+            db,
+          );
+        }
+        if (buildSummary.activeModelRef) {
+          resolvedBuildModelForHistory = buildSummary.activeModelRef;
+        }
+      }
+      if (repairSummary && repairSummary.failoverCount > 0 && repairSummary.switches.length > 0) {
+        const repairDesc = repairSummary.switches
+          .map((s) => `${s.from} -> ${s.to}`)
+          .join(" | ");
+        await logAutonomousSiteEvent(
+          lead,
+          `[Site IA] 🔀 Failover contínuo no reparo: ${repairDesc}`,
+          "warning",
+          undefined,
+          db,
+        );
+      }
+
       if (!runResult.success) {
+        const upstreamHint = buildSummary?.lastError
+          ? ` | Último erro de modelo: ${buildSummary.lastError}`
+          : "";
         throw new Error(
-          `OpenCode falhou: ${generation.lastRepairError || runResult.error || "index.html não gerado"}`
+          `OpenCode falhou: ${generation.lastRepairError || runResult.error || "index.html não gerado"}${upstreamHint}`
         );
       }
 
@@ -2150,7 +2223,7 @@ export async function processSingleLeadPreview(
     await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
       attempts: opencodeAttempts,
       durationMs: opencodeDurationMs,
-      model: autonomousModels.buildModelRef || null,
+      model: resolvedBuildModelForHistory || autonomousModels.buildModelRef || null,
       ...(detectorClean !== null ? { detectorClean } : {}),
     });
 
@@ -2436,6 +2509,15 @@ export async function processSingleLeadPreview(
 
       await ensureRunActive("PREVIA_PRONTA / PREVIA_AGUARDANDO_ENTREGA");
 
+      const effectiveBuildModel = resolvedBuildModelForHistory || autonomousModels.buildModelRef || null;
+      if (effectiveBuildModel) {
+        await recordSiteBuilderOutcome?.(effectiveBuildModel, {
+          ok: true,
+          qaScore: qaReport.score,
+          latencyMs: runDurationMs,
+        })?.catch?.(() => {});
+      }
+
       // MODO TESTE: NUNCA dispara Ping nem Link no WhatsApp!
       if (isTestMode) {
         await patchLeadBusinessDetails(
@@ -2455,7 +2537,7 @@ export async function processSingleLeadPreview(
                 heartbeat_at: readyAtIso,
                 last_error: null,
                 testMode: true,
-                modelUsed: autonomousModels.buildModelRef || null,
+                modelUsed: effectiveBuildModel,
                 has_recoverable_html: hasRecoverableHtml,
                 ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
                 last_defects: [],
@@ -2504,7 +2586,7 @@ export async function processSingleLeadPreview(
             finishedAt: readyAtIso,
             durationMs: runDurationMs,
             qaScore: qaReport.score,
-            modelUsed: autonomousModels.buildModelRef || null,
+            modelUsed: effectiveBuildModel,
             targetUrl: resolvedTargetUrl,
             trackedUrl: finalPreviewLink,
             deploymentId: deployResult.deploymentId || null,
@@ -2560,7 +2642,7 @@ export async function processSingleLeadPreview(
               completed_at: readyAtIso,
               heartbeat_at: readyAtIso,
               last_error: null,
-              modelUsed: autonomousModels.buildModelRef || null,
+              modelUsed: effectiveBuildModel,
               has_recoverable_html: hasRecoverableHtml,
               ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
               last_defects: [],
@@ -2641,7 +2723,7 @@ export async function processSingleLeadPreview(
             finishedAt: readyAtIso,
             durationMs: runDurationMs,
             qaScore: qaReport.score,
-            modelUsed: autonomousModels.buildModelRef || null,
+            modelUsed: effectiveBuildModel,
             targetUrl: resolvedTargetUrl,
             trackedUrl: finalPreviewLink,
             deploymentId: deployResult.deploymentId || null,
@@ -2752,7 +2834,7 @@ export async function processSingleLeadPreview(
           finishedAt: readyAtIso,
           durationMs: runDurationMs,
           qaScore: qaReport.score,
-          modelUsed: autonomousModels.buildModelRef || null,
+          modelUsed: effectiveBuildModel,
           targetUrl: resolvedTargetUrl,
           trackedUrl: finalPreviewLink,
           deploymentId: deployResult.deploymentId || null,
@@ -2833,6 +2915,23 @@ export async function processSingleLeadPreview(
 
     console.error(`[autonomous-worker] Erro no processamento do lead #${leadId} (tentativa ${attemptNumber}/3):`, errMessage);
     await logAutonomousSiteEvent(lead, `[Site IA] ❌ Erro (tentativa ${attemptNumber}/3): ${errMessage}`, "error", undefined, db);
+
+    const lateSummary = activeBridgeJobId
+      ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
+      : null;
+    if (lateSummary?.activeModelRef) {
+      activeBridgeBuildSummary = lateSummary;
+      resolvedBuildModelForHistory = lateSummary.activeModelRef;
+    }
+    const failedModelForOutcome =
+      activeBridgeBuildSummary?.activeModelRef || resolvedBuildModelForHistory;
+    if (failedModelForOutcome) {
+      await recordSiteBuilderOutcome?.(failedModelForOutcome, {
+        ok: false,
+        reason: errMessage,
+        fatal: isModelLevelFatalError?.(0, errMessage) ?? false,
+      })?.catch?.(() => {});
+    }
 
     if (workspaceDir && !snapshotPersistedForWorkspace) {
       const snap = await persistRecoverableHtmlSnapshot({
@@ -2979,6 +3078,11 @@ export async function processSingleLeadPreview(
     return false;
   } finally {
     clearInterval(guardWatcher);
+    if (activeBridgeJobId) {
+      safeClearBridgeSession(`${activeBridgeJobId}:build`);
+      safeClearBridgeSession(`${activeBridgeJobId}:repair`);
+      safeClearBridgeSession(`${activeBridgeJobId}:small`);
+    }
     // Limpeza de disco do workspace temporário
     if (workspaceDir) {
       try {

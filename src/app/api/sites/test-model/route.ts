@@ -81,6 +81,13 @@ function classifyModelTestFailure(
     };
   }
 
+  if (/unavailable for free|paid version is available/i.test(lower)) {
+    return {
+      error: "Este modelo saiu do plano gratuito no provedor.",
+      hint: "Selecione outro modelo gratuito ativo ou escolha \"Auto: Melhor Gratuito (Router)\".",
+    };
+  }
+
   if (
     status === 404 ||
     /model.?not.?found|does not exist|deprecated|decommissioned|no endpoints found/i.test(lower)
@@ -88,6 +95,13 @@ function classifyModelTestFailure(
     return {
       error: "Modelo não encontrado ou descontinuado pelo provedor.",
       hint: "Selecione outro modelo ativo na lista de modelos disponíveis.",
+    };
+  }
+
+  if (status === 503 || /overloaded|service unavailable|capacity|temporarily unavailable/i.test(lower)) {
+    return {
+      error: "Provedor temporariamente sobrecarregado ou indisponível (HTTP 503).",
+      hint: "Tente novamente em alguns segundos ou selecione outro modelo compatível.",
     };
   }
 
@@ -254,6 +268,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const result = await executeOpenCodeBridgeChat(reqPayload, {
       resolvedModelRef: modelRef,
       signal: controller.signal,
+      allowFreeEmergencyFallback: false,
     });
     const latencyMs = Math.max(1, Date.now() - startedAt);
 
