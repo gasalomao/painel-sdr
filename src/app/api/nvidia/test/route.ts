@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireClientId } from "@/lib/tenant";
+import { isNvidiaChatModelPayload } from "@/lib/nvidia-model-discovery";
 
 export const dynamic = "force-dynamic";
 
@@ -47,10 +48,7 @@ export async function POST(req: NextRequest) {
 
     const list = Array.isArray(json?.data) ? json.data : [];
     // Filtra modelos utilizáveis
-    const chatCount = list.filter((m: any) => {
-      const id = String(m?.id || "").toLowerCase();
-      return id && !/embed|rerank|ranking|reward|guard|clip|whisper|stt|tts/i.test(id);
-    }).length;
+    const chatCount = list.filter((m: unknown) => isNvidiaChatModelPayload(m)).length;
 
     return NextResponse.json({
       success: true,

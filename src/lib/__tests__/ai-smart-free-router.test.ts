@@ -17,6 +17,7 @@ import {
   seedOpenRouterModelsCache,
 } from "@/lib/openrouter-model-discovery";
 import {
+  getCachedNvidiaModels,
   invalidateNvidiaModelsCache,
   seedNvidiaModelsCache,
 } from "@/lib/nvidia-model-discovery";
@@ -578,6 +579,109 @@ describe("ai-provider + Smart Free Router — Soberania do Seletor, Quarentena e
     const turn = await session.sendUser("oi");
     expect(calls).toBe(2);
     expect(turn.text).toBe("Oi! Tudo bem? Como posso ajudar?");
+  });
+
+  it("invalida o cache NVIDIA imediatamente quando um modelo morre com 404 e promove candidatos Free com metadados ricos", async () => {
+    seedNvidiaModelsCache([
+      {
+        id: "nvidia/modelo-antigo-rotacionado",
+        name: "Modelo Antigo",
+        supportsTools: true,
+        isFreeEndpoint: true,
+        available: true,
+        contextLength: 128000,
+      },
+      {
+        id: "thinkingmachines/inkling-2-mini",
+        name: "Inkling 2 Mini",
+        supportsTools: true,
+        supportsStructuredOutputs: true,
+        supportsReasoning: true,
+        supportsVision: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+        contextLength: 131072,
+      },
+    ]);
+    expect(getCachedNvidiaModels()).toHaveLength(2);
+
+    global.fetch = vi.fn(async (url: unknown, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes("integrate.api.nvidia.com/v1/chat/completions")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.model === "nvidia/modelo-antigo-rotacionado") {
+          return new Response(
+            JSON.stringify({ error: { message: "Model not found" } }),
+            { status: 404 },
+          );
+        }
+        return Response.json({
+          choices: [{ finish_reason: "stop", message: { content: "Respondido pelo fallback NVIDIA" } }],
+        });
+      }
+      if (target.includes("integrate.api.nvidia.com/v1/models")) {
+        return Response.json({
+          data: [
+            {
+              id: "thinkingmachines/inkling-2-mini",
+              owned_by: "thinkingmachines",
+              model_type: "vlm",
+              context_window: 131072,
+              supports_tools: true,
+              supports_structured_output: true,
+              supports_thinking: true,
+              supported_endpoints: ["/v1/chat/completions"],
+            },
+          ],
+        });
+      }
+      if (target.includes("api.ngc.nvidia.com")) {
+        return Response.json({
+          resultPageTotal: 1,
+          results: [
+            {
+              groupValue: "ENDPOINT",
+              resources: [
+                {
+                  name: "thinkingmachines/inkling-2-mini",
+                  labels: [
+                    { key: "nimType", values: ["Free Endpoint"] },
+                    { key: "general", values: ["Multimodal", "Tool Use", "Reasoning"] },
+                  ],
+                  attributes: [{ key: "AVAILABLE", value: "false" }],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    }) as typeof fetch;
+
+    const result = await generateText({
+      model: "nvidia:nvidia/modelo-antigo-rotacionado",
+      prompt: "Olá",
+      systemInstruction: "Responda curto.",
+    });
+
+    expect(result.text).toContain("fallback NVIDIA");
+    expect(isModelQuarantined("nvidia", "nvidia/modelo-antigo-rotacionado")).toBe(true);
+    expect(getCachedNvidiaModels()).toEqual([]);
+
+    const ranked = await rankFreeModelsFromCatalogs({
+      profile: "agent",
+      requireTools: true,
+      hasOpenRouter: false,
+      hasNvidia: true,
+      hasGateway: false,
+      allowLiveFetch: true,
+    });
+    expect(ranked.some((r) => r.modelRef === "nvidia:thinkingmachines/inkling-2-mini")).toBe(true);
+    expect(ranked.find((r) => r.modelRef === "nvidia:thinkingmachines/inkling-2-mini")?.inputModalities).toEqual([
+      "text",
+      "image",
+    ]);
   });
 });
 

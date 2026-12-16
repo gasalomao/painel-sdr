@@ -1,14 +1,14 @@
 /**
  * Descoberta DINÂMICA de modelos NVIDIA NIM / AI Foundation Endpoints.
  *
- * Server-side. Consulta a API de modelos da NVIDIA + catálogo NGC de endpoints
- * (em paralelo) para identificar em tempo real:
- *   - Modelos ativos de chat / geração
- *   - Flag "isFreeEndpoint" (Preview gratuito no catálogo NGC)
- *   - Disponibilidade ("AVAILABLE" !== "false")
+ * Server-side. Consulta a API de modelos da NVIDIA (`/v1/models`) + catálogo NGC
+ * de endpoints (em paralelo, com paginação) para identificar em tempo real:
+ *   - Modelos ativos de chat / geração (filtrando não-chat por supported_endpoints e regex)
+ *   - Flag "isFreeEndpoint" (Free Endpoint / Preview gratuito no catálogo NGC)
+ *   - Capacidades reais (VLM / visão, tool calling, structured outputs, reasoning, context_window)
  *   - Estatísticas de invocação (popularidade)
  *
- * Cacheia 10 min.
+ * Cacheia 10 min (invalidável sob demanda via `?refresh=1` ou erro 404/morte em runtime).
  */
 
 import { getAiKeys } from "@/lib/ai-keys";
@@ -19,6 +19,11 @@ export type NvidiaModel = {
   description?: string;
   contextLength?: number;
   supportsTools: boolean;
+  supportsStructuredOutputs?: boolean;
+  supportsReasoning?: boolean;
+  supportsVision?: boolean;
+  inputModalities?: string[];
+  supportedEndpoints?: string[];
   ownedBy?: string;
   isFreeEndpoint?: boolean;
   available?: boolean;
@@ -94,6 +99,21 @@ export function normalizeNvidiaModelKey(idOrName: string): string {
   return s;
 }
 
+/**
+ * Chave tolerante a pontuação (`.`, `_`, `-`) usada apenas no matching interno contra o NGC.
+ * Ex: `kimi-k3.1-pro` e `kimi-k3_1-pro` viram `kimi-k3-1-pro`; `glm-5.3-flash` vira `glm-5-3-flash`.
+ */
+export function normalizeNvidiaLookupKey(idOrName: string): string {
+  return normalizeNvidiaModelKey(idOrName)
+    .replace(/[.\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function compactNvidiaLookupKey(idOrName: string): string {
+  return normalizeNvidiaLookupKey(idOrName).replace(/[^a-z0-9]/g, "");
+}
+
 function formatDisplayName(id: string, catalogDisplayName?: string): string {
   if (catalogDisplayName && catalogDisplayName.trim()) {
     const parts = id.split("/");
@@ -121,70 +141,186 @@ function formatDisplayName(id: string, catalogDisplayName?: string): string {
  */
 export const FALLBACK_NVIDIA_MODELS: NvidiaModel[] = [
   { id: "nvidia/nemotron-3.5-lightning-30b-a3b", name: "Nemotron 3.5 Lightning 30B (NVIDIA)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "meta/llama-3.2-11b-vision-instruct", name: "Llama 3.2 11B Vision Instruct (META)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "openai/gpt-oss-20b", name: "GPT OSS 20B (OPENAI)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "deepseek-ai/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (DEEPSEEK-AI)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "google/gemma-4-31b-it", name: "Gemma 4 31B IT (GOOGLE)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", name: "Nemotron 3 Nano Omni 30B Reasoning (NVIDIA)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
-  { id: "meta/llama-3.3-70b-instruct", name: "Llama 3.3 70B Instruct (META)", supportsTools: true, isFreeEndpoint: false, available: true, contextLength: 128000 },
-  { id: "nvidia/llama-3.1-nemotron-70b-instruct", name: "Llama 3.1 Nemotron 70B Instruct (NVIDIA)", supportsTools: true, isFreeEndpoint: false, available: true, contextLength: 128000 },
-  { id: "qwen/qwen2.5-72b-instruct", name: "Qwen 2.5 72B Instruct (QWEN)", supportsTools: true, isFreeEndpoint: false, available: true, contextLength: 128000 },
-  { id: "mistralai/mistral-large-2-instruct", name: "Mistral Large 2 Instruct (MISTRALAI)", supportsTools: true, isFreeEndpoint: false, available: true, contextLength: 128000 },
+  { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", name: "Nemotron 3.5 Super VL 120B (NVIDIA)", supportsTools: true, supportsVision: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "nvidia/nemotron-3.5-bolt-e4b", name: "Nemotron 3.5 Bolt E4B (NVIDIA)", supportsTools: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", name: "Nemotron 3 Nano Omni 30B Reasoning (NVIDIA)", supportsTools: true, supportsVision: true, supportsReasoning: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "thinkingmachines/inkling-2-mini", name: "Inkling 2 Mini (THINKINGMACHINES)", supportsTools: true, supportsVision: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "thinkingmachines/inkling-2-small", name: "Inkling 2 Small (THINKINGMACHINES)", supportsTools: true, supportsVision: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash (Z-AI)", supportsTools: true, supportsVision: true, supportsReasoning: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "minimaxai/minimax-m3.1-flash", name: "MiniMax M3.1 Flash (MINIMAXAI)", supportsTools: true, supportsReasoning: true, isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1 Pro (MOONSHOTAI)", supportsTools: true, supportsVision: true, supportsReasoning: true, inputModalities: ["text", "image"], isFreeEndpoint: true, available: true, contextLength: 128000 },
+  { id: "meta/llama-3.3-70b-instruct", name: "Llama 3.3 70B Instruct (META)", supportsTools: true, supportsVision: false, isFreeEndpoint: false, available: true, contextLength: 128000 },
 ];
+
+const FALLBACK_FREE_IDS = new Set(
+  FALLBACK_NVIDIA_MODELS.filter((m) => m.isFreeEndpoint).map((m) => m.id),
+);
 
 interface CatalogResource {
   name: string;
   displayName?: string;
   isFree: boolean;
-  available: boolean;
+  ngcAvailable: boolean;
   usageCount: number;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsReasoning?: boolean;
+  playgroundType?: string;
+}
+
+const NGC_MAX_PAGES = 5;
+const NGC_PAGE_SIZE = 100;
+
+function readLabelValues(labels: unknown[], key: string): string[] {
+  for (const raw of labels) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as { key?: unknown; values?: unknown };
+    if (String(item.key || "") === key && Array.isArray(item.values)) {
+      return item.values.map((v) => String(v));
+    }
+  }
+  return [];
 }
 
 /**
- * Consulta o catálogo NGC público de recursos ENDPOINT para identificar Free Endpoints
- * e status de disponibilidade real.
+ * Consulta o catálogo NGC público de recursos ENDPOINT (com paginação) para
+ * enriquecer Free Endpoints, multimodalidade/visão, tool use e popularidade.
  */
 async function fetchNgcCatalogMap(): Promise<Map<string, CatalogResource>> {
   const map = new Map<string, CatalogResource>();
   try {
-    const q = { page: 0, pageSize: 100 };
-    const url = `https://api.ngc.nvidia.com/v2/search/catalog/resources?q=${encodeURIComponent(JSON.stringify(q))}&group-labels-by-labelset=true&resource-type=ENDPOINT`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) return map;
-    const json = await res.json().catch(() => ({}));
-    const groups: any[] = Array.isArray(json?.results) ? json.results : [];
-    for (const group of groups) {
-      const list: any[] = Array.isArray(group?.resources) ? group.resources : [];
-      for (const r of list) {
-        const name = String(r?.name || "").trim();
-        if (!name) continue;
-        const labels: any[] = Array.isArray(r?.labels) ? r.labels : [];
-        const nimTypeLabel = labels.find((l: any) => l.key === "nimType");
-        const nimValues: string[] = Array.isArray(nimTypeLabel?.values) ? nimTypeLabel.values : [];
-        const isFree = nimValues.includes("Free Endpoint");
+    for (let page = 0; page < NGC_MAX_PAGES; page++) {
+      const q = { page, pageSize: NGC_PAGE_SIZE };
+      const url = `https://api.ngc.nvidia.com/v2/search/catalog/resources?q=${encodeURIComponent(JSON.stringify(q))}&group-labels-by-labelset=true&resource-type=ENDPOINT`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) break;
+      const json = (await res.json().catch(() => ({}))) as {
+        results?: Array<{ groupValue?: unknown; resultCount?: unknown; resources?: unknown[] }>;
+        resultPageTotal?: unknown;
+      };
+      const groups = Array.isArray(json?.results) ? [...json.results] : [];
+      if (groups.length === 0) break;
 
-        const attrs: any[] = Array.isArray(r?.attributes) ? r.attributes : [];
-        const avAttr = attrs.find((a: any) => a.key === "AVAILABLE");
-        const available = avAttr ? String(avAttr.value).toLowerCase() !== "false" : true;
-        const usesAttr = attrs.find((a: any) => a.key === "lastMonthApiInvocationCount");
-        const usageCount = usesAttr ? Number(usesAttr.value) || 0 : 0;
+      // Prioriza o grupo ENDPOINT (completo) sobre _scored para não duplicar nem perder labels.
+      groups.sort((a, b) => {
+        const aEnd = a?.groupValue === "ENDPOINT" ? 0 : 1;
+        const bEnd = b?.groupValue === "ENDPOINT" ? 0 : 1;
+        return aEnd - bEnd;
+      });
 
-        const item: CatalogResource = {
-          name,
-          displayName: typeof r?.displayName === "string" ? r.displayName : undefined,
-          isFree,
-          available,
-          usageCount,
-        };
+      let pageItemCount = 0;
+      for (const group of groups) {
+        const list = Array.isArray(group?.resources) ? group.resources : [];
+        if (group?.groupValue === "ENDPOINT" || groups.length === 1) {
+          pageItemCount = Math.max(pageItemCount, list.length);
+        }
+        for (const rawR of list) {
+          const r = (rawR && typeof rawR === "object" ? rawR : {}) as Record<string, unknown>;
+          const name = String(r.name || "").trim();
+          if (!name) continue;
 
-        const k1 = normalizeNvidiaModelKey(name);
-        if (!map.has(k1)) map.set(k1, item);
+          const labels = Array.isArray(r.labels) ? r.labels : [];
+          const nimValues = readLabelValues(labels, "nimType");
+          const generalValues = readLabelValues(labels, "general").map((v) => v.toLowerCase());
+          const usecaseValues = readLabelValues(labels, "usecase").map((v) => v.toLowerCase());
+          const playgroundValues = readLabelValues(labels, "playgroundType").map((v) => v.toLowerCase());
+
+          const hasFreeEndpoint = nimValues.some((v) => /free\s*endpoint/i.test(v));
+          const hasPartnerOnly =
+            nimValues.some((v) => /partner\s*endpoint/i.test(v)) && !hasFreeEndpoint;
+
+          const attrs = Array.isArray(r.attributes) ? r.attributes : [];
+          const findAttr = (k: string): unknown => {
+            for (const a of attrs) {
+              if (a && typeof a === "object" && (a as { key?: unknown }).key === k) {
+                return (a as { value?: unknown }).value;
+              }
+            }
+            return undefined;
+          };
+
+          const avVal = findAttr("AVAILABLE");
+          const ngcAvailable = avVal !== undefined ? String(avVal).toLowerCase() !== "false" : true;
+          const isPreview = String(findAttr("PREVIEW") ?? "").toLowerCase() === "true";
+          const isFree = hasFreeEndpoint || (isPreview && !hasPartnerOnly);
+          const usageCount = Number(findAttr("lastMonthApiInvocationCount")) || 0;
+
+          const joinedCaps = [...generalValues, ...usecaseValues, ...playgroundValues];
+          const supportsVision = joinedCaps.some((v) =>
+            /multimodal|\bvlm\b|image-to-text|image-text-to-text|vision|\bomni\b/i.test(v),
+          );
+          const supportsTools = joinedCaps.some((v) => /tool\s*use|function\s*calling/i.test(v))
+            ? true
+            : undefined;
+          const supportsReasoning = joinedCaps.some((v) => /\breasoning\b/i.test(v))
+            ? true
+            : undefined;
+
+          const item: CatalogResource = {
+            name,
+            displayName: typeof r.displayName === "string" ? r.displayName : undefined,
+            isFree,
+            ngcAvailable,
+            usageCount,
+            supportsVision: supportsVision || undefined,
+            supportsTools,
+            supportsReasoning,
+            playgroundType: playgroundValues[0],
+          };
+
+          const keys = [normalizeNvidiaModelKey(name), normalizeNvidiaLookupKey(name)];
+          const compact = compactNvidiaLookupKey(name);
+          if (compact.length >= 6) keys.push(compact);
+
+          for (const key of keys) {
+            if (!key) continue;
+            const existing = map.get(key);
+            if (!existing || (item.isFree && !existing.isFree) || (item.usageCount > existing.usageCount && item.isFree === existing.isFree)) {
+              map.set(key, item);
+            }
+          }
+        }
+      }
+
+      const totalPages = Number(json?.resultPageTotal);
+      if (Number.isFinite(totalPages) && totalPages > 0) {
+        if (page + 1 >= totalPages) break;
+      } else if (pageItemCount < NGC_PAGE_SIZE) {
+        break;
       }
     }
   } catch (err) {
-    console.warn("[nvidia-discovery] NGC Catalog indisponível:", (err as any)?.message);
+    console.warn("[nvidia-discovery] NGC Catalog indisponível:", (err as Error)?.message);
   }
   return map;
+}
+
+const NON_CHAT_NVIDIA_ID_RE =
+  /embed|rerank|ranking|reward|guard|topic-control|clip|whisper|stt|tts|transcribe|bge-|voicechat|gliner2|synthetic-video-detector|riva-translate|trellis|nemotron-.*-decision|pplx-decider/i;
+
+const NON_CHAT_NVIDIA_TYPE_RE =
+  /^(embedding|rerank|classifier|classification|detector|asr|tts|stt|diffusion|3d|image-gen|audio)$/i;
+
+const NVIDIA_VISION_ID_RE =
+  /(?:^|[\/\-_:])(vlm|vl|vision|omni|gemma-3|gemma-4|llama-4|pixtral|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k[2-9]|inkling-2|glm-5|step-5|super-vl|cosmos-reason)(?:$|[\/\-_:.])/i;
+
+/** Determina se um item bruto retornado por `/v1/models` é endpoint de chat utilizável. */
+export function isNvidiaChatModelPayload(raw: unknown): boolean {
+  const m = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const id = String(m.id || "").trim();
+  if (!id) return false;
+
+  if (Array.isArray(m.supported_endpoints) && m.supported_endpoints.length > 0) {
+    const hasChat = m.supported_endpoints.some((ep) => /chat\/completions/i.test(String(ep)));
+    if (!hasChat) return false;
+  }
+
+  const modelType = typeof m.model_type === "string" ? m.model_type.trim() : "";
+  if (modelType && NON_CHAT_NVIDIA_TYPE_RE.test(modelType)) {
+    return false;
+  }
+
+  return !NON_CHAT_NVIDIA_ID_RE.test(id);
 }
 
 async function fetchNvidiaModelsCatalog(timeoutMs = 12000): Promise<NvidiaModel[] | null> {
@@ -209,13 +345,26 @@ async function fetchNvidiaModelsCatalog(timeoutMs = 12000): Promise<NvidiaModel[
     return CACHE?.models?.length ? CACHE.models : FALLBACK_NVIDIA_MODELS;
   }
 
-  // Filtra modelos não-chat (embeddings, rerank, reward, whisper, etc.)
+  const prevById = new Map((CACHE?.models || []).map((m) => [m.id, m]));
+  let checkQuarantined: ((provider: string, rawModel: string) => boolean) | null = null;
+  try {
+    const mod = await import("@/lib/ai-smart-free-router");
+    if ("isModelQuarantined" in mod && typeof mod.isModelQuarantined === "function") {
+      checkQuarantined = mod.isModelQuarantined;
+    }
+  } catch {
+    checkQuarantined = null;
+  }
+
+    // Filtra modelos não-chat (embeddings, rerank, decisions, PII/video detectors, translate, etc.)
+  // Observação crítica: estar presente em `/v1/models` já prova que o endpoint está vivo no gateway;
+  // nunca descartamos modelos vivos por `AVAILABLE="false"` do NGC (usado por modelos Free Preview novos).
   const models: NvidiaModel[] = list
     .filter((raw: unknown) => {
+      if (!isNvidiaChatModelPayload(raw)) return false;
       const m = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-      const id = String(m.id || "").toLowerCase();
-      if (!id) return false;
-      if (/embed|rerank|ranking|reward|guard|clip|whisper|stt|tts|bge-|voicechat/i.test(id)) {
+      const id = String(m.id || "").trim();
+      if (checkQuarantined && checkQuarantined("nvidia", id)) {
         return false;
       }
       return true;
@@ -224,13 +373,55 @@ async function fetchNvidiaModelsCatalog(timeoutMs = 12000): Promise<NvidiaModel[
       const m = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
       const id = String(m.id || "");
       const ownedBy = typeof m.owned_by === "string" ? m.owned_by : undefined;
-      const norm = normalizeNvidiaModelKey(id);
-      const cat = catalogMap.get(norm);
-      const isFreeEndpoint = cat ? cat.isFree : false;
-      const available = cat ? cat.available : true;
+      const cat =
+        catalogMap.get(normalizeNvidiaModelKey(id)) ??
+        catalogMap.get(normalizeNvidiaLookupKey(id)) ??
+        catalogMap.get(compactNvidiaLookupKey(id));
+
+      const isFreeEndpoint = cat
+        ? cat.isFree
+        : catalogMap.size === 0
+          ? Boolean(prevById.get(id)?.isFreeEndpoint ?? FALLBACK_FREE_IDS.has(id))
+          : false;
       const usageCount = cat ? cat.usageCount : undefined;
       const name = formatDisplayName(id, cat?.displayName);
-      const supportsTools = !/reward|math|code-only|r1\b/i.test(id);
+
+      const rawModelType = typeof m.model_type === "string" ? m.model_type.toLowerCase() : "";
+      const supportsVision = Boolean(
+        cat?.supportsVision || rawModelType === "vlm" || NVIDIA_VISION_ID_RE.test(id),
+      );
+      const inputModalities = supportsVision ? ["text", "image"] : ["text"];
+
+      const rawSupportsTools = typeof m.supports_tools === "boolean" ? m.supports_tools : undefined;
+      const supportsTools =
+        rawSupportsTools ?? cat?.supportsTools ?? !/reward|math|code-only|r1\b/i.test(id);
+
+      const supportsStructuredOutputs =
+        typeof m.supports_structured_output === "boolean"
+          ? m.supports_structured_output
+          : typeof m.supports_structured_outputs === "boolean"
+            ? m.supports_structured_outputs
+            : undefined;
+
+      const rawSupportsThinking =
+        typeof m.supports_thinking === "boolean" ? m.supports_thinking : undefined;
+      const supportsReasoning =
+        rawSupportsThinking ??
+        cat?.supportsReasoning ??
+        (/thinking|reasoning|\br1\b|qwen3|qwq|kimi-k[23]/i.test(id) ? true : undefined);
+
+      const rawContext =
+        typeof m.context_window === "number" && Number.isFinite(m.context_window) && m.context_window > 0
+          ? m.context_window
+          : typeof m.context_length === "number" && Number.isFinite(m.context_length) && m.context_length > 0
+            ? m.context_length
+            : undefined;
+      const contextLength =
+        rawContext ?? (/405b|70b|nemotron|kimi|glm-5|inkling|minimax|laguna|step-5/i.test(id) ? 128000 : 32768);
+
+      const supportedEndpoints = Array.isArray(m.supported_endpoints)
+        ? m.supported_endpoints.map((ep) => String(ep))
+        : undefined;
 
       return {
         id,
@@ -239,15 +430,18 @@ async function fetchNvidiaModelsCatalog(timeoutMs = 12000): Promise<NvidiaModel[
           ? `NVIDIA NIM · Free Endpoint (${ownedBy || "system"})`
           : `NVIDIA NIM (${ownedBy || "system"})`,
         supportsTools,
+        supportsStructuredOutputs,
+        supportsReasoning,
+        supportsVision,
+        inputModalities,
+        supportedEndpoints,
         ownedBy,
         isFreeEndpoint,
-        available,
+        available: true,
         usageCount,
-        contextLength: /405b|70b|nemotron/i.test(id) ? 128000 : 32768,
+        contextLength,
       };
-    })
-    // Exclui modelos explicitamente marcados como indisponíveis no catálogo NGC
-    .filter((m) => m.available !== false);
+    });
 
   // Ordena: Free Endpoints primeiro, depois por popularidade/invocações
   models.sort((a, b) => {

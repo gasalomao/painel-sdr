@@ -596,6 +596,9 @@ function nvidiaToFreeCandidate(m: NvidiaModel): FreeCandidateInput | null {
     contextLength: m.contextLength,
     usageCount: m.usageCount,
     supportsTools: m.supportsTools,
+    supportsStructuredOutputs: m.supportsStructuredOutputs,
+    supportsReasoning: m.supportsReasoning,
+    inputModalities: m.inputModalities ?? (m.supportsVision ? ["text", "image"] : ["text"]),
   };
 }
 

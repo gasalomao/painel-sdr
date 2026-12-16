@@ -1,5 +1,6 @@
 import { EMPTY_KEYS, getAiKeys, type AiKeys } from "@/lib/ai-keys";
 import { parseModelRef } from "@/lib/ai-provider";
+import { getCachedNvidiaModels } from "@/lib/nvidia-model-discovery";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 
 export interface ResolvedAutonomousModels {
@@ -165,7 +166,10 @@ function pickFirstConfiguredProviderModel(keys: AiKeys): string {
   }
   const hasNvidia = keys.nvidiaAccounts.length > 0 || Boolean(keys.nvidia?.trim());
   if (hasNvidia) {
-    return "nvidia:meta/llama-3.2-11b-vision-instruct";
+    const cachedLive = getCachedNvidiaModels().find(
+      (m) => m.available !== false && m.supportsVision && m.isFreeEndpoint,
+    ) ?? getCachedNvidiaModels().find((m) => m.available !== false && m.supportsVision);
+    return cachedLive ? `nvidia:${cachedLive.id}` : "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
   }
   const hasCompatibleGateway = keys.gatewayEndpoints.some(
     (ep) =>

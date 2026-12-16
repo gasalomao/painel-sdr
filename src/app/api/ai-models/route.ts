@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { listAvailableOpenRouterModels } from "@/lib/openrouter-model-discovery";
+import { listAvailableOpenRouterModels, invalidateOpenRouterModelsCache } from "@/lib/openrouter-model-discovery";
 import { listAvailableGatewayModels } from "@/lib/gateway-model-discovery";
-import { listAvailableNvidiaModels } from "@/lib/nvidia-model-discovery";
+import { listAvailableNvidiaModels, invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import { formatModelRef } from "@/lib/ai-provider";
 import {
   AUTO_FREE_FAST_MODEL_REF,
   AUTO_FREE_MODEL_REF,
+  isModelQuarantined,
   scoreFreeModelCandidate,
 } from "@/lib/ai-smart-free-router";
 
@@ -31,7 +32,7 @@ export type UnifiedModel = {
 };
 
 const KNOWN_MULTIMODAL_MODEL_RE =
-  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1)(?:$|[\/\-_:.])/i;
+  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k[2-9]|inkling-2|glm-5|step-5|super-vl|cosmos-reason|mistral-medium-3|mistral-small-3\.1)(?:$|[\/\-_:.])/i;
 
 const KNOWN_NON_VISION_MODEL_RE =
   /(?:baidu\/ernie-5\.5-flash-preview|\b(embedding|embed|rerank|aqa|tts|stt|whisper|deepseek-chat|deepseek-reasoner|ds_internal)\b)/i;
@@ -117,7 +118,16 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: "DB indisponível", models: [] }, { status: 500 });
     }
 
-    const { getAiKeys } = await import("@/lib/ai-keys");
+    const searchParams = req.nextUrl?.searchParams ?? new URL(req.url).searchParams;
+    const forceRefresh =
+      searchParams.get("refresh") === "1" || searchParams.get("refresh") === "true";
+
+    const { getAiKeys, invalidateAiKeysCache } = await import("@/lib/ai-keys");
+    if (forceRefresh) {
+      invalidateAiKeysCache();
+      invalidateNvidiaModelsCache();
+      invalidateOpenRouterModelsCache();
+    }
     const aiKeys = await getAiKeys();
     const configuredCombos = aiKeys.aiCombos;
     const geminiKey = aiKeys.gemini;
@@ -139,8 +149,9 @@ export async function GET(req: NextRequest) {
     const [gemini, openrouter, gateway, nvidia] = await Promise.all([
       geminiKey ? listGemini(geminiKey) : Promise.resolve([] as UnifiedModel[]),
       openrouterKey
-        ? listAvailableOpenRouterModels().then((list) => {
-            const sorted = [...list].sort((a, b) => {
+        ? listAvailableOpenRouterModels(forceRefresh).then((list) => {
+            const healthy = list.filter((m) => !isModelQuarantined("openrouter", m.id));
+            const sorted = [...healthy].sort((a, b) => {
               const aFree = Boolean(a.isFree);
               const bFree = Boolean(b.isFree);
               if (aFree && bFree) {
@@ -220,20 +231,26 @@ export async function GET(req: NextRequest) {
           })
         : Promise.resolve([] as UnifiedModel[]),
       nvidiaKey
-        ? listAvailableNvidiaModels().then((list) =>
-            list.map((m): UnifiedModel => {
-              const modalities = extractRawInputModalities(m);
-              return {
-                id: formatModelRef("nvidia", m.id),
-                rawId: m.id,
-                name: m.name,
-                description: m.description || "NVIDIA NIM AI Foundation Endpoint",
-                provider: "nvidia",
-                supportsTools: m.supportsTools,
-                supportsVision: resolveSupportsVision("nvidia", m.id, modalities),
-                isFreeEndpoint: m.isFreeEndpoint,
-              };
-            })
+        ? listAvailableNvidiaModels(forceRefresh).then((list) =>
+            list
+              .filter((m) => m.available !== false && !isModelQuarantined("nvidia", m.id))
+              .map((m): UnifiedModel => {
+                const modalities = extractRawInputModalities(m);
+                const supportsVision =
+                  typeof m.supportsVision === "boolean"
+                    ? m.supportsVision
+                    : resolveSupportsVision("nvidia", m.id, modalities);
+                return {
+                  id: formatModelRef("nvidia", m.id),
+                  rawId: m.id,
+                  name: m.name,
+                  description: m.description || "NVIDIA NIM AI Foundation Endpoint",
+                  provider: "nvidia",
+                  supportsTools: m.supportsTools,
+                  supportsVision,
+                  isFreeEndpoint: m.isFreeEndpoint,
+                };
+              }),
           )
         : Promise.resolve([] as UnifiedModel[]),
     ]);

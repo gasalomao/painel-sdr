@@ -8,11 +8,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { requireClientId } from "@/lib/tenant";
-import { listAvailableOpenRouterModels } from "@/lib/openrouter-model-discovery";
+import { listAvailableOpenRouterModels, invalidateOpenRouterModelsCache } from "@/lib/openrouter-model-discovery";
 import { formatModelRef } from "@/lib/ai-provider";
 import { listAvailableGatewayModels } from "@/lib/gateway-model-discovery";
-import { listAvailableNvidiaModels } from "@/lib/nvidia-model-discovery";
+import { listAvailableNvidiaModels, invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import { parseGatewayEndpoints } from "@/lib/ai-keys";
+import {
+  AUTO_FREE_FAST_MODEL_REF,
+  AUTO_FREE_MODEL_REF,
+  isModelQuarantined,
+} from "@/lib/ai-smart-free-router";
 
 export const dynamic = "force-dynamic";
 
@@ -22,17 +27,31 @@ const KEY = "lead_intelligence_model";
 // isso ficava preso na versão antiga quando o admin não trocava.
 const DEFAULT_MODEL = "";
 
-type ModelOpt = { id: string; rawId: string; name: string; description?: string; provider: "gemini" | "openrouter" | "gateway" | "nvidia"; supportsTools: boolean };
+type ModelOpt = {
+  id: string;
+  rawId: string;
+  name: string;
+  description?: string;
+  provider: "gemini" | "openrouter" | "gateway" | "combo" | "nvidia";
+  supportsTools: boolean;
+  supportsVision?: boolean;
+  isFreeEndpoint?: boolean;
+};
 
-// Lista unificada Gemini + OpenRouter + Gateway + NVIDIA (mesma fonte do /api/ai-models).
-async function listAllModels(): Promise<ModelOpt[]> {
+// Lista unificada NVIDIA + Auto Free + Gateway + OpenRouter + Gemini (mesma fonte e prioridades do /api/ai-models).
+async function listAllModels(refresh = false): Promise<ModelOpt[]> {
   const { data: cfg } = await supabaseAdmin
     .from("ai_organizer_config")
     .select("api_key, openrouter_api_key, gateway_base_url, gateway_api_key, gateway_endpoints, nvidia_api_key")
     .eq("id", 1)
     .maybeSingle();
 
-  const { getAiKeys } = await import("@/lib/ai-keys");
+  const { getAiKeys, invalidateAiKeysCache } = await import("@/lib/ai-keys");
+  if (refresh) {
+    invalidateAiKeysCache();
+    invalidateNvidiaModelsCache();
+    invalidateOpenRouterModelsCache();
+  }
   const aiKeys = await getAiKeys();
   const geminiKey = (cfg?.api_key && String(cfg.api_key).trim()) || aiKeys.gemini;
   const nvidiaKey = ((cfg as any)?.nvidia_api_key && String((cfg as any).nvidia_api_key).trim()) || aiKeys.nvidia;
@@ -57,23 +76,42 @@ async function listAllModels(): Promise<ModelOpt[]> {
           m.supportedGenerationMethods?.includes("generateContent"))
         .map((m: any) => {
           const rawId = m.name.replace("models/", "");
-          return { id: rawId, rawId, name: m.displayName || m.name, description: m.description, provider: "gemini" as const, supportsTools: true };
+          return { id: rawId, rawId, name: m.displayName || m.name, description: m.description, provider: "gemini" as const, supportsTools: true, supportsVision: true };
         });
     } catch { return []; }
   })();
 
   const nvP: Promise<ModelOpt[]> = nvidiaKey
-    ? listAvailableNvidiaModels().then(list => list.map((m): ModelOpt => ({
-        id: formatModelRef("nvidia", m.id), rawId: m.id, name: m.name, description: m.description,
-        provider: "nvidia", supportsTools: m.supportsTools,
-      })))
+    ? listAvailableNvidiaModels(refresh).then((list) =>
+        list
+          .filter((m) => m.available !== false && !isModelQuarantined("nvidia", m.id))
+          .map((m): ModelOpt => ({
+            id: formatModelRef("nvidia", m.id),
+            rawId: m.id,
+            name: m.name,
+            description: m.description,
+            provider: "nvidia",
+            supportsTools: m.supportsTools,
+            supportsVision: Boolean(m.supportsVision),
+            isFreeEndpoint: m.isFreeEndpoint,
+          })),
+      )
     : Promise.resolve([]);
 
   const orP: Promise<ModelOpt[]> = openrouterKey
-    ? listAvailableOpenRouterModels().then(list => list.map((m): ModelOpt => ({
-        id: formatModelRef("openrouter", m.id), rawId: m.id, name: m.name, description: m.description,
-        provider: "openrouter", supportsTools: m.supportsTools,
-      })))
+    ? listAvailableOpenRouterModels(refresh).then((list) =>
+        list
+          .filter((m) => !isModelQuarantined("openrouter", m.id))
+          .map((m): ModelOpt => ({
+            id: formatModelRef("openrouter", m.id),
+            rawId: m.id,
+            name: m.name,
+            description: m.description,
+            provider: "openrouter",
+            supportsTools: m.supportsTools,
+            isFreeEndpoint: m.isFree,
+          })),
+      )
     : Promise.resolve([]);
 
   const gwP: Promise<ModelOpt[]> = gatewayConfigured
@@ -93,8 +131,31 @@ async function listAllModels(): Promise<ModelOpt[]> {
       })
     : Promise.resolve([]);
 
+  const autoModels: ModelOpt[] = [
+    {
+      id: AUTO_FREE_MODEL_REF,
+      rawId: AUTO_FREE_MODEL_REF,
+      name: "🧠 Automático Inteligente (Melhor Free em Tempo Real)",
+      description: "Escolhe em tempo real o melhor modelo gratuito (OpenRouter + NVIDIA + Gateway)",
+      provider: "combo",
+      supportsTools: true,
+      supportsVision: true,
+      isFreeEndpoint: true,
+    },
+    {
+      id: AUTO_FREE_FAST_MODEL_REF,
+      rawId: AUTO_FREE_FAST_MODEL_REF,
+      name: "⚡ Automático Ultra-Rápido (Avaliadores & Resumos Free)",
+      description: "Escolhe em tempo real o modelo gratuito instruct mais rápido sem thinking oculto",
+      provider: "combo",
+      supportsTools: true,
+      supportsVision: true,
+      isFreeEndpoint: true,
+    },
+  ];
+
   const [g, nv, o, gw] = await Promise.all([geminiP, nvP, orP, gwP]);
-  return [...g, ...nv, ...o, ...gw];
+  return [...nv, ...autoModels, ...gw, ...o, ...g];
 }
 
 export async function GET(req: NextRequest) {
@@ -108,9 +169,13 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const searchParams = req.nextUrl?.searchParams ?? new URL(req.url).searchParams;
+    const refresh =
+      searchParams.get("refresh") === "1" || searchParams.get("refresh") === "true";
+
     const [{ data: cur }, models] = await Promise.all([
       supabaseAdmin.from("app_settings").select("value").eq("key", KEY).maybeSingle(),
-      listAllModels(),
+      listAllModels(refresh),
     ]);
     return NextResponse.json({
       success: true,

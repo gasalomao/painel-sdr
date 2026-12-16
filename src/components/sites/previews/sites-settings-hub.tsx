@@ -90,7 +90,11 @@ export function SitesSettingsHub(): React.JSX.Element {
   // Toggles rápidos na seção Automação
   const [busyToggleKey, setBusyToggleKey] = useState<string | null>(null);
 
-  const { models: aiModels, loading: aiModelsLoading } = useAiModels();
+  const {
+    models: aiModels,
+    loading: aiModelsLoading,
+    refresh: refreshAiModels,
+  } = useAiModels();
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
   const hasVisionMetadata = useMemo(
     () =>
@@ -353,7 +357,10 @@ export function SitesSettingsHub(): React.JSX.Element {
           <button
             type="button"
             className={styles.actionBtn}
-            onClick={() => void loadSettings()}
+            onClick={() => {
+              void loadSettings();
+              void refreshAiModels?.();
+            }}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
             <span>Atualizar diagnóstico</span>

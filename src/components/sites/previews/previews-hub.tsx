@@ -196,7 +196,11 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const inFlightRef = useRef(false);
 
-  const { models: aiModels, loading: aiModelsLoading } = useAiModels({
+  const {
+    models: aiModels,
+    loading: aiModelsLoading,
+    refresh: refreshAiModels,
+  } = useAiModels({
     enabled: modelPopoverOpen || Boolean(retryPanel),
   });
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
@@ -1409,7 +1413,10 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
           <button
             type="button"
             className={styles.actionBtn}
-            onClick={() => void fetchPreviews()}
+            onClick={() => {
+              void fetchPreviews();
+              void refreshAiModels?.();
+            }}
             disabled={refreshing}
             aria-label="Atualizar lista de prévias"
           >

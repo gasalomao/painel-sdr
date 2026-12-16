@@ -33,6 +33,7 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { pickBestFlashModel } from "@/lib/gemini-model-discovery";
 import { isDeadModelError } from "@/lib/gemini-call";
+import { invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import { COMBO_PREFIX, resolveComboSteps } from "@/lib/ai-combos";
 import {
   AUTO_FREE_PREFIX,
@@ -882,6 +883,7 @@ export async function nvidiaChatWithFailover(
         }
         if (isModelLevelFatalError(err.status, err.message) && !/support tool use/i.test(err.message)) {
           recordModelFailure("nvidia", model, { status: err.status, message: err.message });
+          invalidateNvidiaModelsCache();
           markEndpointCooldown(coolId);
           console.warn(`[ai-provider:nvidia] Modelo "${model}" indisponível no provedor (${err.message.slice(0, 80)}). Pulando contas restantes e subindo escada.`);
           break;

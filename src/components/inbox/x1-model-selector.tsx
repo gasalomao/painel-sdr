@@ -162,7 +162,8 @@ function X1ModelSelectorInner({ impersonating }: { impersonating: boolean }) {
     setModelsLoading(true);
     setModelsError(null);
     try {
-      const res = await fetch("/api/ai-models", { cache: "no-store" });
+      const url = force ? "/api/ai-models?refresh=1" : "/api/ai-models";
+      const res = await fetch(url, { cache: "no-store" });
       const data = (await res.json().catch(() => null)) as {
         success?: boolean;
         models?: AiModel[];

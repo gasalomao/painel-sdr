@@ -521,6 +521,54 @@ describe("1. Modelos com visão + tool calling (/api/ai-models, autonomous-model
     expect(byId.get("auto:free")?.supportsVision).toBe(true);
   });
 
+  it("GET /api/ai-models?refresh=1 força atualização dos catálogos e propaga modelos Free multimodais rotacionados da NVIDIA", async () => {
+    hoisted.getAiKeys.mockResolvedValue(
+      makeKeys({
+        nvidiaAccounts: [
+          {
+            id: "nv-acc-1",
+            label: "NVIDIA Principal",
+            apiKey: "nvapi-refresh-test",
+          },
+        ],
+        nvidia: "nvapi-refresh-test",
+      }),
+    );
+
+    hoisted.listAvailableNvidiaModels.mockResolvedValue([
+      {
+        id: "thinkingmachines/inkling-2-mini",
+        name: "Inkling 2 Mini",
+        supportsTools: true,
+        supportsVision: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+      },
+      {
+        id: "z-ai/glm-5.3-flash",
+        name: "GLM 5.3 Flash",
+        supportsTools: true,
+        supportsVision: true,
+        inputModalities: ["text", "image"],
+        isFreeEndpoint: true,
+        available: true,
+      },
+    ]);
+
+    const res = await aiModelsGet(new NextRequest("http://localhost:3000/api/ai-models?refresh=1"));
+    expect(res.status).toBe(200);
+    expect(hoisted.listAvailableNvidiaModels).toHaveBeenCalledWith(true);
+
+    const json = (await res.json()) as { success: boolean; models: UnifiedModel[] };
+    expect(json.success).toBe(true);
+
+    const inkling = json.models.find((m) => m.id === "nvidia:thinkingmachines/inkling-2-mini");
+    const glm = json.models.find((m) => m.id === "nvidia:z-ai/glm-5.3-flash");
+    expect(inkling).toMatchObject({ isFreeEndpoint: true, supportsVision: true });
+    expect(glm).toMatchObject({ isFreeEndpoint: true, supportsVision: true });
+  });
+
   it("isKnownBrokenOrTextOnlyAutonomousModel e resolveAutonomousPreviewModels bloqueiam baidu/ernie-5.5 e ajustam fallback com reason + repair segue overrideBuildModel", async () => {
     expect(isKnownBrokenOrTextOnlyAutonomousModel("openrouter:baidu/ernie-5.5-flash-preview:free")).toBe(true);
     expect(isKnownBrokenOrTextOnlyAutonomousModel("baidu/ernie-5.5-flash-preview")).toBe(true);
