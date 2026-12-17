@@ -55,10 +55,13 @@ import {
   executeOpenCodeBridgeChat,
   getOpenCodeBridgeSessionSummary,
   isFreeModelRef,
+  stripImagesFromMessagesForTextOnlyModel,
 } from "../opencode-bridge";
 import { invalidateNvidiaModelsCache, seedNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import {
   invalidateOpenRouterModelsCache,
+  isNonChatOpenRouterModel,
+  listAvailableOpenRouterModels,
   seedOpenRouterModelsCache,
 } from "@/lib/openrouter-model-discovery";
 import { POST as chatCompletionsPost } from "@/app/api/internal/opencode-ai/v1/chat/completions/route";
@@ -939,6 +942,111 @@ describe("OpenCode Bridge Core", () => {
         await expect(readStreamText(res.body)).rejects.toThrow(/ocioso/i);
       }
       clearOpenCodeBridgeSession("idle-job:build");
+    });
+
+    it("remove anexos de imagem automaticamente quando modelo explícito é somente texto (ex.: openrouter:z-ai/glm-5.3:free) sem quarentena falsa", async () => {
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-text-only",
+          openrouterKeys: ["sk-or-text-only"],
+        }),
+      );
+      invalidateOpenRouterModelsCache();
+
+      const seenPayloads: Array<Record<string, unknown>> = [];
+      let callCount = 0;
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        callCount += 1;
+        const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        seenPayloads.push(parsed);
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "No endpoints found that support image input" } }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-text-ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "HTML gerado em modo texto" } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        {
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Crie o site da Vidraçaria" },
+                { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } },
+              ],
+            },
+          ],
+        },
+        {
+          resolvedModelRef: "openrouter:z-ai/glm-5.3:free",
+          sessionKey: "text-only-job:build",
+          allowFreeEmergencyFallback: true,
+        },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(callCount).toBe(2);
+      const retryMessages = seenPayloads[1]?.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
+      expect(retryMessages[0].content.some((p) => p.type === "image_url")).toBe(false);
+      expect(retryMessages[0].content.some((p) => p.type === "text" && p.text?.includes("modo texto"))).toBe(true);
+
+      const stripped = stripImagesFromMessagesForTextOnlyModel([
+        { role: "user", content: [{ type: "text", text: "Oi" }, { type: "image_url", image_url: { url: "x" } }] },
+      ]) as Array<{ content: Array<{ type: string }> }>;
+      expect(stripped[0].content.every((p) => p.type === "text")).toBe(true);
+      clearOpenCodeBridgeSession("text-only-job:build");
+    });
+
+    it("OpenRouter discovery filtra modelos não-chat (Lyria, ScaleDown CDM, aliases ~) e usa catálogo público se 1ª chave retornar 401", async () => {
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-revoked",
+          openrouterKeys: ["sk-or-revoked"],
+        }),
+      );
+      invalidateOpenRouterModelsCache();
+
+      expect(isNonChatOpenRouterModel({ id: "google/lyria-4", outputModalities: ["text", "audio"] })).toBe(true);
+      expect(isNonChatOpenRouterModel({ id: "scaledown/toolcall:free", outputModalities: ["text"] })).toBe(true);
+      expect(isNonChatOpenRouterModel({ id: "~z-ai/glm-latest:free", outputModalities: ["text"] })).toBe(true);
+      expect(isNonChatOpenRouterModel({ id: "z-ai/glm-5.3:free", outputModalities: ["text"] })).toBe(false);
+      expect(isNonChatOpenRouterModel({ id: "recursive/flint-v1.1:free", outputModalities: ["text"] })).toBe(false);
+      expect(isNonChatOpenRouterModel({ id: "nvidia/nemotron-3.5-super-vl:free", outputModalities: ["text"] })).toBe(false);
+
+      const authHeadersSeen: Array<string | null> = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const headers = new Headers(init?.headers as HeadersInit | undefined);
+        const auth = headers.get("authorization");
+        authHeadersSeen.push(auth);
+        if (auth) {
+          return new Response(JSON.stringify({ error: { message: "Invalid API key" } }), { status: 401 });
+        }
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "z-ai/glm-5.3:free", name: "GLM 5.3 (free)", pricing: { prompt: "0", completion: "0" }, supported_parameters: ["tools"], architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+              { id: "~z-ai/glm-latest:free", name: "GLM Latest", pricing: { prompt: "0", completion: "0" }, supported_parameters: ["tools"], architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+              { id: "scaledown/toolcall:free", name: "Toolcall", pricing: { prompt: "0", completion: "0" }, supported_parameters: ["tools"], architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+              { id: "google/lyria-4", name: "Lyria 4", pricing: { prompt: "0", completion: "0" }, supported_parameters: [], architecture: { input_modalities: ["text"], output_modalities: ["text", "audio"] } },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const models = await listAvailableOpenRouterModels(true);
+      expect(authHeadersSeen).toEqual(["Bearer sk-or-revoked", null]);
+      expect(models.map((m) => m.id)).toEqual(["z-ai/glm-5.3:free"]);
+      invalidateOpenRouterModelsCache();
     });
   });
 });

@@ -953,13 +953,15 @@ export function isKnownBrokenAutonomousModel(modelRef: string | null | undefined
 
 export function filterCompatibleAutonomousModels(
   models: ReadonlyArray<AutonomousAiModel>,
+  opts?: { requireVision?: boolean },
 ): AutonomousAiModel[] {
+  const requireVision = opts?.requireVision === true;
   return models.filter(
     (m) =>
       !isKnownBrokenAutonomousModel(m.id) &&
       !isKnownBrokenAutonomousModel(m.rawId) &&
       m.supportsTools !== false &&
-      m.supportsVision !== false,
+      (!requireVision || m.supportsVision !== false),
   );
 }
 

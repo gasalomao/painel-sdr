@@ -97,6 +97,10 @@ export function SitesSettingsHub(): React.JSX.Element {
     refresh: refreshAiModels,
   } = useAiModels();
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
+  const compatibleQaModels = useMemo(
+    () => filterCompatibleAutonomousModels(aiModels, { requireVision: true }),
+    [aiModels],
+  );
   const hasVisionMetadata = useMemo(
     () =>
       aiModels.some(
@@ -544,15 +548,16 @@ export function SitesSettingsHub(): React.JSX.Element {
                   ) : (
                     <p className="m-0 text-xs text-[#a5b1a8]">
                       {hasVisionMetadata
-                        ? "As listas abaixo exibem apenas modelos com suporte a ferramentas (tool calling) e visão multimodal."
+                        ? "Geração/Reparo exibem todos os modelos com ferramentas (modelos marcados 'sem visão' rodam em modo texto via catálogo); Auditoria Visual QA exige visão multimodal."
                         : "As listas abaixo exibem apenas modelos compatíveis com ferramentas (tool calling) no OpenCode."}
                     </p>
                   )}
 
                   {MODEL_ROLES.map((item) => {
+                    const roleModels = item.role === "qa" ? compatibleQaModels : compatibleModels;
                     const currentVal = modelsDraft[item.key] ?? "";
                     const isSavedMissing =
-                      Boolean(currentVal) && !compatibleModels.some((m) => m.id === currentVal);
+                      Boolean(currentVal) && !roleModels.some((m) => m.id === currentVal);
                     const isSavedBroken = Boolean(currentVal) && isKnownBrokenAutonomousModel(currentVal);
                     const resolvedBuildRef =
                       data.resolvedModels.build || data.resolvedModels.buildModelRef || "";
@@ -602,7 +607,7 @@ export function SitesSettingsHub(): React.JSX.Element {
                                 {currentVal} {isSavedBroken ? "(incompatível — troque este modelo)" : "(salvo)"}
                               </option>
                             )}
-                            <ModelOptions models={compatibleModels} />
+                            <ModelOptions models={roleModels} markNoVision={item.role !== "qa"} />
                           </select>
 
                           <button

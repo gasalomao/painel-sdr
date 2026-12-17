@@ -22,6 +22,7 @@ export type GroupableModel = {
   description?: string;
   provider?: string; // "combo" | "nvidia" | "gateway" | "openrouter" | "gemini"
   supportsTools?: boolean;
+  supportsVision?: boolean;
   isFreeEndpoint?: boolean;
 };
 

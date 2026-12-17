@@ -132,7 +132,7 @@ export async function GET(req: NextRequest) {
     const configuredCombos = aiKeys.aiCombos;
     const geminiKey = aiKeys.gemini;
     const nvidiaKey = aiKeys.nvidia;
-    const openrouterKey = aiKeys.openrouter;
+    const openrouterKey = aiKeys.openrouter || aiKeys.openrouterKeys[0] || null;
     const { countActiveTokens } = await import("@/lib/deepseek-chat-manager");
     const hasDeepSeekTokens = countActiveTokens() > 0;
     const gatewayConfigured = aiKeys.gatewayEndpoints.length > 0 || hasDeepSeekTokens;

@@ -17,7 +17,11 @@ export const PROVIDER_LABEL: Record<string, string> = {
   gemini: "Google Gemini",
 };
 
-export function formatModelLabel(m: GroupableModel, markNoTools = false): string {
+export function formatModelLabel(
+  m: GroupableModel,
+  markNoTools = false,
+  markNoVision = false,
+): string {
   const raw = m.rawId || m.id;
   let label = m.name && m.name !== raw ? `${raw} — ${m.name}` : raw;
   if (m.provider === "nvidia" && m.isFreeEndpoint) {
@@ -28,6 +32,7 @@ export function formatModelLabel(m: GroupableModel, markNoTools = false): string
     label = `★ [GRÁTIS] ${label}`;
   }
   if (markNoTools && m.supportsTools === false) label += " ⚠ sem ferramentas";
+  if (markNoVision && m.supportsVision === false) label += " · sem visão";
   return label;
 }
 
@@ -54,7 +59,15 @@ export function formatSubGroupTitle(provider: string, subLabel: string, accounts
  * família) pra usar dentro de um <select> NATIVO. Centraliza o agrupamento dos
  * seletores inline das páginas, pra todos ficarem organizados igual ao dropdown.
  */
-export function ModelOptions({ models, markNoTools = false }: { models: GroupableModel[]; markNoTools?: boolean }) {
+export function ModelOptions({
+  models,
+  markNoTools = false,
+  markNoVision = false,
+}: {
+  models: GroupableModel[];
+  markNoTools?: boolean;
+  markNoVision?: boolean;
+}) {
   const groups = groupModels(models);
   const accounts = useGatewayAccounts();
   return (
@@ -69,7 +82,7 @@ export function ModelOptions({ models, markNoTools = false }: { models: Groupabl
               className="bg-neutral-900"
             >
               {sub.items.map(m => {
-                const label = formatModelLabel(m, markNoTools);
+                const label = formatModelLabel(m, markNoTools, markNoVision);
                 return (
                   <option key={m.id} value={m.id} className="bg-neutral-900 text-white">
                     {label}
@@ -88,7 +101,15 @@ export function ModelOptions({ models, markNoTools = false }: { models: Groupabl
  * Renderiza <SelectGroup>/<SelectLabel>/<SelectItem> agrupados para usar dentro de
  * um Radix/Base-UI <SelectContent>.
  */
-export function RadixModelOptions({ models, markNoTools = false }: { models: GroupableModel[]; markNoTools?: boolean }) {
+export function RadixModelOptions({
+  models,
+  markNoTools = false,
+  markNoVision = false,
+}: {
+  models: GroupableModel[];
+  markNoTools?: boolean;
+  markNoVision?: boolean;
+}) {
   const groups = groupModels(models);
   const accounts = useGatewayAccounts();
   return (
@@ -102,7 +123,7 @@ export function RadixModelOptions({ models, markNoTools = false }: { models: Gro
                 {groupTitle}
               </SelectLabel>
               {sub.items.map(m => {
-                const label = formatModelLabel(m, markNoTools);
+                const label = formatModelLabel(m, markNoTools, markNoVision);
                 return (
                   <SelectItem key={m.id} value={m.id} className="text-xs">
                     {label}

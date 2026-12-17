@@ -239,7 +239,7 @@ export function PreviewAiEditorPanel({
           className="px-3"
         >
           <option value="">Manter padrão global</option>
-          <ModelOptions models={compatibleModels} />
+          <ModelOptions models={compatibleModels} markNoVision />
         </select>
         {modelsLoading && (
           <p className={styles.fieldHint}>Carregando modelos compatíveis...</p>

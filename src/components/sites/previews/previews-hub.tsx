@@ -901,7 +901,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
             disabled={isBusy}
           >
             <option value="">Manter padrão global</option>
-            <ModelOptions models={compatibleModels} />
+            <ModelOptions models={compatibleModels} markNoVision />
           </select>
 
           <label className={styles.inlineToggleLabel}>
@@ -1172,7 +1172,23 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                   </div>
 
                   <div className={styles.field}>
-                    <label htmlFor="quick-global-model-select">Modelo padrão</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="quick-global-model-select">Modelo padrão</label>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#9cebc5] transition hover:text-white disabled:opacity-50"
+                        disabled={aiModelsLoading}
+                        onClick={() => void refreshAiModels()}
+                        aria-label="Atualizar catálogo de modelos"
+                        title="Consultar agora os modelos disponíveis na OpenRouter, NVIDIA e Gemini"
+                      >
+                        <RefreshCw
+                          className={`size-3 ${aiModelsLoading ? "animate-spin" : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span>{aiModelsLoading ? "Atualizando..." : "Atualizar lista"}</span>
+                      </button>
+                    </div>
                     <div className={styles.modelInputLine}>
                       <select
                         id="quick-global-model-select"
@@ -1187,7 +1203,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                             {isDraftBroken ? "(incompatível — troque este modelo)" : "(salvo)"}
                           </option>
                         )}
-                        <ModelOptions models={compatibleModels} />
+                        <ModelOptions models={compatibleModels} markNoVision />
                       </select>
 
                       <button

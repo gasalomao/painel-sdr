@@ -22,8 +22,8 @@ import {
   recordModelSuccess,
   type AiTaskProfile,
 } from "@/lib/ai-smart-free-router";
-import { invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
-import { invalidateOpenRouterModelsCache } from "@/lib/openrouter-model-discovery";
+import { getCachedNvidiaModels, invalidateNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
+import { getCachedOpenRouterModels, invalidateOpenRouterModelsCache } from "@/lib/openrouter-model-discovery";
 import {
   clearEndpointCooldown,
   isEndpointDead,
@@ -691,11 +691,109 @@ export function sanitizeMessagesForModelSwitch(messages: unknown): unknown {
   });
 }
 
+function isImageContentPart(rawPart: unknown): boolean {
+  if (!rawPart || typeof rawPart !== "object" || Array.isArray(rawPart)) return false;
+  const part = rawPart as Record<string, unknown>;
+  const typeLower = typeof part.type === "string" ? part.type.trim().toLowerCase() : "";
+  if (
+    typeLower === "image_url" ||
+    typeLower === "image" ||
+    typeLower === "input_image" ||
+    part.image_url !== undefined
+  ) {
+    return true;
+  }
+  if (typeLower === "file") {
+    const fileObj =
+      part.file && typeof part.file === "object"
+        ? (part.file as Record<string, unknown>)
+        : null;
+    const mime = String(
+      part.mime_type ?? part.media_type ?? fileObj?.mime_type ?? fileObj?.media_type ?? "",
+    ).toLowerCase();
+    const filename = String(part.filename ?? fileObj?.filename ?? "").toLowerCase();
+    if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(filename)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove partes de imagem de `messages` quando o modelo escolhido pelo operador
+ * opera em modo somente texto (ex.: `openrouter:z-ai/glm-5.3:free`,
+ * `openrouter:nvidia/nemotron-3-ultra-550b-a55b:free`), preservando todo o briefing textual.
+ */
+export function stripImagesFromMessagesForTextOnlyModel(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+
+  return messages.map((rawMsg) => {
+    if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+      return rawMsg;
+    }
+    const copy: Record<string, unknown> = { ...(rawMsg as Record<string, unknown>) };
+    if ("attachments" in copy) {
+      delete copy.attachments;
+    }
+    if (Array.isArray(copy.content)) {
+      let strippedCount = 0;
+      const kept = copy.content.filter((part) => {
+        if (isImageContentPart(part)) {
+          strippedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      if (strippedCount > 0) {
+        kept.push({
+          type: "text",
+          text: `[${strippedCount} imagem(ns) anexada(s) omitida(s): modelo em modo texto — use FOTOS-CATALOGO.json e INFORMACOES-DO-NEGOCIO.txt]`,
+        });
+      }
+      copy.content = kept.length > 0 ? kept : "";
+    }
+    return copy;
+  });
+}
+
+function isKnownTextOnlyCatalogCandidate(candidate: BridgeUpstreamCandidate): boolean {
+  const targetLower = candidate.upstreamModel.trim().toLowerCase();
+  if (!targetLower) return false;
+
+  if (candidate.provider === "openrouter") {
+    const cached = getCachedOpenRouterModels(true).find(
+      (m) => m.id.trim().toLowerCase() === targetLower,
+    );
+    if (cached && Array.isArray(cached.inputModalities) && cached.inputModalities.length > 0) {
+      return !cached.inputModalities.some((mod) => mod.trim().toLowerCase() === "image");
+    }
+    return false;
+  }
+
+  if (candidate.provider === "nvidia") {
+    const cached = getCachedNvidiaModels().find(
+      (m) => m.id.trim().toLowerCase() === targetLower,
+    );
+    if (cached) {
+      if (Array.isArray(cached.inputModalities) && cached.inputModalities.length > 0) {
+        return !cached.inputModalities.some((mod) => mod.trim().toLowerCase() === "image");
+      }
+      if (typeof cached.supportsVision === "boolean") {
+        return !cached.supportsVision;
+      }
+    }
+    return false;
+  }
+
+  return false;
+}
+
 function buildUpstreamChatPayload(
   reqBody: Record<string, unknown>,
   upstreamModel: string,
   includeAutoStreamOptions: boolean,
   sanitizeCrossModel = false,
+  stripImages = false,
 ): { payload: Record<string, unknown>; hasAutoStreamOptions: boolean } {
   const payload: Record<string, unknown> = {
     model: upstreamModel,
@@ -703,10 +801,12 @@ function buildUpstreamChatPayload(
 
   for (const field of PASSTHROUGH_FIELDS) {
     if (reqBody[field] !== undefined) {
-      payload[field] =
-        field === "messages" && sanitizeCrossModel
-          ? sanitizeMessagesForModelSwitch(reqBody[field])
-          : reqBody[field];
+      let value: unknown = reqBody[field];
+      if (field === "messages") {
+        if (sanitizeCrossModel) value = sanitizeMessagesForModelSwitch(value);
+        if (stripImages) value = stripImagesFromMessagesForTextOnlyModel(value);
+      }
+      payload[field] = value;
     }
   }
 
@@ -741,13 +841,19 @@ function extractUpstreamErrorMessage(rawText: string, status: number): string {
   return trimmed.slice(0, 500);
 }
 
+function isImageUnsupportedHttp400(status: number, message: string): boolean {
+  if (status !== 400) return false;
+  const msg = (message || "").toLowerCase();
+  return /does not support image|image input|images?\s+(?:are|is)\s+not supported|multimodal.*not supported|vision.*not supported/i.test(
+    msg,
+  );
+}
+
 function isModelIncompatibilityHttp400(status: number, message: string): boolean {
   if (status !== 400) return false;
   const msg = (message || "").toLowerCase();
   return (
-    /does not support image|image input|images?\s+(?:are|is)\s+not supported|multimodal.*not supported|vision.*not supported/i.test(
-      msg,
-    ) ||
+    isImageUnsupportedHttp400(status, message) ||
     /no endpoints found|no available providers|not a valid model/i.test(msg) ||
     /support tool use|does not support tools|tools?\s+(?:are|is)\s+not supported|tool calling.*not supported|function calling.*not supported/i.test(
       msg,
@@ -959,6 +1065,8 @@ async function tryCandidate(
   sanitizeCrossModel = false,
   sessionKey?: string,
   connectTimeoutMs?: number,
+  stripImages = false,
+  allowTextOnlyRetry = false,
 ): Promise<CandidateAttemptOutcome | CandidateAttemptFailure> {
   const isStream = reqBody.stream === true;
   const startedAt = Date.now();
@@ -967,6 +1075,7 @@ async function tryCandidate(
     candidate.upstreamModel,
     true,
     sanitizeCrossModel,
+    stripImages,
   );
 
   let res: Response;
@@ -1026,6 +1135,28 @@ async function tryCandidate(
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
     const msg = extractUpstreamErrorMessage(errText, res.status);
+    if (
+      allowTextOnlyRetry &&
+      !stripImages &&
+      isImageUnsupportedHttp400(res.status, msg) &&
+      requestRequiresVision(reqBody)
+    ) {
+      if (process.env.NODE_ENV !== "test") {
+        console.info(
+          `[opencode-bridge] Modelo explícito ${candidate.modelRef} é somente texto — reenviando sem anexos de imagem.`,
+        );
+      }
+      return tryCandidate(
+        candidate,
+        reqBody,
+        signal,
+        sanitizeCrossModel,
+        sessionKey,
+        connectTimeoutMs,
+        true,
+        false,
+      );
+    }
     return handleHttpFailure(candidate, res.status, msg);
   }
 
@@ -1371,7 +1502,16 @@ export async function executeOpenCodeBridgeChat(
         ? Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS)
         : undefined;
 
+    // Se o usuário escolheu explicitamente um modelo somente texto (ex.: openrouter:z-ai/glm-5.3:free),
+    // removemos os anexos de imagem para ele operar normalmente em modo texto sem HTTP 400 nem quarentena.
+    const isExplicitPrimaryStep =
+      stepIdx === 0 &&
+      !isComboAutoFreeRef(opts.resolvedModelRef) &&
+      stepRef.toLowerCase() === opts.resolvedModelRef.trim().toLowerCase();
+
     for (const candidate of activeCandidates) {
+      const stripImagesUpfront =
+        isExplicitPrimaryStep && requireVision && isKnownTextOnlyCatalogCandidate(candidate);
       const outcome = await tryCandidate(
         candidate,
         reqBody,
@@ -1379,6 +1519,8 @@ export async function executeOpenCodeBridgeChat(
         sanitizeCrossModel,
         sessionKey,
         connectTimeoutMs,
+        stripImagesUpfront,
+        isExplicitPrimaryStep && requireVision,
       );
       if (outcome.ok) {
         recordSessionSuccess(candidate.modelRef, lastError?.message);

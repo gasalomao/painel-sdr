@@ -34,8 +34,29 @@ export type OpenRouterModel = {
 type Cache = { models: OpenRouterModel[]; at: number };
 let CACHE: Cache | null = null;
 let IN_FLIGHT_REFRESH: Promise<OpenRouterModel[] | null> | null = null;
-const TTL_MS = 10 * 60 * 1000;
-const STALE_REFRESH_MS = 8 * 60 * 1000;
+const TTL_MS = 3 * 60 * 1000;
+const STALE_REFRESH_MS = 2 * 60 * 1000;
+
+/**
+ * Identifica modelos que aparecem em `/api/v1/models` mas NÃO servem para chat/geração
+ * de texto/código (modelos musicais Lyria, CDMs que nunca geram texto como ScaleDown Toolcall,
+ * utilitários embed/rerank/tts/stt e aliases virtuais duplicados iniciados por `~`).
+ */
+export function isNonChatOpenRouterModel(
+  m: Pick<OpenRouterModel, "id" | "outputModalities">,
+  includeImageOutput = false,
+): boolean {
+  const id = (m.id || "").trim();
+  if (!id) return true;
+  if (id.startsWith("~")) return true;
+  if (/^google\/lyria(?:-|$)/i.test(id)) return true;
+  if (/^scaledown\/toolcall(?:$|[-:])/i.test(id)) return true;
+  if (/\b(embed|embedding|rerank|whisper|tts|stt)\b/i.test(id)) return true;
+  if (!includeImageOutput && m.outputModalities?.length && !m.outputModalities.includes("text")) {
+    return true;
+  }
+  return false;
+}
 
 async function hashKeyId(key: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
@@ -88,39 +109,59 @@ async function fetchOpenRouterModelsCatalog(timeoutMs = 12000): Promise<OpenRout
   const apiKey = await getKey();
   if (!apiKey) return null;
 
-  const res = await fetch("https://openrouter.ai/api/v1/models", {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const json = await res.json();
-  const list: unknown[] = Array.isArray(json?.data) ? json.data : [];
-  if (!res.ok || !list.length) return null;
+  const fetchRawList = async (withAuth: boolean): Promise<unknown[] | null> => {
+    const res = await fetch("https://openrouter.ai/api/v1/models", {
+      ...(withAuth ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const json = await res.json().catch(() => null);
+    const list: unknown[] = Array.isArray(json?.data) ? json.data : [];
+    return res.ok && list.length > 0 ? list : null;
+  };
+
+  let list = await fetchRawList(true).catch(() => null);
+  if (!list) {
+    // `/api/v1/models` é público na OpenRouter: se a 1ª chave retornar 401/erro,
+    // cai para leitura pública para nunca esvaziar o seletor de quem tem OpenRouter ativo.
+    list = await fetchRawList(false).catch(() => null);
+  }
+  if (!list || !list.length) return null;
 
   const models: OpenRouterModel[] = list.map((raw: unknown) => {
-    const m = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
-    const params: string[] = Array.isArray(m?.supported_parameters) ? m.supported_parameters.map(String) : [];
+    const m = (raw && typeof raw === "object" ? raw : {}) as {
+      id?: unknown;
+      name?: unknown;
+      description?: unknown;
+      context_length?: unknown;
+      created?: unknown;
+      supported_parameters?: unknown;
+      pricing?: { prompt?: string; completion?: string };
+      top_provider?: { max_completion_tokens?: unknown; is_moderated?: unknown };
+      architecture?: { input_modalities?: unknown; output_modalities?: unknown };
+    };
+    const params: string[] = Array.isArray(m.supported_parameters) ? m.supported_parameters.map(String) : [];
     const id = String(m.id || "");
     const pricing = m.pricing ? { prompt: m.pricing.prompt, completion: m.pricing.completion } : undefined;
     return {
       id,
-      name: m.name || id,
+      name: typeof m.name === "string" && m.name ? m.name : id,
       description: typeof m.description === "string" ? m.description : undefined,
       contextLength: typeof m.context_length === "number" ? m.context_length : undefined,
       maxCompletionTokens:
-        typeof m?.top_provider?.max_completion_tokens === "number"
+        typeof m.top_provider?.max_completion_tokens === "number"
           ? m.top_provider.max_completion_tokens
           : undefined,
       created: typeof m.created === "number" ? m.created : undefined,
-      isModerated: typeof m?.top_provider?.is_moderated === "boolean" ? m.top_provider.is_moderated : undefined,
+      isModerated: typeof m.top_provider?.is_moderated === "boolean" ? m.top_provider.is_moderated : undefined,
       supportsTools: params.includes("tools") || params.includes("tool_choice"),
       supportsStructuredOutputs: params.includes("structured_outputs") || params.includes("response_format"),
       supportsReasoning: params.includes("reasoning") || params.includes("include_reasoning"),
       isFree: isCompletelyFreePricing(pricing, id),
       pricing,
-      inputModalities: Array.isArray(m?.architecture?.input_modalities)
+      inputModalities: Array.isArray(m.architecture?.input_modalities)
         ? m.architecture.input_modalities.map(String)
         : undefined,
-      outputModalities: Array.isArray(m?.architecture?.output_modalities)
+      outputModalities: Array.isArray(m.architecture?.output_modalities)
         ? m.architecture.output_modalities.map(String)
         : undefined,
     };
@@ -135,9 +176,7 @@ async function fetchOpenRouterModelsCatalog(timeoutMs = 12000): Promise<OpenRout
  */
 export function getCachedOpenRouterModels(includeImageOutput = false): OpenRouterModel[] {
   const models = CACHE?.models || [];
-  return includeImageOutput
-    ? models
-    : models.filter((m) => !m.outputModalities?.length || m.outputModalities.includes("text"));
+  return models.filter((m) => !isNonChatOpenRouterModel(m, includeImageOutput));
 }
 
 /** Permite popular o cache em testes determinísticos sem depender de rede. */
@@ -156,9 +195,7 @@ export async function listAvailableOpenRouterModels(
   timeoutMs = 12000,
 ): Promise<OpenRouterModel[]> {
   const filterModels = (models: OpenRouterModel[]) =>
-    includeImageOutput
-      ? models
-      : models.filter((m) => !m.outputModalities?.length || m.outputModalities.includes("text"));
+    models.filter((m) => !isNonChatOpenRouterModel(m, includeImageOutput));
 
   const age = CACHE ? Date.now() - CACHE.at : Infinity;
   if (!force && CACHE && age < TTL_MS) {
@@ -250,23 +287,38 @@ export async function listAvailableOpenRouterEmbeddingModels(force = false): Pro
   if (!apiKey) return EMBED_CACHE?.models || [];
 
   try {
-    const res = await fetch("https://openrouter.ai/api/v1/embeddings/models", {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(12000),
-    });
-    const json = await res.json();
-    const list: any[] = Array.isArray(json?.data) ? json.data : [];
-    if (!res.ok || !list.length) return EMBED_CACHE?.models || [];
+    const fetchRawEmbed = async (withAuth: boolean): Promise<unknown[] | null> => {
+      const res = await fetch("https://openrouter.ai/api/v1/embeddings/models", {
+        ...(withAuth ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
+        signal: AbortSignal.timeout(12000),
+      });
+      const json = (await res.json().catch(() => null)) as { data?: unknown } | null;
+      const list: unknown[] = Array.isArray(json?.data) ? json.data : [];
+      return res.ok && list.length > 0 ? list : null;
+    };
+    const list = (await fetchRawEmbed(true).catch(() => null)) || (await fetchRawEmbed(false).catch(() => null));
+    if (!list || !list.length) return EMBED_CACHE?.models || [];
 
-    const models: OpenRouterEmbeddingModel[] = list.map((m: any) => ({
-      id: String(m.id),
-      name: m.name || m.id,
-      description: m.description,
-    }));
+    const models: OpenRouterEmbeddingModel[] = list.map((raw: unknown) => {
+      const m = (raw && typeof raw === "object" ? raw : {}) as {
+        id?: unknown;
+        name?: unknown;
+        description?: unknown;
+      };
+      const id = String(m.id ?? "");
+      return {
+        id,
+        name: typeof m.name === "string" && m.name ? m.name : id,
+        description: typeof m.description === "string" ? m.description : undefined,
+      };
+    });
     EMBED_CACHE = { models, at: Date.now() };
     return models;
   } catch (err) {
-    console.warn("[openrouter-discovery] Falha ao listar modelos de embedding:", (err as any)?.message);
+    console.warn(
+      "[openrouter-discovery] Falha ao listar modelos de embedding:",
+      err instanceof Error ? err.message : String(err),
+    );
     return EMBED_CACHE?.models || [];
   }
 }

@@ -694,7 +694,7 @@ export function PreviewGeneratorPanel({
                   {overrideModel && !compatibleModels.some((m) => m.id === overrideModel) && (
                     <option value={overrideModel}>{overrideModel}</option>
                   )}
-                  <ModelOptions models={compatibleModels} />
+                  <ModelOptions models={compatibleModels} markNoVision />
                 </select>
                 {aiModelsLoading && (
                   <p className={styles.fieldHint}>Carregando modelos disponíveis na conta...</p>
@@ -931,7 +931,7 @@ export function PreviewGeneratorPanel({
                       {monitorRetryModel && !compatibleModels.some((m) => m.id === monitorRetryModel) && (
                         <option value={monitorRetryModel}>{monitorRetryModel}</option>
                       )}
-                      <ModelOptions models={compatibleModels} />
+                      <ModelOptions models={compatibleModels} markNoVision />
                     </select>
                   </div>
 

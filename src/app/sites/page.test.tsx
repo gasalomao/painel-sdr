@@ -6,6 +6,7 @@ const navState = vi.hoisted(() => ({
   replace: vi.fn(),
   search: "",
   useAiModelsSpy: vi.fn(),
+  refreshAiModelsSpy: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -60,6 +61,7 @@ vi.mock("@/hooks/use-ai-models", () => ({
       ],
       loading: false,
       error: null,
+      refresh: navState.refreshAiModelsSpy,
     };
   },
 }));
@@ -163,6 +165,7 @@ beforeEach(() => {
   navState.push.mockReset();
   navState.replace.mockReset();
   navState.useAiModelsSpy.mockReset();
+  navState.refreshAiModelsSpy.mockReset();
   navState.search = "";
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
@@ -400,14 +403,22 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     expect(fallbackCounts.failed).toBe(2);
     expect(fallbackCounts.ready).toBe(0);
 
-    // filterCompatibleAutonomousModels remove ernie-5.5, deepseek-chat e supportsVision === false
-    const filtered = filterCompatibleAutonomousModels([
+    // filterCompatibleAutonomousModels remove ernie-5.5, deepseek-chat e sem tools;
+    // libera modelos text-only p/ Build/Reparo e exige visão quando requireVision=true (QA Visual)
+    const sampleCatalog = [
       { id: "openrouter:anthropic/claude-sonnet-4", name: "Claude", supportsTools: true, supportsVision: true },
       { id: "openrouter:baidu/ernie-5.5-flash-preview:free", name: "Ernie", supportsTools: true, supportsVision: true },
       { id: "openrouter:meta/text-only-model", name: "Text", supportsTools: true, supportsVision: false },
+      { id: "openrouter:google/no-tools-model", name: "NoTools", supportsTools: false, supportsVision: true },
       { id: "gateway:deepseek-chat", name: "DS", supportsTools: true },
+    ];
+    expect(filterCompatibleAutonomousModels(sampleCatalog).map((m) => m.id)).toEqual([
+      "openrouter:anthropic/claude-sonnet-4",
+      "openrouter:meta/text-only-model",
     ]);
-    expect(filtered.map((m) => m.id)).toEqual(["openrouter:anthropic/claude-sonnet-4"]);
+    expect(filterCompatibleAutonomousModels(sampleCatalog, { requireVision: true }).map((m) => m.id)).toEqual([
+      "openrouter:anthropic/claude-sonnet-4",
+    ]);
 
     fetchMock.mockResolvedValue(
       Response.json({
@@ -516,10 +527,11 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     fireEvent.click(swapButtons[0]);
 
     const modelSelect = await screen.findByLabelText(/Modelo para regeração de Clínica Dra\. Catarina/i);
-    // Verifica que modelos quebrados/sem visão não aparecem
+    // Verifica que modelos quebrados/sem tools não aparecem e texto-only aparece sinalizado
     expect(modelSelect.innerHTML).not.toContain("ernie-5.5");
-    expect(modelSelect.innerHTML).not.toContain("text-only-model");
     expect(modelSelect.innerHTML).not.toContain("deepseek-chat");
+    expect(modelSelect.innerHTML).toContain("openrouter:meta/text-only-model");
+    expect(modelSelect.innerHTML).toContain("· sem visão");
 
     fireEvent.change(modelSelect, { target: { value: "gemini-2.5-pro" } });
     fireEvent.click(screen.getByRole("button", { name: /Regerar agora/i }));
@@ -743,7 +755,7 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
     });
   });
 
-  it("em SitesSettingsHub exibe aviso claro quando Automático herda fallback incompatível e oculta modelos sem visão/quebrados", async () => {
+  it("em SitesSettingsHub exibe aviso claro quando Automático herda fallback incompatível, libera texto-only no Build/Reparo e exige visão no QA", async () => {
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
       if (url === "/api/sites/settings") {
@@ -790,15 +802,23 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
       await screen.findByText(/herdando um fallback incompatível ou desatualizado/i),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/apenas modelos com suporte a ferramentas \(tool calling\) e visão multimodal/i),
+      screen.getByText(/Geração\/Reparo exibem todos os modelos com ferramentas.*Auditoria Visual QA exige visão multimodal/i),
     ).toBeInTheDocument();
 
     const buildSelect = screen.getByLabelText(/Geração \/ Build \(OpenCode\)/i);
     expect(buildSelect.innerHTML).toContain("openrouter:anthropic/claude-sonnet-4");
     expect(buildSelect.innerHTML).toContain("gemini-2.5-pro");
+    expect(buildSelect.innerHTML).toContain("openrouter:meta/text-only-model");
+    expect(buildSelect.innerHTML).toContain("· sem visão");
     expect(buildSelect.innerHTML).not.toContain("ernie-5.5");
-    expect(buildSelect.innerHTML).not.toContain("text-only-model");
     expect(buildSelect.innerHTML).not.toContain("deepseek-chat");
+
+    const qaSelect = screen.getByLabelText(/Auditoria Visual QA \/ Logo/i);
+    expect(qaSelect.innerHTML).toContain("openrouter:anthropic/claude-sonnet-4");
+    expect(qaSelect.innerHTML).toContain("gemini-2.5-pro");
+    expect(qaSelect.innerHTML).not.toContain("text-only-model");
+    expect(qaSelect.innerHTML).not.toContain("ernie-5.5");
+    expect(qaSelect.innerHTML).not.toContain("deepseek-chat");
   });
 
   it("seletor rápido de Modelo Geral faz lazy load de useAiModels, testa com role='general', cancela teste em voo ao trocar select e salva unificado", async () => {
@@ -900,7 +920,13 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
 
     const modelSelect = screen.getByLabelText(/Modelo padrão/i);
     expect(modelSelect.innerHTML).not.toContain("ernie-5.5");
-    expect(modelSelect.innerHTML).not.toContain("text-only-model");
+    expect(modelSelect.innerHTML).not.toContain("deepseek-chat");
+    expect(modelSelect.innerHTML).toContain("openrouter:meta/text-only-model");
+    expect(modelSelect.innerHTML).toContain("· sem visão");
+
+    // Botão de atualização em tempo real do catálogo de modelos
+    fireEvent.click(screen.getByRole("button", { name: /Atualizar catálogo de modelos/i }));
+    expect(navState.refreshAiModelsSpy).toHaveBeenCalledTimes(1);
 
     // Seleciona novo modelo e inicia teste que fica pendente, depois troca o select para validar AbortController
     fireEvent.change(modelSelect, { target: { value: "gemini-2.5-pro" } });

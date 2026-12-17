@@ -1304,7 +1304,7 @@ export function PreviewInspectorDrawer({
                             className="px-3"
                           >
                             <option value="">Manter padrão global</option>
-                            <ModelOptions models={compatibleModels} />
+                            <ModelOptions models={compatibleModels} markNoVision />
                           </select>
                           {aiModelsLoading && (
                             <p className={styles.fieldHint}>Carregando modelos compatíveis...</p>
@@ -1429,7 +1429,7 @@ export function PreviewInspectorDrawer({
                             className="px-3"
                           >
                             <option value="">Manter padrão global</option>
-                            <ModelOptions models={compatibleModels} />
+                            <ModelOptions models={compatibleModels} markNoVision />
                           </select>
                         </div>
                         <div className="flex flex-col gap-2">
