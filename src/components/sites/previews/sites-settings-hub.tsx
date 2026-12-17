@@ -26,6 +26,7 @@ import {
   extractErrorMessage,
   filterCompatibleAutonomousModels,
   formatDurationMs,
+  formatLiveModelSignalPt,
   isKnownBrokenAutonomousModel,
   jsonInit,
   sitesApiRequest,
@@ -569,6 +570,12 @@ export function SitesSettingsHub(): React.JSX.Element {
                         isKnownBrokenAutonomousModel(resolvedBuildRef));
                     const testRes = testResults[item.key];
                     const isTesting = testingKey === item.key;
+                    const effectiveTargetRef = resolveEffectiveModelForTest(item.key);
+                    const liveSignal = formatLiveModelSignalPt(
+                      effectiveTargetRef,
+                      aiModels,
+                      data.modelTelemetry,
+                    );
 
                     return (
                       <div key={item.key} className={styles.modelRow}>
@@ -614,6 +621,12 @@ export function SitesSettingsHub(): React.JSX.Element {
                         </div>
 
                         <p className={styles.fieldHint}>{item.hint}</p>
+
+                        {liveSignal && (
+                          <p className="m-0 text-xs text-[#8ea595]" data-testid={`model-live-signal-${item.role}`}>
+                            {liveSignal}
+                          </p>
+                        )}
 
                         {isAutoBuildInheritedProblem && (
                           <div

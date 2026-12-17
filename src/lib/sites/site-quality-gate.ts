@@ -154,6 +154,49 @@ function hasPreviewPricingLeak(html: string): boolean {
   );
 }
 
+const INTERNAL_META_COPY_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: "estágio preview", re: /\best[aá]gio\s+preview\b/i },
+  {
+    label: "sem preço de criação de site",
+    re: /\b(?:n[aã]o\s+h[aá]|sem)\s+pre[çc]o\s+de\s+cria[çc][aã]o(?:\s*,|\s+de\s+site|\s+ou\b)/i,
+  },
+  {
+    label: "preço de criação, desenvolvimento ou mensalidade",
+    re: /\bpre[çc]o\s+de\s+cria[çc][aã]o\s*,\s*desenvolvimento\s+ou\s+mensalidade\b/i,
+  },
+  {
+    label: "sem vínculo com plataformas de agendamento terceirizadas",
+    re: /\bsem\s+v[ií]nculo\s+com\s+plataformas\s+de\s+agendamento\s+terceirizadas\b/i,
+  },
+  {
+    label: "CTA direto pelo WhatsApp do negócio",
+    re: /\bcta\s+direto\s+pelo\s+whatsapp\s+do\s+neg[oó]cio\b/i,
+  },
+];
+
+function findInternalMetaCopyLeak(html: string): string | null {
+  const visibleText = stripTags(html);
+  for (const item of INTERNAL_META_COPY_PATTERNS) {
+    if (item.re.test(visibleText)) {
+      return item.label;
+    }
+  }
+  return null;
+}
+
+function hasUnloadedFontPreload(html: string, css: string): boolean {
+  const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+  const hasFontPreload = linkTags.some(
+    (tag) =>
+      /\brel\s*=\s*["'][^"']*\bpreload\b[^"']*["']/i.test(tag) &&
+      /\bas\s*=\s*["']font["']/i.test(tag)
+  );
+  if (!hasFontPreload) return false;
+  const hasFontFace = /@font-face\b/i.test(css);
+  const hasGoogleFontsCss = /<link\b[^>]*href\s*=\s*["'][^"']*fonts\.googleapis\.com\/css[^"']*["']/i.test(html);
+  return !hasFontFace && !hasGoogleFontsCss;
+}
+
 export function countInteractiveModules(html: string, extraJsSources: string[] = []): number {
   const jsBundle = extraJsSources.join("\n");
   const combined = `${html}\n${jsBundle}`;
@@ -242,6 +285,33 @@ export function scanHtmlStatic(html: string, options: StaticScanOptions = {}): Q
     });
   } catch {
     // já sinalizado por css-invalid
+  }
+
+  // Tag <json-ld> inválida (navegador imprime o JSON cru visível no corpo da página)
+  if (/<json-ld\b/i.test(html)) {
+    violations.push({
+      code: "invalid-json-ld-tag",
+      message:
+        'Tag HTML inválida `<json-ld>` detectada (o navegador exibe JSON cru na página). Substitua por `<script type="application/ld+json">...</script>`.',
+    });
+  }
+
+  // <link rel="preload" as="font"> sem @font-face nem stylesheet correspondente
+  if (hasUnloadedFontPreload(html, css)) {
+    violations.push({
+      code: "unloaded-font-preload",
+      message:
+        'Fonte preloaded via `<link rel="preload" as="font">` sem regra `@font-face` correspondente no CSS (a fonte não carrega e cai na fonte do sistema). Declare `@font-face` completo ou use Google Fonts `<link rel="stylesheet">`.',
+    });
+  }
+
+  // Vazamento de notas internas de prompt/prévia no texto visível da página
+  const leakedMetaPhrase = findInternalMetaCopyLeak(html);
+  if (leakedMetaPhrase) {
+    violations.push({
+      code: "internal-meta-copy-leak",
+      message: `Nota interna de prompt vazou para o texto visível ("${leakedMetaPhrase}"). Remova qualquer aviso interno sobre estágio preview ou política de criação de site do HTML visível.`,
+    });
   }
 
   if (options.requirePhotos) {
@@ -379,9 +449,10 @@ export function buildQualityCorrectionPrompt(
     "",
     "## Diretrizes de reparo mínimo em-place",
     "- **Zero conteúdo preso invisível (`opacity: 0`):** todo elemento `[data-reveal]`, `section`, `img` ou `iframe` visível DEVE terminar em `opacity: 1` após scroll (com fallback seguro caso JS/observer não dispare).",
-    "- **Hero + CTA alcançáveis:** mantenha `<h1>` visível/proporcional e CTA/WhatsApp visível e clicável sem erros de runtime nem imagens quebradas (`naturalWidth > 0`).",
+    "- **Hero, Header & Mobile íntegros:** mantenha `<h1>` e CTA/WhatsApp visíveis sem erros de runtime nem imagens quebradas (`naturalWidth > 0`), sem cortar logo/header/h1 acima do topo da viewport (`top < 0`), sem grid de 2+ colunas com 1 único filho deixando coluna vazia, sem texto vazando da borda de cards e com menu mobile clicável em 390px. Qualquer drawer/menu mobile fechado DEVE permanecer oculto por padrão (`display: none` ou `visibility: hidden; pointer-events: none; transform: translateX(100%)` fora de `<header>` com `backdrop-filter` — NUNCA `inset: 0 100% 0 0` que vaza links sobre a página).",
+    "- **Contraste, fontes e marcação válidos:** contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 texto grande, incluindo rodapé), texto legível (>= 12px), `@font-face` completo para qualquer fonte preloaded e JSON-LD apenas em `<script type=\"application/ld+json\">` (nunca `<json-ld>`).",
     "- **Layout sem overflow:** `*, *::before, *::after { box-sizing: border-box; }` (com `padding: 0` em reset universal se usado), `html, body { overflow-x: clip; width: 100%; }`, `img { max-width: 100%; height: auto; }`, zero overflow horizontal em 390px.",
-    "- **Regras de prévia (quando aplicável):** `<meta name=\"robots\" content=\"noindex, nofollow\">`, formulários travados ou CTA direto WhatsApp e zero preço comercial de criação/plano de site.",
+    "- **Regras de prévia (quando aplicável):** `<meta name=\"robots\" content=\"noindex, nofollow\">`, formulários travados ou CTA direto WhatsApp, zero preço comercial de criação/plano de site e zero texto interno de prompt/estágio preview no conteúdo visível.",
     "",
     "Aplique somente edições mínimas e cirúrgicas no CSS/HTML/JS existente.",
   ].join("\n");

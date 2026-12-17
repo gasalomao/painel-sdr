@@ -51,6 +51,7 @@ import {
   filterCompatibleAutonomousModels,
   formatDurationMs,
   formatElapsedSince,
+  formatLiveModelSignalPt,
   formatLogTimePt,
   formatRelativePt,
   formatRetryCountdownPt,
@@ -75,6 +76,7 @@ import {
   type PreviewStageStatus,
   type PreviewsListResponse,
   type SetupReadiness,
+  type SiteBuilderModelTelemetry,
   type WorkerHealthSummary,
 } from "./types";
 
@@ -156,6 +158,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     reason?: string | null;
     providerLabel?: string | null;
   } | null>(null);
+  const [modelTelemetry, setModelTelemetry] = useState<Record<string, SiteBuilderModelTelemetry> | null>(null);
   const [setupReady, setSetupReady] = useState<SetupReadiness | null>(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -278,6 +281,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
               }
             : null,
         );
+        setModelTelemetry(data.modelTelemetry ?? null);
         setSetupReady(data.setupReady ?? null);
         setError("");
       } catch (err) {
@@ -1200,9 +1204,18 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                         <span>{testingGlobalModel ? "Testando..." : "Testar"}</span>
                       </button>
                     </div>
-                    {aiModelsLoading && (
+                    {aiModelsLoading ? (
                       <p className={styles.fieldHint}>Carregando modelos compatíveis...</p>
-                    )}
+                    ) : (() => {
+                      const signal = formatLiveModelSignalPt(
+                        effectiveDraftTarget,
+                        aiModels,
+                        modelTelemetry,
+                      );
+                      return signal ? (
+                        <p className="m-0 mt-1 text-xs text-[#8ea595]">{signal}</p>
+                      ) : null;
+                    })()}
                   </div>
 
                   {isDraftBroken && (

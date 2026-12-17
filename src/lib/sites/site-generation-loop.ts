@@ -156,11 +156,70 @@ function isPhysicalBlockingViolation(v: QualityViolation): boolean {
   return (
     code === "css-invalid" ||
     code === "missing-index-html" ||
+    code === "invalid-json-ld-tag" ||
+    code === "unloaded-font-preload" ||
+    code === "internal-meta-copy-leak" ||
+    code === "detector-low-contrast" ||
+    code === "detector-undersized-ui-text" ||
+    code === "detector-broken-image" ||
     code.endsWith("-broken-images") ||
     code.endsWith("-horizontal-overflow") ||
     code.endsWith("-stuck-invisible-content") ||
-    code.endsWith("-js-runtime-error")
+    code.endsWith("-js-runtime-error") ||
+    code.endsWith("-clipped-top-element") ||
+    code.endsWith("-element-text-overflow") ||
+    code.endsWith("-missing-mobile-nav") ||
+    code.endsWith("-broken-hero-layout") ||
+    code.endsWith("-broken-mobile-drawer")
   );
+}
+
+/**
+ * Regras estritamente mecânicas/acessibilidade do detector oficial do Impeccable
+ * que acionam reparo cirúrgico em-place. Achados estilísticos/estéticos (ex.: dark-glow,
+ * kicker-above-heading, hero-eyebrow-chip, overused-font) continuam apenas telemetria.
+ */
+export const OBJECTIVE_DETECTOR_RULES = new Set([
+  "low-contrast",
+  "undersized-ui-text",
+]);
+
+export function extractObjectiveDetectorViolations(
+  detector: ImpeccableDetectResult,
+  audits: ViewportAudit[]
+): QualityViolation[] {
+  const findings = Array.isArray(detector.findings) ? detector.findings : [];
+  if (findings.length === 0) return [];
+
+  const hasBrowserAudits = audits.length > 0;
+  const grouped = new Map<string, { count: number; samples: string[] }>();
+
+  for (const finding of findings) {
+    if (finding.advisory || finding.severity === "advisory") continue;
+    const rule = (finding.rule || "").trim().toLowerCase();
+    const isPromotedRule =
+      OBJECTIVE_DETECTOR_RULES.has(rule) ||
+      (rule === "broken-image" && !hasBrowserAudits);
+    if (!isPromotedRule) continue;
+
+    const bucket = grouped.get(rule) ?? { count: 0, samples: [] };
+    bucket.count += 1;
+    const detail = [finding.selector, finding.message]
+      .filter((s) => typeof s === "string" && s.trim().length > 0)
+      .join(" — ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    if (detail && bucket.samples.length < 3 && !bucket.samples.includes(detail)) {
+      bucket.samples.push(detail);
+    }
+    grouped.set(rule, bucket);
+  }
+
+  return Array.from(grouped.entries()).map(([rule, info]) => ({
+    code: `detector-${rule}`,
+    message: `[impeccable detect] ${rule} (${info.count}×): ${info.samples.join(" | ") || rule}`,
+  }));
 }
 
 function computePhysicalViolationWeight(evaluation: SiteQualityEvaluation): number {
@@ -316,9 +375,22 @@ export function computeViolationWeight(violations: QualityViolation[]): number {
       code.endsWith("-broken-images") ||
       code.endsWith("-missing-hero-or-cta") ||
       code.endsWith("-horizontal-overflow") ||
+      code.endsWith("-clipped-top-element") ||
+      code.endsWith("-element-text-overflow") ||
+      code.endsWith("-missing-mobile-nav") ||
+      code.endsWith("-broken-hero-layout") ||
       code.endsWith("-qa-browser-failed")
     ) {
       total += 10;
+    } else if (
+      code === "detector-low-contrast" ||
+      code === "detector-undersized-ui-text" ||
+      code === "detector-broken-image" ||
+      code === "invalid-json-ld-tag" ||
+      code === "unloaded-font-preload" ||
+      code === "internal-meta-copy-leak"
+    ) {
+      total += 8;
     } else if (code === "impeccable-detector") {
       const countMatch = v.message.match(/(\d+)\s+(?:anti-pattern|bloqueante)/i);
       const count = countMatch ? Math.max(1, Number.parseInt(countMatch[1], 10)) : 1;
@@ -752,8 +824,10 @@ export async function evaluateSiteQuality(
     }))
   );
 
+  const objectiveDetectorViolations = extractObjectiveDetectorViolations(detector, audits);
+
   return {
-    violations: [...staticViolations, ...geometryViolations],
+    violations: [...staticViolations, ...geometryViolations, ...objectiveDetectorViolations],
     detector,
     cssValid: cssValidation.valid,
     cssErrors: cssValidation.errors,
@@ -947,14 +1021,31 @@ export async function generateSiteWithAutoCorrection(
     );
   }
 
-  if (opts.signal?.aborted || !buildRun.success) {
+  const validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
+  const buildTimedOutWithValidHtml =
+    !opts.signal?.aborted &&
+    !buildRun.success &&
+    validHtmlAfterBuild &&
+    /timeout/i.test(buildRun.error || "");
+
+  if (buildTimedOutWithValidHtml) {
+    opts.onLog?.(
+      "[Quality Gate] ⏱️ Build atingiu timeout, mas index.html completo já existe em disco — avançando para verificação objetiva e reparo cirúrgico."
+    );
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "qa",
+      "warn",
+      "Timeout no build com index.html completo em disco; avançando para verificação objetiva e reparo cirúrgico."
+    );
+  } else if (opts.signal?.aborted || !buildRun.success) {
     return {
       success: false,
       attempts,
       violations: [],
       run: opts.signal?.aborted && buildRun.success ? makeAbortedOpenCodeRun(opts.signal.reason) : buildRun,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
-      hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
+      hasValidHtml: validHtmlAfterBuild,
     };
   }
 
@@ -1096,7 +1187,26 @@ export async function generateSiteWithAutoCorrection(
         );
       }
 
-      if (opts.signal?.aborted || !repairRun.success) {
+      const repairDiskHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+      const repairTimedOutWithChangedValidHtml =
+        !opts.signal?.aborted &&
+        !repairRun.success &&
+        /timeout/i.test(repairRun.error || "") &&
+        repairDiskHtml !== null &&
+        repairDiskHtml !== prevHtml &&
+        (await hasValidHtmlOnDisk(htmlPath));
+
+      if (repairTimedOutWithChangedValidHtml) {
+        opts.onLog?.(
+          `[Quality Gate] ⏱️ Reparo ${repairCount}/${maxLoops} atingiu timeout, mas index.html foi alterado em disco — avaliando antes de decidir rollback.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Reparo ${repairCount}/${maxLoops} expirou após editar index.html; avaliando melhoria em disco.`
+        );
+      } else if (opts.signal?.aborted || !repairRun.success) {
         if (!repairRun.success) {
           lastRepairError = repairRun.error || "Repair do OpenCode falhou ou excedeu timeout.";
           if (bestHtml !== null) {
@@ -1209,10 +1319,21 @@ export async function generateSiteWithAutoCorrection(
     }
 
     const localQaReport = buildLocalReportFromEvaluation(evaluation, visionCritique);
-    const effectiveRun =
+    const baseEffectiveRun =
       !run.success && buildRun.success && diskHtmlValid
         ? buildRun
         : run;
+    const effectiveRun: OpenCodeRunResult =
+      passed && !baseEffectiveRun.success && diskHtmlValid && buildTimedOutWithValidHtml
+        ? {
+            ...baseEffectiveRun,
+            success: true,
+            generatedFiles: baseEffectiveRun.generatedFiles.includes("index.html")
+              ? baseEffectiveRun.generatedFiles
+              : ["index.html", ...baseEffectiveRun.generatedFiles],
+            error: undefined,
+          }
+        : baseEffectiveRun;
 
     return {
       success: passed,
@@ -1416,7 +1537,26 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (run.usage.costUsd ?? 0);
       }
 
-      if (opts.signal?.aborted || !run.success) {
+      const repairDiskHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+      const repairTimedOutWithChangedValidHtml =
+        !opts.signal?.aborted &&
+        !run.success &&
+        /timeout/i.test(run.error || "") &&
+        repairDiskHtml !== null &&
+        repairDiskHtml !== prevHtml &&
+        (await hasValidHtmlOnDisk(htmlPath));
+
+      if (repairTimedOutWithChangedValidHtml) {
+        opts.onLog?.(
+          `[Quality Gate] ⏱️ Correção ${attempts}/${maxLoops} atingiu timeout, mas index.html foi alterado em disco — avaliando antes de decidir rollback.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Correção ${attempts}/${maxLoops} expirou após editar index.html; avaliando melhoria em disco.`
+        );
+      } else if (opts.signal?.aborted || !run.success) {
         if (!run.success) {
           lastRepairError = run.error || "Repair do OpenCode falhou ou excedeu timeout.";
           if (bestHtml !== null) {

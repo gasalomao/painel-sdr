@@ -237,7 +237,7 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     expect(prompt).not.toContain("Use exclusivamente 'DM Sans' para textos de interface e 'Syne' ou 'Outfit'");
   });
 
-  it("resolveWorkspaceAttachments anexa FOTOS-CATALOGO.json e contact sheets respeitando teto de 8 imagens do 9Router", async () => {
+  it("resolveWorkspaceAttachments prioriza contact sheets sem duplicar fotos individuais brutas (economiza contexto em modelos 128k) e cai para fotos individuais quando sem sheets", async () => {
     const ws = await fs.mkdtemp(path.join(os.tmpdir(), "w3-attachments-"));
     createdDirs.push(ws);
 
@@ -266,18 +266,30 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     expect(res.hasCatalog).toBe(true);
     expect(res.docFiles).toContain("FOTOS-CATALOGO.json");
     expect(res.contactSheetsCount).toBe(5);
-    expect(res.individualPhotosCount).toBe(3);
-    expect(res.imageFiles).toHaveLength(MAX_ROUTER_IMAGES);
-    expect(res.imageFiles.slice(0, 5)).toEqual([
+    expect(res.individualPhotosCount).toBe(0);
+    expect(res.imageFiles).toEqual([
       "contact-sheets/contact-sheet-01.png",
       "contact-sheets/contact-sheet-02.png",
       "contact-sheets/contact-sheet-03.png",
       "contact-sheets/contact-sheet-04.png",
       "contact-sheets/contact-sheet-05.png",
     ]);
+
+    // Sem contact sheets, preenche fotos individuais até o teto MAX_ROUTER_IMAGES
+    const wsNoSheets = await fs.mkdtemp(path.join(os.tmpdir(), "w3-attachments-nosheets-"));
+    createdDirs.push(wsNoSheets);
+    await fs.mkdir(path.join(wsNoSheets, "fotos"), { recursive: true });
+    for (let i = 1; i <= 10; i++) {
+      const idx = String(i).padStart(2, "0");
+      await fs.writeFile(path.join(wsNoSheets, "fotos", `foto-${idx}.jpg`), Buffer.from([0xff, 0xd8]));
+    }
+    const resNoSheets = await resolveWorkspaceAttachments(wsNoSheets);
+    expect(resNoSheets.contactSheetsCount).toBe(0);
+    expect(resNoSheets.individualPhotosCount).toBe(MAX_ROUTER_IMAGES);
+    expect(resNoSheets.imageFiles).toHaveLength(MAX_ROUTER_IMAGES);
   });
 
-  it("resolveWorkspaceAttachments promove logo confirmada de BRAND-IDENTITY.json como 1ª foto individual (após contactSheets)", async () => {
+  it("resolveWorkspaceAttachments promove logo confirmada de BRAND-IDENTITY.json junto aos contactSheets sem anexar fotos redundantes", async () => {
     const mk = async (found: boolean) => {
       const ws = await fs.mkdtemp(path.join(os.tmpdir(), "w3-brand-"));
       createdDirs.push(ws);
@@ -299,16 +311,14 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     const on = await resolveWorkspaceAttachments(await mk(true));
     expect(on.docFiles).toContain("BRAND-IDENTITY.json");
     expect(on.contactSheetsCount).toBe(1);
-    expect(on.imageFiles[0]).toBe("contact-sheets/contact-sheet-01.png");
-    expect(on.imageFiles[1]).toBe("fotos/zz-logo.png");
-    expect(on.imageFiles[2]).toBe("fotos/foto-01.jpg");
-    expect(on.imageFiles.filter((f) => f === "fotos/zz-logo.png")).toHaveLength(1);
+    expect(on.individualPhotosCount).toBe(1);
+    expect(on.imageFiles).toEqual(["contact-sheets/contact-sheet-01.png", "fotos/zz-logo.png"]);
 
     const off = await resolveWorkspaceAttachments(await mk(false));
     expect(off.docFiles).toContain("BRAND-IDENTITY.json");
-    expect(off.imageFiles[0]).toBe("contact-sheets/contact-sheet-01.png");
-    expect(off.imageFiles[1]).toBe("fotos/foto-01.jpg");
-    expect(off.imageFiles[2]).toBe("fotos/zz-logo.png");
+    expect(off.contactSheetsCount).toBe(1);
+    expect(off.individualPhotosCount).toBe(0);
+    expect(off.imageFiles).toEqual(["contact-sheets/contact-sheet-01.png"]);
   });
 
   it("buildAutonomousSitePrompt inclui movimento seguro, responsividade e identidade de marca", () => {
@@ -668,7 +678,7 @@ describe("OpenCode bridge — config, env efêmero, skill impeccable e QA", () =
     for (const model of Object.values(bridge?.models ?? {})) {
       expect(model.attachment).toBe(true);
       expect(model.modalities).toEqual({ input: ["text", "image"], output: ["text"] });
-      expect(model.limit).toEqual({ context: 200000, output: 65536 });
+      expect(model.limit).toEqual({ context: 200000, output: 16384 });
     }
 
     const serialized = JSON.stringify(config);

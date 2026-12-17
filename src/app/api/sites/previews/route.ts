@@ -3,6 +3,10 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import { EMPTY_KEYS, getAiKeys, type AiKeys } from "@/lib/ai-keys";
 import { isSafePreviewTargetUrl } from "@/lib/preview-tracking";
 import {
+  getSiteBuilderLiveHealthSnapshot,
+  hydrateSiteBuilderHealthFromDb,
+} from "@/lib/ai-smart-free-router";
+import {
   isKnownBrokenOrTextOnlyAutonomousModel,
   resolveAutonomousPreviewModels,
 } from "@/lib/sites/autonomous-models";
@@ -664,6 +668,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     qa: nonEmptyString(rawWebsiteSettings.autonomous_qa_model),
   };
 
+  await hydrateSiteBuilderHealthFromDb().catch(() => {});
+  const modelTelemetry = getSiteBuilderLiveHealthSnapshot();
+
   return jsonNoStore({
     ok: true,
     items,
@@ -682,6 +689,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       compatible: activeModelsCompatible,
       ...(activeModelsReason ? { reason: activeModelsReason } : {}),
     },
+    modelTelemetry,
     setupReady: {
       hasAiProvider,
       hasModel,

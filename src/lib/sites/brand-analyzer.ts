@@ -873,8 +873,15 @@ export function buildBrandColorStrategyGuidance(params: {
 
   const swatchNote =
     brandSwatches.length > 0
-      ? `Use os brandSwatches reais extraídos (${brandSwatches.join(", ")}) como âncora cromática autêntica.`
-      : "Nenhuma swatch dominante foi extraída de logo/fotos; derive uma paleta autoral coerente com o Visual World e o negócio.";
+      ? params.logo.found
+        ? `Use os brandSwatches reais extraídos da logo (${brandSwatches.join(", ")}) como âncora cromática autêntica.`
+        : `Os brandSwatches observados nas fotos (${brandSwatches.join(", ")}) são apenas referência opcional do ambiente real — você tem liberdade total para criar a paleta autoral do Visual World.`
+      : "Nenhuma swatch dominante foi extraída de logo/fotos; invente uma paleta autoral coerente com o Visual World e o negócio (nunca use um azul-e-branco corporativo genérico).";
+
+  const baseNote =
+    params.logo.found || explicitTheme !== "auto"
+      ? `O bloco palette é uma referência calibrada em OKLCH/WCAG AA, não uma camisa-de-força. O Impeccable pode escolher livremente a estratégia de cor mais fiel ao Visual World (${suggestedColorStrategies.join(", ")}), desde que mantenha contraste WCAG AA em todos os textos e botões.`
+      : `Sem logo gráfica confirmada e sem tema travado: NÃO copie tokens pré-definidos nem caia em fundo branco/azul genérico. O Impeccable deve inventar polaridade (light ou dark), superfície e estratégia de cor (${suggestedColorStrategies.join(", ")}) próprias do Visual World escolhido, mantendo contraste WCAG AA em todos os textos e botões.`;
 
   return {
     brandSwatches,
@@ -884,7 +891,7 @@ export function buildBrandColorStrategyGuidance(params: {
       brandSwatches: [...brandSwatches],
       themePreference: explicitTheme,
       wcagMinimum: "WCAG AA (>= 4.5:1 texto normal, >= 3:1 texto grande)",
-      note: `O bloco palette é uma referência calibrada em OKLCH/WCAG AA, não uma camisa-de-força. O Impeccable pode escolher livremente a estratégia de cor mais fiel ao Visual World (${suggestedColorStrategies.join(", ")}), desde que mantenha contraste WCAG AA em todos os textos e botões. ${swatchNote} ${themeNote}`,
+      note: `${baseNote} ${swatchNote} ${themeNote}`,
     },
   };
 }

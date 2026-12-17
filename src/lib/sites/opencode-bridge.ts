@@ -14,6 +14,7 @@ import {
   isAutoFreeModelRef,
   isModelLevelFatalError,
   isModelQuarantined,
+  isModelUnavailable,
   markModelQuarantined,
   profileFromAutoModelRef,
   rankFreeModelsFromCatalogs,
@@ -41,6 +42,7 @@ const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const GEMINI_OPENAI_CHAT_URL =
   "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 45_000;
+const FALLBACK_STREAM_CONNECT_TIMEOUT_MS = 20_000;
 const DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS = 45_000;
 
 export function getOpenCodeBridgeTimeoutMs(): number {
@@ -777,6 +779,7 @@ async function fetchWithConnectTimeout(
   body: Record<string, unknown>,
   isStream: boolean,
   outerSignal?: AbortSignal,
+  timeoutOverrideMs?: number,
 ): Promise<Response> {
   outerSignal?.throwIfAborted();
 
@@ -788,7 +791,10 @@ async function fetchWithConnectTimeout(
     outerSignal.addEventListener("abort", onOuterAbort, { once: true });
   }
 
-  const timeoutMs = getOpenCodeBridgeTimeoutMs();
+  const timeoutMs =
+    typeof timeoutOverrideMs === "number" && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0
+      ? timeoutOverrideMs
+      : getOpenCodeBridgeTimeoutMs();
   const timer = setTimeout(() => {
     controller.abort(new Error(`Upstream timeout após ${timeoutMs}ms`));
   }, timeoutMs);
@@ -819,6 +825,7 @@ interface CandidateAttemptFailure {
   error: Error;
   failoverable: boolean;
   modelFatal: boolean;
+  timedOut?: boolean;
 }
 
 function wrapStreamWithIdleTimeout(
@@ -951,6 +958,7 @@ async function tryCandidate(
   signal?: AbortSignal,
   sanitizeCrossModel = false,
   sessionKey?: string,
+  connectTimeoutMs?: number,
 ): Promise<CandidateAttemptOutcome | CandidateAttemptFailure> {
   const isStream = reqBody.stream === true;
   const startedAt = Date.now();
@@ -969,6 +977,7 @@ async function tryCandidate(
       payload,
       isStream,
       signal,
+      connectTimeoutMs,
     );
 
     if (!res.ok && res.status === 400 && (hasAutoStreamOptions || payload.stream_options !== undefined)) {
@@ -982,6 +991,7 @@ async function tryCandidate(
           retryPayload,
           isStream,
           signal,
+          connectTimeoutMs,
         );
       } else {
         const msg = extractUpstreamErrorMessage(firstErrText, res.status);
@@ -993,15 +1003,23 @@ async function tryCandidate(
       throw signal.reason instanceof Error ? signal.reason : new Error("Requisição abortada.");
     }
     const message = err instanceof Error ? err.message : String(err);
+    const isTimeout = /timeout|aborted/i.test(message);
+    markEndpointCooldown(candidate.coolId);
     recordModelFailure(candidate.provider, candidate.upstreamModel, {
       isTimeout: true,
       message,
     });
+    if (process.env.NODE_ENV !== "test") {
+      console.warn(
+        `[opencode-bridge] ${isTimeout ? "Timeout/cooldown" : "Erro de rede"} em ${candidate.modelRef}: ${message.slice(0, 160)}`,
+      );
+    }
     return {
       ok: false,
       error: new ProviderHttpError(502, `${candidate.providerLabel}: ${message}`, candidate.endpointId),
       failoverable: true,
       modelFatal: false,
+      timedOut: isTimeout,
     };
   }
 
@@ -1229,6 +1247,11 @@ export async function executeOpenCodeBridgeChat(
       if (isComboAutoFreeRef(prevRef)) {
         if (isAutoFreeRequest && !BRIDGE_INITIAL_CHOICE_EMITTED.has(sessionKey)) {
           BRIDGE_INITIAL_CHOICE_EMITTED.add(sessionKey);
+          if (process.env.NODE_ENV !== "test") {
+            console.info(
+              `[opencode-bridge] Seleção inicial (${current.requestedModelRef}) -> ${chosenRef}`,
+            );
+          }
           notifyBridgeSwitchListeners({
             sessionKey,
             from: current.requestedModelRef,
@@ -1251,6 +1274,11 @@ export async function executeOpenCodeBridgeChat(
           current.switches.splice(0, current.switches.length - 20);
         }
         BRIDGE_INITIAL_CHOICE_EMITTED.add(sessionKey);
+        if (process.env.NODE_ENV !== "test") {
+          console.info(
+            `[opencode-bridge] Failover ${prevRef} -> ${chosenRef} (${reason.slice(0, 140)})`,
+          );
+        }
         notifyBridgeSwitchListeners({
           sessionKey,
           from: prevRef,
@@ -1299,7 +1327,8 @@ export async function executeOpenCodeBridgeChat(
   let anyCandidateBuilt = false;
   const probeFallbacks: BridgeUpstreamCandidate[] = [];
 
-  for (const stepRef of steps) {
+  for (let stepIdx = 0; stepIdx < steps.length; stepIdx++) {
+    const stepRef = steps[stepIdx];
     opts.signal?.throwIfAborted();
     const parsed = parseModelRef(stepRef);
     const stepCandidates = await buildStepCandidates(stepRef, keys);
@@ -1308,6 +1337,13 @@ export async function executeOpenCodeBridgeChat(
 
     const quarantined = isModelQuarantined(parsed.provider, parsed.model);
     if (quarantined && steps.length > 1) {
+      continue;
+    }
+
+    const modelCooledDown = isModelUnavailable(parsed.provider, parsed.model);
+    if (modelCooledDown && steps.length > 1) {
+      const firstAlive = stepCandidates.find((c) => !isEndpointDead(c.endpointId));
+      if (firstAlive) probeFallbacks.push(firstAlive);
       continue;
     }
 
@@ -1329,6 +1365,12 @@ export async function executeOpenCodeBridgeChat(
       stepRef.toLowerCase() !== steps[0].toLowerCase() ||
       (lastError !== null && stepRef.toLowerCase() !== opts.resolvedModelRef.toLowerCase());
 
+    // Em degraus de fallback SSE já após falha do titular, limita espera de headers a 20s para não travar minutos em endpoints mortos.
+    const connectTimeoutMs =
+      stepIdx > 0 && reqBody.stream === true
+        ? Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS)
+        : undefined;
+
     for (const candidate of activeCandidates) {
       const outcome = await tryCandidate(
         candidate,
@@ -1336,6 +1378,7 @@ export async function executeOpenCodeBridgeChat(
         opts.signal,
         sanitizeCrossModel,
         sessionKey,
+        connectTimeoutMs,
       );
       if (outcome.ok) {
         recordSessionSuccess(candidate.modelRef, lastError?.message);
@@ -1356,7 +1399,7 @@ export async function executeOpenCodeBridgeChat(
           error: outcome.error.message,
         };
       }
-      if (outcome.modelFatal) break;
+      if (outcome.modelFatal || outcome.timedOut) break;
     }
   }
 

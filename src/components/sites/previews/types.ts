@@ -523,6 +523,16 @@ export interface AgentModelOverride {
   buildModel: string;
 }
 
+export interface SiteBuilderModelTelemetry {
+  siteSuccessCount: number;
+  siteFailureCount: number;
+  siteLastQaScore: number | null;
+  ewmaLatencyMs: number | null;
+  inCooldown: boolean;
+  quarantined: boolean;
+  lastUpdatedAt: number;
+}
+
 export interface PreviewsListResponse {
   ok: boolean;
   items: PreviewListItem[];
@@ -552,6 +562,7 @@ export interface PreviewsListResponse {
     compatible?: boolean;
     reason?: string | null;
   } | null;
+  modelTelemetry?: Record<string, SiteBuilderModelTelemetry> | null;
   setupReady?: SetupReadiness | null;
 }
 
@@ -615,6 +626,7 @@ export interface SitesSettingsData {
     previewEnabled: boolean;
     status?: string | null;
   }>;
+  modelTelemetry?: Record<string, SiteBuilderModelTelemetry> | null;
 }
 
 export interface ModelTestResult {
@@ -949,6 +961,67 @@ export function filterCompatibleAutonomousModels(
       m.supportsTools !== false &&
       m.supportsVision !== false,
   );
+}
+
+/**
+ * Busca a telemetria real em tempo real (últimas 6h na VPS) para um modelRef,
+ * de forma neutra e case-insensitive (sem juízo de valor ou lista hardcoded).
+ */
+export function lookupSiteModelTelemetry(
+  telemetryMap: Record<string, SiteBuilderModelTelemetry> | null | undefined,
+  modelRef: string | null | undefined,
+): SiteBuilderModelTelemetry | null {
+  if (!telemetryMap || !modelRef) return null;
+  const clean = modelRef.trim().toLowerCase();
+  if (!clean) return null;
+  for (const [key, value] of Object.entries(telemetryMap)) {
+    const keyLower = key.trim().toLowerCase();
+    if (keyLower === clean || keyLower === `gemini:${clean}` || `gemini:${keyLower}` === clean) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Formata um resumo factual (capacidade em tempo real + telemetria real da VPS) para um modelo.
+ * Retorna string vazia se não houver metadado adicional relevante.
+ */
+export function formatLiveModelSignalPt(
+  modelRef: string | null | undefined,
+  catalog: ReadonlyArray<AutonomousAiModel>,
+  telemetryMap?: Record<string, SiteBuilderModelTelemetry> | null,
+): string {
+  const clean = (modelRef || "").trim();
+  if (!clean) return "";
+  const matched = catalog.find(
+    (m) => m.id.toLowerCase() === clean.toLowerCase() || m.rawId?.toLowerCase() === clean.toLowerCase(),
+  );
+  const parts: string[] = [];
+  if (matched?.supportsVision === true) {
+    parts.push("Visão multimodal ativa (lê .impeccable/review/*.png)");
+  } else if (matched?.supportsVision === false) {
+    parts.push("Sem visão reportada pelo provedor (valida via detector + check físico)");
+  }
+
+  const stats = lookupSiteModelTelemetry(telemetryMap, clean);
+  if (stats && (stats.siteSuccessCount > 0 || stats.siteFailureCount > 0)) {
+    const pieces = [`${stats.siteSuccessCount} OK`, `${stats.siteFailureCount} falha(s)`];
+    if (typeof stats.siteLastQaScore === "number") {
+      pieces.push(`último QA ${stats.siteLastQaScore}/100`);
+    }
+    if (typeof stats.ewmaLatencyMs === "number" && stats.ewmaLatencyMs > 0) {
+      pieces.push(`~${formatDurationMs(stats.ewmaLatencyMs)}`);
+    }
+    if (stats.quarantined) {
+      pieces.push("em quarentena temporária");
+    } else if (stats.inCooldown) {
+      pieces.push("em cooldown temporário");
+    }
+    parts.push(`Histórico VPS (6h): ${pieces.join(" · ")}`);
+  }
+
+  return parts.join(" · ");
 }
 
 export function formatRetryCountdownPt(

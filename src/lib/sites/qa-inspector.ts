@@ -500,13 +500,16 @@ export function buildGeometryScript(vw: number, vh: number): string {
     );
   }
 
-  // 7. Blocker: broken-images (ignorando containers intencionalmente ocultos)
+  // 7. Blocker: broken-images (ignorando containers intencionalmente ocultos; inclui <img src=""> visível)
   var brokenImages = [];
   for (var m = 0; m < allImgs.length; m++) {
     var img = allImgs[m];
-    var rawSrc = (img.getAttribute("src") || "").trim();
-    if (!rawSrc || rawSrc === "#") continue;
     if (isIntentionallyHidden(img)) continue;
+    var rawSrc = (img.getAttribute("src") || "").trim();
+    if (!rawSrc || rawSrc === "#") {
+      brokenImages.push(describe(img) + " (src vazio)");
+      continue;
+    }
     if (img.naturalWidth === 0) {
       brokenImages.push(img.currentSrc || img.src || rawSrc);
     }
@@ -592,6 +595,205 @@ export function buildGeometryScript(vw: number, vh: number): string {
   if (heroIssues.length > 0) {
     add("missing-hero-or-cta", heroIssues.join("; ") + ".");
   }
+
+  // Volta ao topo para inspecionar geometria acima da dobra (header, h1, hero e drawer inicial)
+  try { window.scrollTo(0, 0); } catch (e) {}
+
+  // 9. Blocker objetivo: elemento de topo (header/logo/wordmark/h1) cortado acima da viewport (top < -4px)
+  try {
+    var topCandidates = Array.from(
+      document.querySelectorAll('header a, header img, header h1, header span, header [class*="logo"], header [class*="brand"], header [class*="wordmark"], h1')
+    );
+    var clippedTop = [];
+    for (var tc = 0; tc < topCandidates.length; tc++) {
+      var tel = topCandidates[tc];
+      if (!isVisiblyRendered(tel)) continue;
+      var tCls = typeof tel.className === "string" ? tel.className : "";
+      if (/(?:sr-only|visually-hidden|skip)/i.test(tCls)) continue;
+      var tRect = tel.getBoundingClientRect();
+      if (tRect.width < 20 || tRect.height < 14) continue;
+      if (tRect.top < -4 && tRect.bottom > 0) {
+        var labelTop = describe(tel) + " (top=" + Math.round(tRect.top) + "px)";
+        if (clippedTop.indexOf(labelTop) === -1) clippedTop.push(labelTop);
+      }
+    }
+    if (clippedTop.length > 0) {
+      add(
+        "clipped-top-element",
+        "Elemento(s) cortado(s) acima do topo da viewport: " + clippedTop.slice(0, 3).join(", ") + "."
+      );
+    }
+  } catch (e) {}
+
+  // 10. Blocker objetivo: texto vazando horizontalmente para fora do card/bloco não rolável
+  try {
+    var cardCandidates = Array.from(
+      document.querySelectorAll('article, blockquote, [class*="card"], [class*="review"], [class*="depo"], [class*="testim"], [class*="service"]')
+    );
+    var textOverflowOffenders = [];
+    for (var cc = 0; cc < cardCandidates.length; cc++) {
+      var cel = cardCandidates[cc];
+      if (!(cel instanceof HTMLElement) || !isVisiblyRendered(cel)) continue;
+      var cCs = getComputedStyle(cel);
+      if (cCs.overflowX === "auto" || cCs.overflowX === "scroll") continue;
+      if (cel.clientWidth < 120 || cel.scrollWidth <= cel.clientWidth + 8) continue;
+      var cRect = cel.getBoundingClientRect();
+      var descendants = cel.querySelectorAll("*");
+      var hasTextSpill = false;
+      for (var d = 0; d < descendants.length; d++) {
+        var del = descendants[d];
+        if (!(del instanceof HTMLElement) || !isVisiblyRendered(del)) continue;
+        if (!(del.textContent || "").trim()) continue;
+        var dCs = getComputedStyle(del);
+        if (dCs.textOverflow === "ellipsis" && (dCs.overflowX === "hidden" || dCs.overflowX === "clip")) continue;
+        var dRect = del.getBoundingClientRect();
+        if (dRect.right > cRect.right + 6 || (del.clientWidth > 0 && del.scrollWidth > del.clientWidth + 6)) {
+          hasTextSpill = true;
+          break;
+        }
+      }
+      if (hasTextSpill) {
+        var spillPx = Math.round(cel.scrollWidth - cel.clientWidth);
+        textOverflowOffenders.push({ el: cel, label: describe(cel) + " (+" + spillPx + "px)" });
+      }
+    }
+    var leafTextOverflow = textOverflowOffenders.filter(function (cand) {
+      return !textOverflowOffenders.some(function (other) { return other.el !== cand.el && cand.el.contains(other.el); });
+    });
+    if (leafTextOverflow.length > 0) {
+      add(
+        "element-text-overflow",
+        "Texto vazando para fora do container em: " + leafTextOverflow.slice(0, 3).map(function (x) { return x.label; }).join(", ") + "."
+      );
+    }
+  } catch (e) {}
+
+  // 11. Blocker objetivo (mobile): <header> esconde links do <nav> sem expor nenhum botão/gatilho de menu visível
+  if (vw <= 500) {
+    try {
+      var siteHeader = document.querySelector("header");
+      if (siteHeader && isVisiblyRendered(siteHeader)) {
+        var navLinks = Array.from(siteHeader.querySelectorAll("nav a[href]"));
+        if (navLinks.length >= 2) {
+          var anyNavLinkVisible = navLinks.some(function (lnk) { return isVisiblyRendered(lnk); });
+          if (!anyNavLinkVisible) {
+            var menuTriggers = Array.from(
+              siteHeader.querySelectorAll('button, [role="button"], summary, label[for], [aria-controls], [aria-expanded], a[href="#menu"]')
+            );
+            var hasVisibleTrigger = menuTriggers.some(function (trg) { return isVisiblyRendered(trg); });
+            if (!hasVisibleTrigger) {
+              add(
+                "missing-mobile-nav",
+                "Links do <nav> foram ocultados no mobile (" + vw + "px) sem botão/drawer de menu visível no <header>."
+              );
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 12. Blocker objetivo (desktop): grid do hero com >=2 colunas mas apenas 1 filho visível deixando coluna vazia
+  if (vw >= 1200 && visibleH1) {
+    try {
+      var heroContainer = visibleH1.closest("section, header, main > div");
+      if (heroContainer && heroContainer !== document.body && heroContainer.tagName.toLowerCase() !== "main") {
+        var heroCs = getComputedStyle(heroContainer);
+        if (heroCs.display === "grid") {
+          var gridCols = (heroCs.gridTemplateColumns || "").trim().split(/\\s+/).filter(Boolean);
+          if (gridCols.length >= 2) {
+            var directChildren = Array.from(heroContainer.children).filter(function (ch) {
+              return ch instanceof HTMLElement && isVisiblyRendered(ch);
+            });
+            if (directChildren.length === 1) {
+              var heroRect = heroContainer.getBoundingClientRect();
+              var onlyChildRect = directChildren[0].getBoundingClientRect();
+              if (heroRect.width >= 900 && onlyChildRect.width < heroRect.width * 0.68) {
+                add(
+                  "broken-hero-layout",
+                  "Hero (" + describe(heroContainer) + ") declara grid com " + gridCols.length +
+                    " colunas mas possui apenas 1 filho visível (" + describe(directChildren[0]) +
+                    ", " + Math.round(onlyChildRect.width) + "px de " + Math.round(heroRect.width) + "px), deixando coluna vazia."
+                );
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 13. Blocker objetivo: drawer/menu mobile fechado vazando links visíveis sobre a página (ex.: inset: 0 100% 0 0) ou cobrindo o <h1>
+  try {
+    var drawerNodes = Array.from(
+      document.querySelectorAll('nav, [class*="drawer"], [id*="drawer"], [class*="mobile-nav"], [id*="mobile-nav"], [class*="mobile-menu"], [id*="mobile-menu"]')
+    );
+    var h1Box = visibleH1 ? visibleH1.getBoundingClientRect() : null;
+    var brokenDrawers = [];
+    for (var dr = 0; dr < drawerNodes.length; dr++) {
+      var dNode = drawerNodes[dr];
+      if (!(dNode instanceof HTMLElement) || isIntentionallyHidden(dNode)) continue;
+      var drCs = getComputedStyle(dNode);
+      if (drCs.position !== "fixed" && drCs.position !== "absolute") continue;
+      if (drCs.visibility === "hidden" || parseFloat(drCs.opacity || "1") <= 0.1) continue;
+      var drRect = dNode.getBoundingClientRect();
+      var drLinks = Array.from(dNode.querySelectorAll("a[href], button"));
+      if (drLinks.length < 2) continue;
+
+      // Caso A: caixa colapsada (width <= 4px, ex.: inset: 0 100% 0 0) com overflow visível vazando links dentro da viewport
+      if (
+        drRect.width <= 4 &&
+        (drCs.overflowX === "visible" || drCs.overflow === "visible") &&
+        drRect.right >= -4 &&
+        drRect.left < vw &&
+        dNode.scrollWidth > 20
+      ) {
+        var visibleSpilled = drLinks.some(function (lnk) {
+          if (isIntentionallyHidden(lnk)) return false;
+          var lCs = getComputedStyle(lnk);
+          if (lCs.visibility === "hidden" || parseFloat(lCs.opacity || "1") <= 0.1) return false;
+          var lr = lnk.getBoundingClientRect();
+          var renderedW = Math.max(lr.width, lnk.scrollWidth || 0);
+          var renderedH = Math.max(lr.height, lnk.scrollHeight || 0);
+          return (
+            (lnk.textContent || "").trim().length > 0 &&
+            renderedW >= 16 &&
+            renderedH >= 12 &&
+            lr.left + renderedW > 0 &&
+            lr.left < vw &&
+            lr.bottom > 0 &&
+            lr.top < vh
+          );
+        });
+        if (visibleSpilled) {
+          var lblA = describe(dNode) + " (width=" + Math.round(drRect.width) + "px com overflow visível vazando links na viewport)";
+          if (brokenDrawers.indexOf(lblA) === -1) brokenDrawers.push(lblA);
+          continue;
+        }
+      }
+
+      // Caso B: drawer fechado em position:fixed com links visíveis sobrepondo diretamente o <h1> no carregamento inicial
+      if (drCs.position === "fixed" && h1Box && h1Box.width > 0 && h1Box.height > 0) {
+        var overlapsH1 = drLinks.some(function (lnk) {
+          if (!isVisiblyRendered(lnk)) return false;
+          var lr = lnk.getBoundingClientRect();
+          var ox = Math.max(0, Math.min(lr.right, h1Box.right) - Math.max(lr.left, h1Box.left));
+          var oy = Math.max(0, Math.min(lr.bottom, h1Box.bottom) - Math.max(lr.top, h1Box.top));
+          return ox * oy >= 120;
+        });
+        if (overlapsH1) {
+          var lblB = describe(dNode) + " (drawer/menu fixo visível sobrepondo o <h1> no carregamento inicial)";
+          if (brokenDrawers.indexOf(lblB) === -1) brokenDrawers.push(lblB);
+        }
+      }
+    }
+    if (brokenDrawers.length > 0) {
+      add(
+        "broken-mobile-drawer",
+        "Drawer/menu mobile vazando ou sobrepondo a página sem estar aberto: " + brokenDrawers.slice(0, 2).join(", ") + "."
+      );
+    }
+  } catch (e) {}
 
   var keyframes = 0;
   var sheets = Array.from(document.styleSheets);

@@ -7,6 +7,10 @@ import {
   PREVIEW_KIT_CONFIG_PREFIX,
 } from "@/lib/preview-tracking";
 import {
+  getSiteBuilderLiveHealthSnapshot,
+  hydrateSiteBuilderHealthFromDb,
+} from "@/lib/ai-smart-free-router";
+import {
   isModelCompatibleWithOpenCode,
   resolveAutonomousPreviewModels,
 } from "@/lib/sites/autonomous-models";
@@ -363,7 +367,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       getAiKeys().catch(() => ({ ...EMPTY_KEYS })),
       readTenantAgents(clientId),
       readTenantAutomations(clientId),
+      hydrateSiteBuilderHealthFromDb().catch(() => {}),
     ]);
+  const modelTelemetry = getSiteBuilderLiveHealthSnapshot();
 
   const models = extractModelsConfig(rawWebsiteSettings);
   const resolved = await resolveAutonomousPreviewModels({
@@ -397,6 +403,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     },
     agents,
     automations,
+    modelTelemetry,
   });
 }
 

@@ -10,7 +10,20 @@ ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund
+    set -eu; \
+    NPM_CI_FLAGS="--no-audit --no-fund --prefer-offline --maxsockets=6 --fetch-retries=5 --fetch-retry-mintimeout=5000 --fetch-retry-maxtimeout=60000 --fetch-timeout=120000"; \
+    for attempt in 1 2 3; do \
+      echo "[deps] npm ci tentativa ${attempt}/3..."; \
+      if npm ci $NPM_CI_FLAGS; then \
+        exit 0; \
+      fi; \
+      if [ "$attempt" -lt 3 ]; then \
+        backoff=$((attempt * 10)); \
+        echo "[deps] npm ci falhou por rede/registry (tentativa ${attempt}/3); aguardando ${backoff}s..." >&2; \
+        sleep "$backoff"; \
+      fi; \
+    done; \
+    exit 1
 
 # ===== STAGE 2: Builder ==================================================
 FROM node:22-bookworm-slim AS builder
@@ -51,7 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gnupg \
     && install -d /usr/share/postgresql-common/pgdg \
-    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    && curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
       https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
       > /etc/apt/sources.list.d/pgdg.list \
@@ -129,12 +142,18 @@ const cfg = { \
       ...(typeof basePerm.read === "object" && basePerm.read ? basePerm.read : {}), \
       "fotos/*": "deny", \
       "fotos/**": "deny", \
+      "contact-sheets/*": "deny", \
+      "contact-sheets/**": "deny", \
+      "contact-sheet*": "deny", \
       "*.jpg": "deny", \
       "*.jpeg": "deny", \
-      "*.png": "deny", \
       "*.webp": "deny", \
+      ".impeccable/review/*": "allow", \
+      ".impeccable/review/**": "allow", \
       ".env": "deny", \
-      ".env.*": "deny" \
+      ".env*": "deny", \
+      ".env.*": "deny", \
+      "**/.env*": "deny" \
     } \
   } \
 }; \
@@ -158,7 +177,7 @@ RUN set -eu; \
     IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
     mkdir -p "$(dirname "$IMP_BIN")"; \
     if [ ! -f "$IMP_BIN" ]; then \
-      curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
+      curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
     fi; \
     printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -; \
     sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
@@ -206,7 +225,7 @@ console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
       }; \
       rm -rf /tmp/oc && mkdir -p /tmp/oc; \
       TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
-      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
       if [ -n "$EXPECTED_X64_SHA512" ]; then \
         verify_sri "$EXPECTED_X64_SHA512" "$TARBALL" "@opencode/cli-linux-x64"; \
       fi; \
@@ -220,7 +239,7 @@ console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
         echo "AVISO: @opencode/cli-linux-x64 falhou em --version (CPU sem AVX2?); tentando fallback @opencode/cli-linux-x64-baseline..." >&2; \
         rm -rf /tmp/oc/*; \
         BASELINE_TARBALL="/tmp/oc/cli-linux-x64-baseline.tgz"; \
-        curl -fsSL -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
+        curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
         if [ -n "$EXPECTED_BASELINE_SHA512" ]; then \
           verify_sri "$EXPECTED_BASELINE_SHA512" "$BASELINE_TARBALL" "@opencode/cli-linux-x64-baseline"; \
         fi; \
@@ -282,13 +301,13 @@ RUN mkdir -p /app/.gateway-proxy /app/.deepseek-chat \
 # Baixa o modelo direto do HuggingFace durante o build.
 RUN mkdir -p /app/.whisper/bin && \
     cd /app/.whisper && \
-    curl -fsSL -o whisper-bin.tar.gz \
+    curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o whisper-bin.tar.gz \
       "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.7/whisper-bin-ubuntu-x64.tar.gz" && \
     tar -xzf whisper-bin.tar.gz -C /app/.whisper/bin && \
     rm whisper-bin.tar.gz && \
     BIN=$(find /app/.whisper/bin -name "whisper-cli" -type f | head -1) && \
     if [ -n "$BIN" ]; then chmod 755 "$BIN"; echo "$BIN" > /app/.whisper/bin-path.txt; fi && \
-    curl -fsSL -o "/app/.whisper/${WHISPER_MODEL}" \
+    curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "/app/.whisper/${WHISPER_MODEL}" \
       "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL}" && \
     chown -R nextjs:nodejs /app/.whisper
 
@@ -310,12 +329,18 @@ const cfg = { \
       ...(typeof basePerm.read === "object" && basePerm.read ? basePerm.read : {}), \
       "fotos/*": "deny", \
       "fotos/**": "deny", \
+      "contact-sheets/*": "deny", \
+      "contact-sheets/**": "deny", \
+      "contact-sheet*": "deny", \
       "*.jpg": "deny", \
       "*.jpeg": "deny", \
-      "*.png": "deny", \
       "*.webp": "deny", \
+      ".impeccable/review/*": "allow", \
+      ".impeccable/review/**": "allow", \
       ".env": "deny", \
-      ".env.*": "deny" \
+      ".env*": "deny", \
+      ".env.*": "deny", \
+      "**/.env*": "deny" \
     } \
   } \
 }; \
@@ -340,7 +365,7 @@ RUN set -eu; \
       IMP_BIN="$SCRIPTS_DIR/bin/linux-x64/impeccable"; \
       mkdir -p "$(dirname "$IMP_BIN")"; \
       if [ ! -f "$IMP_BIN" ]; then \
-        curl -fsSL -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
+        curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$IMP_BIN" "https://github.com/pbakaus/impeccable/releases/download/engine-v${IMP_VER}/impeccable-linux-x64"; \
       fi; \
       printf '%s  %s\n' "$IMP_SHA256" "$IMP_BIN" | sha256sum -c -; \
       sed -i 's/\r$//' "$SCRIPTS_DIR/impeccable"; \
@@ -384,7 +409,7 @@ console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
       }; \
       rm -rf /tmp/oc && mkdir -p /tmp/oc; \
       TARBALL="/tmp/oc/cli-linux-x64.tgz"; \
-      curl -fsSL -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
+      curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz"; \
       if [ -n "$EXPECTED_X64_SHA512" ]; then \
         verify_sri "$EXPECTED_X64_SHA512" "$TARBALL" "@opencode/cli-linux-x64"; \
       fi; \
@@ -398,7 +423,7 @@ console.log("SRI/SHA-512 validado (" + pkg + "):", sri); \
         echo "AVISO: @opencode/cli-linux-x64 falhou em --version (CPU sem AVX2?); tentando fallback @opencode/cli-linux-x64-baseline..." >&2; \
         rm -rf /tmp/oc/*; \
         BASELINE_TARBALL="/tmp/oc/cli-linux-x64-baseline.tgz"; \
-        curl -fsSL -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
+        curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$BASELINE_TARBALL" "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-${OPENCODE_VERSION}.tgz"; \
         if [ -n "$EXPECTED_BASELINE_SHA512" ]; then \
           verify_sri "$EXPECTED_BASELINE_SHA512" "$BASELINE_TARBALL" "@opencode/cli-linux-x64-baseline"; \
         fi; \

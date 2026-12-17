@@ -759,6 +759,52 @@ export async function recordSiteBuilderOutcome(
   }
 }
 
+export interface SiteBuilderModelTelemetryEntry {
+  siteSuccessCount: number;
+  siteFailureCount: number;
+  siteLastQaScore: number | null;
+  ewmaLatencyMs: number | null;
+  inCooldown: boolean;
+  quarantined: boolean;
+  lastUpdatedAt: number;
+}
+
+/**
+ * Retorna snapshot somente-leitura da telemetria real de Sites IA observada nesta VPS
+ * (últimas 6h), indexado por `provider:rawModel`. Zero hardcode ou juízo de valor sobre modelos.
+ */
+export function getSiteBuilderLiveHealthSnapshot(
+  nowMs = Date.now(),
+): Record<string, SiteBuilderModelTelemetryEntry> {
+  const snapshot: Record<string, SiteBuilderModelTelemetryEntry> = {};
+  for (const [key, entry] of MODEL_HEALTH.entries()) {
+    if (nowMs - entry.lastUpdatedAt > SITE_BUILDER_HEALTH_TTL_MS) continue;
+    if (
+      entry.siteSuccessCount === 0 &&
+      entry.siteFailureCount === 0 &&
+      entry.siteLastQaScore === null
+    ) {
+      continue;
+    }
+    const sepIdx = key.indexOf("::");
+    if (sepIdx <= 0) continue;
+    const provider = key.slice(0, sepIdx);
+    const rawModel = key.slice(sepIdx + 2);
+    if (!rawModel) continue;
+    const canonicalRef = provider === "gemini" ? rawModel : `${provider}:${rawModel}`;
+    snapshot[canonicalRef] = {
+      siteSuccessCount: entry.siteSuccessCount,
+      siteFailureCount: entry.siteFailureCount,
+      siteLastQaScore: entry.siteLastQaScore,
+      ewmaLatencyMs: entry.ewmaLatencyMs,
+      inCooldown: entry.cooldownUntil > nowMs,
+      quarantined: entry.quarantinedUntil > nowMs,
+      lastUpdatedAt: entry.lastUpdatedAt,
+    };
+  }
+  return snapshot;
+}
+
 export function markKeyFreeOnly(rawKey: string, ttlMs = FREE_ONLY_KEY_TTL_MS): void {
   const k = (rawKey || "").trim();
   if (!k) return;
