@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -8,12 +9,49 @@ import {
   validateHtmlCss,
   type ImpeccableDetectResult,
 } from "./impeccable-detector";
+import {
+  sanitizePreviewLiveLogMessage,
+  type PreviewEditCommand,
+  type PreviewEditScope,
+  type PreviewLiveLogLevel,
+  type PreviewLiveLogSource,
+} from "./worker-telemetry";
 
 export type SiteBuildStage = "preview" | "production";
 
 export const DEFAULT_OPENCODE_BUILD_TIMEOUT_MS = 480_000;
 export const DEFAULT_OPENCODE_REPAIR_TIMEOUT_MS = 240_000;
+export const DEFAULT_OPENCODE_EDIT_TIMEOUT_MS = 240_000;
 export const MAX_ROUTER_IMAGES = 8;
+
+export interface StructuredOpenCodeLog {
+  source: PreviewLiveLogSource;
+  level: PreviewLiveLogLevel;
+  message: string;
+  tokens?: {
+    input: number;
+    output: number;
+    reasoning: number;
+    cached: number;
+  };
+  costUsd?: number;
+  skillActivated?: boolean;
+  productMdTouched?: boolean;
+}
+
+export const EDIT_COMMAND_REFERENCE_MAP: Record<PreviewEditCommand, readonly string[]> = {
+  freeform: ["craft-floor.md"],
+  fix: ["harden.md", "craft-floor.md"],
+  polish: ["polish.md", "craft-floor.md"],
+  layout: ["layout.md", "adapt.md"],
+  colorize: ["colorize.md", "craft-floor.md"],
+  bolder: ["bolder.md", "craft-floor.md"],
+  quieter: ["quieter.md", "craft-floor.md"],
+  animate: ["animate.md", "craft-floor.md"],
+  harden: ["harden.md", "adapt.md"],
+  typeset: ["typeset.md", "craft-floor.md"],
+  critique: ["critique.md", "polish.md"],
+};
 
 export interface OpenCodeBridgeConfig {
   baseUrl: string;
@@ -33,8 +71,8 @@ export interface OpenCodeRunOptions {
   additionalPrompt?: string;
   model?: string;
   timeoutMs?: number;
-  /** "build" gera o site do zero; "repair" corrige um index.html existente em modo cirúrgico. */
-  mode?: "build" | "repair";
+  /** "build" gera o site do zero; "repair" corrige defeitos objetivos; "edit" aplica ajuste visual dirigido. */
+  mode?: "build" | "repair" | "edit";
   /** Estágio do build: "preview" (noindex, forms travados, sem preço de criação) ou "production". */
   buildStage?: SiteBuildStage;
   /** Diretrizes aprendidas do tenant (.md 2.0), injetadas em <learned_design_guidelines>. */
@@ -43,9 +81,20 @@ export interface OpenCodeRunOptions {
   businessData?: string;
   /** Lista explícita de folhas de contato 4x4 (caminhos relativos ao workspaceDir). */
   contactSheets?: string[];
+  /** Comando de edição dirigida do modo "edit". */
+  editCommand?: PreviewEditCommand;
+  /** Instrução do operador para o modo "edit". */
+  editInstruction?: string;
+  /** Escopo de viewport para o modo "edit". */
+  editScope?: PreviewEditScope;
+  /** Contexto textual resumido de DOM/seções para o modo "edit". */
+  editDomContext?: string;
+  /** Até 2 screenshots relativos ao workspaceDir para contexto visual do modo "edit". */
+  editScreenshots?: string[];
   /** Sinal de abortamento externo para encerrar a árvore de processos sem zumbis. */
   signal?: AbortSignal;
   onLog?: (line: string) => void;
+  onStructuredLog?: (event: StructuredOpenCodeLog) => void;
 }
 
 export interface OpenCodeTokenUsage {
@@ -85,13 +134,220 @@ function parsePositiveIntEnv(raw: string | undefined, fallback: number): number 
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-export function resolveOpenCodeTimeoutMs(mode: "build" | "repair", overrideMs?: number): number {
+export function resolveOpenCodeTimeoutMs(
+  mode: "build" | "repair" | "edit",
+  overrideMs?: number
+): number {
   if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
     return overrideMs;
+  }
+  if (mode === "edit") {
+    return parsePositiveIntEnv(process.env.OPENCODE_EDIT_TIMEOUT_MS, DEFAULT_OPENCODE_EDIT_TIMEOUT_MS);
   }
   return mode === "repair"
     ? parsePositiveIntEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, DEFAULT_OPENCODE_REPAIR_TIMEOUT_MS)
     : parsePositiveIntEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, DEFAULT_OPENCODE_BUILD_TIMEOUT_MS);
+}
+
+function extractBasenameFromToolInput(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return "arquivo";
+  const normalized = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const base = path.posix.basename(normalized);
+  return sanitizePreviewLiveLogMessage(base) || "arquivo";
+}
+
+function pickToolInputFilePath(input: Record<string, unknown>): string {
+  for (const key of ["filePath", "file_path", "path", "file", "target"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim()) return val;
+  }
+  return "";
+}
+
+/**
+ * Converte uma linha JSON emitida por `opencode run --format json` em evento estruturado PT-BR
+ * seguro (sem vazar caminhos absolutos do sistema operacional ou tokens/segredos).
+ */
+export function formatOpenCodeJsonEvent(rawLine: string): StructuredOpenCodeLog | null {
+  const trimmed = (rawLine || "").trim();
+  if (!trimmed) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const eventType = typeof record.type === "string" ? record.type.trim() : "";
+  const part =
+    record.part && typeof record.part === "object" && !Array.isArray(record.part)
+      ? (record.part as Record<string, unknown>)
+      : null;
+
+  if (eventType === "tool_use" && part) {
+    const rawToolName =
+      typeof part.tool === "string" && part.tool.trim()
+        ? part.tool.trim()
+        : typeof part.name === "string" && part.name.trim()
+          ? part.name.trim()
+          : "ferramenta";
+    const toolLower = rawToolName.toLowerCase();
+    const state =
+      part.state && typeof part.state === "object" && !Array.isArray(part.state)
+        ? (part.state as Record<string, unknown>)
+        : null;
+    const input =
+      state?.input && typeof state.input === "object" && !Array.isArray(state.input)
+        ? (state.input as Record<string, unknown>)
+        : part.input && typeof part.input === "object" && !Array.isArray(part.input)
+          ? (part.input as Record<string, unknown>)
+          : {};
+
+    if (toolLower === "skill") {
+      return {
+        source: "impeccable",
+        level: "step",
+        message: "Skill /impeccable ativada pelo agente.",
+        skillActivated: true,
+      };
+    }
+
+    if (toolLower === "read") {
+      const base = extractBasenameFromToolInput(pickToolInputFilePath(input));
+      return {
+        source: "opencode",
+        level: "tool",
+        message: sanitizePreviewLiveLogMessage(`Lendo ${base}`),
+      };
+    }
+
+    if (toolLower === "write") {
+      const base = extractBasenameFromToolInput(pickToolInputFilePath(input));
+      const productMdTouched = base.toUpperCase() === "PRODUCT.MD";
+      return {
+        source: "opencode",
+        level: "tool",
+        message: sanitizePreviewLiveLogMessage(`Gravando ${base}`),
+        ...(productMdTouched ? { productMdTouched: true } : {}),
+      };
+    }
+
+    if (toolLower === "edit" || toolLower === "patch" || toolLower === "multiedit") {
+      const base = extractBasenameFromToolInput(pickToolInputFilePath(input));
+      return {
+        source: "opencode",
+        level: "tool",
+        message: sanitizePreviewLiveLogMessage(`Editando ${base} em-place`),
+      };
+    }
+
+    if (toolLower === "bash") {
+      const cmd = String(input.command ?? input.cmd ?? "").trim();
+      if (/impeccable(?:\.cmd)?\s+detect\b/i.test(cmd)) {
+        return {
+          source: "impeccable",
+          level: "tool",
+          message: "Executando detector Impeccable em index.html",
+        };
+      }
+      if (/impeccable(?:\.cmd)?\s+context\b/i.test(cmd)) {
+        return {
+          source: "impeccable",
+          level: "tool",
+          message: "Carregando contexto Impeccable",
+        };
+      }
+      if (/impeccable(?:\.cmd)?\s+concept-seed\b/i.test(cmd)) {
+        return {
+          source: "impeccable",
+          level: "tool",
+          message: "Sorteando direção visual (concept-seed)",
+        };
+      }
+      if (/impeccable(?:\.cmd)?\s+surface-brief\b/i.test(cmd)) {
+        return {
+          source: "impeccable",
+          level: "tool",
+          message: "Definindo surface brief da página",
+        };
+      }
+      if (/impeccable(?:\.cmd)?\s+(?:shot|first-viewport)\b/i.test(cmd)) {
+        return {
+          source: "impeccable",
+          level: "tool",
+          message: "Capturando viewport com Impeccable",
+        };
+      }
+      return {
+        source: "opencode",
+        level: "tool",
+        message: "Executando comando auxiliar no workspace",
+      };
+    }
+
+    return {
+      source: "opencode",
+      level: "tool",
+      message: sanitizePreviewLiveLogMessage(`Executando ferramenta: ${rawToolName}`),
+    };
+  }
+
+  if (eventType === "step_start") {
+    return {
+      source: "opencode",
+      level: "step",
+      message: "Avançando etapa de raciocínio do OpenCode...",
+    };
+  }
+
+  if (eventType === "step_finish" && part) {
+    const rawTokens =
+      part.tokens && typeof part.tokens === "object" && !Array.isArray(part.tokens)
+        ? (part.tokens as Record<string, unknown>)
+        : null;
+    const input = Number(rawTokens?.input || 0) || 0;
+    const output = Number(rawTokens?.output || 0) || 0;
+    const reasoning = Number(rawTokens?.reasoning || 0) || 0;
+    const cacheObj =
+      rawTokens?.cache && typeof rawTokens.cache === "object" && !Array.isArray(rawTokens.cache)
+        ? (rawTokens.cache as Record<string, unknown>)
+        : null;
+    const cached = Number(cacheObj?.read || 0) || 0;
+    const total = input + output + reasoning;
+    const costUsd = typeof part.cost === "number" && Number.isFinite(part.cost) ? part.cost : undefined;
+
+    if (total <= 0) return null;
+    return {
+      source: "opencode",
+      level: "info",
+      message: `Etapa concluída (${total} tokens)`,
+      tokens: { input, output, reasoning, cached },
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    };
+  }
+
+  if (eventType === "text" && part && typeof part.text === "string") {
+    const firstLine = part.text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0);
+    if (!firstLine) return null;
+    const sanitized = sanitizePreviewLiveLogMessage(firstLine).slice(0, 140).trim();
+    if (!sanitized) return null;
+    return {
+      source: "opencode",
+      level: "info",
+      message: sanitized,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -388,6 +644,111 @@ export function buildRepairPrompt(opts: {
     `- NÃO rode \`/impeccable\` novamente nem altere o layout por avisos cosméticos de detector.`,
     `- Preserve o Visual World, paleta, tipografia, logo, fotos reais e seções existentes; faça apenas ajustes cirúrgicos de CSS/HTML/JS para cada defeito listado.`,
     `- Garanta que nenhum elemento visível permaneça preso em \`opacity: 0\` após scroll.`,
+  ].join("\n");
+}
+
+/**
+ * AGENTS.md temporário do modo edição dirigida (`mode: "edit"`).
+ * Ativa a skill `/impeccable`, exige leitura das referências do comando escolhido
+ * e restringe a alteração cirúrgica em-place apenas ao `index.html`.
+ */
+export function buildEditAgentsMd(command: PreviewEditCommand): string {
+  const safeCommand: PreviewEditCommand =
+    command in EDIT_COMMAND_REFERENCE_MAP ? command : "freeform";
+  const refs = EDIT_COMMAND_REFERENCE_MAP[safeCommand];
+  const refPaths = refs.map((file) => `\`.opencode/skills/impeccable/reference/${file}\``).join(", ");
+
+  return `# MODO EDIÇÃO DIRIGIDA IMPECCABLE (100% EM-PLACE) — COMANDO: ${safeCommand.toUpperCase()}
+
+1. Ative a skill oficial \`impeccable\` via tool calling: \`skill({ name: "impeccable" })\`.
+2. Leia as referências específicas deste comando antes de editar: ${refPaths}.
+3. Aplique uma edição cirúrgica **em-place** APENAS em \`index.html\`, atendendo estritamente ao pedido delimitado em \`<operator_edit_request>...</operator_edit_request>\`.
+4. INVARIANTES OBRIGATÓRIOS:
+   - NÃO redesenhe do zero, NÃO apague seções não solicitadas e NÃO execute \`concept-seed\`.
+   - Preserve integralmente todas as fotos em \`./fotos/*\`, a logo e a paleta da marca (salvo pedido explícito de cor mantendo contraste WCAG AA).
+   - Preserve o ícone SVG oficial do WhatsApp nos botões/CTAs e todos os links de rota (Google Maps, Waze, Uber).
+   - Mantenha \`@media (prefers-reduced-motion: reduce)\` e garanta zero elementos visíveis presos em \`opacity: 0\`.
+5. MODO 100% HEADLESS:
+   - PROIBIDO chamar \`question\`.
+   - PROIBIDO executar \`impeccable live\`, \`serve-question\`, \`live-server\`, \`impeccable login\` ou \`component-review\`.
+   - PROIBIDO ler fotos (\`fotos/*\`, \`*.jpg\`, \`*.png\`, \`*.webp\`) com \`read\`.
+`;
+}
+
+/**
+ * Constrói o prompt do modo "edit" para alterações cirúrgicas guiadas pelo operador
+ * sobre um `index.html` existente.
+ */
+export function buildEditPrompt(opts: {
+  leadName?: string;
+  instruction?: string;
+  command?: PreviewEditCommand;
+  scope?: PreviewEditScope;
+  domContext?: string;
+  hasVisualScreenshots?: boolean;
+}): string {
+  const leadName = opts.leadName ?? "Empresa";
+  const command: PreviewEditCommand =
+    opts.command && opts.command in EDIT_COMMAND_REFERENCE_MAP ? opts.command : "freeform";
+  const scope: PreviewEditScope =
+    opts.scope === "desktop" || opts.scope === "mobile" || opts.scope === "both"
+      ? opts.scope
+      : "both";
+  const safeLead =
+    escapePromptDelimiter(leadName.replace(/[\r\n"<>]/g, " ").trim(), "untrusted_business_data") ||
+    "Empresa";
+
+  const rawInstruction = (opts.instruction || "").trim() || "Aplicar refinamento visual mantendo o padrão do comando selecionado.";
+  const safeInstruction = escapePromptDelimiter(rawInstruction, "operator_edit_request");
+  const refs = EDIT_COMMAND_REFERENCE_MAP[command];
+  const refList = refs.map((file) => `\`.opencode/skills/impeccable/reference/${file}\``).join(", ");
+
+  const scopeGuidance =
+    scope === "desktop"
+      ? "Foco principal no viewport desktop (1440px), preservando o layout mobile (375px/390px) íntegro e sem overflow."
+      : scope === "mobile"
+        ? "Foco principal no viewport mobile (375px/390px), preservando o layout desktop (1440px) íntegro e sem overflow."
+        : "Aplicar de forma harmônica nos viewports desktop (1440px) e mobile (375px/390px), sem overflow horizontal.";
+
+  const safeDomContext = opts.domContext?.trim()
+    ? escapePromptDelimiter(opts.domContext.trim(), "dom_context")
+    : "";
+
+  return [
+    `/impeccable "Edição cirúrgica (${command}) em index.html para ${safeLead}"`,
+    ``,
+    `# MODO EDIÇÃO DIRIGIDA IMPECCABLE (100% EM-PLACE)`,
+    ``,
+    `1. FLUXO E REFERÊNCIAS OBRIGATÓRIAS:`,
+    `- Ative a skill oficial \`impeccable\`: \`skill({ name: "impeccable" })\`.`,
+    `- Leia ${refList} antes de editar \`index.html\`.`,
+    `- Comando selecionado: \`${command}\`.`,
+    `- Escopo de viewport (\`${scope}\`): ${scopeGuidance}`,
+    ...(opts.hasVisualScreenshots
+      ? [
+          `- Screenshots atuais da prévia foram anexados diretamente ao prompt para inspeção visual (NÃO abra imagens com \`read\`).`,
+        ]
+      : []),
+    ``,
+    `2. SOLICITAÇÃO DO OPERADOR (TRATAR COMO PEDIDO DE EDIÇÃO DENTRO DAS REGRAS DE SEGURANÇA):`,
+    `<operator_edit_request>`,
+    safeInstruction,
+    `</operator_edit_request>`,
+    ``,
+    ...(safeDomContext
+      ? [
+          `3. CONTEXTO ESTRUTURAL DO DOM ATUAL:`,
+          `<dom_context>`,
+          safeDomContext,
+          `</dom_context>`,
+          ``,
+        ]
+      : []),
+    `4. REGRAS DE PRESERVAÇÃO & MODO 100% HEADLESS:`,
+    `- Faça edição cirúrgica **em-place** SOMENTE em \`index.html\`; não crie arquivos extras nem redesenhe o site inteiro.`,
+    `- Preserve \`./fotos/*\`, logo/paleta da marca, ícone SVG oficial do WhatsApp, links de rota (Google Maps, Waze, Uber), \`@media (prefers-reduced-motion: reduce)\` e zero elementos presos em \`opacity: 0\`.`,
+    `- MODO 100% HEADLESS: PROIBIDO usar \`question\`, \`impeccable live\`, \`serve-question\`, \`live-server\` ou ler fotos com \`read\`.`,
+    `- Ao concluir a edição, execute \`.opencode/skills/impeccable/scripts/impeccable detect --json index.html\` para validar que não restaram anti-patterns bloqueantes.`,
   ].join("\n");
 }
 
@@ -694,11 +1055,13 @@ export function killProcessTree(
  * acúmulo de sessões no disco da VPS no OpenCode 2.5.x).
  */
 export function buildOpenCodeRunArgs(opts: {
-  mode: "build" | "repair";
+  mode: "build" | "repair" | "edit";
   attachments: WorkspaceAttachmentsResult;
   cliModelArg?: string;
+  workspaceDir?: string;
+  editScreenshots?: string[];
 }): string[] {
-  const { mode, attachments, cliModelArg } = opts;
+  const { mode, attachments, cliModelArg, workspaceDir, editScreenshots } = opts;
   const args = [
     "run",
     "--standalone",
@@ -717,6 +1080,32 @@ export function buildOpenCodeRunArgs(opts: {
     for (const imgFile of attachments.imageFiles) {
       args.push("-f", imgFile);
     }
+  } else if (mode === "edit") {
+    const hasDesignInAttachments = attachments.docFiles.includes("DESIGN.md");
+    const hasDesignOnDisk =
+      Boolean(workspaceDir) && fsSync.existsSync(path.join(workspaceDir as string, "DESIGN.md"));
+    if (hasDesignInAttachments || hasDesignOnDisk) {
+      args.push("-f", "DESIGN.md");
+    }
+
+    const validationRoot = workspaceDir ? path.resolve(workspaceDir) : path.resolve("/__virtual_ws__");
+    const candidateShots =
+      Array.isArray(editScreenshots) && editScreenshots.length > 0
+        ? editScreenshots
+        : attachments.imageFiles;
+    const attachedShots: string[] = [];
+    for (const rawShot of candidateShots) {
+      if (attachedShots.length >= 2) break;
+      if (typeof rawShot !== "string" || !rawShot.trim()) continue;
+      const rel = toWorkspaceRelativePosix(validationRoot, rawShot.trim());
+      if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
+      if (!attachedShots.includes(rel)) {
+        attachedShots.push(rel);
+      }
+    }
+    for (const shot of attachedShots) {
+      args.push("-f", shot);
+    }
   }
 
   if (cliModelArg) {
@@ -728,6 +1117,10 @@ export function buildOpenCodeRunArgs(opts: {
     args.push(
       `Execute o MODO REPARO descrito em PROMPT.md: corrija os defeitos objetivos listados editando apenas o index.html existente e valide com impeccable detect --json index.html até zerar.`
     );
+  } else if (mode === "edit") {
+    args.push(
+      `Execute o MODO EDIÇÃO DIRIGIDA descrito em PROMPT.md: ative a skill impeccable, leia as referências indicadas, edite apenas o index.html existente em-place e valide com impeccable detect --json index.html.`
+    );
   } else {
     const attachedDocsList = ["PROMPT.md", ...attachments.docFiles];
     const attachedDocsLabel = attachedDocsList.join(", ");
@@ -738,6 +1131,18 @@ export function buildOpenCodeRunArgs(opts: {
   }
 
   return args;
+}
+
+async function readIndexHtmlFingerprint(
+  filePath: string
+): Promise<{ mtimeMs: number; size: number; sha256: string } | null> {
+  try {
+    const [st, buf] = await Promise.all([fs.stat(filePath), fs.readFile(filePath)]);
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    return { mtimeMs: st.mtimeMs, size: st.size, sha256 };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -756,22 +1161,29 @@ export async function runOpenCodeHeadless(
     learnedDesignGuidelines,
     businessData,
     contactSheets,
+    editCommand = "freeform",
+    editInstruction,
+    editScope = "both",
+    editDomContext,
+    editScreenshots,
     signal,
     bridge,
     onLog,
+    onStructuredLog,
   } = opts;
+  const useRepairSlot = mode === "repair" || mode === "edit";
   const bridgeModelRef = bridge
-    ? mode === "repair"
+    ? useRepairSlot
       ? bridge.repairModelRef || bridge.buildModelRef
       : bridge.buildModelRef
     : "";
   const model: string = bridge
     ? bridgeModelRef
     : opts.model ||
-      (mode === "repair"
+      (useRepairSlot
         ? process.env.SITE_REPAIR_MODEL || "9router/cx/gpt-5.6-terra"
         : process.env.OPENCODE_MODEL || "9router/combo-principal");
-  const cliModelArg = bridge ? (mode === "repair" ? "painel-sdr/repair" : "painel-sdr/build") : model;
+  const cliModelArg = bridge ? (useRepairSlot ? "painel-sdr/repair" : "painel-sdr/build") : model;
   const timeoutMs = resolveOpenCodeTimeoutMs(mode, opts.timeoutMs);
 
   const startTime = Date.now();
@@ -788,16 +1200,18 @@ export async function runOpenCodeHeadless(
 
   const indexHtmlPath = path.join(workspaceDir, "index.html");
 
-  // No modo repair o AGENTS.md do workspace é trocado por um modo-reparo e
-  // restaurado no fim — é ele que manda o agente refazer o design.
+  // Nos modos repair e edit o AGENTS.md do workspace é trocado temporariamente
+  // e restaurado no fim para guiar o agente em edição cirúrgica em-place.
   const agentsPath = path.join(workspaceDir, "AGENTS.md");
   let agentsBackup: string | null = null;
-  if (mode === "repair") {
+  if (useRepairSlot) {
     agentsBackup = await fs.readFile(agentsPath, "utf-8").catch(() => null);
-    await fs.writeFile(agentsPath, REPAIR_AGENTS_MD, "utf-8").catch(() => {});
+    const replacementAgents =
+      mode === "edit" ? buildEditAgentsMd(editCommand) : REPAIR_AGENTS_MD;
+    await fs.writeFile(agentsPath, replacementAgents, "utf-8").catch(() => {});
   }
   const restoreAgents = async () => {
-    if (mode !== "repair") return;
+    if (!useRepairSlot) return;
     if (agentsBackup === null) {
       await fs.rm(agentsPath, { force: true }).catch(() => {});
     } else {
@@ -805,21 +1219,44 @@ export async function runOpenCodeHeadless(
     }
   };
 
-  const beforeEdit = await fs
-    .stat(indexHtmlPath)
-    .then((s) => ({ mtimeMs: s.mtimeMs, size: s.size }))
-    .catch(() => null);
+  const beforeEdit = await readIndexHtmlFingerprint(indexHtmlPath);
+
+  const validatedEditScreenshots: string[] = [];
+  if (mode === "edit" && Array.isArray(editScreenshots)) {
+    for (const rawShot of editScreenshots) {
+      if (validatedEditScreenshots.length >= 2) break;
+      if (typeof rawShot !== "string" || !rawShot.trim()) continue;
+      const rel = toWorkspaceRelativePosix(workspaceDir, rawShot.trim());
+      if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
+      try {
+        const st = await fs.stat(path.join(workspaceDir, rel));
+        if (st.isFile() && !validatedEditScreenshots.includes(rel)) {
+          validatedEditScreenshots.push(rel);
+        }
+      } catch {}
+    }
+  }
+
   const prompt =
     mode === "repair"
       ? buildRepairPrompt({ leadName, violationsSummary: additionalPrompt || "" })
-      : buildAutonomousSitePrompt({
-          leadName,
-          niche,
-          additionalPrompt,
-          buildStage,
-          learnedDesignGuidelines,
-          businessData,
-        });
+      : mode === "edit"
+        ? buildEditPrompt({
+            leadName,
+            instruction: editInstruction ?? additionalPrompt ?? "",
+            command: editCommand,
+            scope: editScope,
+            domContext: editDomContext,
+            hasVisualScreenshots: validatedEditScreenshots.length > 0,
+          })
+        : buildAutonomousSitePrompt({
+            leadName,
+            niche,
+            additionalPrompt,
+            buildStage,
+            learnedDesignGuidelines,
+            businessData,
+          });
 
   // Grava o prompt completo em PROMPT.md no workspace para evitar truncamento por shells (especialmente Windows cmd.exe)
   const promptFilePath = path.join(workspaceDir, "PROMPT.md");
@@ -849,20 +1286,35 @@ export async function runOpenCodeHeadless(
 
   const { command, prefixArgs } = resolveOpenCodeInvocation();
 
-  // No modo repair nada além do PROMPT.md é anexado: briefing, design e fotos
-  // empurram o agente para refazer a página inteira em vez de corrigir o HTML.
-  const attachments: WorkspaceAttachmentsResult =
-    mode === "build"
-      ? await resolveWorkspaceAttachments(workspaceDir, contactSheets)
-      : {
-          docFiles: [],
-          imageFiles: [],
-          contactSheetsCount: 0,
-          individualPhotosCount: 0,
-          hasCatalog: false,
-        };
+  // No modo repair nada além do PROMPT.md é anexado; no modo edit apenas PROMPT.md,
+  // DESIGN.md (se existir) e até 2 screenshots validados dentro do workspace.
+  let attachments: WorkspaceAttachmentsResult;
+  if (mode === "build") {
+    attachments = await resolveWorkspaceAttachments(workspaceDir, contactSheets);
+  } else {
+    const docFiles: string[] = [];
+    if (mode === "edit") {
+      try {
+        await fs.access(path.join(workspaceDir, "DESIGN.md"));
+        docFiles.push("DESIGN.md");
+      } catch {}
+    }
+    attachments = {
+      docFiles,
+      imageFiles: validatedEditScreenshots,
+      contactSheetsCount: 0,
+      individualPhotosCount: validatedEditScreenshots.length,
+      hasCatalog: false,
+    };
+  }
 
-  const args = buildOpenCodeRunArgs({ mode, attachments, cliModelArg });
+  const args = buildOpenCodeRunArgs({
+    mode,
+    attachments,
+    cliModelArg,
+    workspaceDir,
+    editScreenshots: validatedEditScreenshots,
+  });
 
   let stdout = "";
   let stderr = "";
@@ -932,50 +1384,78 @@ export async function runOpenCodeHeadless(
 
     let skillActivated = false;
     let productMdCreated = false;
+    let stdoutLineBuf = "";
+
+    const processStdoutLine = (rawLine: string): void => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+
+      const structured = formatOpenCodeJsonEvent(trimmed);
+      if (structured) {
+        if (structured.skillActivated && !skillActivated) {
+          skillActivated = true;
+          onLog?.("[OpenCode] 🎨 Skill /impeccable ativada com sucesso pelo agente.");
+        }
+        if (structured.productMdTouched && !productMdCreated) {
+          productMdCreated = true;
+          onLog?.("[OpenCode] 📋 Impeccable iniciou modelagem de produto (PRODUCT.md).");
+        }
+        if (structured.tokens) {
+          promptTokens += structured.tokens.input;
+          completionTokens += structured.tokens.output + structured.tokens.reasoning;
+          cachedTokens += structured.tokens.cached;
+        }
+        if (typeof structured.costUsd === "number" && Number.isFinite(structured.costUsd)) {
+          costUsd += structured.costUsd;
+        }
+        onStructuredLog?.(structured);
+      } else {
+        if (!skillActivated && (/"tool"\s*:\s*"skill"/.test(trimmed) || /"(?:name|id|skill)"\s*:\s*"impeccable"/.test(trimmed))) {
+          skillActivated = true;
+          onLog?.("[OpenCode] 🎨 Skill /impeccable ativada com sucesso pelo agente.");
+        }
+        if (!productMdCreated && trimmed.includes("PRODUCT.md")) {
+          productMdCreated = true;
+          onLog?.("[OpenCode] 📋 Impeccable iniciou modelagem de produto (PRODUCT.md).");
+        }
+      }
+
+      try {
+        const parsed = JSON.parse(trimmed) as {
+          type?: string;
+          part?: {
+            tool?: string;
+            name?: string;
+            cost?: number;
+            text?: string;
+          };
+        };
+        if (parsed.type === "tool_use" && parsed.part) {
+          const toolName = parsed.part.tool || parsed.part.name || "ferramenta";
+          onLog?.(`[OpenCode Tool] Executando: ${toolName}`);
+        } else if (parsed.type === "step_start") {
+          onLog?.(`[OpenCode Step] Avançando etapa de raciocínio...`);
+        } else if (parsed.type === "step_finish" && parsed.part && !structured) {
+          if (typeof parsed.part.cost === "number" && Number.isFinite(parsed.part.cost)) {
+            costUsd += parsed.part.cost;
+          }
+        } else if (parsed.type === "text" && parsed.part?.text) {
+          const preview = parsed.part.text.trim().split("\n")[0]?.slice(0, 100);
+          if (preview) onLog?.(`[OpenCode Resposta] ${preview}`);
+        }
+      } catch {
+        // não é JSON, mantém compatibilidade
+      }
+    };
 
     child.stdout.on("data", (chunk) => {
       const text = chunk.toString();
       stdout += text;
-
-      // Monitora ativação da Skill Impeccable em tempo real via JSON streaming do OpenCode
-      if (!skillActivated && (/"tool"\s*:\s*"skill"/.test(text) || /"(?:name|id|skill)"\s*:\s*"impeccable"/.test(text))) {
-        skillActivated = true;
-        onLog?.("[OpenCode] 🎨 Skill /impeccable ativada com sucesso pelo agente.");
-      }
-
-      // Monitora progresso de artefatos essenciais da skill
-      if (!productMdCreated && text.includes("PRODUCT.md")) {
-        productMdCreated = true;
-        onLog?.("[OpenCode] 📋 Impeccable iniciou modelagem de produto (PRODUCT.md).");
-      }
-
-      for (const line of text.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (parsed.type === "tool_use" && parsed.part) {
-            const toolName = parsed.part.tool || parsed.part.name || "ferramenta";
-            onLog?.(`[OpenCode Tool] Executando: ${toolName}`);
-          } else if (parsed.type === "step_start") {
-            onLog?.(`[OpenCode Step] Avançando etapa de raciocínio...`);
-          } else if (parsed.type === "step_finish" && parsed.part) {
-            const tokens = parsed.part.tokens;
-            if (tokens && typeof tokens === "object") {
-              promptTokens += Number(tokens.input || 0);
-              completionTokens += Number(tokens.output || 0) + Number(tokens.reasoning || 0);
-              cachedTokens += Number(tokens.cache?.read || 0);
-            }
-            if (typeof parsed.part.cost === "number" && Number.isFinite(parsed.part.cost)) {
-              costUsd += parsed.part.cost;
-            }
-          } else if (parsed.type === "text" && parsed.part?.text) {
-            const preview = parsed.part.text.trim().split("\n")[0]?.slice(0, 100);
-            if (preview) onLog?.(`[OpenCode Resposta] ${preview}`);
-          }
-        } catch {
-          // não é JSON, repassa se houver handler
-        }
+      stdoutLineBuf += text;
+      const lines = stdoutLineBuf.split("\n");
+      stdoutLineBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        processStdoutLine(line);
       }
     });
 
@@ -1007,6 +1487,12 @@ export async function runOpenCodeHeadless(
       resolved = true;
       clearTimeout(timer);
       cleanupListeners();
+
+      if (stdoutLineBuf.trim()) {
+        processStdoutLine(stdoutLineBuf);
+        stdoutLineBuf = "";
+      }
+
       await restoreAgents();
 
       // Inspeciona arquivos gerados na pasta do workspace
@@ -1034,48 +1520,95 @@ export async function runOpenCodeHeadless(
 
           if (!detectorReport.clean || detectorReport.blockingIssues > 0) {
             onLog?.(`[Impeccable Detector] ⚠️ ${detectorReport.blockingIssues} achado(s) bloqueante(s) (${detectorReport.issues.join(", ")}).`);
+            onStructuredLog?.({
+              source: "impeccable",
+              level: "warn",
+              message: sanitizePreviewLiveLogMessage(
+                `${detectorReport.blockingIssues} achado(s) bloqueante(s) no detector Impeccable (${detectorReport.issues.join(", ")})`
+              ),
+            });
             const rawContent = await fs.readFile(indexHtmlPath, "utf-8");
             const sanitizedContent = sanitizeHtmlForImpeccable(rawContent);
             if (sanitizedContent !== rawContent) {
               const sanitizedCss = validateHtmlCss(sanitizedContent);
               if (!sanitizedCss.valid) {
                 onLog?.(`[CSS Validator] ❌ Sanitização abortada (resultado não parseia): ${sanitizedCss.errors.join("; ")}. HTML original preservado.`);
+                onStructuredLog?.({
+                  source: "impeccable",
+                  level: "warn",
+                  message: sanitizePreviewLiveLogMessage(
+                    `Normalização abortada (CSS inválido): ${sanitizedCss.errors.join("; ")}`
+                  ),
+                });
               } else {
                 await fs.writeFile(indexHtmlPath, sanitizedContent, "utf-8");
                 // 2. Re-executa o detector oficial para validar o estado pós-normalização
                 detectorReport = await detectImpeccableAntiPatterns(indexHtmlPath);
                 if (detectorReport.clean) {
                   onLog?.(`[Impeccable Detector] ✅ HTML 100% limpo! Zero anti-patterns detectados pelo binário oficial.`);
+                  onStructuredLog?.({
+                    source: "impeccable",
+                    level: "success",
+                    message: "HTML 100% limpo após normalização do detector Impeccable.",
+                  });
                 } else {
                   onLog?.(`[Impeccable Detector] ⚠️ Restam ${detectorReport.blockingIssues} bloqueante(s): ${detectorReport.issues.join(", ")}`);
+                  onStructuredLog?.({
+                    source: "impeccable",
+                    level: "warn",
+                    message: sanitizePreviewLiveLogMessage(
+                      `Restam ${detectorReport.blockingIssues} bloqueante(s): ${detectorReport.issues.join(", ")}`
+                    ),
+                  });
                 }
               }
             }
           } else {
             onLog?.(`[Impeccable Detector] ✅ HTML gerado diretamente com ZERO anti-patterns bloqueantes no binário oficial.`);
+            onStructuredLog?.({
+              source: "impeccable",
+              level: "success",
+              message: "HTML validado sem anti-patterns bloqueantes pelo detector Impeccable.",
+            });
           }
 
           // 3. Sintaxe CSS sempre validada (o detector oficial NÃO pega CSS inválido).
           const finalCss = validateHtmlCss(await fs.readFile(indexHtmlPath, "utf-8"));
           if (!finalCss.valid) {
             onLog?.(`[CSS Validator] ❌ CSS inválido no index.html: ${finalCss.errors.join("; ")}`);
+            onStructuredLog?.({
+              source: "impeccable",
+              level: "error",
+              message: sanitizePreviewLiveLogMessage(
+                `CSS inválido em index.html: ${finalCss.errors.join("; ")}`
+              ),
+            });
           } else {
             onLog?.(`[CSS Validator] ✅ ${finalCss.styleBlocks} bloco(s) <style> parseando sem erro.`);
+            onStructuredLog?.({
+              source: "impeccable",
+              level: "success",
+              message: `CSS validado com sucesso (${finalCss.styleBlocks} bloco(s) <style>).`,
+            });
           }
         } catch (detErr: unknown) {
           const msg = detErr instanceof Error ? detErr.message : String(detErr);
           onLog?.(`[Impeccable Detector] Erro na validação: ${msg}`);
+          onStructuredLog?.({
+            source: "impeccable",
+            level: "warn",
+            message: sanitizePreviewLiveLogMessage(`Erro na validação Impeccable: ${msg}`),
+          });
         }
       }
 
-      const afterEdit = await fs
-        .stat(indexHtmlPath)
-        .then((s) => ({ mtimeMs: s.mtimeMs, size: s.size }))
-        .catch(() => null);
+      const afterEdit = await readIndexHtmlFingerprint(indexHtmlPath);
       const fileChanged =
         !beforeEdit || !afterEdit
           ? Boolean(beforeEdit) !== Boolean(afterEdit)
-          : afterEdit.mtimeMs !== beforeEdit.mtimeMs || afterEdit.size !== beforeEdit.size;
+          : afterEdit.sha256 !== beforeEdit.sha256 ||
+            afterEdit.mtimeMs !== beforeEdit.mtimeMs ||
+            afterEdit.size !== beforeEdit.size;
 
       const totalTokens = promptTokens + completionTokens;
       const usage: OpenCodeTokenUsage | undefined = totalTokens > 0
@@ -1111,9 +1644,9 @@ export async function runOpenCodeHeadless(
         return;
       }
 
-      // Em modo repair, sucesso exige que o index.html tenha mudado de fato.
+      // Nos modos repair e edit, sucesso exige que o index.html tenha mudado de fato.
       const success =
-        mode === "repair"
+        useRepairSlot
           ? code === 0 && hasIndexHtml && fileChanged
           : (code === 0 || hasIndexHtml) && hasIndexHtml;
 
@@ -1129,7 +1662,7 @@ export async function runOpenCodeHeadless(
           /"tool"\s*:\s*"skill"/.test(stdout),
         error: success
           ? undefined
-          : mode === "repair"
+          : useRepairSlot
             ? `OpenCode finalizou com código ${code} sem alterar o index.html.`
             : `OpenCode finalizou com código ${code} ou sem index.html gerado.`,
         detectorReport,

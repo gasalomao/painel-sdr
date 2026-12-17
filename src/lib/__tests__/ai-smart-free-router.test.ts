@@ -811,5 +811,122 @@ describe("ai-provider + Smart Free Router — Soberania do Seletor, Quarentena e
     expect(ranked[0]?.modelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
     expect(ranked[0]?.liveHealthDelta).toBeGreaterThan(ranked[1]?.liveHealthDelta ?? -999);
   });
+
+  it("NVIDIA mode=0 envia enable_thinking=false, degrada se rejeitado com 400 e resgata reasoning_content vazio", async () => {
+    const { applyReasoning } = await import("@/lib/ai-provider");
+    const nvBody: Record<string, unknown> = {};
+    applyReasoning(nvBody, 0, "nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b");
+    expect(nvBody.chat_template_kwargs).toEqual({ enable_thinking: false });
+
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    global.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      seenPayloads.push(payload);
+      if (seenPayloads.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "Extra inputs are not permitted: chat_template_kwargs" } }),
+          { status: 400 },
+        );
+      }
+      if (seenPayloads.length === 2) {
+        return Response.json({
+          choices: [{ finish_reason: "length", message: { content: "", reasoning_content: "Analisando resposta..." } }],
+          usage: { prompt_tokens: 40, completion_tokens: 120, total_tokens: 160 },
+        });
+      }
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "Boa tarde! Posso te mandar a prévia?" } }],
+        usage: { prompt_tokens: 40, completion_tokens: 14, total_tokens: 54 },
+      });
+    }) as typeof fetch;
+
+    const res = await generateText({
+      modelRef: "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b",
+      prompt: "Sugira 1 resposta curta",
+      maxOutputTokens: 320,
+      reasoningMode: 0,
+      noGatewayFallback: true,
+    });
+
+    expect(seenPayloads).toHaveLength(3);
+    expect(seenPayloads[0].chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(seenPayloads[1].chat_template_kwargs).toBeUndefined();
+    expect(seenPayloads[2].max_tokens).toBeGreaterThanOrEqual(1024);
+    expect(res.text).toBe("Boa tarde! Posso te mandar a prévia?");
+  });
+
+  it("timeout via TimeoutError coloca modelo travado em cooldown e pula nas próximas chamadas, mas abort manual do caller não", async () => {
+    const { isModelUnavailable } = await import("@/lib/ai-smart-free-router");
+    seedNvidiaModelsCache([
+      {
+        id: "z-ai/glm-5.3-flash",
+        name: "GLM 5.3 Flash",
+        supportsTools: true,
+        isFreeEndpoint: true,
+        available: true,
+        contextLength: 128000,
+      },
+      {
+        id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        name: "Nemotron 3.5 Super VL",
+        supportsTools: true,
+        isFreeEndpoint: true,
+        available: true,
+        contextLength: 128000,
+      },
+    ]);
+
+    const timeoutController = new AbortController();
+    global.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      if (payload.model === "z-ai/glm-5.3-flash") {
+        const timeoutErr = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+        timeoutController.abort(timeoutErr);
+        throw timeoutErr;
+      }
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "SUPERVL-OK" } }],
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+      });
+    }) as typeof fetch;
+
+    await expect(
+      generateText({
+        modelRef: "nvidia:z-ai/glm-5.3-flash",
+        prompt: "Teste timeout",
+        signal: timeoutController.signal,
+        noGatewayFallback: true,
+      }),
+    ).rejects.toThrow(/timeout/i);
+
+    expect(isModelUnavailable("nvidia", "z-ai/glm-5.3-flash")).toBe(true);
+
+    const ranked = await rankFreeModelsFromCatalogs({
+      profile: "fast",
+      hasOpenRouter: false,
+      hasNvidia: true,
+      hasGateway: false,
+    });
+    expect(ranked.some((r) => r.modelRef === "nvidia:z-ai/glm-5.3-flash")).toBe(false);
+    expect(ranked[0]?.modelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+
+    // Cancelamento explícito pelo caller não deve culpar modelo saudável nem subir escada
+    const callerController = new AbortController();
+    global.fetch = vi.fn(async () => {
+      const cancelErr = new DOMException("User cancelled", "AbortError");
+      callerController.abort(cancelErr);
+      throw cancelErr;
+    }) as typeof fetch;
+
+    await expect(
+      generateText({
+        modelRef: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+        prompt: "Cancelado pelo usuário",
+        taskProfile: "fast",
+        signal: callerController.signal,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+    expect(isModelUnavailable("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")).toBe(false);
+  });
 });
 

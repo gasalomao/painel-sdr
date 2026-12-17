@@ -80,6 +80,22 @@ export interface RecordPreviewOpenResult {
   isReopen?: boolean;
 }
 
+export interface UpdateTrackedPreviewTargetParams {
+  token: string;
+  clientId: string;
+  newTargetUrl: string;
+  refreshTtl?: boolean;
+  now?: Date;
+}
+
+export interface UpdateTrackedPreviewTargetResult {
+  ok: boolean;
+  record?: PreviewTrackRecord;
+  error?: string;
+}
+
+const DEFAULT_PREVIEW_TTL_MS = 72 * 60 * 60 * 1000;
+
 /**
  * Valida URLs de destino contra open-redirect e SSRF (aceita apenas http/https públicos).
  */
@@ -569,4 +585,71 @@ export async function recordPreviewDwell(
   await syncTrackingToContactAndLead(updated, nowIso);
 
   return { ok: true, dwellMs: nextDwell };
+}
+
+/**
+ * Atualiza a URL de destino de um link rastreado `/p/<token>` mantendo token,
+ * métricas (`openCount`, `firstOpenedAt`, `lastOpenedAt`, `lastNotifiedAt`, `dwellMs`)
+ * e demais campos intactos, com validação estrita multi-tenant e anti-SSRF.
+ */
+export async function updateTrackedPreviewTarget(
+  params: UpdateTrackedPreviewTargetParams
+): Promise<UpdateTrackedPreviewTargetResult> {
+  const cleanToken = String(params.token || "").trim();
+  if (!isValidPreviewToken(cleanToken)) {
+    return { ok: false, error: "Token de prévia inválido." };
+  }
+
+  const cleanClientId = String(params.clientId || "").trim();
+  if (!cleanClientId) {
+    return { ok: false, error: "clientId obrigatório para atualizar link rastreado." };
+  }
+
+  const cleanTargetUrl = String(params.newTargetUrl || "").trim();
+  if (!isSafePreviewTargetUrl(cleanTargetUrl)) {
+    return {
+      ok: false,
+      error: "URL de destino inválida ou bloqueada por política de segurança.",
+    };
+  }
+
+  const record = await getPreviewTrackRecord(cleanToken);
+  if (!record || record.clientId !== cleanClientId) {
+    return {
+      ok: false,
+      error: "Link rastreado não encontrado para este tenant.",
+    };
+  }
+
+  const nowDate = params.now ?? new Date();
+  let nextExpiresAt: string | null = record.expiresAt ?? null;
+
+  if (params.refreshTtl !== false && record.expiresAt) {
+    const existingExpiresMs = Date.parse(record.expiresAt);
+    if (Number.isFinite(existingExpiresMs)) {
+      const createdMs = Date.parse(record.createdAt);
+      const originalTtlMs =
+        Number.isFinite(createdMs) && existingExpiresMs > createdMs
+          ? existingExpiresMs - createdMs
+          : DEFAULT_PREVIEW_TTL_MS;
+      const extendedMs = nowDate.getTime() + originalTtlMs;
+      nextExpiresAt = new Date(Math.max(existingExpiresMs, extendedMs)).toISOString();
+    }
+  }
+
+  const updated: PreviewTrackRecord = {
+    ...record,
+    targetUrl: cleanTargetUrl,
+    expiresAt: nextExpiresAt,
+  };
+
+  const saved = await savePreviewTrackRecord(updated);
+  if (!saved) {
+    return {
+      ok: false,
+      error: "Falha ao persistir atualização do link rastreado.",
+    };
+  }
+
+  return { ok: true, record: updated };
 }

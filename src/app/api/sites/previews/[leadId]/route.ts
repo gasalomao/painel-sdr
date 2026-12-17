@@ -11,14 +11,23 @@ import {
 import {
   cancelSitePreviewJob,
   deleteOrClearSitePreview,
+  requestSitePreviewEdit,
   retryOrRegenerateSitePreview,
+  rollbackSitePreviewVersion,
 } from "@/lib/sites/autonomous-worker-engine";
-import type {
-  PreviewArchiveMetadata,
-  PreviewBrandSummary,
-  PreviewHistoryEntry,
-  PreviewStageEntry,
-  PreviewStageKey,
+import { isSafeTenantArchivePath } from "@/lib/sites/preview-archive";
+import {
+  PREVIEW_EDIT_COMMANDS,
+  sanitizePreviewLiveLogEntries,
+  type PreviewArchiveMetadata,
+  type PreviewBrandSummary,
+  type PreviewEditCommand,
+  type PreviewEditRequest,
+  type PreviewEditScope,
+  type PreviewHistoryEntry,
+  type PreviewStageEntry,
+  type PreviewStageKey,
+  type PreviewVersionSnapshot,
 } from "@/lib/sites/worker-telemetry";
 import {
   asNullableRecord,
@@ -41,6 +50,17 @@ type RetryMode = "repair" | "rebuild";
 
 const VALID_THEME_PREFERENCES = new Set<ThemePreference>(["auto", "light", "dark"]);
 const VALID_RETRY_MODES = new Set<RetryMode>(["repair", "rebuild"]);
+const VALID_EDIT_COMMANDS = new Set<PreviewEditCommand>(PREVIEW_EDIT_COMMANDS);
+const VALID_EDIT_SCOPES = new Set<PreviewEditScope>(["both", "desktop", "mobile"]);
+const VALID_VERSION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+const ACTIVE_PREVIA_STATUSES = new Set([
+  "PREVIA_SOLICITADA",
+  "GERANDO_WORKSPACE",
+  "EXECUTANDO_OPENCODE",
+  "FAZENDO_DEPLOY",
+  "INSPECIONANDO_QA",
+  "PREVIA_RETRY_PENDENTE",
+]);
 const MAX_DELETE_BODY_BYTES = 8 * 1024;
 
 function stripControlChars(raw: string): string {
@@ -310,6 +330,81 @@ function extractHistory(rawHistory: unknown): PreviewHistoryEntry[] {
   return entries;
 }
 
+function extractSafeVersions(
+  rawVersions: unknown,
+  clientId: string,
+  leadId: number,
+): PreviewVersionSnapshot[] {
+  if (!Array.isArray(rawVersions)) return [];
+  const leadPrefix = `${clientId}/lead-${leadId}/`;
+  const versions: PreviewVersionSnapshot[] = [];
+  const seenIds = new Set<string>();
+  for (const item of rawVersions) {
+    const rec = asNullableRecord(item);
+    if (!rec) continue;
+    const versionId = nonEmptyString(rec.versionId);
+    const archivePath = nonEmptyString(rec.archivePath);
+    if (!VALID_VERSION_ID_RE.test(versionId) || seenIds.has(versionId)) continue;
+    if (!isSafeTenantArchivePath(archivePath, clientId) || !archivePath.startsWith(leadPrefix)) {
+      continue;
+    }
+    seenIds.add(versionId);
+    const rawTarget = nonEmptyString(rec.targetUrl);
+    const cmd = nonEmptyString(rec.command);
+    versions.push({
+      versionId,
+      createdAt: nonEmptyString(rec.createdAt) || new Date(0).toISOString(),
+      label: nonEmptyString(rec.label) || "Versão salva",
+      archivePath,
+      targetUrl: rawTarget && isSafePreviewTargetUrl(rawTarget) ? rawTarget : null,
+      deploymentId: nonEmptyString(rec.deploymentId) || null,
+      projectName: nonEmptyString(rec.projectName) || null,
+      qaScore: typeof rec.qaScore === "number" && Number.isFinite(rec.qaScore) ? rec.qaScore : null,
+      modelUsed: nonEmptyString(rec.modelUsed) || null,
+      ...(VALID_EDIT_COMMANDS.has(cmd as PreviewEditCommand)
+        ? { command: cmd as PreviewEditCommand }
+        : {}),
+      ...(nonEmptyString(rec.instruction)
+        ? { instruction: nonEmptyString(rec.instruction).slice(0, 200) }
+        : {}),
+    });
+  }
+  return versions;
+}
+
+function extractLastEditRequest(rawReq: unknown): PreviewEditRequest | null {
+  const rec = asNullableRecord(rawReq);
+  if (!rec) return null;
+  const cmdRaw = nonEmptyString(rec.command);
+  const command: PreviewEditCommand = VALID_EDIT_COMMANDS.has(cmdRaw as PreviewEditCommand)
+    ? (cmdRaw as PreviewEditCommand)
+    : "freeform";
+  const scopeRaw = nonEmptyString(rec.scope);
+  const scope: PreviewEditScope = VALID_EDIT_SCOPES.has(scopeRaw as PreviewEditScope)
+    ? (scopeRaw as PreviewEditScope)
+    : "both";
+  return {
+    instruction: stripControlChars(typeof rec.instruction === "string" ? rec.instruction : "").slice(0, 1500),
+    command,
+    scope,
+    ...(typeof rec.includeVisualContext === "boolean"
+      ? { includeVisualContext: rec.includeVisualContext }
+      : {}),
+    requestedAt: nonEmptyString(rec.requestedAt) || "",
+  };
+}
+
+function resolveActiveMode(
+  job: Record<string, unknown>,
+  previaStatus: string | null,
+): "build" | "repair" | "rebuild" | "edit" | null {
+  if (job.retry_mode === "edit") return "edit";
+  if (job.retry_mode === "repair") return "repair";
+  if (job.retry_mode === "rebuild") return "rebuild";
+  if (previaStatus && ACTIVE_PREVIA_STATUSES.has(previaStatus)) return "build";
+  return null;
+}
+
 function extractSafeArchive(
   rawArchive: unknown,
   clientId: string,
@@ -481,6 +576,12 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       testMode: Boolean(job.testMode),
       origin: job.origin === "manual" ? "manual" : "whatsapp",
       modelUsed: nonEmptyString(job.modelUsed) || nonEmptyString(job.overrideModel) || null,
+      liveModelUsed: nonEmptyString(job.live_model_used) || nonEmptyString(job.modelUsed) || null,
+      activeMode: resolveActiveMode(job, previaStatus),
+      liveLogs: sanitizePreviewLiveLogEntries(job.live_logs),
+      lastEditError: nonEmptyString(job.last_edit_error) || null,
+      lastEditRequest: extractLastEditRequest(job.edit_request),
+      versions: extractSafeVersions(bd.preview_versions, clientId, leadId),
       hasRecoverableHtml: Boolean(job.has_recoverable_html),
       error: errorMessage,
     },
@@ -647,8 +748,162 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
     }
   }
 
+  if (action === "edit") {
+    let command: PreviewEditCommand = "freeform";
+    if (body.command !== undefined && body.command !== null && body.command !== "") {
+      if (
+        typeof body.command !== "string" ||
+        !VALID_EDIT_COMMANDS.has(body.command.trim() as PreviewEditCommand)
+      ) {
+        return jsonNoStore({ ok: false, error: "Comando de edição inválido." }, 400);
+      }
+      command = body.command.trim() as PreviewEditCommand;
+    }
+
+    let scope: PreviewEditScope = "both";
+    if (body.scope !== undefined && body.scope !== null && body.scope !== "") {
+      if (
+        typeof body.scope !== "string" ||
+        !VALID_EDIT_SCOPES.has(body.scope.trim() as PreviewEditScope)
+      ) {
+        return jsonNoStore(
+          { ok: false, error: "scope inválido. Use 'desktop', 'mobile' ou 'both'." },
+          400,
+        );
+      }
+      scope = body.scope.trim() as PreviewEditScope;
+    }
+
+    let instruction = "";
+    if (body.instruction !== undefined && body.instruction !== null) {
+      if (typeof body.instruction !== "string") {
+        return jsonNoStore({ ok: false, error: "instruction deve ser uma string." }, 400);
+      }
+      instruction = stripControlChars(body.instruction).slice(0, 1500);
+    }
+    if (command === "freeform" && !instruction) {
+      return jsonNoStore(
+        { ok: false, error: "instruction é obrigatória quando command='freeform'." },
+        400,
+      );
+    }
+
+    let includeVisualContext = false;
+    if (body.includeVisualContext !== undefined && body.includeVisualContext !== null) {
+      if (typeof body.includeVisualContext !== "boolean") {
+        return jsonNoStore(
+          { ok: false, error: "includeVisualContext deve ser booleano." },
+          400,
+        );
+      }
+      includeVisualContext = body.includeVisualContext;
+    }
+
+    let overrideModel: string | null | undefined;
+    if (body.overrideModel !== undefined) {
+      if (body.overrideModel === null) {
+        overrideModel = null;
+      } else if (typeof body.overrideModel !== "string") {
+        return jsonNoStore({ ok: false, error: "overrideModel deve ser uma string." }, 400);
+      } else {
+        const trimmedModel = body.overrideModel.trim();
+        if (!trimmedModel) {
+          overrideModel = "";
+        } else {
+          if (!isValidModelRefSyntax(trimmedModel)) {
+            return jsonNoStore({ ok: false, error: "Referência de overrideModel inválida." }, 400);
+          }
+          if (isKnownBrokenAutonomousModelRef(trimmedModel)) {
+            return jsonNoStore(
+              {
+                ok: false,
+                error: `Modelo "${trimmedModel}" não é compatível com o OpenCode (sem suporte confiável a visão/ferramentas).`,
+              },
+              400,
+            );
+          }
+          const compat = isModelCompatibleWithOpenCode(trimmedModel);
+          if (!compat.ok) {
+            return jsonNoStore(
+              {
+                ok: false,
+                error: compat.reason || `Modelo "${trimmedModel}" não é compatível com o OpenCode.`,
+              },
+              400,
+            );
+          }
+          overrideModel = trimmedModel;
+        }
+      }
+    }
+
+    try {
+      const result = await requestSitePreviewEdit({
+        clientId: auth.ctx.clientId,
+        leadId,
+        instruction,
+        command,
+        scope,
+        includeVisualContext,
+        ...(overrideModel !== undefined ? { overrideModel } : {}),
+      });
+      const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
+      return jsonNoStore(
+        {
+          ok: Boolean(result.ok),
+          action: "edit",
+          leadId,
+          ...(result.runId ? { runId: result.runId } : {}),
+          ...(result.previaStatus ? { previaStatus: result.previaStatus } : {}),
+          ...(result.message ? { message: result.message } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+        httpStatus,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Erro ao enfileirar edição da prévia.";
+      return jsonNoStore({ ok: false, action: "edit", leadId, error: msg }, 500);
+    }
+  }
+
+  if (action === "rollback") {
+    if (typeof body.versionId !== "string" || !VALID_VERSION_ID_RE.test(body.versionId.trim())) {
+      return jsonNoStore(
+        { ok: false, error: "versionId obrigatório e válido para rollback." },
+        400,
+      );
+    }
+    const versionId = body.versionId.trim();
+
+    try {
+      const result = await rollbackSitePreviewVersion({
+        clientId: auth.ctx.clientId,
+        leadId,
+        versionId,
+      });
+      const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
+      return jsonNoStore(
+        {
+          ok: Boolean(result.ok),
+          action: "rollback",
+          leadId,
+          ...(result.versionId ? { versionId: result.versionId } : {}),
+          ...(result.targetUrl !== undefined ? { targetUrl: result.targetUrl } : {}),
+          ...(result.trackedUrl !== undefined ? { trackedUrl: result.trackedUrl } : {}),
+          ...(result.qaScore !== undefined ? { qaScore: result.qaScore } : {}),
+          ...(result.message ? { message: result.message } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+        httpStatus,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Erro ao restaurar versão da prévia.";
+      return jsonNoStore({ ok: false, action: "rollback", leadId, error: msg }, 500);
+    }
+  }
+
   return jsonNoStore(
-    { ok: false, error: "Ação inválida. Use 'cancel' ou 'retry'." },
+    { ok: false, error: "Ação inválida. Use 'cancel', 'retry', 'edit' ou 'rollback'." },
     400,
   );
 }

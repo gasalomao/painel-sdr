@@ -4,45 +4,68 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { supabaseAdmin } from "@/lib/supabase_admin";
 import { logTokenUsage } from "@/lib/token-usage";
-import { provisionLeadWorkspace } from "./workspace-provisioner";
+import {
+  ensureWorkspaceOpencode,
+  provisionLeadWorkspace,
+} from "./workspace-provisioner";
 import {
   correctSiteQuality,
+  editSiteWithImpeccable,
   generateSiteWithAutoCorrection,
 } from "./site-generation-loop";
 import {
   deleteVercelDeploymentAndProject,
   deployToVercel,
+  downloadVercelDeploymentFiles,
+  isAllowedDeployRelativePath,
+  listVercelDeploymentFiles,
   verifyDeployedSiteSmoke,
   type VercelBuildStage,
 } from "./vercel-deployer";
 import type { TripleQAReport } from "./qa-inspector";
 import {
   formatAutonomousProviderLabel,
+  isKnownBrokenOrTextOnlyAutonomousModel,
   isModelCompatibleWithOpenCode,
   resolveAutonomousPreviewModels,
   resolveInternalBridgeBaseUrl,
   type ResolvedAutonomousModels,
 } from "./autonomous-models";
 import {
+  isSafeTenantArchivePath,
   PREVIEW_ZIP_BUCKET,
+  prunePreviewVersionArchives,
   restoreRecoverableHtmlBackup,
+  restoreWorkspaceFromZipArchive,
+  savePreviewVersionArchive,
   saveRecoverableHtmlBackup,
   uploadPreviewZipArchive,
 } from "./preview-archive";
 import {
   appendPreviewHistory,
+  createPreviewLiveLogBuffer,
+  MAX_PREVIEW_VERSIONS,
   patchLeadBusinessDetails,
+  PREVIEW_EDIT_COMMANDS,
   updatePreviewJobStage,
   writeAutonomousWorkerHeartbeat,
   type PreviewArchiveMetadata,
+  type PreviewEditCommand,
+  type PreviewEditScope,
+  type PreviewLiveLogBuffer,
+  type PreviewLiveLogSource,
   type PreviewStageKey,
+  type PreviewVersionSnapshot,
   type WorkerPreflightSnapshot,
 } from "./worker-telemetry";
 import { signOpenCodeBridgeToken } from "./opencode-bridge-auth";
 import * as opencodeBridge from "./opencode-bridge";
-import type { OpenCodeBridgeSessionSummary } from "./opencode-bridge";
+import type {
+  OpenCodeBridgeSessionSummary,
+  OpenCodeBridgeSwitchEvent,
+} from "./opencode-bridge";
 import { isModelLevelFatalError, recordSiteBuilderOutcome } from "@/lib/ai-smart-free-router";
-import type { OpenCodeBridgeConfig } from "./opencode-runner";
+import type { OpenCodeBridgeConfig, StructuredOpenCodeLog } from "./opencode-runner";
 
 function safeGetBridgeSessionSummary(sessionKey: string): OpenCodeBridgeSessionSummary | null {
   try {
@@ -63,6 +86,20 @@ function safeClearBridgeSession(sessionKey: string): void {
     // Compatível com mocks parciais em testes unitários
   }
 }
+
+function safeSubscribeBridgeSwitch(
+  jobIdPrefix: string,
+  listener: (event: OpenCodeBridgeSwitchEvent) => void
+): () => void {
+  try {
+    if (typeof opencodeBridge.subscribeOpenCodeBridgeSwitch === "function") {
+      return opencodeBridge.subscribeOpenCodeBridgeSwitch(jobIdPrefix, listener);
+    }
+  } catch {
+    // Compatível com mocks parciais em testes unitários
+  }
+  return () => {};
+}
 import { renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
 import { isSitePreviewAllowedForLead, resolveSitePreviewPolicyForLeads } from "./preview-policy";
@@ -73,7 +110,9 @@ import { guardTenantAiQuota } from "@/lib/ai-quota-guard";
 import { registerAiSend, registerPendingAutomatedSend } from "@/lib/manual-send-registry";
 import {
   createTrackedPreviewUrl,
+  isSafePreviewTargetUrl,
   PREVIEW_TRACK_PREFIX,
+  updateTrackedPreviewTarget,
   type PreviewTrackRecord,
 } from "@/lib/preview-tracking";
 import {
@@ -852,6 +891,50 @@ export interface RetryOrRegenerateSitePreviewResult {
   error?: string;
 }
 
+export interface RequestSitePreviewEditParams {
+  clientId: string;
+  leadId: string | number;
+  instruction?: string;
+  command?: PreviewEditCommand;
+  scope?: PreviewEditScope;
+  includeVisualContext?: boolean;
+  overrideModel?: string | null;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface RequestSitePreviewEditResult {
+  ok: boolean;
+  status: number;
+  leadId?: string | number;
+  runId?: string;
+  previaStatus?: string;
+  command?: PreviewEditCommand;
+  scope?: PreviewEditScope;
+  overrideModel?: string | null;
+  requestedAt?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface RollbackSitePreviewVersionParams {
+  clientId: string;
+  leadId: string | number;
+  versionId: string;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface RollbackSitePreviewVersionResult {
+  ok: boolean;
+  status: number;
+  leadId?: string | number;
+  versionId?: string;
+  targetUrl?: string | null;
+  trackedUrl?: string | null;
+  qaScore?: number | null;
+  message?: string;
+  error?: string;
+}
+
 export interface DeleteOrClearSitePreviewParams {
   clientId: string;
   leadId: string | number;
@@ -946,6 +1029,114 @@ const CANCELLABLE_PREVIEW_STATUSES = new Set<string>([
   "INSPECIONANDO_QA",
   "PREVIA_RETRY_PENDENTE",
 ]);
+
+const RESTORABLE_EDIT_READY_STATUSES = new Set<string>([
+  "PREVIA_PRONTA",
+  "PREVIA_AGUARDANDO_ENTREGA",
+  "PREVIA_ENVIADA",
+  "PREVIA_ENTREGUE",
+  "PREVIA_ACEITA_X1",
+  "REUNIAO_AGENDADA",
+]);
+
+const PREVIEW_EDIT_COMMAND_SET = new Set<PreviewEditCommand>(PREVIEW_EDIT_COMMANDS);
+const PREVIEW_VERSION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+const EDIT_VISION_MODEL_RE =
+  /(?:^|[\/\-_:])(claude|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|o3|o4|gemini|gemma-3|gemma-4|llama-4|pixtral|vision|vl|vlm|omni|multimodal|llava|internvl|molmo|neva|vila|paligemma|kosmos|kimi-k2\.5|mistral-medium-3|mistral-small-3\.1|qwen3-vl|qwen2\.5-vl|nemotron-3\.5-super-vl|glm-4\.5v|glm-4\.6v|combo-principal)(?:$|[\/\-_:.])/i;
+
+function isVisionCapableEditModelRef(modelRef: string | null | undefined): boolean {
+  const clean = (modelRef || "").trim();
+  if (!clean || isKnownBrokenOrTextOnlyAutonomousModel(clean)) return false;
+  if (/^combo:/i.test(clean)) return true;
+  return EDIT_VISION_MODEL_RE.test(clean);
+}
+
+function stageToLiveLogSource(stage: PreviewStageKey): PreviewLiveLogSource {
+  switch (stage) {
+    case "maps_photos":
+      return "maps";
+    case "brand_palette":
+      return "brand";
+    case "opencode":
+      return "opencode";
+    case "vercel_deploy":
+      return "vercel";
+    case "qa_audit":
+      return "qa";
+    case "whatsapp_delivery":
+    default:
+      return "pipeline";
+  }
+}
+
+function extractTrackedTokenFromUrls(
+  deployment: Record<string, unknown>,
+  linkPrevia: unknown
+): string | null {
+  const depToken = typeof deployment.token === "string" ? deployment.token.trim() : "";
+  if (depToken) return depToken;
+  const candidates = [
+    typeof linkPrevia === "string" ? linkPrevia.trim() : "",
+    typeof deployment.trackedUrl === "string" ? deployment.trackedUrl.trim() : "",
+  ];
+  for (const url of candidates) {
+    const match = url.match(/\/p\/([A-Za-z0-9_-]{4,80})(?:\/|$)/);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+function sanitizeStoredPreviewVersions(
+  rawVersions: unknown,
+  clientId: string,
+  leadId: string | number
+): PreviewVersionSnapshot[] {
+  if (!Array.isArray(rawVersions)) return [];
+  const prefix = `${clientId}/lead-${String(leadId)}/`;
+  const out: PreviewVersionSnapshot[] = [];
+  const seenIds = new Set<string>();
+  for (const item of rawVersions) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const versionId = typeof rec.versionId === "string" ? rec.versionId.trim() : "";
+    const archivePath = typeof rec.archivePath === "string" ? rec.archivePath.trim() : "";
+    if (!PREVIEW_VERSION_ID_RE.test(versionId) || seenIds.has(versionId)) continue;
+    if (!isSafeTenantArchivePath(archivePath, clientId) || !archivePath.startsWith(prefix)) continue;
+    seenIds.add(versionId);
+    out.push({
+      versionId,
+      createdAt:
+        typeof rec.createdAt === "string" && rec.createdAt.trim()
+          ? rec.createdAt.trim()
+          : new Date().toISOString(),
+      label:
+        typeof rec.label === "string" && rec.label.trim()
+          ? rec.label.trim().slice(0, 120)
+          : "Versão salva",
+      archivePath,
+      targetUrl:
+        typeof rec.targetUrl === "string" && rec.targetUrl.trim() ? rec.targetUrl.trim() : null,
+      deploymentId:
+        typeof rec.deploymentId === "string" && rec.deploymentId.trim()
+          ? rec.deploymentId.trim()
+          : null,
+      projectName:
+        typeof rec.projectName === "string" && rec.projectName.trim() ? rec.projectName.trim() : null,
+      qaScore:
+        typeof rec.qaScore === "number" && Number.isFinite(rec.qaScore) ? rec.qaScore : null,
+      modelUsed:
+        typeof rec.modelUsed === "string" && rec.modelUsed.trim() ? rec.modelUsed.trim() : null,
+      ...(typeof rec.command === "string" &&
+      PREVIEW_EDIT_COMMAND_SET.has(rec.command as PreviewEditCommand)
+        ? { command: rec.command as PreviewEditCommand }
+        : {}),
+      ...(typeof rec.instruction === "string" && rec.instruction.trim()
+        ? { instruction: rec.instruction.trim().slice(0, 200) }
+        : {}),
+    });
+  }
+  return out;
+}
 
 const DEFAULT_GUARD_WATCHER_INTERVAL_MS = 2500;
 const DEFAULT_PREVIEW_TTL_MS = 72 * 60 * 60 * 1000;
@@ -1325,6 +1516,57 @@ export async function resolvePreviewAgentOptions(
   };
 }
 
+async function restoreWorkspaceFromVercelDeployment(params: {
+  lead: Record<string, unknown>;
+  bd: Record<string, unknown>;
+  workspaceDir: string;
+}): Promise<boolean> {
+  try {
+    const deployment = asBusinessDetails(params.bd.preview_deployment);
+    const depId = typeof deployment.deploymentId === "string" ? deployment.deploymentId.trim() : "";
+    const targetUrl = typeof deployment.targetUrl === "string" ? deployment.targetUrl.trim() : "";
+    const rawLink = typeof params.lead.link_previa === "string" ? params.lead.link_previa.trim() : "";
+    const deploymentRef =
+      depId ||
+      targetUrl ||
+      (rawLink && /^https?:\/\/[^/]+\.vercel\.app(?:\/|$)/i.test(rawLink) ? rawLink : "");
+    if (!deploymentRef) return false;
+
+    const listed = await listVercelDeploymentFiles(deploymentRef);
+    if (!listed.ok || !listed.deploymentId) return false;
+
+    const eligible = listed.files.filter((f) =>
+      isAllowedDeployRelativePath(f.path, { excludeVercelJson: true })
+    );
+    if (!eligible.some((f) => f.path.toLowerCase() === "index.html")) return false;
+
+    const downloaded = await downloadVercelDeploymentFiles(listed.deploymentId, eligible, {
+      concurrency: 4,
+    });
+    if (!downloaded.ok || downloaded.entries.length === 0) return false;
+
+    const resolvedRoot = path.resolve(params.workspaceDir);
+    const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+    await fs.mkdir(resolvedRoot, { recursive: true });
+
+    let hasIndexHtml = false;
+    for (const entry of downloaded.entries) {
+      const rel = entry.file.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!isAllowedDeployRelativePath(rel, { excludeVercelJson: true })) continue;
+      const target = path.resolve(resolvedRoot, rel);
+      if (!target.startsWith(rootPrefix)) continue;
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, entry.buffer);
+      if (rel.toLowerCase() === "index.html" && entry.buffer.byteLength > 200) {
+        hasIndexHtml = true;
+      }
+    }
+    return hasIndexHtml;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveTrackedPreviewLinkForLead(params: {
   supabase: NonNullable<typeof supabaseAdmin>;
   clientId: string;
@@ -1333,7 +1575,36 @@ async function resolveTrackedPreviewLinkForLead(params: {
   leadId: string | number;
   instanceName: string | null;
   leadName: string;
+  existingToken?: string | null;
+  existingTrackedUrl?: string | null;
 }): Promise<{ finalUrl: string; token: string | null; expiresAt: string | null }> {
+  const existingToken = typeof params.existingToken === "string" ? params.existingToken.trim() : "";
+  const existingTrackedUrl =
+    typeof params.existingTrackedUrl === "string" ? params.existingTrackedUrl.trim() : "";
+
+  if (existingToken) {
+    try {
+      const updated = await updateTrackedPreviewTarget({
+        token: existingToken,
+        clientId: params.clientId,
+        newTargetUrl: params.targetUrl,
+      });
+      if (updated.ok) {
+        const preservedUrl =
+          existingTrackedUrl && existingTrackedUrl.includes(`/p/${existingToken}`)
+            ? existingTrackedUrl
+            : params.targetUrl;
+        return {
+          finalUrl: preservedUrl,
+          token: existingToken,
+          expiresAt: updated.record?.expiresAt ?? null,
+        };
+      }
+    } catch {
+      // fallback abaixo se o registro antigo não existir
+    }
+  }
+
   let tenantHostname: string | null = null;
   try {
     const { data: domainRow } = await params.supabase
@@ -1438,9 +1709,30 @@ export async function processSingleLeadPreview(
   if (lead.previa_status === "PREVIA_CANCELADA" || prevPreviewJob.cancelRequested === true) {
     return false;
   }
+  const rawEditRequest =
+    prevPreviewJob.edit_request &&
+    typeof prevPreviewJob.edit_request === "object" &&
+    !Array.isArray(prevPreviewJob.edit_request)
+      ? (prevPreviewJob.edit_request as Record<string, unknown>)
+      : null;
+  const isEditMode = prevPreviewJob.retry_mode === "edit" && rawEditRequest !== null;
+  const prevDeployment = asBusinessDetails(prevBusinessDetails.preview_deployment);
+  const prevArchive = asBusinessDetails(prevBusinessDetails.preview_archive);
+  const prevArchivePath = typeof prevArchive.path === "string" ? prevArchive.path.trim() : null;
+  const existingTrackedToken = extractTrackedTokenFromUrls(prevDeployment, lead.link_previa);
+  const existingTrackedUrl =
+    (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
+    (typeof prevDeployment.trackedUrl === "string" && prevDeployment.trackedUrl.trim()) ||
+    null;
+  const existingPreviewVersions = sanitizeStoredPreviewVersions(
+    prevBusinessDetails.preview_versions,
+    policyClientId,
+    leadId as string | number
+  );
   const policyRemoteJid = typeof lead.remoteJid === "string" ? lead.remoteJid : "";
-  const isManualOverride = prevPreviewJob.manualOverride === true;
+  const isManualOverride = prevPreviewJob.manualOverride === true || isEditMode;
   const isTestMode = prevPreviewJob.testMode === true || isSyntheticLocalJid(policyRemoteJid);
+  const skipWhatsAppDelivery = isEditMode || prevPreviewJob.skip_whatsapp_delivery === true;
   const jobOrigin: "whatsapp" | "manual" =
     prevPreviewJob.origin === "manual" || isManualOverride ? "manual" : "whatsapp";
   const requestedThemePreference: "auto" | "light" | "dark" =
@@ -1554,9 +1846,12 @@ export async function processSingleLeadPreview(
     attempt: attemptNumber,
     origin: jobOrigin,
     testMode: isTestMode,
-    current_stage: "maps_photos",
+    current_stage: isEditMode ? "opencode" : "maps_photos",
     stages: {},
     last_error: null,
+    ...(isEditMode ? { last_edit_error: null } : {}),
+    live_logs: [],
+    live_log_last: null,
     heartbeat_at: claimNowIso,
     lease_until: leaseUntilIso,
   };
@@ -1666,7 +1961,23 @@ export async function processSingleLeadPreview(
   }, guardIntervalMs);
   guardWatcher.unref?.();
 
-  let activeStage: PreviewStageKey = "maps_photos";
+  let activeStage: PreviewStageKey = isEditMode ? "opencode" : "maps_photos";
+  const liveLogBuffer: PreviewLiveLogBuffer = createPreviewLiveLogBuffer({
+    leadId: leadIdKey,
+    clientId: policyClientId,
+    runId: activeRunId,
+    supabase: db,
+  });
+
+  const forwardStructuredLog = (ev: StructuredOpenCodeLog): void => {
+    liveLogBuffer.push({
+      source: ev.source,
+      level: ev.level,
+      stage: "opencode",
+      message: ev.message,
+    });
+  };
+
   const reportStage = async (
     stage: PreviewStageKey,
     status: "pending" | "running" | "done" | "error" | "skipped",
@@ -1676,6 +1987,21 @@ export async function processSingleLeadPreview(
   ): Promise<void> => {
     if (jobAbortController.signal.aborted) return;
     activeStage = stage;
+    if (detail) {
+      liveLogBuffer.push({
+        source: stageToLiveLogSource(stage),
+        level:
+          status === "error"
+            ? "error"
+            : status === "done"
+              ? "success"
+              : status === "running"
+                ? "step"
+                : "info",
+        stage,
+        message: detail,
+      });
+    }
     await updatePreviewJobStage(
       leadIdKey,
       policyClientId,
@@ -1704,11 +2030,32 @@ export async function processSingleLeadPreview(
   let resolvedBuildModelForHistory: string | null = compatibleOverrideModel || null;
   let activeBridgeJobId: string | null = null;
   let activeBridgeBuildSummary: OpenCodeBridgeSessionSummary | null = null;
+  let unsubscribeBridgeSwitch: (() => void) | null = null;
+  let preEditVersionSnapshot: PreviewVersionSnapshot | null = null;
+  let workspaceBrandSummary: unknown = prevBusinessDetails.preview_brand ?? null;
   const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
-    console.log(`[autonomous-worker] Iniciando geração autônoma para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3, runId=${activeRunId})`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`, "info", { runId: activeRunId }, db);
+    console.log(
+      `[autonomous-worker] Iniciando ${isEditMode ? "edição cirúrgica" : "geração autônoma"} para lead #${leadId} ("${nome}", tentativa ${attemptNumber}/3, runId=${activeRunId})`
+    );
+    liveLogBuffer.push({
+      source: isEditMode ? "edit" : "pipeline",
+      level: "step",
+      stage: activeStage,
+      message: isEditMode
+        ? `Iniciando edição cirúrgica (/impeccable) para ${nome}`
+        : `Iniciando pipeline autônomo para ${nome} (tentativa ${attemptNumber}/3)`,
+    });
+    await logAutonomousSiteEvent(
+      lead,
+      isEditMode
+        ? `[Site IA] ✏️ Iniciando edição cirúrgica para #${leadId} ("${nome}") [runId=${activeRunId}]`
+        : `[Site IA] 🚀 Iniciando pipeline autônomo para #${leadId} ("${nome}") [tentativa ${attemptNumber}/3]`,
+      "info",
+      { runId: activeRunId, mode: isEditMode ? "edit" : "build" },
+      db
+    );
     // Resolve opções do agente + modelos autônomos (build/repair/qa) + token efêmero do bridge OpenCode
     let earlyInstanceName: string | null = null;
     let earlyAgentOptions: ResolvedPreviewAgentOptions | null = null;
@@ -1735,7 +2082,19 @@ export async function processSingleLeadPreview(
 
     let bridgeConfig: OpenCodeBridgeConfig | undefined;
     if (autonomousModels.compatible) {
-      activeBridgeJobId = `${String(leadId)}-${attemptNumber}`;
+      activeBridgeJobId = `${String(leadId)}-${attemptNumber}-${activeRunId.slice(0, 8)}`;
+      unsubscribeBridgeSwitch = safeSubscribeBridgeSwitch(activeBridgeJobId, (ev) => {
+        liveLogBuffer.setLiveModelUsed(ev.to);
+        liveLogBuffer.push({
+          source: "bridge",
+          level: ev.failoverCount > 0 ? "warn" : "info",
+          stage: "opencode",
+          message:
+            ev.failoverCount > 0
+              ? `Failover de modelo: ${ev.from} -> ${ev.to} (${ev.reason})`
+              : `Modelo selecionado pelo Bridge: ${ev.to}`,
+        });
+      });
       bridgeConfig = {
         baseUrl: resolveInternalBridgeBaseUrl(),
         token: signOpenCodeBridgeToken(
@@ -1761,6 +2120,13 @@ export async function processSingleLeadPreview(
       );
     }
 
+    const initialLiveModel = isEditMode
+      ? autonomousModels.repairModelRef || autonomousModels.buildModelRef || null
+      : autonomousModels.buildModelRef || null;
+    if (initialLiveModel) {
+      liveLogBuffer.setLiveModelUsed(initialLiveModel);
+    }
+
     await ensureRunActive("início do workspace");
 
     await patchLeadBusinessDetails(
@@ -1775,7 +2141,8 @@ export async function processSingleLeadPreview(
           ...current,
           preview_job: {
             ...currentJob,
-            modelUsed: autonomousModels.buildModelRef || null,
+            modelUsed: initialLiveModel,
+            live_model_used: initialLiveModel,
           },
         };
       },
@@ -1789,6 +2156,266 @@ export async function processSingleLeadPreview(
       );
     }
 
+    let opencodeAttempts = 1;
+    let opencodeDurationMs = 0;
+    let detectorClean: boolean | null = null;
+    let localQaReport: TripleQAReport | null = null;
+    const { buildTimeoutMs, repairTimeoutMs } = resolveWorkerOpenCodeTimeouts();
+    const externalVisionEnabled = process.env.SITE_EXTERNAL_VISION_QA_ENABLED === "true";
+
+    if (isEditMode && rawEditRequest) {
+      await reportStage("maps_photos", "skipped", "Fotos existentes preservadas no modo edição.", {
+        mode: "edit",
+      });
+      await reportStage("brand_palette", "skipped", "Paleta e marca preservadas no modo edição.", {
+        mode: "edit",
+      });
+
+      workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), `site-edit-${String(leadId)}-`));
+      liveLogBuffer.push({
+        source: "edit",
+        level: "step",
+        stage: "opencode",
+        message: "Restaurando pacote atual da prévia para edição cirúrgica...",
+      });
+
+      const zipRestored = await restoreWorkspaceFromZipArchive({
+        clientId: policyClientId,
+        leadId: leadIdKey,
+        archivePath: prevArchivePath,
+        workspaceDir,
+        supabase: db,
+      });
+
+      let editRestoredOk = zipRestored.ok;
+      if (!editRestoredOk) {
+        const backupIndex = path.join(backupDir, "index.html");
+        const hasLocalBackup = await fs
+          .stat(backupIndex)
+          .then((s) => s.isFile() && s.size > 200)
+          .catch(() => false);
+        if (hasLocalBackup) {
+          try {
+            await fs.cp(backupDir, workspaceDir, { recursive: true });
+            editRestoredOk = true;
+          } catch {
+            editRestoredOk = false;
+          }
+        }
+      }
+      if (!editRestoredOk) {
+        editRestoredOk = await restoreRecoverableHtmlBackup({
+          clientId: policyClientId,
+          leadId: leadIdKey,
+          workspaceDir,
+          storagePath: recoverableHtmlPath,
+          supabase: db,
+        });
+      }
+      if (!editRestoredOk) {
+        editRestoredOk = await restoreWorkspaceFromVercelDeployment({
+          lead,
+          bd: prevBusinessDetails,
+          workspaceDir,
+        });
+      }
+      if (!editRestoredOk) {
+        throw new Error(
+          zipRestored.error ||
+            "Não foi possível restaurar o HTML/ZIP da prévia atual para aplicar a edição."
+        );
+      }
+
+      await ensureWorkspaceOpencode(workspaceDir);
+      await fs.mkdir(path.join(workspaceDir, ".impeccable"), { recursive: true });
+      await fs.writeFile(
+        path.join(workspaceDir, ".impeccable", "config.json"),
+        JSON.stringify({ buildPath: "code" }, null, 2),
+        "utf-8"
+      );
+
+      // Salva snapshot imutável da versão atual antes de aplicar alterações
+      const preEditVersionId = `ver-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+      const editCommand: PreviewEditCommand = PREVIEW_EDIT_COMMAND_SET.has(
+        String(rawEditRequest.command || "") as PreviewEditCommand
+      )
+        ? (String(rawEditRequest.command) as PreviewEditCommand)
+        : "freeform";
+      const editScope: PreviewEditScope =
+        rawEditRequest.scope === "desktop" || rawEditRequest.scope === "mobile"
+          ? rawEditRequest.scope
+          : "both";
+      const editInstruction =
+        typeof rawEditRequest.instruction === "string" ? rawEditRequest.instruction.trim() : "";
+      const includeVisualContext = rawEditRequest.includeVisualContext === true;
+
+      const snapArchiveRes = await savePreviewVersionArchive({
+        clientId: policyClientId,
+        leadId: leadIdKey,
+        versionId: preEditVersionId,
+        sourceArchivePath: prevArchivePath,
+        workspaceDir,
+        leadName: nome,
+        supabase: db,
+      }).catch(() => ({ ok: false as const }));
+
+      if (snapArchiveRes.ok && snapArchiveRes.path) {
+        preEditVersionSnapshot = {
+          versionId: preEditVersionId,
+          createdAt: new Date().toISOString(),
+          label:
+            existingPreviewVersions.length === 0
+              ? "Versão anterior à 1ª edição"
+              : `Antes de /${editCommand}`,
+          archivePath: snapArchiveRes.path,
+          targetUrl:
+            typeof prevDeployment.targetUrl === "string" ? prevDeployment.targetUrl : null,
+          deploymentId:
+            typeof prevDeployment.deploymentId === "string" ? prevDeployment.deploymentId : null,
+          projectName:
+            typeof prevDeployment.projectName === "string" ? prevDeployment.projectName : null,
+          qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
+          modelUsed:
+            typeof prevPreviewJob.modelUsed === "string" ? prevPreviewJob.modelUsed : null,
+          command: editCommand,
+          instruction: editInstruction ? editInstruction.slice(0, 180) : null,
+        };
+      }
+
+      await ensureRunActive("EXECUTANDO_OPENCODE");
+      const editExecHeartbeat = new Date().toISOString();
+      await reportStage(
+        "opencode",
+        "running",
+        `Aplicando edição /${editCommand} (${editScope}) com Impeccable...`,
+        { mode: "edit", command: editCommand, scope: editScope, model: initialLiveModel },
+        {
+          heartbeat_at: editExecHeartbeat,
+          lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
+        }
+      );
+      const { data: editCasRow } = await db
+        .from("leads_extraidos")
+        .update({ previa_status: "EXECUTANDO_OPENCODE" })
+        .eq("id", leadId)
+        .eq("client_id", policyClientId)
+        .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+        .select("id")
+        .maybeSingle();
+      if (!editCasRow) {
+        throw new PreviewJobCancelledError(
+          "Edição cancelada/substituída antes de EXECUTANDO_OPENCODE."
+        );
+      }
+
+      const editModelRef =
+        autonomousModels.repairModelRef || autonomousModels.buildModelRef || "";
+      const modelSupportsVision = isVisionCapableEditModelRef(editModelRef);
+
+      const editResult = await editSiteWithImpeccable({
+        workspaceDir,
+        leadName: nome,
+        niche,
+        instruction: editInstruction,
+        command: editCommand,
+        scope: editScope,
+        includeVisualContext,
+        modelSupportsVision,
+        buildStage: "preview",
+        timeoutMs: repairTimeoutMs,
+        bridge: bridgeConfig,
+        signal: jobAbortController.signal,
+        onLog: (line) => {
+          const trimmed = line.trim();
+          if (trimmed) {
+            console.log(`[opencode-edit-log] #${leadId}:`, trimmed.slice(0, 200));
+          }
+        },
+        onStructuredLog: forwardStructuredLog,
+      });
+
+      await ensureRunActive("validação pós-edição");
+
+      opencodeAttempts = editResult.attempts || 1;
+      opencodeDurationMs = editResult.run?.durationMs ?? 0;
+      localQaReport = editResult.localQaReport ?? null;
+      if (localQaReport) {
+        lastQaReport = localQaReport;
+      }
+
+      if (editResult.usage && editResult.usage.totalTokens > 0) {
+        await logTokenUsage({
+          source: "other",
+          sourceId: String(leadId),
+          sourceLabel: "Autonomous Site Worker (Edit)",
+          clientId: policyClientId,
+          model: editResult.usage.model || editModelRef,
+          provider: formatAutonomousProviderLabel(editResult.usage.model || editModelRef),
+          promptTokens: editResult.usage.promptTokens,
+          completionTokens: editResult.usage.completionTokens,
+          totalTokens: editResult.usage.totalTokens,
+          cachedTokens: editResult.usage.cachedTokens,
+          costUsd: editResult.usage.costUsd,
+          metadata: {
+            feature: "autonomous-site-worker",
+            stage: "opencode-surgical-edit",
+            lead_id: leadId,
+            command: editCommand,
+            attempts: opencodeAttempts,
+          },
+        });
+      }
+
+      const editSummary = activeBridgeJobId
+        ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:repair`) ??
+          safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
+        : null;
+      if (editSummary?.activeModelRef) {
+        activeBridgeBuildSummary = editSummary;
+        resolvedBuildModelForHistory = editSummary.activeModelRef;
+        liveLogBuffer.setLiveModelUsed(editSummary.activeModelRef);
+      }
+
+      if (!editResult.success) {
+        throw new Error(
+          editResult.error ||
+            editResult.run?.error ||
+            "Edição cirúrgica reprovada ou sem alterações válidas."
+        );
+      }
+
+      if (editResult.detector) {
+        detectorClean = editResult.detector.clean;
+      }
+
+      const snap = await persistRecoverableHtmlSnapshot({
+        workspaceDir,
+        backupDir,
+        clientId: policyClientId,
+        leadId: leadIdKey,
+        supabase: db,
+      });
+      snapshotPersistedForWorkspace = true;
+      if (snap.saved || editResult.hasValidHtml) {
+        hasRecoverableHtml = true;
+        if (snap.storagePath) recoverableHtmlPath = snap.storagePath;
+      }
+
+      await reportStage(
+        "opencode",
+        "done",
+        `Edição /${editCommand} aplicada e aprovada no gate físico (${opencodeAttempts} execução(ões))`,
+        {
+          mode: "edit",
+          command: editCommand,
+          scope: editScope,
+          attempts: opencodeAttempts,
+          durationMs: opencodeDurationMs,
+          model: resolvedBuildModelForHistory || editModelRef || null,
+          ...(detectorClean !== null ? { detectorClean } : {}),
+        }
+      );
+    } else {
     await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
     // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + marca/logo + WhatsApp + TXT)
@@ -1809,6 +2436,7 @@ export async function processSingleLeadPreview(
       },
     });
     workspaceDir = workspace.workspaceDir;
+    workspaceBrandSummary = workspace.brandSummary ?? workspaceBrandSummary;
 
     await ensureRunActive("EXECUTANDO_OPENCODE");
 
@@ -1859,12 +2487,6 @@ export async function processSingleLeadPreview(
     }
 
     let reusedHtmlPassed = false;
-    let opencodeAttempts = 1;
-    let opencodeDurationMs = 0;
-    let detectorClean: boolean | null = null;
-    let localQaReport: TripleQAReport | null = null;
-    const { buildTimeoutMs, repairTimeoutMs } = resolveWorkerOpenCodeTimeouts();
-    const externalVisionEnabled = process.env.SITE_EXTERNAL_VISION_QA_ENABLED === "true";
 
     const shouldAttemptInPlaceRepair =
       prevPreviewJob.has_recoverable_html === true &&
@@ -1949,6 +2571,13 @@ export async function processSingleLeadPreview(
           enableVisionCritique: externalVisionEnabled,
           bridge: bridgeConfig,
           signal: jobAbortController.signal,
+          onLog: (line) => {
+            const trimmed = line.trim();
+            if (trimmed) {
+              console.log(`[opencode-repair-log] #${leadId}:`, trimmed.slice(0, 200));
+            }
+          },
+          onStructuredLog: forwardStructuredLog,
         });
       } catch (reuseErr: unknown) {
         if (reuseErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
@@ -2079,6 +2708,7 @@ export async function processSingleLeadPreview(
             console.log(`[opencode-log] #${leadId}:`, trimmed.slice(0, 200));
           }
         },
+        onStructuredLog: forwardStructuredLog,
       });
       const runResult = generation.run;
       opencodeAttempts = generation.attempts;
@@ -2220,17 +2850,24 @@ export async function processSingleLeadPreview(
 
     await ensureRunActive("FAZENDO_DEPLOY");
 
-    await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
-      attempts: opencodeAttempts,
-      durationMs: opencodeDurationMs,
-      model: resolvedBuildModelForHistory || autonomousModels.buildModelRef || null,
-      ...(detectorClean !== null ? { detectorClean } : {}),
-    });
+    if (!isEditMode) {
+      await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
+        attempts: opencodeAttempts,
+        durationMs: opencodeDurationMs,
+        model: resolvedBuildModelForHistory || autonomousModels.buildModelRef || null,
+        ...(detectorClean !== null ? { detectorClean } : {}),
+      });
+    }
+    } // end else (!isEditMode)
+
+    if (!workspaceDir) {
+      throw new Error("Workspace temporário não inicializado.");
+    }
 
     // Preserva cópia local + Storage durável dos artefatos gerados para auditoria / recuperação em retry
     if (!snapshotPersistedForWorkspace) {
       const snap = await persistRecoverableHtmlSnapshot({
-        workspaceDir: workspace.workspaceDir,
+        workspaceDir,
         backupDir,
         clientId: policyClientId,
         leadId: leadIdKey,
@@ -2270,7 +2907,7 @@ export async function processSingleLeadPreview(
     console.log(`[autonomous-worker] #${leadId} Realizando deploy na Vercel...`);
     await logAutonomousSiteEvent(lead, `[Site IA] ☁️ Publicando site na Vercel...`, "info", undefined, db);
     const deployResult = await deployToVercel({
-      workspaceDir: workspace.workspaceDir,
+      workspaceDir,
       projectName: typeof lead.nome_negocio === "string" ? lead.nome_negocio : `preview-${leadId}`,
       clientId: policyClientId,
       leadId: String(leadId),
@@ -2339,7 +2976,7 @@ export async function processSingleLeadPreview(
       });
     }
 
-    const usedPhotos = await extractUsedPhotosFromWorkspace(workspace.workspaceDir);
+    const usedPhotos = await extractUsedPhotosFromWorkspace(workspaceDir);
     console.log(`[autonomous-worker] #${leadId} Executando smoke check pós-deploy na Vercel (${usedPhotos.length} foto(s) em ./fotos/)...`);
     await logAutonomousSiteEvent(
       lead,
@@ -2460,7 +3097,7 @@ export async function processSingleLeadPreview(
           clientId: policyClientId,
           leadId: leadIdKey,
           attempt: attemptNumber,
-          workspaceDir: workspace.workspaceDir,
+          workspaceDir,
           leadName: nome,
           buildStage: "final",
           previousArchivePath,
@@ -2486,6 +3123,12 @@ export async function processSingleLeadPreview(
         leadId: leadIdKey,
         instanceName,
         leadName: nome,
+        ...(isEditMode && existingTrackedToken
+          ? {
+              existingToken: existingTrackedToken,
+              existingTrackedUrl,
+            }
+          : {}),
       });
 
       const finalPreviewLink = trackedLink.finalUrl;
@@ -2518,6 +3161,123 @@ export async function processSingleLeadPreview(
         })?.catch?.(() => {});
       }
 
+      // MODO EDIÇÃO CIRÚRGICA: atualiza versão, preserva token /p/<token> e NUNCA dispara WhatsApp!
+      if (isEditMode || skipWhatsAppDelivery) {
+        const nextPreviewVersions = preEditVersionSnapshot
+          ? [...existingPreviewVersions, preEditVersionSnapshot].slice(-MAX_PREVIEW_VERSIONS)
+          : existingPreviewVersions;
+        if (preEditVersionSnapshot) {
+          await prunePreviewVersionArchives({
+            clientId: policyClientId,
+            leadId: leadIdKey,
+            keepPaths: nextPreviewVersions.map((v) => v.archivePath),
+            supabase: db,
+          }).catch(() => 0);
+        }
+
+        const editCommandVal = PREVIEW_EDIT_COMMAND_SET.has(
+          String(rawEditRequest?.command || "") as PreviewEditCommand
+        )
+          ? (String(rawEditRequest?.command) as PreviewEditCommand)
+          : "freeform";
+        const editInstructionVal =
+          typeof rawEditRequest?.instruction === "string" ? rawEditRequest.instruction.trim() : "";
+
+        await patchLeadBusinessDetails(
+          leadIdKey,
+          policyClientId,
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            return {
+              ...current,
+              preview_retry_after: null,
+              preview_deployment: previewDeployment,
+              ...(previewArchive ? { preview_archive: previewArchive } : {}),
+              ...(workspaceBrandSummary ? { preview_brand: workspaceBrandSummary } : {}),
+              preview_versions: nextPreviewVersions,
+              preview_job: {
+                ...asBusinessDetails(current.preview_job),
+                completed_at: readyAtIso,
+                heartbeat_at: readyAtIso,
+                last_error: null,
+                last_edit_error: null,
+                modelUsed: effectiveBuildModel,
+                live_model_used: effectiveBuildModel,
+                has_recoverable_html: hasRecoverableHtml,
+                ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
+                last_defects: [],
+                force_fresh_build: false,
+                retry_mode: null,
+                skip_whatsapp_delivery: false,
+                previous_ready_status: null,
+              },
+            };
+          },
+          { supabase: db }
+        ).catch(() => null);
+
+        await ensureRunActive("PREVIA_PRONTA (edição)");
+        const { data: readyEditCasRow } = await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: "PREVIA_PRONTA",
+            link_previa: finalPreviewLink,
+            previa_pronta_em: readyAtIso,
+            previa_qa_score: qaReport.score,
+            previa_qa_report: qaReport,
+            previa_error: null,
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        if (!readyEditCasRow) {
+          throw new PreviewJobCancelledError("Edição cancelada/substituída antes de PREVIA_PRONTA.");
+        }
+
+        await reportStage(
+          "whatsapp_delivery",
+          "skipped",
+          "Ajuste aplicado — envio automático desativado",
+          { mode: "edit_skip", sent: false }
+        );
+
+        await appendPreviewHistory(
+          leadIdKey,
+          policyClientId,
+          {
+            attempt: attemptNumber,
+            status: "ready",
+            startedAt: claimNowIso,
+            finishedAt: readyAtIso,
+            durationMs: runDurationMs,
+            qaScore: qaReport.score,
+            modelUsed: effectiveBuildModel,
+            targetUrl: resolvedTargetUrl,
+            trackedUrl: finalPreviewLink,
+            deploymentId: deployResult.deploymentId || null,
+            archivePath: previewArchive?.path ?? null,
+            origin: jobOrigin,
+            testMode: isTestMode,
+            qaSummary: qaReport.critique.summary || null,
+            mode: "edit",
+            editCommand: editCommandVal,
+            editInstruction: editInstructionVal || null,
+          },
+          { supabase: db, expectedRunId: activeRunId }
+        ).catch(() => null);
+
+        await logAutonomousSiteEvent(
+          { ...lead, link_previa: finalPreviewLink, previa_status: "PREVIA_PRONTA" },
+          `[Site IA] ✅ Edição cirúrgica (/${editCommandVal}) aplicada e publicada sem disparo automático no WhatsApp. Link: ${finalPreviewLink}`,
+          "success",
+          { score: qaReport.score, url: finalPreviewLink, mode: "edit", command: editCommandVal },
+          db
+        );
+        return true;
+      }
+
       // MODO TESTE: NUNCA dispara Ping nem Link no WhatsApp!
       if (isTestMode) {
         await patchLeadBusinessDetails(
@@ -2530,7 +3290,7 @@ export async function processSingleLeadPreview(
               preview_retry_after: null,
               preview_deployment: previewDeployment,
               ...(previewArchive ? { preview_archive: previewArchive } : {}),
-              ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
+              ...(workspaceBrandSummary ? { preview_brand: workspaceBrandSummary } : {}),
               preview_job: {
                 ...asBusinessDetails(current.preview_job),
                 completed_at: readyAtIso,
@@ -2629,7 +3389,7 @@ export async function processSingleLeadPreview(
             preview_retry_after: null,
             preview_deployment: previewDeployment,
             ...(previewArchive ? { preview_archive: previewArchive } : {}),
-            ...(workspace.brandSummary ? { preview_brand: workspace.brandSummary } : {}),
+            ...(workspaceBrandSummary ? { preview_brand: workspaceBrandSummary } : {}),
             preview_delivery: {
               timing: agentOptions.deliveryTiming,
               mode: agentOptions.deliveryMode,
@@ -2868,19 +3628,37 @@ export async function processSingleLeadPreview(
       try {
         const { data: latestRow } = await db
           .from("leads_extraidos")
-          .select("id, previa_status")
+          .select("id, previa_status, business_details")
           .eq("id", leadId)
           .eq("client_id", policyClientId)
           .maybeSingle();
         const latest = (Array.isArray(latestRow) ? latestRow[0] : latestRow) as {
           id?: unknown;
           previa_status?: unknown;
+          business_details?: unknown;
         } | null;
+        const latestBd = asBusinessDetails(latest?.business_details);
+        const latestJob = asBusinessDetails(latestBd.preview_job);
+        const latestStatus = String(latest?.previa_status || "").trim();
 
-        // Só anexa histórico "cancelled" se o lead ainda existir e estiver em PREVIA_CANCELADA
-        if (latest && String(latest.previa_status || "").trim() === "PREVIA_CANCELADA") {
+        // Só anexa histórico "cancelled" se o lead ainda existir e tiver sido cancelado
+        if (
+          latest &&
+          (latestStatus === "PREVIA_CANCELADA" ||
+            (isEditMode && latestJob.cancelRequested === true))
+        ) {
           const cancelNowMs = opts?.nowMs ?? Date.now();
           const cancelNowIso = new Date(cancelNowMs).toISOString();
+          const editCmdForHistory =
+            isEditMode &&
+            PREVIEW_EDIT_COMMAND_SET.has(String(rawEditRequest?.command || "") as PreviewEditCommand)
+              ? (String(rawEditRequest?.command) as PreviewEditCommand)
+              : undefined;
+          const editInstForHistory =
+            isEditMode && typeof rawEditRequest?.instruction === "string"
+              ? rawEditRequest.instruction.trim() || null
+              : undefined;
+
           await appendPreviewHistory(
             leadIdKey,
             policyClientId,
@@ -2892,18 +3670,29 @@ export async function processSingleLeadPreview(
               durationMs: Math.max(0, cancelNowMs - nowMs),
               qaScore: lastQaReport?.score ?? null,
               modelUsed: resolvedBuildModelForHistory,
-              error: "Geração cancelada pelo operador.",
+              error: isEditMode
+                ? "Edição cancelada pelo operador; versão anterior preservada."
+                : "Geração cancelada pelo operador.",
               origin: jobOrigin,
               testMode: isTestMode,
+              ...(isEditMode
+                ? {
+                    mode: "edit" as const,
+                    editCommand: editCmdForHistory,
+                    editInstruction: editInstForHistory,
+                  }
+                : {}),
             },
             { supabase: db }
           ).catch(() => null);
 
           await logAutonomousSiteEvent(
             lead,
-            `[Site IA] ⏹️ Execução cancelada pelo operador (tentativa ${attemptNumber}/3, runId=${activeRunId}).`,
+            isEditMode
+              ? `[Site IA] ⏹️ Edição cancelada pelo operador (versão anterior preservada, runId=${activeRunId}).`
+              : `[Site IA] ⏹️ Execução cancelada pelo operador (tentativa ${attemptNumber}/3, runId=${activeRunId}).`,
             "warning",
-            { runId: activeRunId, cancelled: true },
+            { runId: activeRunId, cancelled: true, mode: isEditMode ? "edit" : "build" },
             db
           );
         }
@@ -2933,7 +3722,7 @@ export async function processSingleLeadPreview(
       })?.catch?.(() => {});
     }
 
-    if (workspaceDir && !snapshotPersistedForWorkspace) {
+    if (workspaceDir && !snapshotPersistedForWorkspace && !isEditMode) {
       const snap = await persistRecoverableHtmlSnapshot({
         workspaceDir,
         backupDir,
@@ -2948,12 +3737,106 @@ export async function processSingleLeadPreview(
       }
     }
 
-    const isRetryableAttempt = attemptNumber < 3;
     const failureNowMs = opts?.nowMs ?? Date.now();
     const nowFailureIso = new Date(failureNowMs).toISOString();
     const runDurationMs = Math.max(0, failureNowMs - nowMs);
 
     await reportStage(activeStage, "error", errMessage);
+
+    // MODO EDIÇÃO: falha/regressão NUNCA destrói a prévia anterior no ar nem agenda retry!
+    if (isEditMode) {
+      const rawPrevStatus =
+        typeof prevPreviewJob.previous_ready_status === "string"
+          ? prevPreviewJob.previous_ready_status.trim()
+          : "";
+      const hasExistingLivePreview = Boolean(
+        (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
+          (typeof prevDeployment.targetUrl === "string" && prevDeployment.targetUrl.trim())
+      );
+      const restoredStatus = RESTORABLE_EDIT_READY_STATUSES.has(rawPrevStatus)
+        ? rawPrevStatus
+        : hasExistingLivePreview
+          ? "PREVIA_PRONTA"
+          : "PREVIA_FALHOU";
+
+      const editCommandVal = PREVIEW_EDIT_COMMAND_SET.has(
+        String(rawEditRequest?.command || "") as PreviewEditCommand
+      )
+        ? (String(rawEditRequest?.command) as PreviewEditCommand)
+        : "freeform";
+      const editInstructionVal =
+        typeof rawEditRequest?.instruction === "string" ? rawEditRequest.instruction.trim() : "";
+
+      let editFailureCasWon = false;
+      try {
+        await patchLeadBusinessDetails(
+          leadIdKey,
+          policyClientId,
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            const currentJob = asBusinessDetails(current.preview_job);
+            return {
+              ...current,
+              preview_retry_after: null,
+              preview_job: {
+                ...currentJob,
+                heartbeat_at: nowFailureIso,
+                lease_until: null,
+                retry_mode: null,
+                skip_whatsapp_delivery: false,
+                last_error: errMessage,
+                last_edit_error: errMessage,
+                previous_ready_status: null,
+              },
+            };
+          },
+          { supabase: db }
+        );
+        const { data: restoreCasRow } = await db
+          .from("leads_extraidos")
+          .update({
+            previa_status: restoredStatus,
+            previa_error: restoredStatus === "PREVIA_FALHOU" ? errMessage : null,
+          })
+          .eq("id", leadId)
+          .eq("client_id", policyClientId)
+          .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+          .select("id")
+          .maybeSingle();
+        editFailureCasWon = Boolean(restoreCasRow);
+      } catch {
+        // non-fatal
+      }
+
+      if (!editFailureCasWon) {
+        return false;
+      }
+
+      await appendPreviewHistory(
+        leadIdKey,
+        policyClientId,
+        {
+          attempt: attemptNumber,
+          status: "failed",
+          startedAt: claimNowIso,
+          finishedAt: nowFailureIso,
+          durationMs: runDurationMs,
+          qaScore: lastQaReport?.score ?? null,
+          modelUsed: resolvedBuildModelForHistory,
+          error: errMessage,
+          origin: jobOrigin,
+          testMode: isTestMode,
+          mode: "edit",
+          editCommand: editCommandVal,
+          editInstruction: editInstructionVal || null,
+        },
+        { supabase: db, expectedRunId: activeRunId }
+      ).catch(() => null);
+
+      return false;
+    }
+
+    const isRetryableAttempt = attemptNumber < 3;
 
     let failureCasWon = false;
     if (isRetryableAttempt) {
@@ -3078,6 +3961,8 @@ export async function processSingleLeadPreview(
     return false;
   } finally {
     clearInterval(guardWatcher);
+    unsubscribeBridgeSwitch?.();
+    await liveLogBuffer.close().catch(() => {});
     if (activeBridgeJobId) {
       safeClearBridgeSession(`${activeBridgeJobId}:build`);
       safeClearBridgeSession(`${activeBridgeJobId}:repair`);
@@ -3118,7 +4003,7 @@ export async function cancelSitePreviewJob(
 
   const { data: leadRow, error: fetchErr } = await db
     .from("leads_extraidos")
-    .select("id, client_id, nome_negocio, previa_status, business_details")
+    .select("id, client_id, nome_negocio, link_previa, previa_status, business_details")
     .eq("id", params.leadId)
     .eq("client_id", cleanClientId)
     .maybeSingle();
@@ -3153,29 +4038,60 @@ export async function cancelSitePreviewJob(
   }
 
   const nowIso = new Date().toISOString();
+  const existingBd = asBusinessDetails(lead.business_details);
+  const existingJob = asBusinessDetails(existingBd.preview_job);
+  const existingDeployment = asBusinessDetails(existingBd.preview_deployment);
+  const rawPrevReadyStatus =
+    typeof existingJob.previous_ready_status === "string"
+      ? existingJob.previous_ready_status.trim()
+      : "";
+  const isCancellingEdit = existingJob.retry_mode === "edit";
+  const hasExistingLivePreview = Boolean(
+    (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
+      (typeof existingDeployment.targetUrl === "string" && existingDeployment.targetUrl.trim())
+  );
+  const restoredEditStatus = isCancellingEdit
+    ? RESTORABLE_EDIT_READY_STATUSES.has(rawPrevReadyStatus)
+      ? rawPrevReadyStatus
+      : hasExistingLivePreview
+        ? "PREVIA_PRONTA"
+        : null
+    : null;
 
   await patchLeadBusinessDetails(
     params.leadId,
     cleanClientId,
-    (current) => ({
-      ...current,
-      preview_retry_after: null,
-      preview_job: {
-        ...asBusinessDetails(current.preview_job),
-        cancelRequested: true,
-        cancelledAt: nowIso,
-        lease_until: null,
-        heartbeat_at: nowIso,
-      },
-    }),
+    (current) => {
+      const currentJob = asBusinessDetails(current.preview_job);
+      return {
+        ...current,
+        preview_retry_after: null,
+        preview_job: {
+          ...currentJob,
+          cancelRequested: true,
+          cancelledAt: nowIso,
+          lease_until: null,
+          heartbeat_at: nowIso,
+          ...(restoredEditStatus
+            ? {
+                retry_mode: null,
+                skip_whatsapp_delivery: false,
+                previous_ready_status: null,
+                last_edit_error: "Edição cancelada pelo operador; versão anterior preservada.",
+              }
+            : {}),
+        },
+      };
+    },
     { supabase: db }
   );
 
+  const nextStatusAfterCancel = restoredEditStatus || "PREVIA_CANCELADA";
   const { error: updateErr } = await db
     .from("leads_extraidos")
     .update({
-      previa_status: "PREVIA_CANCELADA",
-      previa_error: "Geração cancelada pelo operador.",
+      previa_status: nextStatusAfterCancel,
+      previa_error: restoredEditStatus ? null : "Geração cancelada pelo operador.",
       updated_at: nowIso,
     })
     .eq("id", params.leadId)
@@ -3191,18 +4107,22 @@ export async function cancelSitePreviewJob(
 
   await logAutonomousSiteEvent(
     lead,
-    `[Site IA] ⏹️ Cancelamento solicitado pelo operador (status anterior: ${currentStatus}).`,
+    restoredEditStatus
+      ? `[Site IA] ⏹️ Edição cancelada pelo operador; status restaurado para ${restoredEditStatus}.`
+      : `[Site IA] ⏹️ Cancelamento solicitado pelo operador (status anterior: ${currentStatus}).`,
     "warning",
-    { previousStatus: currentStatus, cancelledAt: nowIso },
+    { previousStatus: currentStatus, restoredStatus: restoredEditStatus, cancelledAt: nowIso },
     db
   );
 
   return {
     ok: true,
     status: 200,
-    previaStatus: "PREVIA_CANCELADA",
+    previaStatus: nextStatusAfterCancel,
     alreadyCancelled: false,
-    message: "Geração cancelada com sucesso.",
+    message: restoredEditStatus
+      ? "Edição cancelada; versão anterior preservada."
+      : "Geração cancelada com sucesso.",
   };
 }
 
@@ -3455,6 +4375,637 @@ export async function retryOrRegenerateSitePreview(
 }
 
 /**
+ * Enfileira imediatamente uma edição cirúrgica `/impeccable` sobre uma prévia existente,
+ * preservando integralmente `link_previa`, `preview_deployment`, `preview_archive`,
+ * `preview_brand`, `preview_versions` e `previa_qa_report`, e desativando qualquer disparo
+ * automático no WhatsApp.
+ */
+export async function requestSitePreviewEdit(
+  params: RequestSitePreviewEditParams
+): Promise<RequestSitePreviewEditResult> {
+  const db = params.supabase ?? supabaseAdmin;
+  const cleanClientId = typeof params.clientId === "string" ? params.clientId.trim() : "";
+  const hasLeadId =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim().length > 0;
+
+  if (!db || !cleanClientId || !hasLeadId) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Parâmetros obrigatórios (clientId/leadId) ausentes para edição.",
+    };
+  }
+
+  const command: PreviewEditCommand =
+    params.command !== undefined ? params.command : "freeform";
+  if (typeof command !== "string" || !PREVIEW_EDIT_COMMAND_SET.has(command)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Comando de edição inválido.",
+    };
+  }
+
+  const scope: PreviewEditScope = params.scope !== undefined ? params.scope : "both";
+  if (scope !== "desktop" && scope !== "mobile" && scope !== "both") {
+    return {
+      ok: false,
+      status: 400,
+      error: "Escopo de viewport inválido. Use 'desktop', 'mobile' ou 'both'.",
+    };
+  }
+
+  const sanitizedInstruction =
+    typeof params.instruction === "string"
+      ? params.instruction
+          .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+          .trim()
+          .slice(0, 1500)
+      : "";
+
+  if (command === "freeform" && !sanitizedInstruction) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Instrução de edição é obrigatória quando o comando é livre ('freeform').",
+    };
+  }
+
+  const rawOverrideModel = typeof params.overrideModel === "string" ? params.overrideModel.trim() : "";
+  if (rawOverrideModel) {
+    const compat = isModelCompatibleWithOpenCode(rawOverrideModel);
+    if (!compat.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: compat.reason || `Modelo "${rawOverrideModel}" não é compatível com o OpenCode.`,
+      };
+    }
+  }
+
+  const { data: leadRow, error: fetchErr } = await db
+    .from("leads_extraidos")
+    .select("*")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+
+  const lead = (Array.isArray(leadRow) ? leadRow[0] : leadRow) as Record<string, unknown> | null;
+  if (fetchErr || !lead || String(lead.client_id || "").trim() !== cleanClientId) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Prévia não encontrada para este tenant.",
+    };
+  }
+
+  const currentPreviaStatus =
+    typeof lead.previa_status === "string" ? lead.previa_status.trim() : "";
+  if (
+    currentPreviaStatus === "PREVIA_SOLICITADA" ||
+    (IN_FLIGHT_PREVIEW_STATUSES as readonly string[]).includes(currentPreviaStatus)
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      previaStatus: currentPreviaStatus,
+      error: "Já existe uma geração ou edição em andamento para esta prévia.",
+    };
+  }
+
+  const existingBd = asBusinessDetails(lead.business_details);
+  const existingJob = asBusinessDetails(existingBd.preview_job);
+  const existingArchive = asBusinessDetails(existingBd.preview_archive);
+  const existingDeployment = asBusinessDetails(existingBd.preview_deployment);
+
+  const hasArchivePath =
+    typeof existingArchive.path === "string" &&
+    existingArchive.path.trim().length > 0 &&
+    isSafeTenantArchivePath(existingArchive.path.trim(), cleanClientId);
+  const hasRecoverable = existingJob.has_recoverable_html === true;
+  const hasDeploymentTarget =
+    typeof existingDeployment.targetUrl === "string" && existingDeployment.targetUrl.trim().length > 0;
+  const hasLinkPrevia =
+    typeof lead.link_previa === "string" && lead.link_previa.trim().length > 0;
+
+  if (!hasArchivePath && !hasRecoverable && !hasDeploymentTarget && !hasLinkPrevia) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Esta prévia ainda não possui uma base HTML/ZIP ou deploy editável.",
+    };
+  }
+
+  let nextOverrideModel = "";
+  if (params.overrideModel !== undefined) {
+    nextOverrideModel = rawOverrideModel;
+  } else if (typeof existingJob.overrideModel === "string") {
+    const prevModel = existingJob.overrideModel.trim();
+    if (prevModel && isModelCompatibleWithOpenCode(prevModel).ok) {
+      nextOverrideModel = prevModel;
+    }
+  }
+
+  const newRunId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const includeVisualContext = params.includeVisualContext === true;
+
+  await patchLeadBusinessDetails(
+    params.leadId,
+    cleanClientId,
+    (current) => {
+      const currentJob = asBusinessDetails(current.preview_job);
+      const nextJob: Record<string, unknown> = {
+        ...currentJob,
+        runId: newRunId,
+        cancelRequested: false,
+        cancelledAt: null,
+        priority: "immediate",
+        origin: currentJob.origin === "whatsapp" ? "whatsapp" : "manual",
+        manualOverride: true,
+        retry_mode: "edit",
+        skip_whatsapp_delivery: true,
+        previous_ready_status: currentPreviaStatus || "PREVIA_PRONTA",
+        edit_request: {
+          instruction: sanitizedInstruction,
+          command,
+          scope,
+          includeVisualContext,
+          requestedAt: nowIso,
+        },
+        last_edit_error: null,
+        last_error: null,
+        live_logs: [],
+        live_log_last: null,
+        live_model_used: nextOverrideModel || null,
+        lease_until: null,
+        current_stage: null,
+        stages: {},
+      };
+      if (nextOverrideModel) {
+        nextJob.overrideModel = nextOverrideModel;
+        nextJob.modelUsed = nextOverrideModel;
+      } else {
+        delete nextJob.overrideModel;
+      }
+      return {
+        ...current,
+        preview_retry_after: null,
+        preview_job: nextJob,
+      };
+    },
+    { supabase: db }
+  );
+
+  const { error: updateErr } = await db
+    .from("leads_extraidos")
+    .update({
+      previa_status: "PREVIA_SOLICITADA",
+      previa_solicitada_em: nowIso,
+      previa_tentativas: 0,
+      previa_error: null,
+      updated_at: nowIso,
+    })
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  if (updateErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: "Não foi possível enfileirar a edição da prévia.",
+    };
+  }
+
+  await logAutonomousSiteEvent(
+    lead,
+    `[Site IA] ✏️ Edição cirúrgica (/${command}, escopo=${scope}) solicitada (runId=${newRunId}).`,
+    "info",
+    { runId: newRunId, command, scope, overrideModel: nextOverrideModel || null },
+    db
+  );
+
+  return {
+    ok: true,
+    status: 200,
+    leadId: params.leadId,
+    runId: newRunId,
+    previaStatus: "PREVIA_SOLICITADA",
+    command,
+    scope,
+    overrideModel: nextOverrideModel || null,
+    requestedAt: nowIso,
+    message: `Edição (/${command}) enfileirada imediatamente. A prévia atual permanece no ar até a aprovação.`,
+  };
+}
+
+/**
+ * Restaura uma versão salva em `business_details.preview_versions` para a prévia,
+ * salvando snapshot da versão atual antes de restaurar, reutilizando `/p/<token>` via
+ * `updateTrackedPreviewTarget` e garantindo deploy ativo na Vercel.
+ */
+export async function rollbackSitePreviewVersion(
+  params: RollbackSitePreviewVersionParams
+): Promise<RollbackSitePreviewVersionResult> {
+  const db = params.supabase ?? supabaseAdmin;
+  const cleanClientId = typeof params.clientId === "string" ? params.clientId.trim() : "";
+  const cleanVersionId = typeof params.versionId === "string" ? params.versionId.trim() : "";
+  const hasLeadId =
+    params.leadId !== undefined && params.leadId !== null && String(params.leadId).trim().length > 0;
+
+  if (!db || !cleanClientId || !hasLeadId || !PREVIEW_VERSION_ID_RE.test(cleanVersionId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Parâmetros obrigatórios ou versionId inválido para rollback.",
+    };
+  }
+
+  const { data: leadRow, error: fetchErr } = await db
+    .from("leads_extraidos")
+    .select("*")
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId)
+    .maybeSingle();
+
+  const lead = (Array.isArray(leadRow) ? leadRow[0] : leadRow) as Record<string, unknown> | null;
+  if (fetchErr || !lead || String(lead.client_id || "").trim() !== cleanClientId) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Prévia não encontrada para este tenant.",
+    };
+  }
+
+  const currentStatus = typeof lead.previa_status === "string" ? lead.previa_status.trim() : "";
+  if (
+    currentStatus === "PREVIA_SOLICITADA" ||
+    (IN_FLIGHT_PREVIEW_STATUSES as readonly string[]).includes(currentStatus)
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: "Não é possível restaurar versão enquanto uma geração ou edição está em andamento.",
+    };
+  }
+
+  const bd = asBusinessDetails(lead.business_details);
+  const leadIdPrefix = `${cleanClientId}/lead-${String(params.leadId)}/`;
+  const rawVersions = Array.isArray(bd.preview_versions) ? bd.preview_versions : [];
+  const rawMatch = rawVersions.find(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      String((item as Record<string, unknown>).versionId || "").trim() === cleanVersionId
+  ) as Record<string, unknown> | undefined;
+
+  if (!rawMatch) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Versão solicitada não encontrada no histórico deste lead.",
+    };
+  }
+
+  const rawArchivePath =
+    typeof rawMatch.archivePath === "string" ? rawMatch.archivePath.trim() : "";
+  if (
+    !rawArchivePath ||
+    !isSafeTenantArchivePath(rawArchivePath, cleanClientId) ||
+    !rawArchivePath.startsWith(leadIdPrefix)
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Acesso negado: caminho da versão violou o isolamento multi-tenant.",
+    };
+  }
+
+  const storedVersions = sanitizeStoredPreviewVersions(
+    bd.preview_versions,
+    cleanClientId,
+    params.leadId
+  );
+  const targetVersion = storedVersions.find((v) => v.versionId === cleanVersionId);
+  if (!targetVersion) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Snapshot da versão inválido ou inacessível.",
+    };
+  }
+
+  const nome =
+    typeof lead.nome_negocio === "string" && lead.nome_negocio.trim()
+      ? lead.nome_negocio.trim()
+      : `preview-${String(params.leadId)}`;
+  const currentDeployment = asBusinessDetails(bd.preview_deployment);
+  const currentArchive = asBusinessDetails(bd.preview_archive);
+  const currentJob = asBusinessDetails(bd.preview_job);
+  const currentArchivePath =
+    typeof currentArchive.path === "string" ? currentArchive.path.trim() : null;
+
+  // 1. Salva snapshot da versão atual antes de restaurar (fail-open)
+  let preRollbackSnapshot: PreviewVersionSnapshot | null = null;
+  if (
+    currentArchivePath &&
+    isSafeTenantArchivePath(currentArchivePath, cleanClientId) &&
+    currentArchivePath.startsWith(leadIdPrefix)
+  ) {
+    const preRollbackVersionId = `ver-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const snapRes = await savePreviewVersionArchive({
+      clientId: cleanClientId,
+      leadId: params.leadId,
+      versionId: preRollbackVersionId,
+      sourceArchivePath: currentArchivePath,
+      leadName: nome,
+      supabase: db,
+    }).catch(() => ({ ok: false as const }));
+
+    if (snapRes.ok && snapRes.path) {
+      preRollbackSnapshot = {
+        versionId: preRollbackVersionId,
+        createdAt: new Date().toISOString(),
+        label: "Antes da restauração",
+        archivePath: snapRes.path,
+        targetUrl:
+          typeof currentDeployment.targetUrl === "string"
+            ? currentDeployment.targetUrl
+            : null,
+        deploymentId:
+          typeof currentDeployment.deploymentId === "string"
+            ? currentDeployment.deploymentId
+            : null,
+        projectName:
+          typeof currentDeployment.projectName === "string"
+            ? currentDeployment.projectName
+            : null,
+        qaScore: typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null,
+        modelUsed: typeof currentJob.modelUsed === "string" ? currentJob.modelUsed : null,
+      };
+    }
+  }
+
+  // 2. Verifica se targetVersion.targetUrl ainda responde 2xx (HEAD timeout 5s)
+  let targetUrlAlive = false;
+  let finalTargetUrl =
+    targetVersion.targetUrl && isSafePreviewTargetUrl(targetVersion.targetUrl)
+      ? targetVersion.targetUrl
+      : "";
+  let finalDeploymentId = targetVersion.deploymentId ?? null;
+  let finalProjectName = targetVersion.projectName ?? null;
+
+  if (finalTargetUrl) {
+    try {
+      let headRes = await fetch(finalTargetUrl, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (headRes.status === 405) {
+        headRes = await fetch(finalTargetUrl, {
+          method: "GET",
+          signal: AbortSignal.timeout(5_000),
+        });
+        await headRes.body?.cancel?.().catch(() => {});
+      }
+      targetUrlAlive = headRes.status >= 200 && headRes.status < 300;
+    } catch {
+      targetUrlAlive = false;
+    }
+  }
+
+  // 3. Extrai ZIP da versão para garantir ZIP ativo atualizado (e faz redeploy se URL não responder 2xx)
+  let nextPreviewArchive: PreviewArchiveMetadata | null = null;
+  const tmpRollbackDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), `preview-rollback-${String(params.leadId)}-`)
+  );
+
+  try {
+    const restored = await restoreWorkspaceFromZipArchive({
+      clientId: cleanClientId,
+      leadId: params.leadId,
+      archivePath: targetVersion.archivePath,
+      workspaceDir: tmpRollbackDir,
+      supabase: db,
+    });
+
+    if (!restored.ok) {
+      return {
+        ok: false,
+        status: 422,
+        error: restored.error || "Não foi possível extrair o pacote ZIP desta versão.",
+      };
+    }
+
+    if (!targetUrlAlive) {
+      const deployResult = await deployToVercel({
+        workspaceDir: tmpRollbackDir,
+        projectName: nome,
+        clientId: cleanClientId,
+        leadId: String(params.leadId),
+        buildStage: "preview",
+      });
+
+      if (!deployResult.success || !deployResult.url) {
+        return {
+          ok: false,
+          status: 502,
+          error: deployResult.error || "Falha ao republicar versão restaurada na Vercel.",
+        };
+      }
+
+      const usedPhotos = await extractUsedPhotosFromWorkspace(tmpRollbackDir);
+      const smoke = await verifyDeployedSiteSmoke(deployResult.url, usedPhotos, {
+        requireNoIndex: (deployResult.buildStage ?? "preview") === "preview",
+      });
+      if (!smoke.ok) {
+        return {
+          ok: false,
+          status: 502,
+          error: smoke.error || "Smoke check da versão restaurada falhou na Vercel.",
+        };
+      }
+
+      finalTargetUrl = deployResult.targetUrl || deployResult.url;
+      finalDeploymentId = deployResult.deploymentId || null;
+      finalProjectName = deployResult.projectName || null;
+    }
+
+    try {
+      const nextAttempt = Math.max(1, Number(lead.previa_tentativas || 0) + 1);
+      nextPreviewArchive = await uploadPreviewZipArchive({
+        clientId: cleanClientId,
+        leadId: params.leadId,
+        attempt: nextAttempt,
+        workspaceDir: tmpRollbackDir,
+        leadName: nome,
+        buildStage: "final",
+        previousArchivePath: currentArchivePath,
+        supabase: db,
+      });
+    } catch {
+      // fail-open se upload do ZIP ativo falhar
+    }
+  } finally {
+    await fs.rm(tmpRollbackDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  if (!finalTargetUrl || !isSafePreviewTargetUrl(finalTargetUrl)) {
+    return {
+      ok: false,
+      status: 502,
+      error: "Não foi possível resolver uma URL pública válida para a versão restaurada.",
+    };
+  }
+
+  // 4. Atualiza o MESMO token /p/<token> (ou cria novo se não existir)
+  const existingToken = extractTrackedTokenFromUrls(currentDeployment, lead.link_previa);
+  const existingTrackedUrl =
+    (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
+    (typeof currentDeployment.trackedUrl === "string" && currentDeployment.trackedUrl.trim()) ||
+    null;
+
+  const remoteJid = resolveLeadRemoteJid(lead);
+  const targetRemoteJid = remoteJid && !isSyntheticLocalJid(remoteJid) ? remoteJid : null;
+  const instanceName = targetRemoteJid
+    ? await resolveInstanceForLead(targetRemoteJid, cleanClientId, db).catch(() => null)
+    : null;
+
+  const trackedLink = await resolveTrackedPreviewLinkForLead({
+    supabase: db,
+    clientId: cleanClientId,
+    targetUrl: finalTargetUrl,
+    remoteJid: targetRemoteJid,
+    leadId: params.leadId,
+    instanceName,
+    leadName: nome,
+    ...(existingToken
+      ? {
+          existingToken,
+          existingTrackedUrl,
+        }
+      : {}),
+  });
+
+  const nowIso = new Date().toISOString();
+  const nextTrackedUrl = trackedLink.finalUrl || existingTrackedUrl || finalTargetUrl;
+  const nextExpiresAt =
+    trackedLink.expiresAt ||
+    (typeof currentDeployment.expiresAt === "string" && currentDeployment.expiresAt.trim()
+      ? currentDeployment.expiresAt.trim()
+      : new Date(Date.now() + DEFAULT_PREVIEW_TTL_MS).toISOString());
+
+  const nextDeployment: PreviewDeploymentMetadata = {
+    provider: "vercel",
+    deploymentId: finalDeploymentId,
+    projectName: finalProjectName,
+    targetUrl: finalTargetUrl,
+    buildStage: "preview",
+    token: trackedLink.token,
+    trackedUrl: nextTrackedUrl,
+    createdAt: nowIso,
+    expiresAt: nextExpiresAt,
+  };
+
+  // 5. Atualiza e poda preview_versions
+  const nextVersions = (
+    preRollbackSnapshot ? [...storedVersions, preRollbackSnapshot] : storedVersions
+  ).slice(-MAX_PREVIEW_VERSIONS);
+  await prunePreviewVersionArchives({
+    clientId: cleanClientId,
+    leadId: params.leadId,
+    keepPaths: nextVersions.map((v) => v.archivePath),
+    supabase: db,
+  }).catch(() => 0);
+
+  await patchLeadBusinessDetails(
+    params.leadId,
+    cleanClientId,
+    (current) => ({
+      ...current,
+      preview_retry_after: null,
+      preview_deployment: nextDeployment,
+      ...(nextPreviewArchive ? { preview_archive: nextPreviewArchive } : {}),
+      preview_versions: nextVersions,
+      preview_job: {
+        ...asBusinessDetails(current.preview_job),
+        heartbeat_at: nowIso,
+        last_error: null,
+        last_edit_error: null,
+        retry_mode: null,
+        skip_whatsapp_delivery: false,
+        previous_ready_status: null,
+      },
+    }),
+    { supabase: db }
+  );
+
+  const restoredQaScore =
+    targetVersion.qaScore ??
+    (typeof lead.previa_qa_score === "number" ? lead.previa_qa_score : null);
+
+  const { error: updateLeadErr } = await db
+    .from("leads_extraidos")
+    .update({
+      previa_status: "PREVIA_PRONTA",
+      previa_qa_score: restoredQaScore,
+      previa_error: null,
+      link_previa: nextTrackedUrl,
+      updated_at: nowIso,
+    })
+    .eq("id", params.leadId)
+    .eq("client_id", cleanClientId);
+
+  if (updateLeadErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: "Versão restaurada, mas falhou ao atualizar registro do lead.",
+    };
+  }
+
+  await appendPreviewHistory(
+    params.leadId,
+    cleanClientId,
+    {
+      attempt: Math.max(1, Number(lead.previa_tentativas || 1)),
+      status: "ready",
+      finishedAt: nowIso,
+      qaScore: restoredQaScore,
+      modelUsed: targetVersion.modelUsed ?? null,
+      targetUrl: finalTargetUrl,
+      trackedUrl: nextTrackedUrl,
+      deploymentId: finalDeploymentId,
+      archivePath: nextPreviewArchive?.path ?? targetVersion.archivePath,
+      origin: "manual",
+      mode: "rollback",
+      qaSummary: `Rollback para versão ${targetVersion.label} (${targetVersion.versionId}).`,
+    },
+    { supabase: db }
+  ).catch(() => null);
+
+  await logAutonomousSiteEvent(
+    { ...lead, link_previa: nextTrackedUrl, previa_status: "PREVIA_PRONTA" },
+    `[Site IA] ↩️ Rollback concluído para "${targetVersion.label}" (${targetVersion.versionId}). Link preservado: ${nextTrackedUrl}`,
+    "success",
+    { versionId: targetVersion.versionId, targetUrl: finalTargetUrl, trackedUrl: nextTrackedUrl },
+    db
+  );
+
+  return {
+    ok: true,
+    status: 200,
+    leadId: params.leadId,
+    versionId: targetVersion.versionId,
+    targetUrl: finalTargetUrl,
+    trackedUrl: nextTrackedUrl,
+    qaScore: restoredQaScore,
+    message: `Versão "${targetVersion.label}" restaurada com sucesso.`,
+  };
+}
+
+/**
  * Remove uma prévia e seus artefatos externos (ZIP no Storage, deployment/projeto na Vercel,
  * link rastreado `preview_track:*`, entregas pendentes e backup local) de forma CRM-safe:
  * - Protege leads `fechado`, `cliente`, `reuniao_agendada` (ou `reuniao_agendada_em != null`) retornando 409 `PROTECTED_LEAD` sem `confirmProtected: true`.
@@ -3571,8 +5122,19 @@ export async function deleteOrClearSitePreview(
         if (Array.isArray(listed?.data)) {
           for (const item of listed.data) {
             const name = typeof item?.name === "string" ? item.name.trim() : "";
-            if (!name) continue;
+            if (!name || name === "versions") continue;
             const fullPath = `${prefix}/${name}`;
+            if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
+              storagePaths.add(fullPath);
+            }
+          }
+        }
+        const listedVersions = await bucketClient.list(`${prefix}/versions`).catch(() => null);
+        if (Array.isArray(listedVersions?.data)) {
+          for (const item of listedVersions.data) {
+            const name = typeof item?.name === "string" ? item.name.trim() : "";
+            if (!name) continue;
+            const fullPath = `${prefix}/versions/${name}`;
             if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
               storagePaths.add(fullPath);
             }

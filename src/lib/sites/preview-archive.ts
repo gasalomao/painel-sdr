@@ -18,9 +18,12 @@ import {
 
 export const PREVIEW_ZIP_BUCKET = "site-previews-zips";
 export const PREVIEW_ZIP_MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024;
+export const PREVIEW_ZIP_MAX_ENTRIES = 120;
 export const PREVIEW_ZIP_SIGNED_URL_TTL_SECONDS = 120;
 export const RECOVERABLE_HTML_MAX_BYTES = 5 * 1024 * 1024;
 export const RECOVERABLE_HTML_MIN_BYTES = 201;
+
+const PREVIEW_VERSION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 
 const EXPIRED_PREVIEW_ERROR_MESSAGE =
   "Esta prévia já expirou na Vercel e não possui ZIP salvo. Clique em Regerar prévia.";
@@ -150,6 +153,30 @@ export function isSafeTenantArchivePath(archivePath: string, clientId: string): 
   return normalized.startsWith(`${cleanClient}/`);
 }
 
+function validateTenantLeadSegments(
+  clientId: string,
+  leadId: string | number,
+  contextLabel: string
+): { cleanClientId: string; cleanLeadId: string } {
+  const rawClient = String(clientId ?? "").trim();
+  const rawLead = String(leadId ?? "").trim();
+  const cleanClientId = sanitizePathSegment(rawClient);
+  const cleanLeadId = sanitizePathSegment(rawLead);
+
+  if (
+    !cleanClientId ||
+    !cleanLeadId ||
+    cleanClientId !== rawClient ||
+    cleanLeadId !== rawLead ||
+    rawClient.includes("..") ||
+    rawLead.includes("..")
+  ) {
+    throw new Error(`clientId ou leadId inválido para ${contextLabel}.`);
+  }
+
+  return { cleanClientId, cleanLeadId };
+}
+
 /**
  * Constrói o caminho multi-tenant seguro para o snapshot HTML recuperável no bucket `site-previews-zips`.
  * Fica sob `${safeClientId}/lead-${safeLeadId}/` para limpeza automática em `deleteOrClearSitePreview`.
@@ -158,25 +185,41 @@ export function buildRecoverableHtmlStoragePath(
   clientId: string,
   leadId: string | number
 ): string {
-  const rawClient = String(clientId ?? "").trim();
-  const rawLead = String(leadId ?? "").trim();
-  const safeClientId = sanitizePathSegment(rawClient);
-  const safeLeadId = sanitizePathSegment(rawLead);
-
-  if (
-    !safeClientId ||
-    !safeLeadId ||
-    safeClientId !== rawClient ||
-    safeLeadId !== rawLead ||
-    rawClient.includes("..") ||
-    rawLead.includes("..")
-  ) {
-    throw new Error("clientId ou leadId inválido para snapshot HTML recuperável.");
-  }
+  const { cleanClientId: safeClientId, cleanLeadId: safeLeadId } = validateTenantLeadSegments(
+    clientId,
+    leadId,
+    "snapshot HTML recuperável"
+  );
 
   const storagePath = `${safeClientId}/lead-${safeLeadId}/recoverable-index.html.gz`;
   if (!isSafeTenantArchivePath(storagePath, safeClientId)) {
     throw new Error("Caminho de snapshot HTML violou isolamento multi-tenant.");
+  }
+  return storagePath;
+}
+
+/**
+ * Constrói o caminho multi-tenant seguro para um snapshot de versão em
+ * `${safeClientId}/lead-${safeLeadId}/versions/${versionId}.zip`.
+ */
+export function buildPreviewVersionStoragePath(
+  clientId: string,
+  leadId: string | number,
+  versionId: string
+): string {
+  const { cleanClientId: safeClientId, cleanLeadId: safeLeadId } = validateTenantLeadSegments(
+    clientId,
+    leadId,
+    "snapshot de versão ZIP"
+  );
+  const cleanVersionId = String(versionId ?? "").trim();
+  if (!PREVIEW_VERSION_ID_RE.test(cleanVersionId)) {
+    throw new Error("versionId inválido para snapshot de versão ZIP.");
+  }
+
+  const storagePath = `${safeClientId}/lead-${safeLeadId}/versions/${cleanVersionId}.zip`;
+  if (!isSafeTenantArchivePath(storagePath, safeClientId)) {
+    throw new Error("Caminho de versão ZIP violou isolamento multi-tenant.");
   }
   return storagePath;
 }
@@ -902,4 +945,520 @@ export async function resolveOrBackfillPreviewZipDownload(
     source: "vercel_backfill",
     archive,
   };
+}
+
+export interface RestoreWorkspaceFromZipParams {
+  clientId: string;
+  leadId: string | number;
+  archivePath?: string | null;
+  workspaceDir: string;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface RestoreWorkspaceFromZipResult {
+  ok: boolean;
+  filesCount: number;
+  photosCount: number;
+  error?: string;
+}
+
+export interface SavePreviewVersionArchiveParams {
+  clientId: string;
+  leadId: string | number;
+  versionId: string;
+  sourceArchivePath?: string | null;
+  workspaceDir?: string;
+  leadName?: string;
+  supabase?: typeof supabaseAdmin;
+}
+
+export interface SavePreviewVersionArchiveResult {
+  ok: boolean;
+  path?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+export interface PrunePreviewVersionArchivesParams {
+  clientId: string;
+  leadId: string | number;
+  keepPaths: string[];
+  supabase?: typeof supabaseAdmin;
+}
+
+function extractArchiveTimestamp(item: {
+  name?: unknown;
+  updated_at?: unknown;
+  created_at?: unknown;
+}): number {
+  const updatedMs = typeof item.updated_at === "string" ? Date.parse(item.updated_at) : NaN;
+  if (Number.isFinite(updatedMs)) return updatedMs;
+  const createdMs = typeof item.created_at === "string" ? Date.parse(item.created_at) : NaN;
+  if (Number.isFinite(createdMs)) return createdMs;
+  const name = typeof item.name === "string" ? item.name : "";
+  const match = name.match(/-(\d+)\.zip$/i);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+/**
+ * Restaura um workspace temporário a partir do pacote ZIP salvo no bucket privado
+ * `site-previews-zips`, com validação estrita multi-tenant e proteções contra Zip-Slip e Zip-Bomb.
+ */
+export async function restoreWorkspaceFromZipArchive(
+  params: RestoreWorkspaceFromZipParams
+): Promise<RestoreWorkspaceFromZipResult> {
+  try {
+    const db = params.supabase ?? supabaseAdmin;
+    if (!db) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "supabaseAdmin indisponível para restaurar workspace via ZIP.",
+      };
+    }
+
+    const cleanWorkspaceDir = String(params.workspaceDir ?? "").trim();
+    if (!cleanWorkspaceDir) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "workspaceDir obrigatório para restaurar ZIP.",
+      };
+    }
+
+    const { cleanClientId, cleanLeadId } = validateTenantLeadSegments(
+      params.clientId,
+      params.leadId,
+      "restauração de workspace via ZIP"
+    );
+    const folderPrefix = `${cleanClientId}/lead-${cleanLeadId}`;
+    const bucket = db.storage.from(PREVIEW_ZIP_BUCKET);
+
+    let candidatePath = "";
+    const requestedArchivePath =
+      typeof params.archivePath === "string" ? params.archivePath.trim() : "";
+
+    if (requestedArchivePath) {
+      if (
+        !isSafeTenantArchivePath(requestedArchivePath, cleanClientId) ||
+        !requestedArchivePath.startsWith(`${folderPrefix}/`)
+      ) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: "Acesso negado: caminho do ZIP inválido ou pertence a outro tenant/lead.",
+        };
+      }
+      candidatePath = requestedArchivePath;
+    } else {
+      const listed = await bucket.list(folderPrefix, { limit: 50 });
+      if (listed.error || !Array.isArray(listed.data)) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: "Não foi possível listar pacotes ZIP do lead para restauração.",
+        };
+      }
+
+      const candidates = listed.data
+        .filter((item) => {
+          const name = typeof item?.name === "string" ? item.name.trim() : "";
+          if (!name || name.includes("/") || !name.toLowerCase().endsWith(".zip")) {
+            return false;
+          }
+          return isSafeTenantArchivePath(`${folderPrefix}/${name}`, cleanClientId);
+        })
+        .sort((a, b) => {
+          const diff = extractArchiveTimestamp(b) - extractArchiveTimestamp(a);
+          if (diff !== 0) return diff;
+          return String(b.name || "").localeCompare(String(a.name || ""));
+        });
+
+      const latest = candidates[0];
+      if (!latest?.name) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: "Nenhum pacote ZIP encontrado na raiz do lead para restauração.",
+        };
+      }
+      candidatePath = `${folderPrefix}/${latest.name.trim()}`;
+    }
+
+    const { data, error: downloadErr } = await bucket.download(candidatePath);
+    if (downloadErr || !data) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: `Falha ao baixar ZIP (${candidatePath}): ${downloadErr?.message || "arquivo ausente"}`,
+      };
+    }
+
+    const zipBuffer = await storagePayloadToBuffer(data);
+    if (!zipBuffer || zipBuffer.byteLength === 0) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "Arquivo ZIP baixado está vazio ou ilegível.",
+      };
+    }
+
+    if (zipBuffer.byteLength > PREVIEW_ZIP_MAX_FILE_SIZE_BYTES) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "Arquivo ZIP excede o limite máximo de 45 MB.",
+      };
+    }
+
+    let zip: JSZip;
+    try {
+      zip = await JSZip.loadAsync(zipBuffer);
+    } catch {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "Arquivo ZIP corrompido ou inválido.",
+      };
+    }
+
+    const resolvedRoot = path.resolve(cleanWorkspaceDir);
+    const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+    const preparedFiles: Array<{ relPath: string; resolvedTarget: string; buffer: Buffer }> = [];
+    let fileEntriesCount = 0;
+    let declaredBytes = 0;
+    let totalBytes = 0;
+
+    for (const [rawName, zipEntry] of Object.entries(zip.files)) {
+      const originalName =
+        (zipEntry as JSZip.JSZipObject & { unsafeOriginalName?: string }).unsafeOriginalName ??
+        rawName;
+
+      if (zipEntry.dir) {
+        continue;
+      }
+
+      if (rawName === "LEIA-ME.txt" && originalName === "LEIA-ME.txt") {
+        continue;
+      }
+
+      fileEntriesCount++;
+      if (fileEntriesCount > PREVIEW_ZIP_MAX_ENTRIES) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: `ZIP excede o limite máximo de ${PREVIEW_ZIP_MAX_ENTRIES} arquivos.`,
+        };
+      }
+
+      for (const candidateName of [originalName, rawName]) {
+        if (
+          !candidateName ||
+          candidateName.includes("\0") ||
+          candidateName.includes("\\") ||
+          candidateName.startsWith("/") ||
+          candidateName.includes("..")
+        ) {
+          return {
+            ok: false,
+            filesCount: 0,
+            photosCount: 0,
+            error: `Entrada ZIP insegura bloqueada (Zip-Slip): ${candidateName}`,
+          };
+        }
+
+        const segments = candidateName.split("/");
+        if (
+          segments.some((segment) => {
+            const trimmed = segment.trim();
+            return !trimmed || trimmed === "." || trimmed === ".." || trimmed.startsWith(".");
+          })
+        ) {
+          return {
+            ok: false,
+            filesCount: 0,
+            photosCount: 0,
+            error: `Entrada ZIP oculta ou inválida bloqueada: ${candidateName}`,
+          };
+        }
+      }
+
+      const allowed =
+        isAllowedDeployRelativePath(rawName, { excludeVercelJson: true }) ||
+        rawName === "DESIGN.md";
+      if (!allowed) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: `Arquivo não permitido no ZIP de restauração: ${rawName}`,
+        };
+      }
+
+      const resolvedTarget = path.resolve(resolvedRoot, rawName);
+      if (!resolvedTarget.startsWith(rootPrefix)) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: `Caminho fora do workspace bloqueado (Zip-Slip): ${rawName}`,
+        };
+      }
+
+      const internalMeta = zipEntry as unknown as { _data?: { uncompressedSize?: unknown } };
+      const entryDeclaredSize = Number(internalMeta?._data?.uncompressedSize);
+      if (Number.isFinite(entryDeclaredSize) && entryDeclaredSize >= 0) {
+        declaredBytes += entryDeclaredSize;
+        if (declaredBytes > PREVIEW_ZIP_MAX_FILE_SIZE_BYTES) {
+          return {
+            ok: false,
+            filesCount: 0,
+            photosCount: 0,
+            error: "Tamanho descomprimido declarado do ZIP excede 45 MB (Zip-Bomb).",
+          };
+        }
+      }
+
+      const buffer = await zipEntry.async("nodebuffer");
+      totalBytes += buffer.byteLength;
+      if (totalBytes > PREVIEW_ZIP_MAX_FILE_SIZE_BYTES) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: "Tamanho total descomprimido do ZIP excede 45 MB (Zip-Bomb).",
+        };
+      }
+
+      preparedFiles.push({ relPath: rawName, resolvedTarget, buffer });
+    }
+
+    const indexEntry = preparedFiles.find((item) => item.relPath === "index.html");
+    if (
+      !indexEntry ||
+      indexEntry.buffer.byteLength <= 200 ||
+      !isLikelyHtmlDocument(indexEntry.buffer.toString("utf-8"))
+    ) {
+      return {
+        ok: false,
+        filesCount: 0,
+        photosCount: 0,
+        error: "index.html ausente, truncado (<= 200 bytes) ou inválido no pacote ZIP.",
+      };
+    }
+
+    await fs.mkdir(resolvedRoot, { recursive: true });
+    let photosCount = 0;
+
+    for (const item of preparedFiles) {
+      if (!item.resolvedTarget.startsWith(rootPrefix)) {
+        return {
+          ok: false,
+          filesCount: 0,
+          photosCount: 0,
+          error: `Caminho fora do workspace bloqueado ao gravar: ${item.relPath}`,
+        };
+      }
+      await fs.mkdir(path.dirname(item.resolvedTarget), { recursive: true });
+      await fs.writeFile(item.resolvedTarget, item.buffer);
+      if (item.relPath.startsWith("fotos/")) {
+        photosCount++;
+      }
+    }
+
+    return {
+      ok: true,
+      filesCount: preparedFiles.length,
+      photosCount,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      filesCount: 0,
+      photosCount: 0,
+      error:
+        err instanceof Error
+          ? err.message
+          : String(err ?? "Erro inesperado ao restaurar workspace via ZIP."),
+    };
+  }
+}
+
+/**
+ * Salva um snapshot imutável de versão em `${clientId}/lead-${leadId}/versions/${versionId}.zip`.
+ * Se `sourceArchivePath` válido existir no bucket, copia os bytes validando tenant; caso contrário
+ * empacota `workspaceDir` via `buildOfflinePreviewZipBuffer`. Fail-open com erro claro.
+ */
+export async function savePreviewVersionArchive(
+  params: SavePreviewVersionArchiveParams
+): Promise<SavePreviewVersionArchiveResult> {
+  try {
+    const db = params.supabase ?? supabaseAdmin;
+    if (!db) {
+      return { ok: false, error: "supabaseAdmin indisponível para salvar snapshot de versão." };
+    }
+
+    const { cleanClientId, cleanLeadId } = validateTenantLeadSegments(
+      params.clientId,
+      params.leadId,
+      "snapshot de versão ZIP"
+    );
+    const targetPath = buildPreviewVersionStoragePath(cleanClientId, cleanLeadId, params.versionId);
+    const folderPrefix = `${cleanClientId}/lead-${cleanLeadId}`;
+    const bucket = db.storage.from(PREVIEW_ZIP_BUCKET);
+
+    let versionBuffer: Buffer | null = null;
+    const sourcePath =
+      typeof params.sourceArchivePath === "string" ? params.sourceArchivePath.trim() : "";
+
+    if (sourcePath) {
+      if (
+        !isSafeTenantArchivePath(sourcePath, cleanClientId) ||
+        !sourcePath.startsWith(`${folderPrefix}/`)
+      ) {
+        return {
+          ok: false,
+          error: "Acesso negado: sourceArchivePath inválido ou pertence a outro tenant/lead.",
+        };
+      }
+
+      const { data, error: downloadErr } = await bucket.download(sourcePath);
+      if (!downloadErr && data) {
+        const downloaded = await storagePayloadToBuffer(data);
+        if (
+          downloaded &&
+          downloaded.byteLength > 0 &&
+          downloaded.byteLength <= PREVIEW_ZIP_MAX_FILE_SIZE_BYTES
+        ) {
+          versionBuffer = downloaded;
+        }
+      }
+    }
+
+    if (!versionBuffer) {
+      const workspaceDir = typeof params.workspaceDir === "string" ? params.workspaceDir.trim() : "";
+      if (!workspaceDir) {
+        return {
+          ok: false,
+          error: "Nenhum ZIP de origem válido ou workspaceDir disponível para salvar versão.",
+        };
+      }
+
+      const built = await buildOfflinePreviewZipBuffer(workspaceDir, {
+        leadName: params.leadName,
+      });
+      if (built.sizeBytes > PREVIEW_ZIP_MAX_FILE_SIZE_BYTES) {
+        return {
+          ok: false,
+          error: "Pacote ZIP da versão excede o limite máximo de 45 MB.",
+        };
+      }
+      versionBuffer = built.buffer;
+    }
+
+    await ensurePreviewZipBucket(db);
+
+    const { error: uploadErr } = await bucket.upload(targetPath, versionBuffer, {
+      contentType: "application/zip",
+      upsert: true,
+    });
+
+    if (uploadErr) {
+      return {
+        ok: false,
+        error: `Falha no upload do snapshot de versão: ${uploadErr.message}`,
+      };
+    }
+
+    return {
+      ok: true,
+      path: targetPath,
+      sizeBytes: versionBuffer.byteLength,
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : String(err ?? "Erro inesperado ao salvar snapshot de versão ZIP."),
+    };
+  }
+}
+
+/**
+ * Remove arquivos `.zip` antigos dentro de `${clientId}/lead-${leadId}/versions/`
+ * que não estejam na lista `keepPaths`, validando isolamento multi-tenant em cada item.
+ */
+export async function prunePreviewVersionArchives(
+  params: PrunePreviewVersionArchivesParams
+): Promise<number> {
+  try {
+    const db = params.supabase ?? supabaseAdmin;
+    if (!db) return 0;
+
+    const { cleanClientId, cleanLeadId } = validateTenantLeadSegments(
+      params.clientId,
+      params.leadId,
+      "limpeza de versões ZIP"
+    );
+    const versionsPrefix = `${cleanClientId}/lead-${cleanLeadId}/versions`;
+    const keepSet = new Set(
+      (Array.isArray(params.keepPaths) ? params.keepPaths : [])
+        .map((p) => String(p ?? "").trim())
+        .filter(
+          (p) =>
+            Boolean(p) &&
+            isSafeTenantArchivePath(p, cleanClientId) &&
+            p.startsWith(`${versionsPrefix}/`)
+        )
+    );
+
+    const bucket = db.storage.from(PREVIEW_ZIP_BUCKET);
+    const listed = await bucket.list(versionsPrefix, { limit: 100 });
+    if (listed.error || !Array.isArray(listed.data)) {
+      return 0;
+    }
+
+    const toRemove: string[] = [];
+    for (const item of listed.data) {
+      const name = typeof item?.name === "string" ? item.name.trim() : "";
+      if (!name || name.includes("/") || !name.toLowerCase().endsWith(".zip")) {
+        continue;
+      }
+      const candidatePath = `${versionsPrefix}/${name}`;
+      if (
+        !isSafeTenantArchivePath(candidatePath, cleanClientId) ||
+        !candidatePath.startsWith(`${versionsPrefix}/`)
+      ) {
+        continue;
+      }
+      if (!keepSet.has(candidatePath)) {
+        toRemove.push(candidatePath);
+      }
+    }
+
+    if (toRemove.length === 0) {
+      return 0;
+    }
+
+    const { error: removeErr } = await bucket.remove(toRemove);
+    return removeErr ? 0 : toRemove.length;
+  } catch {
+    return 0;
+  }
 }

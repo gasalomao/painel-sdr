@@ -29,6 +29,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -50,6 +51,7 @@ import {
   filterCompatibleAutonomousModels,
   formatDurationMs,
   formatElapsedSince,
+  formatLogTimePt,
   formatRelativePt,
   formatRetryCountdownPt,
   isActivePreviewStatus,
@@ -59,6 +61,7 @@ import {
   jsonInit,
   normalizeCounts,
   normalizeStageMap,
+  previewLiveLogSourceLabel,
   previewStatusLabel,
   safeHttpUrl,
   sitesApiRequest,
@@ -172,11 +175,17 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
 
-  const [manualInspect, setManualInspect] = useState<{ set: boolean; id: number | null }>({
+  const [manualInspect, setManualInspect] = useState<{
+    set: boolean;
+    id: number | null;
+    view: "preview" | "logs";
+  }>({
     set: false,
     id: null,
+    view: "preview",
   });
   const inspectedLeadId = manualInspect.set ? manualInspect.id : initialInspectLeadId;
+  const initialInspectView = manualInspect.set ? manualInspect.view : "preview";
   const [busyZipId, setBusyZipId] = useState<number | null>(null);
   const [busyRegenId, setBusyRegenId] = useState<number | null>(null);
   const [busyCancelId, setBusyCancelId] = useState<number | null>(null);
@@ -605,8 +614,8 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
     }
   }
 
-  function openInspector(id: number): void {
-    setManualInspect({ set: true, id });
+  function openInspector(id: number, view: "preview" | "logs" = "preview"): void {
+    setManualInspect({ set: true, id, view });
     const params = new URLSearchParams(window.location.search);
     params.set("inspect", String(id));
     params.delete("tab");
@@ -614,7 +623,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
   }
 
   function closeInspector(): void {
-    setManualInspect({ set: true, id: null });
+    setManualInspect({ set: true, id: null, view: "preview" });
     const params = new URLSearchParams(window.location.search);
     params.delete("inspect");
     params.delete("leadId");
@@ -1476,6 +1485,20 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                           Aguardando nova tentativa
                         </span>
                       )}
+                      {item.activeMode === "edit" && (
+                        <span className={`${styles.statusPill} ${styles.statusRunning}`}>
+                          Ajuste /impeccable
+                        </span>
+                      )}
+                      {item.liveModelUsed && (
+                        <span
+                          className={styles.liveModelChip}
+                          title={`Modelo em execução: ${item.liveModelUsed}`}
+                        >
+                          <Cpu className="size-3 shrink-0 text-[#6ee7b7]" aria-hidden="true" />
+                          <code className={styles.monoCode}>{item.liveModelUsed}</code>
+                        </span>
+                      )}
                       {item.hasRecoverableHtml === true && (
                         <span
                           className={styles.recoverableBadge}
@@ -1499,6 +1522,14 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                           <span>{formatElapsedSince(item.updatedAt || item.createdAt)}</span>
                         </span>
                       )}
+                      <button
+                        type="button"
+                        className={styles.actionBtn}
+                        onClick={() => openInspector(item.id, "logs")}
+                      >
+                        <Terminal className="size-3.5" aria-hidden="true" />
+                        <span>Logs ao vivo</span>
+                      </button>
                       <button
                         type="button"
                         className={styles.actionBtn}
@@ -1545,6 +1576,20 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
                       )}
                     </div>
                   </div>
+
+                  {item.liveLogLast && (
+                    <div className={styles.liveLogSnippet}>
+                      <time className={styles.liveLogTime} dateTime={item.liveLogLast.ts}>
+                        {formatLogTimePt(item.liveLogLast.ts)}
+                      </time>
+                      <span className={styles.liveLogSnippetBadge}>
+                        {previewLiveLogSourceLabel(item.liveLogLast.source)}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[#edf2ee]">
+                        {item.liveLogLast.message}
+                      </span>
+                    </div>
+                  )}
 
                   {isRetryPending && item.error && (
                     <p className="m-0 text-xs text-[#fde68a]">
@@ -2040,6 +2085,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
 
       <PreviewInspectorDrawer
         leadId={inspectedLeadId}
+        initialView={initialInspectView}
         onClose={closeInspector}
         onMutated={() => void fetchPreviews()}
       />

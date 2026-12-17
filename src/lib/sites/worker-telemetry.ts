@@ -72,6 +72,72 @@ export interface PreviewBrandSummary {
   rationale?: string;
 }
 
+export const MAX_PREVIEW_LIVE_LOGS = 120;
+export const MAX_PREVIEW_VERSIONS = 4;
+
+export type PreviewLiveLogLevel = "info" | "step" | "tool" | "success" | "warn" | "error";
+
+export type PreviewLiveLogSource =
+  | "pipeline"
+  | "maps"
+  | "brand"
+  | "opencode"
+  | "bridge"
+  | "impeccable"
+  | "qa"
+  | "vercel"
+  | "edit";
+
+export interface PreviewLiveLogEntry {
+  seq: number;
+  ts: string;
+  source: PreviewLiveLogSource;
+  level: PreviewLiveLogLevel;
+  message: string;
+  stage?: PreviewStageKey | null;
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+export const PREVIEW_EDIT_COMMANDS = [
+  "freeform",
+  "fix",
+  "polish",
+  "layout",
+  "colorize",
+  "bolder",
+  "quieter",
+  "animate",
+  "harden",
+  "typeset",
+  "critique",
+] as const;
+
+export type PreviewEditCommand = (typeof PREVIEW_EDIT_COMMANDS)[number];
+
+export type PreviewEditScope = "both" | "desktop" | "mobile";
+
+export interface PreviewEditRequest {
+  instruction: string;
+  command: PreviewEditCommand;
+  scope: PreviewEditScope;
+  includeVisualContext?: boolean;
+  requestedAt: string;
+}
+
+export interface PreviewVersionSnapshot {
+  versionId: string;
+  createdAt: string;
+  label: string;
+  archivePath: string;
+  targetUrl: string | null;
+  deploymentId: string | null;
+  projectName?: string | null;
+  qaScore: number | null;
+  modelUsed: string | null;
+  command?: PreviewEditCommand | null;
+  instruction?: string | null;
+}
+
 export interface PreviewHistoryEntry {
   attempt: number;
   status: "ready" | "awaiting_delivery" | "retry_pending" | "failed" | "cancelled";
@@ -88,6 +154,9 @@ export interface PreviewHistoryEntry {
   origin?: "whatsapp" | "manual";
   testMode?: boolean;
   qaSummary?: string | null;
+  mode?: "build" | "repair" | "edit" | "rollback";
+  editCommand?: PreviewEditCommand | null;
+  editInstruction?: string | null;
 }
 
 export interface WorkerPreflightSnapshot {
@@ -205,8 +274,385 @@ function stripForbiddenFields(value: unknown): unknown {
   return value;
 }
 
+const PREVIEW_LIVE_LOG_LEVEL_SET = new Set<PreviewLiveLogLevel>([
+  "info",
+  "step",
+  "tool",
+  "success",
+  "warn",
+  "error",
+]);
+
+const PREVIEW_LIVE_LOG_SOURCE_SET = new Set<PreviewLiveLogSource>([
+  "pipeline",
+  "maps",
+  "brand",
+  "opencode",
+  "bridge",
+  "impeccable",
+  "qa",
+  "vercel",
+  "edit",
+]);
+
+const PREVIEW_EDIT_COMMAND_SET = new Set<PreviewEditCommand>(PREVIEW_EDIT_COMMANDS);
+
+const MAX_LIVE_LOG_MESSAGE_CHARS = 260;
+
+function extractPathBasename(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const idx = normalized.lastIndexOf("/");
+  const base = idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  return base.trim() || "[caminho]";
+}
+
+/**
+ * Sanitiza mensagens de log ao vivo antes de persistir ou exibir na UI:
+ * remove caracteres de controle, mascara tokens/chaves/URLs internas,
+ * reduz paths absolutos do OS ao basename e limita a 260 caracteres.
+ */
+export function sanitizePreviewLiveLogMessage(raw: string): string {
+  if (typeof raw !== "string") return "";
+  let text = raw
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
+
+  if (!text) return "";
+
+  // 1. Mascaramento de credenciais, tokens e variáveis sensíveis
+  text = text
+    .replace(/\bBearer\s+[A-Za-z0-9._\-+=/:]+/gi, "Bearer [REDACTED]")
+    .replace(/\bOPENCODE_BRIDGE_TOKEN\s*[:=]\s*["']?[^\s"']+/gi, "OPENCODE_BRIDGE_TOKEN=[REDACTED]")
+    .replace(/\bOPENCODE_BRIDGE_TOKEN\b/g, "[REDACTED]")
+    .replace(/\bocb1\.[A-Za-z0-9_-]+\.[A-Fa-f0-9]{12,}/g, "[REDACTED]")
+    .replace(/\b(?:sk|nvapi)-[A-Za-z0-9._\-]{4,}/gi, "[REDACTED]")
+    .replace(/\bvcp_[A-Za-z0-9._\-]{4,}/gi, "[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+){1,2}/g, "[REDACTED]")
+    .replace(/([?&](?:access_)?(?:token|key|api_key|apikey)=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/(^|[\s"'])((?:access_)?(?:token|key|api_key|apikey)=)[^\s&"']+/gi, "$1$2[REDACTED]");
+
+  // 2. Mascaramento de URLs internas locais (bridge/router/dev)
+  text = text.replace(
+    /https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/[^\s"')]*)?/gi,
+    "[url-interna]"
+  );
+
+  // 3. Redução de paths absolutos Windows (C:\...) e POSIX (/tmp/..., /app/..., /home/..., etc.) ao basename
+  text = text.replace(
+    /\b[A-Za-z]:[\\/][^\s"']*/g,
+    (match) => extractPathBasename(match)
+  );
+  text = text.replace(
+    /(^|[\s("'=:,])(\/(?:tmp|app|home|var|usr|Users|opt|etc|root|private|mnt|srv|lib|bin|sbin)\/[^\s"')]*)/g,
+    (_full, prefix: string, absPath: string) => `${prefix}${extractPathBasename(absPath)}`
+  );
+
+  text = text.replace(/ {2,}/g, " ").trim();
+  if (text.length > MAX_LIVE_LOG_MESSAGE_CHARS) {
+    return `${text.slice(0, MAX_LIVE_LOG_MESSAGE_CHARS - 3).trimEnd()}...`;
+  }
+  return text;
+}
+
+function sanitizeLiveLogMeta(
+  raw: unknown
+): Record<string, string | number | boolean | null> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === "screenshotBase64") continue;
+    if (typeof v === "string") {
+      out[k] = sanitizePreviewLiveLogMessage(v);
+    } else if (typeof v === "number") {
+      if (Number.isFinite(v)) out[k] = v;
+    } else if (typeof v === "boolean" || v === null) {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Valida, sanitiza e limita uma coleção arbitrária de entradas de log ao vivo
+ * às últimas `MAX_PREVIEW_LIVE_LOGS` entradas.
+ */
+export function sanitizePreviewLiveLogEntries(raw: unknown): PreviewLiveLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const sanitized: PreviewLiveLogEntry[] = [];
+
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawMessage = typeof rec.message === "string" ? rec.message : "";
+    const message = sanitizePreviewLiveLogMessage(rawMessage);
+    if (!message) continue;
+
+    const source: PreviewLiveLogSource =
+      typeof rec.source === "string" && PREVIEW_LIVE_LOG_SOURCE_SET.has(rec.source as PreviewLiveLogSource)
+        ? (rec.source as PreviewLiveLogSource)
+        : "pipeline";
+
+    const level: PreviewLiveLogLevel =
+      typeof rec.level === "string" && PREVIEW_LIVE_LOG_LEVEL_SET.has(rec.level as PreviewLiveLogLevel)
+        ? (rec.level as PreviewLiveLogLevel)
+        : "info";
+
+    const seq =
+      typeof rec.seq === "number" && Number.isFinite(rec.seq) && rec.seq > 0
+        ? Math.floor(rec.seq)
+        : sanitized.length + 1;
+
+    const ts =
+      typeof rec.ts === "string" && rec.ts.trim() && Number.isFinite(Date.parse(rec.ts))
+        ? rec.ts.trim()
+        : new Date().toISOString();
+
+    const stage =
+      typeof rec.stage === "string" && (PREVIEW_STAGE_KEYS as readonly string[]).includes(rec.stage)
+        ? (rec.stage as PreviewStageKey)
+        : rec.stage === null
+          ? null
+          : undefined;
+
+    const meta = sanitizeLiveLogMeta(rec.meta);
+
+    sanitized.push({
+      seq,
+      ts,
+      source,
+      level,
+      message,
+      ...(stage !== undefined ? { stage } : {}),
+      ...(meta ? { meta } : {}),
+    });
+  }
+
+  return sanitized.slice(-MAX_PREVIEW_LIVE_LOGS);
+}
+
+export interface CreatePreviewLiveLogBufferOptions {
+  leadId: string | number;
+  clientId: string;
+  runId: string;
+  supabase?: typeof supabaseAdmin;
+  flushIntervalMs?: number;
+}
+
+export interface PreviewLiveLogInput {
+  source: PreviewLiveLogSource;
+  level: PreviewLiveLogLevel;
+  message: string;
+  stage?: PreviewStageKey | null;
+  meta?: Record<string, string | number | boolean | null>;
+}
+
+export interface PreviewLiveLogBuffer {
+  push: (entry: PreviewLiveLogInput) => PreviewLiveLogEntry | null;
+  setLiveModelUsed: (modelRef: string | null) => void;
+  flush: () => Promise<void>;
+  close: () => Promise<void>;
+  getEntries: () => PreviewLiveLogEntry[];
+}
+
+const DEFAULT_LIVE_LOG_FLUSH_INTERVAL_MS = 1500;
+const IMMEDIATE_FLUSH_PENDING_THRESHOLD = 10;
+
+/**
+ * Cria um buffer em memória com debounce e serialização de flushes para gravar
+ * `preview_job.live_logs`, `preview_job.live_log_last` e `preview_job.live_model_used`
+ * respeitando `runId` e bloqueio de cancelamento.
+ */
+export function createPreviewLiveLogBuffer(
+  opts: CreatePreviewLiveLogBufferOptions
+): PreviewLiveLogBuffer {
+  const cleanRunId = String(opts.runId || "").trim();
+  const flushIntervalMs =
+    typeof opts.flushIntervalMs === "number" && Number.isFinite(opts.flushIntervalMs) && opts.flushIntervalMs > 0
+      ? opts.flushIntervalMs
+      : DEFAULT_LIVE_LOG_FLUSH_INTERVAL_MS;
+
+  const entries: PreviewLiveLogEntry[] = [];
+  const pending: PreviewLiveLogEntry[] = [];
+  let seq = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  let liveModelUsed: string | null | undefined = undefined;
+  let modelDirty = false;
+  let flushChain: Promise<void> = Promise.resolve();
+
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleFlush = (): void => {
+    if (closed || timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void flush();
+    }, flushIntervalMs);
+    timer.unref?.();
+  };
+
+  const flush = (): Promise<void> => {
+    clearTimer();
+    const nextFlush = flushChain
+      .catch(() => undefined)
+      .then(async () => {
+        while (pending.length > 0 || modelDirty) {
+          const batch = pending.splice(0, pending.length);
+          const hasModelUpdate = modelDirty;
+          const modelSnapshot = liveModelUsed;
+          modelDirty = false;
+
+          if (!cleanRunId) continue;
+
+          try {
+            await patchLeadBusinessDetails(
+              opts.leadId,
+              opts.clientId,
+              (bd) => {
+                const prevJob = asPlainRecord(bd.preview_job);
+                if (
+                  String(prevJob.runId || "").trim() !== cleanRunId ||
+                  prevJob.cancelRequested === true
+                ) {
+                  return bd;
+                }
+
+                const existingLogs = sanitizePreviewLiveLogEntries(prevJob.live_logs);
+                const mergedLogs = sanitizePreviewLiveLogEntries([...existingLogs, ...batch]);
+                const lastEntry = mergedLogs[mergedLogs.length - 1];
+                const liveLogLast = lastEntry
+                  ? {
+                      ts: lastEntry.ts,
+                      source: lastEntry.source,
+                      level: lastEntry.level,
+                      message: lastEntry.message,
+                    }
+                  : prevJob.live_log_last;
+
+                return {
+                  ...bd,
+                  preview_job: {
+                    ...prevJob,
+                    live_logs: mergedLogs,
+                    ...(liveLogLast ? { live_log_last: liveLogLast } : {}),
+                    ...(hasModelUpdate ? { live_model_used: modelSnapshot ?? null } : {}),
+                  },
+                };
+              },
+              { supabase: opts.supabase }
+            );
+          } catch {
+            // Telemetria nunca deve interromper o fluxo principal do worker.
+          }
+        }
+      });
+
+    flushChain = nextFlush;
+    return nextFlush;
+  };
+
+  const push = (input: PreviewLiveLogInput): PreviewLiveLogEntry | null => {
+    if (closed) return null;
+    const message = sanitizePreviewLiveLogMessage(input.message);
+    if (!message) return null;
+
+    seq += 1;
+    const source: PreviewLiveLogSource = PREVIEW_LIVE_LOG_SOURCE_SET.has(input.source)
+      ? input.source
+      : "pipeline";
+    const level: PreviewLiveLogLevel = PREVIEW_LIVE_LOG_LEVEL_SET.has(input.level)
+      ? input.level
+      : "info";
+    const meta = sanitizeLiveLogMeta(input.meta);
+
+    const entry: PreviewLiveLogEntry = {
+      seq,
+      ts: new Date().toISOString(),
+      source,
+      level,
+      message,
+      ...(input.stage !== undefined ? { stage: input.stage } : {}),
+      ...(meta ? { meta } : {}),
+    };
+
+    entries.push(entry);
+    if (entries.length > MAX_PREVIEW_LIVE_LOGS) {
+      entries.splice(0, entries.length - MAX_PREVIEW_LIVE_LOGS);
+    }
+    pending.push(entry);
+
+    if (level === "error" || pending.length >= IMMEDIATE_FLUSH_PENDING_THRESHOLD) {
+      void flush();
+    } else {
+      scheduleFlush();
+    }
+
+    return entry;
+  };
+
+  const setLiveModelUsed = (modelRef: string | null): void => {
+    if (closed) return;
+    const normalized =
+      typeof modelRef === "string"
+        ? sanitizePreviewLiveLogMessage(modelRef) || null
+        : null;
+    if (liveModelUsed === normalized && !modelDirty) return;
+    liveModelUsed = normalized;
+    modelDirty = true;
+    scheduleFlush();
+  };
+
+  const close = async (): Promise<void> => {
+    closed = true;
+    clearTimer();
+    await flush();
+  };
+
+  const getEntries = (): PreviewLiveLogEntry[] => entries.map((e) => ({ ...e }));
+
+  return {
+    push,
+    setLiveModelUsed,
+    flush,
+    close,
+    getEntries,
+  };
+}
+
 function sanitizeHistoryEntry(entry: PreviewHistoryEntry): PreviewHistoryEntry {
   const cleaned = stripForbiddenFields(entry) as Record<string, unknown>;
+  const modeCandidate = cleaned.mode;
+  const validMode =
+    modeCandidate === "build" ||
+    modeCandidate === "repair" ||
+    modeCandidate === "edit" ||
+    modeCandidate === "rollback"
+      ? modeCandidate
+      : undefined;
+  const editCommandCandidate = cleaned.editCommand;
+  const validEditCommand =
+    typeof editCommandCandidate === "string" &&
+    PREVIEW_EDIT_COMMAND_SET.has(editCommandCandidate as PreviewEditCommand)
+      ? (editCommandCandidate as PreviewEditCommand)
+      : editCommandCandidate === null
+        ? null
+        : undefined;
+  const editInstructionCandidate = cleaned.editInstruction;
+  const validEditInstruction =
+    typeof editInstructionCandidate === "string"
+      ? editInstructionCandidate.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 500)
+      : editInstructionCandidate === null
+        ? null
+        : undefined;
+
   return {
     attempt: typeof cleaned.attempt === "number" && Number.isFinite(cleaned.attempt) ? cleaned.attempt : 1,
     status:
@@ -244,6 +690,9 @@ function sanitizeHistoryEntry(entry: PreviewHistoryEntry): PreviewHistoryEntry {
       : cleaned.qaSummary === null
         ? { qaSummary: null }
         : {}),
+    ...(validMode !== undefined ? { mode: validMode } : {}),
+    ...(validEditCommand !== undefined ? { editCommand: validEditCommand } : {}),
+    ...(validEditInstruction !== undefined ? { editInstruction: validEditInstruction } : {}),
   };
 }
 

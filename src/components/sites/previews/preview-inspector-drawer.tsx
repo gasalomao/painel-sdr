@@ -10,6 +10,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
   History,
   Loader2,
   Maximize2,
@@ -23,6 +24,7 @@ import {
   Smartphone,
   Square,
   Tablet,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -31,6 +33,8 @@ import styles from "@/app/sites/sites.module.css";
 import { Button } from "@/components/ui/button";
 import { useAiModels } from "@/hooks/use-ai-models";
 import { ModelOptions } from "@/components/ai-module-shared";
+import { PreviewAiEditorPanel } from "./preview-ai-editor-panel";
+import { PreviewLiveConsole } from "./preview-live-console";
 import {
   ACTIVE_PREVIEW_STATUSES,
   AWAITING_DELIVERY_PREVIEW_STATUSES,
@@ -46,13 +50,16 @@ import {
   formatRemainingTtl,
   formatRetryCountdownPt,
   isCancelledPreviewStatus,
+  isFailedPreviewStatus,
   jsonInit,
   logoTreatmentLabel,
+  previewLiveLogSourceLabel,
   previewStatusLabel,
   safeHttpUrl,
   safeLogoDataUrl,
   sitesApiRequest,
   triggerZipDownload,
+  type PreviewActiveMode,
   type PreviewDetail,
   type PreviewRetryMode,
 } from "./types";
@@ -116,18 +123,21 @@ function normalizeQaViolations(
 
 export interface PreviewInspectorDrawerProps {
   leadId: number | null;
+  initialView?: "preview" | "logs";
   onClose: () => void;
   onMutated?: () => void;
 }
 
 export function PreviewInspectorDrawer({
   leadId,
+  initialView = "preview",
   onClose,
   onMutated,
 }: PreviewInspectorDrawerProps): React.JSX.Element | null {
   const [detail, setDetail] = useState<PreviewDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [activeView, setActiveView] = useState<"preview" | "logs">(initialView);
   const [viewport, setViewport] = useState<ViewportKey>("desktop");
   const [fullscreen, setFullscreen] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
@@ -147,6 +157,22 @@ export function PreviewInspectorDrawer({
   const [protectedDeletePrompt, setProtectedDeletePrompt] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const pollInFlightRef = useRef(false);
+  const onMutatedRef = useRef(onMutated);
+  useEffect(() => {
+    onMutatedRef.current = onMutated;
+  }, [onMutated]);
+  const prevStateRef = useRef<{
+    id: number | null;
+    isActive: boolean;
+    activeMode: PreviewActiveMode | null;
+    lastEditError: string | null;
+  }>({
+    id: null,
+    isActive: false,
+    activeMode: null,
+    lastEditError: null,
+  });
 
   const detailStatus = detail?.previaStatus ?? null;
   const isDetailActive = Boolean(detailStatus && ACTIVE_PREVIEW_STATUSES.has(detailStatus));
@@ -161,40 +187,108 @@ export function PreviewInspectorDrawer({
   const isDetailReady = Boolean(detailStatus && READY_PREVIEW_STATUSES.has(detailStatus));
   const showRecoveryPanel = isDetailFailed || isDetailCancelled || isDetailRetryPending;
 
+  const embedUrl = isSafeEmbedTargetUrl(detail?.targetUrl);
+  const trackedUrl = safeHttpUrl(detail?.trackedUrl);
+  const hasEditableBase = Boolean(
+    detail &&
+      (detail.hasZip ||
+        detail.archive?.sizeBytes ||
+        detail.archive?.path ||
+        detail.archive?.fileName ||
+        detail.hasRecoverableHtml ||
+        embedUrl ||
+        trackedUrl),
+  );
+
   const { models: aiModels, loading: aiModelsLoading } = useAiModels({
-    enabled: leadId !== null && (regenConfirmOpen || showRecoveryPanel),
+    enabled: leadId !== null && (regenConfirmOpen || showRecoveryPanel || hasEditableBase),
   });
   const compatibleModels = useMemo(() => filterCompatibleAutonomousModels(aiModels), [aiModels]);
 
-  const loadDetail = useCallback(async (id: number, signal?: AbortSignal) => {
-    setLoading(true);
-    setError("");
-    try {
-      const res = await sitesApiRequest<{ ok: boolean; preview: PreviewDetail }>(
-        `/api/sites/previews/${id}`,
-        { signal },
-      );
-      if (!signal?.aborted) {
-        setDetail(res.preview);
+  const loadDetail = useCallback(
+    async (id: number, signal?: AbortSignal, opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      if (silent && pollInFlightRef.current) return;
+      if (silent) pollInFlightRef.current = true;
+      if (!silent) {
+        setLoading(true);
+        setError("");
       }
-    } catch (err) {
-      if (!signal?.aborted) {
-        setError(extractErrorMessage(err, "Não foi possível carregar os detalhes da prévia."));
+      try {
+        const res = await sitesApiRequest<{ ok: boolean; preview: PreviewDetail }>(
+          `/api/sites/previews/${id}`,
+          { signal },
+        );
+        if (signal?.aborted) return;
+
+        const nextPreview = res.preview;
+        const nextStatus = nextPreview.previaStatus ?? null;
+        const nextActive = Boolean(nextStatus && ACTIVE_PREVIEW_STATUSES.has(nextStatus));
+        const nextCancelled = isCancelledPreviewStatus(nextStatus);
+        const nextFailed = isFailedPreviewStatus(nextStatus) && !nextCancelled;
+        const prev = prevStateRef.current;
+
+        if (prev.id === nextPreview.id && prev.isActive && !nextActive) {
+          setIframeLoadedKey(null);
+          setIframeTimedOutKey(null);
+          setIframeKey((k) => k + 1);
+          onMutatedRef.current?.();
+          if (nextPreview.lastEditError && nextPreview.lastEditError !== prev.lastEditError) {
+            toast.error(nextPreview.lastEditError);
+          } else if (nextFailed) {
+            toast.error(nextPreview.error || "A execução foi interrompida com falha.");
+          } else if (nextCancelled) {
+            toast.info("Execução cancelada.");
+          } else if (prev.activeMode === "edit") {
+            toast.success("Ajuste com IA (/impeccable) aplicado e publicado.");
+          } else {
+            toast.success("Prévia concluída e pronta para visualização.");
+          }
+        }
+
+        prevStateRef.current = {
+          id: nextPreview.id,
+          isActive: nextActive,
+          activeMode: nextPreview.activeMode ?? null,
+          lastEditError: nextPreview.lastEditError ?? null,
+        };
+        setDetail(nextPreview);
+      } catch (err) {
+        if (!signal?.aborted && !silent) {
+          setError(extractErrorMessage(err, "Não foi possível carregar os detalhes da prévia."));
+        }
+      } finally {
+        if (silent) pollInFlightRef.current = false;
+        if (!signal?.aborted && !silent) {
+          setLoading(false);
+        }
       }
-    } finally {
-      if (!signal?.aborted) {
-        setLoading(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (leadId === null) return;
+    if (leadId === null) {
+      prevStateRef.current = {
+        id: null,
+        isActive: false,
+        activeMode: null,
+        lastEditError: null,
+      };
+      return;
+    }
     const controller = new AbortController();
+    prevStateRef.current = {
+      id: null,
+      isActive: false,
+      activeMode: null,
+      lastEditError: null,
+    };
     void Promise.resolve().then(() => {
       if (controller.signal.aborted) return;
       setDetail(null);
       setError("");
+      setActiveView(initialView);
       setFullscreen(false);
       setRegenConfirmOpen(false);
       setSelectedOverrideModel("");
@@ -204,7 +298,32 @@ export function PreviewInspectorDrawer({
       void loadDetail(leadId, controller.signal);
     });
     return () => controller.abort();
-  }, [leadId, loadDetail]);
+  }, [leadId, initialView, loadDetail]);
+
+  // Polling silencioso a cada 2500ms enquanto a execução está ativa e a aba visível.
+  useEffect(() => {
+    if (leadId === null || !isDetailActive) return;
+
+    const controller = new AbortController();
+    const poll = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      void loadDetail(leadId, controller.signal, { silent: true });
+    };
+
+    const interval = window.setInterval(poll, 2500);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadDetail(leadId, controller.signal, { silent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [leadId, isDetailActive, loadDetail]);
 
   useEffect(() => {
     if (leadId === null) return;
@@ -223,11 +342,12 @@ export function PreviewInspectorDrawer({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [leadId, fullscreen, onClose]);
 
-  const embedUrl = isSafeEmbedTargetUrl(detail?.targetUrl);
-  const trackedUrl = safeHttpUrl(detail?.trackedUrl);
   const iframeInstanceKey = embedUrl ? `${embedUrl}-${iframeKey}` : null;
   const iframeLoaded = Boolean(iframeInstanceKey && iframeLoadedKey === iframeInstanceKey);
   const iframeTimedOut = Boolean(iframeInstanceKey && iframeTimedOutKey === iframeInstanceKey);
+  const liveLogs = detail?.liveLogs ?? [];
+  const latestLiveLog =
+    liveLogs.length > 0 ? liveLogs[liveLogs.length - 1] : null;
 
   useEffect(() => {
     if (!iframeInstanceKey) return;
@@ -581,39 +701,68 @@ export function PreviewInspectorDrawer({
           <div className={`${styles.drawerBody} ${fullscreen ? styles.drawerBodyFullscreen : ""}`}>
             <section className={styles.viewerPane} aria-label="Visualização interativa da prévia">
               <div className={styles.viewerToolbar}>
-                <div className={styles.viewportTabs} role="group" aria-label="Tamanho da tela">
-                  {(["desktop", "tablet", "mobile"] as const).map((key) => {
-                    const Icon = key === "desktop" ? Monitor : key === "tablet" ? Tablet : Smartphone;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        className={styles.viewportBtn}
-                        aria-pressed={viewport === key}
-                        onClick={() => setViewport(key)}
-                      >
-                        <Icon className="size-3.5" aria-hidden="true" />
-                        <span>{VIEWPORTS[key].label}</span>
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className={styles.viewportTabs} role="group" aria-label="Alternar entre prévia e logs ao vivo">
+                    <button
+                      type="button"
+                      className={styles.viewportBtn}
+                      aria-pressed={activeView === "preview"}
+                      onClick={() => setActiveView("preview")}
+                    >
+                      <Eye className="size-3.5" aria-hidden="true" />
+                      <span>Prévia</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.viewportBtn}
+                      aria-pressed={activeView === "logs"}
+                      onClick={() => setActiveView("logs")}
+                    >
+                      <Terminal className="size-3.5" aria-hidden="true" />
+                      <span>Logs ao vivo ({liveLogs.length})</span>
+                    </button>
+                  </div>
+
+                  {activeView === "preview" && (
+                    <div className={styles.viewportTabs} role="group" aria-label="Tamanho da tela">
+                      {(["desktop", "tablet", "mobile"] as const).map((key) => {
+                        const Icon = key === "desktop" ? Monitor : key === "tablet" ? Tablet : Smartphone;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            className={styles.viewportBtn}
+                            aria-pressed={viewport === key}
+                            onClick={() => setViewport(key)}
+                          >
+                            <Icon className="size-3.5" aria-hidden="true" />
+                            <span>{VIEWPORTS[key].label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className={styles.viewportDims}>{VIEWPORTS[viewport].dims}</span>
-                  <button
-                    type="button"
-                    className={styles.actionBtn}
-                    disabled={!embedUrl}
-                    onClick={() => {
-                      setIframeLoadedKey(null);
-                      setIframeTimedOutKey(null);
-                      setIframeKey((k) => k + 1);
-                    }}
-                  >
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
-                    <span>Recarregar</span>
-                  </button>
+                  {activeView === "preview" && (
+                    <>
+                      <span className={styles.viewportDims}>{VIEWPORTS[viewport].dims}</span>
+                      <button
+                        type="button"
+                        className={styles.actionBtn}
+                        disabled={!embedUrl}
+                        onClick={() => {
+                          setIframeLoadedKey(null);
+                          setIframeTimedOutKey(null);
+                          setIframeKey((k) => k + 1);
+                        }}
+                      >
+                        <RefreshCw className="size-3.5" aria-hidden="true" />
+                        <span>Recarregar</span>
+                      </button>
+                    </>
+                  )}
                   {embedUrl && (
                     <a
                       href={embedUrl}
@@ -628,12 +777,45 @@ export function PreviewInspectorDrawer({
                 </div>
               </div>
 
+              {activeView === "preview" && embedUrl && isDetailActive && (
+                <div className={styles.liveTopStrip} role="status">
+                  <div className={styles.liveTopStripCopy}>
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-[#7dd3fc]" aria-hidden="true" />
+                    <span className="truncate">
+                      {latestLiveLog
+                        ? `[${previewLiveLogSourceLabel(latestLiveLog.source)}] ${latestLiveLog.message}`
+                        : detail?.activeMode === "edit"
+                          ? "Aplicando ajuste cirúrgico com IA (/impeccable)..."
+                          : "Execução em andamento..."}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={styles.actionBtn}
+                    onClick={() => setActiveView("logs")}
+                  >
+                    <Terminal className="size-3.5" aria-hidden="true" />
+                    <span>Ver logs ao vivo</span>
+                  </button>
+                </div>
+              )}
+
               <div className={styles.viewerStage}>
                 {loading && !detail ? (
                   <div role="status" aria-label="Carregando prévia" className="w-full max-w-3xl space-y-3 p-6">
                     <div className={styles.skeletonBar} style={{ width: "45%", height: "20px" }} />
                     <div className={styles.skeletonBar} style={{ width: "100%", height: "380px" }} />
                   </div>
+                ) : activeView === "logs" || (isDetailActive && !embedUrl) ? (
+                  <PreviewLiveConsole
+                    logs={liveLogs}
+                    isActive={isDetailActive}
+                    status={detailStatus}
+                    activeMode={detail?.activeMode}
+                    liveModelUsed={detail?.liveModelUsed}
+                    configuredModel={detail?.modelUsed}
+                    lastEditRequest={detail?.lastEditRequest}
+                  />
                 ) : !embedUrl ? (
                   <div className={styles.viewerFallback}>
                     <AlertTriangle className="size-7 text-[#fcd34d]" aria-hidden="true" />
@@ -996,7 +1178,32 @@ export function PreviewInspectorDrawer({
                   )}
                 </section>
 
-                {/* 3. Entrega & Arquivos */}
+                {/* 3. Editor Cirúrgico com IA (/impeccable) */}
+                {detail && hasEditableBase && (
+                  <PreviewAiEditorPanel
+                    detail={detail}
+                    isActive={isDetailActive}
+                    compatibleModels={compatibleModels}
+                    modelsLoading={aiModelsLoading}
+                    onEditSubmitted={() => {
+                      if (leadId !== null) {
+                        void loadDetail(leadId, undefined, { silent: true });
+                      }
+                      onMutated?.();
+                    }}
+                    onRolledBack={() => {
+                      setIframeLoadedKey(null);
+                      setIframeTimedOutKey(null);
+                      setIframeKey((k) => k + 1);
+                      if (leadId !== null) {
+                        void loadDetail(leadId, undefined, { silent: true });
+                      }
+                      onMutated?.();
+                    }}
+                  />
+                )}
+
+                {/* 4. Entrega & Arquivos */}
                 <section className={styles.inspectorSection}>
                   <h3>
                     <Download aria-hidden="true" />

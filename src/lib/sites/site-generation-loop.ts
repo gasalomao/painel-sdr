@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
@@ -9,7 +10,13 @@ import {
   type OpenCodeRunResult,
   type OpenCodeTokenUsage,
   type SiteBuildStage,
+  type StructuredOpenCodeLog,
 } from "./opencode-runner";
+import {
+  sanitizePreviewLiveLogMessage,
+  type PreviewEditCommand,
+  type PreviewEditScope,
+} from "./worker-telemetry";
 import {
   detectImpeccableAntiPatterns,
   validateHtmlCss,
@@ -77,6 +84,7 @@ export interface GenerateSiteOptions {
   /** Sinal de abortamento externo para interromper OpenCode e encerrar o loop imediatamente. */
   signal?: AbortSignal;
   onLog?: (line: string) => void;
+  onStructuredLog?: (event: StructuredOpenCodeLog) => void;
 }
 
 export type GenerateSiteWithAutoCorrectionOptions = GenerateSiteOptions;
@@ -131,7 +139,129 @@ export interface EvaluateSiteQualityOptions {
   signal?: AbortSignal;
 }
 
+function emitGateStructuredLog(
+  onStructuredLog: ((event: StructuredOpenCodeLog) => void) | undefined,
+  source: StructuredOpenCodeLog["source"],
+  level: StructuredOpenCodeLog["level"],
+  message: string
+): void {
+  if (!onStructuredLog) return;
+  const clean = sanitizePreviewLiveLogMessage(message);
+  if (!clean) return;
+  onStructuredLog({ source, level, message: clean });
+}
+
+function isPhysicalBlockingViolation(v: QualityViolation): boolean {
+  const code = v.code || "";
+  return (
+    code === "css-invalid" ||
+    code === "missing-index-html" ||
+    code.endsWith("-broken-images") ||
+    code.endsWith("-horizontal-overflow") ||
+    code.endsWith("-stuck-invisible-content") ||
+    code.endsWith("-js-runtime-error")
+  );
+}
+
+function computePhysicalViolationWeight(evaluation: SiteQualityEvaluation): number {
+  const physical = evaluation.violations.filter(isPhysicalBlockingViolation);
+  let weight = computeViolationWeight(physical);
+  if (!evaluation.cssValid && !physical.some((v) => v.code === "css-invalid")) {
+    weight += 50;
+  }
+  return weight;
+}
+
+function buildEditDomContextSummary(
+  html: string,
+  evaluation: SiteQualityEvaluation
+): string {
+  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim() || "";
+  const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "";
+  const sectionIds = Array.from(html.matchAll(/<section\b[^>]*\bid=["']([^"']+)["']/gi))
+    .map((m) => m[1])
+    .slice(0, 12);
+
+  const lines: string[] = [];
+  if (titleMatch) lines.push(`Title: ${titleMatch.slice(0, 100)}`);
+  if (h1Match) lines.push(`H1: ${h1Match.slice(0, 140)}`);
+  if (sectionIds.length > 0) lines.push(`Seções (#id): ${sectionIds.join(", ")}`);
+
+  for (const audit of evaluation.audits ?? []) {
+    const viols = audit.violations.map((v) => v.code).join(", ") || "nenhuma";
+    lines.push(
+      `Viewport ${audit.viewport}: ok=${audit.ok}, overflowHorizontal=${audit.hasHorizontalOverflow}, totalImages=${audit.totalImages}, brokenImages=${audit.brokenImages.length}, hasH1=${audit.hasH1}, violações=[${viols}]`
+    );
+  }
+
+  if (evaluation.violations.length > 0) {
+    lines.push(
+      `Violações pré-edição: ${evaluation.violations.map((v) => `${v.code}`).slice(0, 8).join(", ")}`
+    );
+  }
+
+  return lines.join("\n").slice(0, 2000);
+}
+
+function emitEvaluationStructuredLogs(
+  onStructuredLog: ((event: StructuredOpenCodeLog) => void) | undefined,
+  evaluation: SiteQualityEvaluation,
+  phaseLabel: string
+): void {
+  if (!onStructuredLog) return;
+  if (evaluation.detector) {
+    if (evaluation.detector.clean) {
+      emitGateStructuredLog(
+        onStructuredLog,
+        "impeccable",
+        "success",
+        `${phaseLabel}: detector Impeccable limpo (0 anti-patterns).`
+      );
+    } else {
+      emitGateStructuredLog(
+        onStructuredLog,
+        "impeccable",
+        "warn",
+        `${phaseLabel}: detector Impeccable apontou ${evaluation.detector.issuesCount} achado(s) (${evaluation.detector.issues.slice(0, 4).join(", ")}).`
+      );
+    }
+  }
+
+  const desktopAudit = evaluation.audits?.find((a) => a.viewport === "desktop");
+  const mobileAudit = evaluation.audits?.find((a) => a.viewport === "mobile");
+  const desktopOk = desktopAudit ? desktopAudit.ok : evaluation.geometryPassed;
+  const mobileOk = mobileAudit ? mobileAudit.ok : evaluation.geometryPassed;
+
+  if (evaluation.violations.length === 0 && evaluation.cssValid && evaluation.geometryPassed) {
+    emitGateStructuredLog(
+      onStructuredLog,
+      "qa",
+      "success",
+      `${phaseLabel}: check físico Desktop/Mobile e CSS aprovados.`
+    );
+  } else {
+    emitGateStructuredLog(
+      onStructuredLog,
+      "qa",
+      "warn",
+      `${phaseLabel}: Desktop=${desktopOk ? "OK" : "falhou"}, Mobile=${mobileOk ? "OK" : "falhou"}, CSS=${evaluation.cssValid ? "OK" : "inválido"} (${evaluation.violations.map((v) => v.code).slice(0, 5).join(", ")}).`
+    );
+  }
+}
+
+function createZeroOpenCodeRun(error?: string): OpenCodeRunResult {
+  return {
+    success: false,
+    generatedFiles: [],
+    stdout: "",
+    stderr: error || "",
+    durationMs: 0,
+    ...(error ? { error } : {}),
+  };
+}
+
 const STATIC_MIME_TYPES: Record<string, string> = {
+
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -803,6 +933,7 @@ export async function generateSiteWithAutoCorrection(
       bridge: opts.bridge,
       signal: opts.signal,
       onLog: opts.onLog,
+      onStructuredLog: opts.onStructuredLog,
     });
 
   let attempts = 1;
@@ -909,6 +1040,7 @@ export async function generateSiteWithAutoCorrection(
         signal: opts.signal,
       })
     );
+    emitEvaluationStructuredLogs(opts.onStructuredLog, evaluation, "Check inicial");
     evaluation = await maybeEvaluateLocalVision(evaluation);
 
     let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
@@ -942,6 +1074,12 @@ export async function generateSiteWithAutoCorrection(
       opts.onLog?.(
         `[Quality Gate] 🔧 Reparo cirúrgico ${repairCount}/${maxLoops} — ${evaluation.violations.length} violação(ões) (peso ${prevWeight}): ${evaluation.violations.map((v) => v.code).join(", ")}`
       );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "step",
+        `Iniciando reparo cirúrgico ${repairCount}/${maxLoops} (${evaluation.violations.length} violação(ões), peso ${prevWeight}).`
+      );
 
       // Nunca forçar nextMode="build" por falso negativo de skillActivated — sempre repair cirúrgico!
       const repairRun = await runOnce(
@@ -968,6 +1106,12 @@ export async function generateSiteWithAutoCorrection(
             opts.onLog?.(
               `[Quality Gate] ↩️ Repair falhou/expirou (${lastRepairError}). Melhor index.html restaurado no disco.`
             );
+            emitGateStructuredLog(
+              opts.onStructuredLog,
+              "qa",
+              "warn",
+              `Reparo falhou/expirou (${lastRepairError}); rollback para melhor snapshot aplicado.`
+            );
           }
         }
         break;
@@ -981,6 +1125,7 @@ export async function generateSiteWithAutoCorrection(
           signal: opts.signal,
         })
       );
+      emitEvaluationStructuredLogs(opts.onStructuredLog, nextEval, `Pós-reparo ${repairCount}`);
       nextEval = await maybeEvaluateLocalVision(nextEval);
 
       const nextWeight = computeViolationWeight(nextEval.violations);
@@ -1001,6 +1146,12 @@ export async function generateSiteWithAutoCorrection(
         rolledBack = true;
         opts.onLog?.(
           `[Quality Gate] ↩️ Rollback aplicado (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}). Melhor snapshot restaurado e loop encerrado.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Rollback aplicado (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} -> ${nextWeight}).`
         );
         break;
       }
@@ -1039,9 +1190,21 @@ export async function generateSiteWithAutoCorrection(
       opts.onLog?.(
         `[Quality Gate] ✅ Aprovado em ${attempts} execução(ões): check físico Desktop/Mobile${visionCritique ? (visionCritique.infraDegraded ? " (Vision degradada por infra)" : ` e Vision ${visionCritique.score}/100`) : ""} OK.`
       );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "success",
+        `Quality Gate aprovado em ${attempts} execução(ões) (Desktop/Mobile OK).`
+      );
     } else {
       opts.onLog?.(
         `[Quality Gate] ❌ Reprovado após ${attempts} execução(ões): ${evaluation.violations.map((v) => `[${v.code}] ${v.message}`).join(" | ")}`
+      );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "error",
+        `Quality Gate reprovou após ${attempts} execução(ões): ${evaluation.violations.map((v) => v.code).slice(0, 5).join(", ")}.`
       );
     }
 
@@ -1088,6 +1251,7 @@ export interface CorrectSiteQualityOptions {
   enableVisionCritique?: boolean;
   signal?: AbortSignal;
   onLog?: (line: string) => void;
+  onStructuredLog?: (event: StructuredOpenCodeLog) => void;
 }
 
 /**
@@ -1195,6 +1359,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       captureScreenshots: shouldRunVision,
       signal: opts.signal,
     });
+    emitEvaluationStructuredLogs(opts.onStructuredLog, evaluation, "Check pré-correção");
     let activeViolations = mergeViolations(evaluation.violations, externalDefects);
 
     let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
@@ -1219,6 +1384,12 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       opts.onLog?.(
         `[Quality Gate] 🔧 Correção ${attempts}/${maxLoops} — ${activeViolations.length} violação(ões) (peso ${prevWeight}): ${activeViolations.map((v) => v.code).join(", ")}`
       );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "step",
+        `Iniciando reparo cirúrgico ${attempts}/${maxLoops} (${activeViolations.length} violação(ões), peso ${prevWeight}).`
+      );
 
       const repairPrompt = buildQualityCorrectionPrompt(activeViolations, attempts, maxLoops);
 
@@ -1233,6 +1404,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         bridge: opts.bridge,
         signal: opts.signal,
         onLog: opts.onLog,
+        onStructuredLog: opts.onStructuredLog,
       });
 
       if (run.modelUsed && !totalUsage.model) totalUsage.model = run.modelUsed;
@@ -1252,6 +1424,12 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
             evaluation = bestEvaluation;
             activeViolations = bestViolations;
             rolledBack = true;
+            emitGateStructuredLog(
+              opts.onStructuredLog,
+              "qa",
+              "warn",
+              `Reparo falhou/expirou (${lastRepairError}); rollback aplicado.`
+            );
           }
         }
         break;
@@ -1263,6 +1441,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         captureScreenshots: shouldRunVision,
         signal: opts.signal,
       });
+      emitEvaluationStructuredLogs(opts.onStructuredLog, nextEval, `Pós-correção ${attempts}`);
       const nextViolations = nextEval.violations;
       const nextWeight = computeViolationWeight(nextViolations);
       const nextSig = violationSignature(nextViolations);
@@ -1283,6 +1462,12 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         rolledBack = true;
         opts.onLog?.(
           `[Quality Gate] ↩️ Rollback na correção (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}).`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Rollback na correção (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} -> ${nextWeight}).`
         );
         break;
       }
@@ -1339,9 +1524,21 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         niche: opts.niche,
       }).catch(() => false);
       opts.onLog?.(`[Quality Gate] ✅ Aprovado após ${attempts} correção(ões).`);
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "success",
+        `Quality Gate aprovado após ${attempts} correção(ões).`
+      );
     } else {
       opts.onLog?.(
         `[Quality Gate] ❌ Reprovado após ${attempts} correção(ões): ${activeViolations.map((v) => `[${v.code}] ${v.message}`).join(" | ")}`
+      );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "qa",
+        "error",
+        `Quality Gate reprovou após ${attempts} correção(ões): ${activeViolations.map((v) => v.code).slice(0, 5).join(", ")}.`
       );
     }
 
@@ -1365,6 +1562,396 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     };
   } finally {
     await fs.rm(snapshotPath, { force: true }).catch(() => {});
+    if (ownsSession) {
+      await browserSession.close();
+    }
+  }
+}
+
+export interface EditSiteWithImpeccableOptions {
+  workspaceDir: string;
+  leadName?: string;
+  niche?: string;
+  instruction: string;
+  command: PreviewEditCommand;
+  scope: PreviewEditScope;
+  includeVisualContext?: boolean;
+  modelSupportsVision?: boolean;
+  buildStage?: SiteBuildStage;
+  timeoutMs?: number;
+  bridge?: OpenCodeRunOptions["bridge"];
+  browserSession?: QaBrowserSession;
+  signal?: AbortSignal;
+  onLog?: (line: string) => void;
+  onStructuredLog?: (event: StructuredOpenCodeLog) => void;
+}
+
+export interface EditSiteWithImpeccableResult {
+  success: boolean;
+  attempts: number;
+  violations: QualityViolation[];
+  detector?: ImpeccableDetectResult;
+  run: OpenCodeRunResult;
+  usage?: OpenCodeTokenUsage & { model?: string };
+  localQaReport?: TripleQAReport;
+  rolledBack?: boolean;
+  hasValidHtml: boolean;
+  error?: string;
+}
+
+function decodeBase64Screenshot(raw: string): Buffer | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const commaIdx = trimmed.indexOf(",");
+  const b64 = trimmed.startsWith("data:") && commaIdx >= 0 ? trimmed.slice(commaIdx + 1) : trimmed;
+  try {
+    const buf = Buffer.from(b64, "base64");
+    return buf.byteLength > 0 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Executa uma edição cirúrgica em-place usando `/impeccable` com proteção completa:
+ * snapshot `beforeHtml`, contexto DOM + screenshots visuais opcionais, no máximo 1 passe
+ * de reparo físico pós-edição e rollback determinístico em caso de falha, regressão ou abortamento.
+ */
+export async function editSiteWithImpeccable(
+  opts: EditSiteWithImpeccableOptions
+): Promise<EditSiteWithImpeccableResult> {
+  const htmlPath = path.join(opts.workspaceDir, "index.html");
+  const buildStage: SiteBuildStage = opts.buildStage ?? "preview";
+
+  if (opts.signal?.aborted) {
+    return {
+      success: false,
+      attempts: 0,
+      violations: [],
+      run: makeAbortedOpenCodeRun(opts.signal.reason),
+      hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
+      error: "Edição abortada antes de iniciar.",
+    };
+  }
+
+  let beforeHtml: string;
+  try {
+    beforeHtml = await fs.readFile(htmlPath, "utf-8");
+  } catch {
+    return {
+      success: false,
+      attempts: 0,
+      violations: [{ code: "missing-index-html", message: "index.html não encontrado para edição." }],
+      run: createZeroOpenCodeRun("index.html não encontrado no workspace para edição."),
+      hasValidHtml: false,
+      error: "index.html não encontrado no workspace para edição.",
+    };
+  }
+
+  const beforeSha256 = crypto.createHash("sha256").update(beforeHtml, "utf-8").digest("hex");
+  const ownsSession = !opts.browserSession;
+  const browserSession = opts.browserSession ?? createQaBrowserSession();
+  const shouldCaptureVisual = opts.includeVisualContext === true && opts.modelSupportsVision === true;
+  const tempShotPaths: string[] = [];
+
+  const totalUsage: OpenCodeTokenUsage & { model?: string } = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    costUsd: 0,
+  };
+  const accumulateUsage = (r: OpenCodeRunResult) => {
+    if (r.modelUsed && !totalUsage.model) totalUsage.model = r.modelUsed;
+    if (!r.usage) return;
+    totalUsage.promptTokens += r.usage.promptTokens;
+    totalUsage.completionTokens += r.usage.completionTokens;
+    totalUsage.totalTokens += r.usage.totalTokens;
+    totalUsage.cachedTokens = (totalUsage.cachedTokens ?? 0) + (r.usage.cachedTokens ?? 0);
+    totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (r.usage.costUsd ?? 0);
+  };
+
+  const restoreBeforeHtml = async (): Promise<void> => {
+    await fs.writeFile(htmlPath, beforeHtml, "utf-8").catch(() => {});
+  };
+
+  try {
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "edit",
+      "step",
+      `Inspecionando estado atual da prévia antes da edição (${opts.command}, escopo ${opts.scope})...`
+    );
+
+    const beforeEval = await evaluateSiteQuality(opts.workspaceDir, {
+      buildStage,
+      browserSession,
+      captureScreenshots: shouldCaptureVisual,
+      signal: opts.signal,
+    });
+    const beforeWeight = computePhysicalViolationWeight(beforeEval);
+    const editDomContext = buildEditDomContextSummary(beforeHtml, beforeEval);
+
+    const editScreenshots: string[] = [];
+    if (shouldCaptureVisual && Array.isArray(beforeEval.audits)) {
+      if (opts.scope !== "mobile") {
+        const desktopShot = beforeEval.audits.find((a) => a.viewport === "desktop")?.screenshotBase64;
+        const buf = typeof desktopShot === "string" ? decodeBase64Screenshot(desktopShot) : null;
+        if (buf) {
+          const desktopRel = ".qa-edit-desktop.png";
+          const desktopAbs = path.join(opts.workspaceDir, desktopRel);
+          await fs.writeFile(desktopAbs, buf);
+          tempShotPaths.push(desktopAbs);
+          editScreenshots.push(desktopRel);
+        }
+      }
+      if (opts.scope !== "desktop") {
+        const mobileShot = beforeEval.audits.find((a) => a.viewport === "mobile")?.screenshotBase64;
+        const buf = typeof mobileShot === "string" ? decodeBase64Screenshot(mobileShot) : null;
+        if (buf) {
+          const mobileRel = ".qa-edit-mobile.png";
+          const mobileAbs = path.join(opts.workspaceDir, mobileRel);
+          await fs.writeFile(mobileAbs, buf);
+          tempShotPaths.push(mobileAbs);
+          editScreenshots.push(mobileRel);
+        }
+      }
+    }
+
+    if (opts.signal?.aborted) {
+      await restoreBeforeHtml();
+      return {
+        success: false,
+        attempts: 0,
+        violations: beforeEval.violations,
+        detector: beforeEval.detector,
+        run: makeAbortedOpenCodeRun(opts.signal.reason),
+        rolledBack: true,
+        hasValidHtml: true,
+        error: "Edição abortada antes de executar o OpenCode.",
+      };
+    }
+
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "edit",
+      "step",
+      `Executando edição cirúrgica (/impeccable) [${opts.command}] no OpenCode...`
+    );
+
+    const editRun = await runOpenCodeHeadless({
+      workspaceDir: opts.workspaceDir,
+      leadName: opts.leadName,
+      niche: opts.niche,
+      mode: "edit",
+      buildStage,
+      editCommand: opts.command,
+      editInstruction: opts.instruction,
+      editScope: opts.scope,
+      editDomContext,
+      ...(editScreenshots.length > 0 ? { editScreenshots } : {}),
+      timeoutMs: opts.timeoutMs,
+      bridge: opts.bridge,
+      signal: opts.signal,
+      onLog: opts.onLog,
+      onStructuredLog: opts.onStructuredLog,
+    });
+
+    let attempts = 1;
+    let lastRun: OpenCodeRunResult = editRun;
+    accumulateUsage(editRun);
+
+    if (opts.signal?.aborted || !editRun.success) {
+      await restoreBeforeHtml();
+      const errMsg = opts.signal?.aborted
+        ? "Edição cancelada pelo operador; versão anterior restaurada."
+        : editRun.error || "Falha ao executar edição cirúrgica no OpenCode.";
+      emitGateStructuredLog(opts.onStructuredLog, "edit", "warn", errMsg);
+      return {
+        success: false,
+        attempts,
+        violations: beforeEval.violations,
+        detector: beforeEval.detector,
+        run: opts.signal?.aborted && editRun.success ? makeAbortedOpenCodeRun(opts.signal.reason) : editRun,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        rolledBack: true,
+        hasValidHtml: true,
+        error: errMsg,
+      };
+    }
+
+    const afterHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+    if (!afterHtml) {
+      await restoreBeforeHtml();
+      const errMsg = "index.html foi removido durante a edição; versão anterior restaurada.";
+      emitGateStructuredLog(opts.onStructuredLog, "edit", "error", errMsg);
+      return {
+        success: false,
+        attempts,
+        violations: beforeEval.violations,
+        detector: beforeEval.detector,
+        run: lastRun,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        rolledBack: true,
+        hasValidHtml: true,
+        error: errMsg,
+      };
+    }
+
+    const afterSha256 = crypto.createHash("sha256").update(afterHtml, "utf-8").digest("hex");
+    if (afterSha256 === beforeSha256) {
+      const noChangeMsg = "O agente não alterou o index.html nesta instrução.";
+      emitGateStructuredLog(opts.onStructuredLog, "edit", "warn", noChangeMsg);
+      return {
+        success: false,
+        attempts,
+        violations: beforeEval.violations,
+        detector: beforeEval.detector,
+        run: lastRun,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        hasValidHtml: true,
+        error: noChangeMsg,
+      };
+    }
+
+    let postEval = await evaluateSiteQuality(opts.workspaceDir, {
+      buildStage,
+      browserSession,
+      captureScreenshots: false,
+      signal: opts.signal,
+    });
+    emitEvaluationStructuredLogs(opts.onStructuredLog, postEval, "Pós-edição");
+
+    const blockingPhysical = postEval.violations.filter(isPhysicalBlockingViolation);
+    if (blockingPhysical.length > 0 || !postEval.cssValid) {
+      const repairTargets: QualityViolation[] =
+        blockingPhysical.length > 0
+          ? blockingPhysical
+          : [
+              {
+                code: "css-invalid",
+                message: (postEval.cssErrors || []).join("; ") || "CSS inválido em index.html.",
+              },
+            ];
+
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "edit",
+        "step",
+        `Violação física detectada pós-edição (${repairTargets.map((v) => v.code).join(", ")}); tentando reparo cirúrgico 1/1...`
+      );
+      opts.onLog?.(
+        `[Edit Gate] 🔧 Reparo cirúrgico pós-edição (1/1): ${repairTargets.map((v) => v.code).join(", ")}`
+      );
+
+      const repairPrompt = [
+        buildQualityCorrectionPrompt(repairTargets, 1, 1),
+        "",
+        `IMPORTANTE: Preserve integralmente o ajuste recém-aplicado pelo operador (${opts.command}: ${opts.instruction}).`,
+      ].join("\n");
+
+      const repairRun = await runOpenCodeHeadless({
+        workspaceDir: opts.workspaceDir,
+        leadName: opts.leadName,
+        niche: opts.niche,
+        mode: "repair",
+        buildStage,
+        timeoutMs: opts.timeoutMs,
+        additionalPrompt: repairPrompt,
+        bridge: opts.bridge,
+        signal: opts.signal,
+        onLog: opts.onLog,
+        onStructuredLog: opts.onStructuredLog,
+      });
+
+      attempts += 1;
+      lastRun = repairRun;
+      accumulateUsage(repairRun);
+
+      if (opts.signal?.aborted || !repairRun.success) {
+        await restoreBeforeHtml();
+        const errMsg = opts.signal?.aborted
+          ? "Edição abortada durante reparo pós-edição; versão anterior restaurada."
+          : repairRun.error || "Reparo pós-edição falhou; versão anterior restaurada.";
+        emitGateStructuredLog(opts.onStructuredLog, "edit", "warn", errMsg);
+        return {
+          success: false,
+          attempts,
+          violations: postEval.violations,
+          detector: postEval.detector,
+          run: opts.signal?.aborted && repairRun.success ? makeAbortedOpenCodeRun(opts.signal.reason) : repairRun,
+          usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+          localQaReport: buildLocalReportFromEvaluation(postEval),
+          rolledBack: true,
+          hasValidHtml: true,
+          error: errMsg,
+        };
+      }
+
+      postEval = await evaluateSiteQuality(opts.workspaceDir, {
+        buildStage,
+        browserSession,
+        captureScreenshots: false,
+        signal: opts.signal,
+      });
+      emitEvaluationStructuredLogs(opts.onStructuredLog, postEval, "Pós-reparo da edição");
+    }
+
+    const hasFatalStructure =
+      !postEval.cssValid ||
+      postEval.violations.some((v) => v.code === "css-invalid" || v.code === "missing-index-html");
+    const postPhysicalWeight = computePhysicalViolationWeight(postEval);
+
+    if (hasFatalStructure || postPhysicalWeight > beforeWeight) {
+      await restoreBeforeHtml();
+      const reasonMsg = hasFatalStructure
+        ? `A edição deixou o HTML/CSS inválido (${(postEval.cssErrors || []).join("; ") || "estrutura inválida"}); versão anterior restaurada.`
+        : `A edição regrediu violações físicas (peso ${beforeWeight} → ${postPhysicalWeight}); versão anterior restaurada.`;
+      emitGateStructuredLog(opts.onStructuredLog, "edit", "warn", reasonMsg);
+      opts.onLog?.(`[Edit Gate] ↩️ Rollback automático: ${reasonMsg}`);
+
+      return {
+        success: false,
+        attempts,
+        violations: postEval.violations,
+        detector: postEval.detector,
+        run: lastRun,
+        usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+        localQaReport: buildLocalReportFromEvaluation(postEval),
+        rolledBack: true,
+        hasValidHtml: true,
+        error: reasonMsg,
+      };
+    }
+
+    await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
+      leadName: opts.leadName,
+      niche: opts.niche,
+    }).catch(() => false);
+
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "edit",
+      "success",
+      `Edição cirúrgica (${opts.command}) aprovada em ${attempts} execução(ões).`
+    );
+
+    const localQaReport = buildLocalReportFromEvaluation(postEval);
+
+    return {
+      success: true,
+      attempts,
+      violations: postEval.violations,
+      detector: postEval.detector,
+      run: lastRun,
+      usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
+      localQaReport,
+      hasValidHtml: true,
+    };
+  } finally {
+    for (const shotPath of tempShotPaths) {
+      await fs.rm(shotPath, { force: true }).catch(() => {});
+    }
     if (ownsSession) {
       await browserSession.close();
     }

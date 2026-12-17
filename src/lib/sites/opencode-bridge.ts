@@ -125,6 +125,15 @@ export interface OpenCodeBridgeSessionSummary {
   updatedAt: number;
 }
 
+export interface OpenCodeBridgeSwitchEvent {
+  sessionKey: string;
+  from: string;
+  to: string;
+  reason: string;
+  at: number;
+  failoverCount: number;
+}
+
 export interface ExecuteOpenCodeBridgeChatOptions {
   resolvedModelRef: string;
   signal?: AbortSignal;
@@ -133,14 +142,64 @@ export interface ExecuteOpenCodeBridgeChatOptions {
   taskProfile?: AiTaskProfile;
 }
 
+interface BridgeSwitchSubscription {
+  prefix: string;
+  listener: (event: OpenCodeBridgeSwitchEvent) => void;
+}
+
 const BRIDGE_SESSION_STATE = new Map<string, OpenCodeBridgeSessionSummary>();
+const BRIDGE_SWITCH_SUBSCRIPTIONS = new Set<BridgeSwitchSubscription>();
+const BRIDGE_INITIAL_CHOICE_EMITTED = new Set<string>();
 const BRIDGE_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+function isComboAutoFreeRef(modelRef: string): boolean {
+  const clean = (modelRef || "").trim();
+  if (!clean) return false;
+  if (isAutoFreeModelRef(clean)) return true;
+  const parsed = parseModelRef(clean);
+  return (
+    parsed.provider === "combo" &&
+    (isAutoFreeModelRef(parsed.model) || /^auto-free(?:-fast)?$/i.test(parsed.model.trim()))
+  );
+}
+
+/**
+ * Inscreve um listener para eventos de troca/seleção de modelo do Bridge IA
+ * cujo `sessionKey` corresponda exatamente a `jobIdPrefix` ou comece com `${jobIdPrefix}:`.
+ */
+export function subscribeOpenCodeBridgeSwitch(
+  jobIdPrefix: string,
+  listener: (event: OpenCodeBridgeSwitchEvent) => void,
+): () => void {
+  const prefix = (jobIdPrefix || "").trim();
+  if (!prefix) {
+    return () => {};
+  }
+  const sub: BridgeSwitchSubscription = { prefix, listener };
+  BRIDGE_SWITCH_SUBSCRIPTIONS.add(sub);
+  return () => {
+    BRIDGE_SWITCH_SUBSCRIPTIONS.delete(sub);
+  };
+}
+
+function notifyBridgeSwitchListeners(event: OpenCodeBridgeSwitchEvent): void {
+  for (const sub of Array.from(BRIDGE_SWITCH_SUBSCRIPTIONS)) {
+    if (event.sessionKey === sub.prefix || event.sessionKey.startsWith(`${sub.prefix}:`)) {
+      try {
+        sub.listener({ ...event });
+      } catch {
+        // Telemetria nunca deve interromper o fluxo do Bridge IA
+      }
+    }
+  }
+}
 
 function pruneExpiredBridgeSessions(): void {
   const now = Date.now();
   for (const [key, entry] of BRIDGE_SESSION_STATE.entries()) {
     if (now - entry.updatedAt > BRIDGE_SESSION_TTL_MS) {
       BRIDGE_SESSION_STATE.delete(key);
+      BRIDGE_INITIAL_CHOICE_EMITTED.delete(key);
     }
   }
 }
@@ -162,10 +221,13 @@ export function clearOpenCodeBridgeSession(sessionKey: string): void {
   const key = (sessionKey || "").trim();
   if (!key) return;
   BRIDGE_SESSION_STATE.delete(key);
+  BRIDGE_INITIAL_CHOICE_EMITTED.delete(key);
 }
 
 export function resetOpenCodeBridgeSessionsForTests(): void {
   BRIDGE_SESSION_STATE.clear();
+  BRIDGE_SWITCH_SUBSCRIPTIONS.clear();
+  BRIDGE_INITIAL_CHOICE_EMITTED.clear();
 }
 
 const RESET_HOOKS_SYM = Symbol.for("painel_sdr.ai_cooldown_reset_hooks");
@@ -357,7 +419,7 @@ async function expandResolvedModelSteps(
   let rawSteps: string[];
 
   if (parsed.provider === "combo") {
-    if (isAutoFreeModelRef(parsed.model)) {
+    if (isComboAutoFreeRef(resolvedModelRef)) {
       rawSteps = await expandAutoFreeModelRef(
         resolvedModelRef,
         keys,
@@ -370,7 +432,7 @@ async function expandResolvedModelSteps(
       rawSteps = [];
       for (const step of comboSteps) {
         const stepParsed = parseModelRef(step);
-        if (stepParsed.provider === "combo" && isAutoFreeModelRef(stepParsed.model)) {
+        if (stepParsed.provider === "combo" && isComboAutoFreeRef(step)) {
           rawSteps.push(
             ...(await expandAutoFreeModelRef(step, keys, requireTools, requireVision, taskProfile)),
           );
@@ -386,7 +448,7 @@ async function expandResolvedModelSteps(
   if (
     allowFreeEmergencyFallback &&
     isFreeModelRef(resolvedModelRef, keys.aiCombos) &&
-    !(parsed.provider === "combo" && isAutoFreeModelRef(parsed.model))
+    !(parsed.provider === "combo" && isComboAutoFreeRef(resolvedModelRef))
   ) {
     const emergencySteps = await expandAutoFreeModelRef(
       AUTO_FREE_MODEL_REF,
@@ -1161,18 +1223,55 @@ export async function executeOpenCodeBridgeChat(
       updatedAt: now,
     };
     const prevRef = current.activeModelRef;
+    const isAutoFreeRequest = isComboAutoFreeRef(current.requestedModelRef);
+
     if (prevRef && prevRef.toLowerCase() !== chosenRef.toLowerCase()) {
-      current.failoverCount += 1;
-      current.switches.push({
-        from: prevRef,
-        to: chosenRef,
-        reason: switchReason || "Failover automático entre modelos gratuitos",
-        at: now,
-      });
-      if (current.switches.length > 20) {
-        current.switches.splice(0, current.switches.length - 20);
+      if (isComboAutoFreeRef(prevRef)) {
+        if (isAutoFreeRequest && !BRIDGE_INITIAL_CHOICE_EMITTED.has(sessionKey)) {
+          BRIDGE_INITIAL_CHOICE_EMITTED.add(sessionKey);
+          notifyBridgeSwitchListeners({
+            sessionKey,
+            from: current.requestedModelRef,
+            to: chosenRef,
+            reason: "Seleção inicial automática (auto-free)",
+            at: now,
+            failoverCount: current.failoverCount,
+          });
+        }
+      } else {
+        current.failoverCount += 1;
+        const reason = switchReason || "Failover automático entre modelos gratuitos";
+        current.switches.push({
+          from: prevRef,
+          to: chosenRef,
+          reason,
+          at: now,
+        });
+        if (current.switches.length > 20) {
+          current.switches.splice(0, current.switches.length - 20);
+        }
+        BRIDGE_INITIAL_CHOICE_EMITTED.add(sessionKey);
+        notifyBridgeSwitchListeners({
+          sessionKey,
+          from: prevRef,
+          to: chosenRef,
+          reason,
+          at: now,
+          failoverCount: current.failoverCount,
+        });
       }
+    } else if (isAutoFreeRequest && !BRIDGE_INITIAL_CHOICE_EMITTED.has(sessionKey)) {
+      BRIDGE_INITIAL_CHOICE_EMITTED.add(sessionKey);
+      notifyBridgeSwitchListeners({
+        sessionKey,
+        from: current.requestedModelRef,
+        to: chosenRef,
+        reason: "Seleção inicial automática (auto-free)",
+        at: now,
+        failoverCount: current.failoverCount,
+      });
     }
+
     current.activeModelRef = chosenRef;
     current.updatedAt = now;
     BRIDGE_SESSION_STATE.set(sessionKey, current);

@@ -1394,4 +1394,239 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
       });
     });
   });
+
+  it("no Hub exibe snippet de log ao vivo, badge Ajuste /impeccable e abre gaveta direto na aba Logs ao vivo", async () => {
+    const activeEditItem: PreviewListItem = {
+      ...samplePreviewItem,
+      id: 201,
+      nomeNegocio: "Studio Aurora",
+      previaStatus: "EXECUTANDO_OPENCODE",
+      activeMode: "edit",
+      liveModelUsed: "gemini-2.5-pro",
+      liveLogLast: {
+        ts: "2026-12-16T21:10:05Z",
+        source: "impeccable",
+        level: "step",
+        message: "Aplicando /polish no hero desktop",
+      },
+      versionsCount: 2,
+    };
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/201") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            id: 201,
+            nomeNegocio: "Studio Aurora",
+            previaStatus: "EXECUTANDO_OPENCODE",
+            activeMode: "edit",
+            modelUsed: "openrouter:anthropic/claude-sonnet-4",
+            liveModelUsed: "gemini-2.5-pro",
+            lastEditRequest: {
+              command: "polish",
+              scope: "both",
+              instruction: "Melhorar espaçamento dos cards",
+              requestedAt: "2026-12-16T21:10:00Z",
+            },
+            liveLogs: [
+              {
+                seq: 1,
+                ts: "2026-12-16T21:10:01Z",
+                source: "pipeline",
+                level: "info",
+                message: "Iniciando edição cirúrgica",
+              },
+              {
+                seq: 2,
+                ts: "2026-12-16T21:10:03Z",
+                source: "opencode",
+                level: "tool",
+                message: "Lendo src/index.html",
+              },
+              {
+                seq: 3,
+                ts: "2026-12-16T21:10:05Z",
+                source: "impeccable",
+                level: "warn",
+                message: "Contraste limítrofe ajustado no botão primário",
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [activeEditItem],
+        total: 1,
+        counts: { all: 1, active: 1, ready: 0, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+
+    expect(await screen.findByText(/Ajuste \/impeccable/i)).toBeInTheDocument();
+    expect(screen.getByText(/Aplicando \/polish no hero desktop/i)).toBeInTheDocument();
+    expect(screen.getAllByText("gemini-2.5-pro").length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Logs ao vivo$/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    const logsToggleBtn = await drawer.findByRole("button", { name: /Logs ao vivo \(3\)/i });
+    expect(logsToggleBtn).toHaveAttribute("aria-pressed", "true");
+    expect(drawer.getByText("Failover ativo")).toBeInTheDocument();
+    expect(drawer.getByText("Lendo src/index.html")).toBeInTheDocument();
+    expect(
+      drawer.getByText("Contraste limítrofe ajustado no botão primário"),
+    ).toBeInTheDocument();
+
+    // Filtro Alertas mostra apenas warn/error
+    fireEvent.click(drawer.getByRole("button", { name: /Alertas \(1\)/i }));
+    expect(drawer.queryByText("Lendo src/index.html")).not.toBeInTheDocument();
+    expect(
+      drawer.getByText("Contraste limítrofe ajustado no botão primário"),
+    ).toBeInTheDocument();
+
+    // Alterna para Prévia e exibe faixa superior fina com Ver logs ao vivo
+    fireEvent.click(drawer.getByRole("button", { name: /^Prévia$/i }));
+    expect(await drawer.findByTitle("Prévia de Studio Aurora")).toBeInTheDocument();
+    expect(drawer.getByRole("button", { name: /Ver logs ao vivo/i })).toBeInTheDocument();
+  });
+
+  it("na Gaveta permite editar site com IA (/impeccable) e restaurar versão anterior (rollback em 2 cliques)", async () => {
+    const postPayloads: Array<Record<string, unknown>> = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/42" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+        postPayloads.push(parsed);
+        if (parsed.action === "edit") {
+          return Response.json({
+            ok: true,
+            action: "edit",
+            leadId: 42,
+            runId: "edit-run-1",
+            previaStatus: "EXECUTANDO_OPENCODE",
+            message: "Ajuste enfileirado.",
+          });
+        }
+        return Response.json({
+          ok: true,
+          action: "rollback",
+          leadId: 42,
+          versionId: "v-1",
+          targetUrl: "https://clinica-sorriso-42-v1.vercel.app",
+          trackedUrl: "https://previas.agencia.com.br/p/tok-42",
+          qaScore: 91,
+          message: "Versão v1 restaurada.",
+        });
+      }
+      if (url === "/api/sites/previews/42") {
+        return Response.json({
+          ok: true,
+          preview: {
+            ...samplePreviewDetail,
+            lastEditError: "Timeout no deploy da tentativa anterior",
+            liveLogs: [
+              {
+                seq: 1,
+                ts: "2026-12-16T20:00:00Z",
+                source: "qa",
+                level: "success",
+                message: "Check físico aprovado com 88/100",
+              },
+            ],
+            versions: [
+              {
+                versionId: "v-1",
+                createdAt: "2026-12-16T19:00:00Z",
+                label: "Versão 1 (Original)",
+                archivePath: "sites/42/v1.zip",
+                targetUrl: "https://clinica-sorriso-42-v1.vercel.app",
+                deploymentId: "dpl_1",
+                qaScore: 91,
+                modelUsed: "openrouter:anthropic/claude-sonnet-4",
+                command: "polish",
+                instruction: "Refinar espaçamento inicial",
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [samplePreviewItem],
+        total: 1,
+        counts: { all: 1, active: 0, ready: 1, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Visualizar/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    // Exibe alerta discreto de lastEditError confirmando que versão anterior ficou no ar
+    expect(
+      await drawer.findByText(/A versão anterior do site permaneceu no ar/i),
+    ).toBeInTheDocument();
+    expect(drawer.getByText(/Timeout no deploy da tentativa anterior/i)).toBeInTheDocument();
+
+    // Botão começa desabilitado em "Livre" sem texto
+    const applyBtn = drawer.getByRole("button", { name: /Aplicar ajuste com IA/i });
+    expect(applyBtn).toBeDisabled();
+
+    // Seleciona /polish, mobile, preenche instrução e escolhe modelo
+    fireEvent.click(drawer.getByRole("button", { name: "/polish" }));
+    const scopeGroup = drawer.getByRole("group", { name: "Escopo da alteração" });
+    fireEvent.click(within(scopeGroup).getByRole("button", { name: "Mobile" }));
+    fireEvent.change(drawer.getByLabelText(/Instrução cirúrgica/i), {
+      target: { value: "Ajustar padding do header no celular" },
+    });
+    expect(drawer.getByText("36/1500")).toBeInTheDocument();
+
+    fireEvent.change(drawer.getByLabelText(/Modelo para este ajuste/i), {
+      target: { value: "gemini-2.5-pro" },
+    });
+    expect(applyBtn).not.toBeDisabled();
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      const editPayload = postPayloads.find((p) => p.action === "edit");
+      expect(editPayload).toEqual({
+        action: "edit",
+        instruction: "Ajustar padding do header no celular",
+        command: "polish",
+        scope: "mobile",
+        includeVisualContext: true,
+        overrideModel: "gemini-2.5-pro",
+      });
+    });
+
+    // Versões anteriores + rollback em 2 cliques
+    expect(drawer.getByText("Versões anteriores (1)")).toBeInTheDocument();
+    expect(drawer.getByText("Versão 1 (Original)")).toBeInTheDocument();
+
+    fireEvent.click(drawer.getByRole("button", { name: /^Restaurar$/i }));
+    fireEvent.click(drawer.getByRole("button", { name: /^Confirmar$/i }));
+
+    await waitFor(() => {
+      const rollbackPayload = postPayloads.find((p) => p.action === "rollback");
+      expect(rollbackPayload).toEqual({
+        action: "rollback",
+        versionId: "v-1",
+      });
+    });
+  });
 });

@@ -135,9 +135,17 @@ export const DEPLOY_BLOCKED_FILENAMES = new Set([
   "design.md",
   "brand-identity.json",
   "qa-correcao.txt",
+  ".qa-edit-desktop.png",
+  ".qa-edit-mobile.png",
 ]);
 
-export const DEPLOY_BLOCKED_DIRS = new Set(["node_modules", "contact-sheets"]);
+export const DEPLOY_BLOCKED_DIRS = new Set([
+  "node_modules",
+  "contact-sheets",
+  ".impeccable",
+  ".opencode",
+  ".git",
+]);
 
 const UPLOAD_CONCURRENCY = 4;
 const VERCEL_DOWNLOAD_CONCURRENCY = 4;
@@ -152,18 +160,23 @@ export function isAllowedDeployRelativePath(
   relPath: string,
   opts?: { excludeVercelJson?: boolean }
 ): boolean {
-  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const normalized = relPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
   if (!normalized || normalized.includes("\0")) return false;
   const segments = normalized.split("/");
-  if (segments.some((s) => !s || s === "." || s === ".." || s.startsWith("."))) {
+  if (
+    segments.some((s) => {
+      const trimmed = s.trim();
+      return !trimmed || trimmed === "." || trimmed === ".." || trimmed.startsWith(".");
+    })
+  ) {
     return false;
   }
   for (let i = 0; i < segments.length - 1; i++) {
-    if (DEPLOY_BLOCKED_DIRS.has(segments[i].toLowerCase())) {
+    if (DEPLOY_BLOCKED_DIRS.has(segments[i].trim().toLowerCase())) {
       return false;
     }
   }
-  const fileName = segments[segments.length - 1].toLowerCase();
+  const fileName = segments[segments.length - 1].trim().toLowerCase();
   if (DEPLOY_BLOCKED_FILENAMES.has(fileName)) {
     return false;
   }
@@ -210,12 +223,17 @@ async function listAllowedWorkspaceFiles(
   const entries = await fs.readdir(dir, { withFileTypes: true });
 
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
     const fullPath = path.join(dir, entry.name);
     const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
-    const lowerName = entry.name.toLowerCase();
+    const trimmedName = entry.name.trim();
+    const lowerName = trimmedName.toLowerCase();
 
     if (
-      entry.name.startsWith(".") ||
+      !trimmedName ||
+      trimmedName.startsWith(".") ||
       DEPLOY_BLOCKED_DIRS.has(lowerName) ||
       DEPLOY_BLOCKED_FILENAMES.has(lowerName)
     ) {
@@ -310,7 +328,7 @@ export async function collectFilesForDeploy(
   const referenceChunks: string[] = [];
 
   for (const item of rawFiles) {
-    if (excludeVercelJson && path.basename(item.relPath).toLowerCase() === "vercel.json") {
+    if (!isAllowedDeployRelativePath(item.relPath, { excludeVercelJson })) {
       continue;
     }
     if (!item.isBinary) {
@@ -326,7 +344,7 @@ export async function collectFilesForDeploy(
   const collected: CollectedFileEntry[] = [];
 
   for (const item of rawFiles) {
-    if (excludeVercelJson && path.basename(item.relPath).toLowerCase() === "vercel.json") {
+    if (!isAllowedDeployRelativePath(item.relPath, { excludeVercelJson })) {
       continue;
     }
     if (item.relPath.startsWith("fotos/") && referenceCorpus) {

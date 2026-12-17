@@ -42,6 +42,7 @@ import {
   isCreditExhaustedOnKeyError,
   isModelLevelFatalError,
   isModelQuarantined,
+  isModelUnavailable,
   isProviderUnreachable,
   markKeyFreeOnly,
   markProviderUnreachable,
@@ -225,6 +226,14 @@ export function applyReasoning(
   if (provider === "gemini") {
     // Gemini usa thinkingBudget no generationConfig (tratado à parte nas funções
     // Gemini). Aqui é no-op — o Gemini lê opts.reasoningMode direto.
+    return;
+  }
+  if (provider === "nvidia") {
+    // NVIDIA NIM (Nemotron / Qwen / GLM) suporta chat_template_kwargs.enable_thinking=false
+    // para evitar que modelos híbridos queimem max_tokens curtos em raciocínio oculto no modo 0.
+    if (mode === 0) {
+      body.chat_template_kwargs = { enable_thinking: false };
+    }
     return;
   }
   // OpenAI-compatible (openrouter + gateway): ramos por família de modelo.
@@ -672,8 +681,9 @@ function resolveEmptyReasoningRescueTokens(
   if (!emptyOut) return null;
 
   const reasoningTokens = Number(json?.usage?.completion_tokens_details?.reasoning_tokens);
+  const rawReasoningText = String(msg0.reasoning_content || msg0.reasoning || "").trim();
   const finishReason = String(json?.choices?.[0]?.finish_reason || "").toLowerCase();
-  const hasReasoning = Number.isFinite(reasoningTokens) && reasoningTokens > 0;
+  const hasReasoning = (Number.isFinite(reasoningTokens) && reasoningTokens > 0) || rawReasoningText.length > 0;
   const truncatedByLength = finishReason === "length";
   if (!hasReasoning && !truncatedByLength) {
     return null;
@@ -714,8 +724,9 @@ function buildEmptyReasoningRescueBody(
   };
   delete rescueBody.thinking;
   delete rescueBody.reasoning;
+  delete rescueBody.chat_template_kwargs;
   applyReasoning(rescueBody, 0, provider, model);
-  if (!rescueBody.reasoning && !rescueBody.thinking && !/claude|anthropic/i.test(model || "")) {
+  if (!rescueBody.reasoning && !rescueBody.thinking && !rescueBody.chat_template_kwargs && !/claude|anthropic/i.test(model || "")) {
     rescueBody.reasoning = { effort: "minimal" };
   }
   return rescueBody;
@@ -864,7 +875,15 @@ export async function nvidiaChatWithFailover(
       clearEndpointCooldown(coolId);
       return withAccumulatedUsage(usable, accumulatedUsage, "nvidia", model);
     } catch (err) {
-      if (opts.signal?.aborted) throw attachAiUsage(opts.signal.reason ?? err, accumulatedUsage);
+      if (opts.signal?.aborted) {
+        if (isTimeoutAbortReason(opts.signal, err) && model) {
+          recordModelFailure("nvidia", model, {
+            isTimeout: true,
+            message: String((opts.signal.reason as { message?: unknown })?.message || (err as Error)?.message || "Timeout"),
+          });
+        }
+        throw attachAiUsage(opts.signal.reason ?? err, accumulatedUsage);
+      }
       lastErr = err;
       if (err instanceof AiEmptyResponseError) {
         accumulatedUsage = addAiUsage(accumulatedUsage, err.usage);
@@ -1066,7 +1085,15 @@ export async function openRouterChatWithFailover(
       clearEndpointCooldown(coolId);
       return withAccumulatedUsage(usable, accumulatedUsage, "openrouter", model);
     } catch (err) {
-      if (opts.signal?.aborted) throw attachAiUsage(opts.signal.reason ?? err, accumulatedUsage);
+      if (opts.signal?.aborted) {
+        if (isTimeoutAbortReason(opts.signal, err) && model) {
+          recordModelFailure("openrouter", model, {
+            isTimeout: true,
+            message: String((opts.signal.reason as { message?: unknown })?.message || (err as Error)?.message || "Timeout"),
+          });
+        }
+        throw attachAiUsage(opts.signal.reason ?? err, accumulatedUsage);
+      }
       lastErr = err;
       if (err instanceof AiEmptyResponseError) {
         accumulatedUsage = addAiUsage(accumulatedUsage, err.usage);
@@ -1460,6 +1487,61 @@ function isGeminiNetworkUnreachableError(err: unknown): boolean {
   );
 }
 
+function isTimeoutAbortReason(signal: AbortSignal | undefined, err: unknown): boolean {
+  const reason = signal?.reason as { name?: unknown; message?: unknown } | undefined;
+  if (String(reason?.name || "") === "TimeoutError") return true;
+  if (String((err as { name?: unknown } | null)?.name || "") === "TimeoutError") return true;
+  const msg = String(reason?.message || (err as { message?: unknown } | null)?.message || "");
+  return /timeout|timed out|deadline/i.test(msg);
+}
+
+function hasReasoningPayloadFields(body: Record<string, unknown>): boolean {
+  return Boolean(body.chat_template_kwargs || body.reasoning || body.thinking);
+}
+
+function stripReasoningPayloadFields(body: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...body };
+  delete next.chat_template_kwargs;
+  delete next.reasoning;
+  delete next.thinking;
+  return next;
+}
+
+function isReasoningParamUnsupportedError(err: unknown, body: Record<string, unknown>): boolean {
+  if (!hasReasoningPayloadFields(body)) return false;
+  if (err instanceof ProviderHttpError && err.status !== 400 && err.status !== 422) return false;
+  const msg = String((err as { message?: unknown } | null)?.message || err || "");
+  return /chat_template_kwargs|enable_thinking|reason|thinking|extra_forbidden|unrecognized|unknown field/i.test(msg);
+}
+
+async function executeTextChatWithDegradation<T>(
+  body: Record<string, unknown>,
+  messages: Array<Record<string, unknown>>,
+  prepared: { prompt: string; useJsonResponseFormat: boolean },
+  runPost: (payload: Record<string, unknown>) => Promise<T>,
+): Promise<T> {
+  try {
+    return await runPost(body);
+  } catch (err) {
+    if (prepared.useJsonResponseFormat && isJsonFormatUnsupportedError(err)) {
+      const fallbackBody = { ...body };
+      delete fallbackBody.response_format;
+      fallbackBody.messages = [
+        ...messages.slice(0, -1),
+        {
+          role: "user",
+          content: `${prepared.prompt}\n\nIMPORTANTE: Responda EXCLUSIVAMENTE com um JSON válido puro, sem markdown (\`\`\`) e sem texto adicional.`,
+        },
+      ];
+      return await runPost(fallbackBody);
+    }
+    if (isReasoningParamUnsupportedError(err, body)) {
+      return await runPost(stripReasoningPayloadFields(body));
+    }
+    throw err;
+  }
+}
+
 function isJsonFormatUnsupportedError(err: unknown): boolean {
   if (!(err instanceof ProviderHttpError)) return false;
   if (err.status !== 400 && err.status !== 422) return false;
@@ -1505,6 +1587,7 @@ function prepareJsonAwarePrompts(opts: {
  */
 function isAccountLevelError(err: unknown): boolean {
   if (err instanceof AiEmptyResponseError) return true;
+  if ((err as { name?: unknown } | null)?.name === "TimeoutError") return true;
   if (isDeadModelError(err) || isGeminiNetworkUnreachableError(err)) return true;
   if (err instanceof ProviderHttpError) {
     if (isFailoverableStatus(err.status, err.message)) return true;
@@ -1626,7 +1709,10 @@ async function buildLadder(
 
   // 4. Rede de segurança NVIDIA Free Endpoint (caso catálogo dinâmico estivesse frio)
   if (hasNvidia && !ladder.some((r) => r !== requestedRef && providerOf(r) === "nvidia")) {
-    push("nvidia:nvidia/nemotron-3.5-lightning-30b-a3b", true);
+    const nvidiaSafetyNet = !isModelUnavailable("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+      ? "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"
+      : "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b";
+    push(nvidiaSafetyNet, true);
   }
 
   // 5. Última rede de segurança OpenRouter (somente se não sabemos que todas as chaves são 100% sem crédito)
@@ -1808,34 +1894,13 @@ async function generateTextSingle(rawOpts: GenerateTextOpts): Promise<GenerateTe
     if (prepared.useJsonResponseFormat) body.response_format = { type: "json_object" };
     applyReasoning(body, resolveReasoningMode(opts.reasoningMode, opts.thinkingBudget), provider, model);
 
-    let json: OpenRouterResponse;
-    try {
-      json = await openRouterChatWithFailover(body, {
+    const json: OpenRouterResponse = await executeTextChatWithDegradation(body, messages, prepared, (payload) =>
+      openRouterChatWithFailover(payload, {
         openrouterApiKey: opts.openrouterApiKey,
         openrouterKeys: opts.openrouterKeys,
         signal: opts.signal,
-      });
-    } catch (err) {
-      // Degradação automática se o modelo :free recusar response_format json_object com HTTP 400
-      if (prepared.useJsonResponseFormat && isJsonFormatUnsupportedError(err)) {
-        const fallbackBody = { ...body };
-        delete fallbackBody.response_format;
-        fallbackBody.messages = [
-          ...messages.slice(0, -1),
-          {
-            role: "user",
-            content: `${prepared.prompt}\n\nIMPORTANTE: Responda EXCLUSIVAMENTE com um JSON válido puro, sem markdown (\`\`\`) e sem texto adicional.`,
-          },
-        ];
-        json = await openRouterChatWithFailover(fallbackBody, {
-          openrouterApiKey: opts.openrouterApiKey,
-          openrouterKeys: opts.openrouterKeys,
-          signal: opts.signal,
-        });
-      } else {
-        throw err;
-      }
-    }
+      }),
+    );
     const text = String(json?.choices?.[0]?.message?.content || "").trim();
     return { text, usage: openRouterUsage(json, provider, model), provider, modelUsed: model, model, didFallback: false };
   }
@@ -1860,35 +1925,14 @@ async function generateTextSingle(rawOpts: GenerateTextOpts): Promise<GenerateTe
     if (prepared.useJsonResponseFormat) body.response_format = { type: "json_object" };
     applyReasoning(body, resolveReasoningMode(opts.reasoningMode, opts.thinkingBudget), provider, model);
 
-    let json: any;
-    try {
-      json = await gatewayChatWithFailover(
+    const json = await executeTextChatWithDegradation(body, messages, prepared, (payload) =>
+      gatewayChatWithFailover(
         model,
-        body,
-        { baseUrl: creds.baseUrl, apiKey: creds.apiKey, endpointId: creds.endpointId },
+        payload,
+        { baseUrl: creds.baseUrl!, apiKey: creds.apiKey, endpointId: creds.endpointId },
         { signal: opts.signal },
-      );
-    } catch (err) {
-      if (prepared.useJsonResponseFormat && isJsonFormatUnsupportedError(err)) {
-        const fallbackBody = { ...body };
-        delete fallbackBody.response_format;
-        fallbackBody.messages = [
-          ...messages.slice(0, -1),
-          {
-            role: "user",
-            content: `${prepared.prompt}\n\nIMPORTANTE: Responda EXCLUSIVAMENTE com um JSON válido puro, sem markdown (\`\`\`) e sem texto adicional.`,
-          },
-        ];
-        json = await gatewayChatWithFailover(
-          model,
-          fallbackBody,
-          { baseUrl: creds.baseUrl, apiKey: creds.apiKey, endpointId: creds.endpointId },
-          { signal: opts.signal },
-        );
-      } else {
-        throw err;
-      }
-    }
+      ),
+    );
     const text = String(json?.choices?.[0]?.message?.content || "").trim();
     return { text, usage: openRouterUsage(json, provider, model), provider, modelUsed: model, model, didFallback: false };
   }
@@ -1909,33 +1953,13 @@ async function generateTextSingle(rawOpts: GenerateTextOpts): Promise<GenerateTe
     if (prepared.useJsonResponseFormat) body.response_format = { type: "json_object" };
     applyReasoning(body, resolveReasoningMode(opts.reasoningMode, opts.thinkingBudget), provider, model);
 
-    let json: any;
-    try {
-      json = await nvidiaChatWithFailover(body, {
+    const json = await executeTextChatWithDegradation(body, messages, prepared, (payload) =>
+      nvidiaChatWithFailover(payload, {
         nvidiaApiKey: opts.nvidiaApiKey,
         nvidiaAccounts: opts.nvidiaAccounts,
         signal: opts.signal,
-      });
-    } catch (err) {
-      if (prepared.useJsonResponseFormat && isJsonFormatUnsupportedError(err)) {
-        const fallbackBody = { ...body };
-        delete fallbackBody.response_format;
-        fallbackBody.messages = [
-          ...messages.slice(0, -1),
-          {
-            role: "user",
-            content: `${prepared.prompt}\n\nIMPORTANTE: Responda EXCLUSIVAMENTE com um JSON válido puro, sem markdown (\`\`\`) e sem texto adicional.`,
-          },
-        ];
-        json = await nvidiaChatWithFailover(fallbackBody, {
-          nvidiaApiKey: opts.nvidiaApiKey,
-          nvidiaAccounts: opts.nvidiaAccounts,
-          signal: opts.signal,
-        });
-      } else {
-        throw err;
-      }
-    }
+      }),
+    );
     const text = String(json?.choices?.[0]?.message?.content || "").trim();
     return { text, usage: openRouterUsage(json, provider, model), provider, modelUsed: model, model, didFallback: false };
   }
@@ -2019,15 +2043,30 @@ async function generateTextSingle(rawOpts: GenerateTextOpts): Promise<GenerateTe
 export async function generateText(rawOpts: GenerateTextOpts): Promise<GenerateTextResult> {
   const opts = normalizeGenerateTextOpts(rawOpts);
   if (opts.noGatewayFallback) return generateTextSingle(opts);
+  const effectiveProfile: AiTaskProfile =
+    opts.taskProfile ||
+    (opts.maxOutputTokens != null && opts.maxOutputTokens <= 150 ? "fast" : "general");
+  const primaryController = effectiveProfile === "fast" ? new AbortController() : null;
+  const primarySignal = primaryController
+    ? (opts.signal ? AbortSignal.any([opts.signal, primaryController.signal]) : primaryController.signal)
+    : opts.signal;
   try {
-    return await generateTextSingle(opts);
+    const primaryTimer = primaryController
+      ? setTimeout(
+          () => primaryController.abort(new DOMException("Fast primary timeout após 11000ms", "TimeoutError")),
+          11_000,
+        )
+      : null;
+    primaryTimer?.unref?.();
+    try {
+      return await generateTextSingle({ ...opts, signal: primarySignal });
+    } finally {
+      if (primaryTimer) clearTimeout(primaryTimer);
+    }
   } catch (err) {
     let lastErr: unknown = err;
     let accumulatedUsage = aiUsageFromError(err) || emptyUsage();
-    if (!isAccountLevelError(err)) throw err;
-    const effectiveProfile: AiTaskProfile =
-      opts.taskProfile ||
-      (opts.maxOutputTokens != null && opts.maxOutputTokens <= 150 ? "fast" : "general");
+    if (opts.signal?.aborted || !isAccountLevelError(err)) throw err;
     const keys = await ladderKeys(opts);
     const ladder = await buildLadder(opts.modelRef, keys, {
       profile: effectiveProfile,
@@ -2198,14 +2237,22 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
     requireJson: false,
     allowLiveDiscovery: opts.allowLiveDiscovery,
   };
+  const turn1Controller =
+    !opts.noGatewayFallback && opts.taskProfile !== "site_builder"
+      ? new AbortController()
+      : null;
+  const effectiveInitialSignal = turn1Controller
+    ? (opts.signal ? AbortSignal.any([opts.signal, turn1Controller.signal]) : turn1Controller.signal)
+    : opts.signal;
+
   let inner: AiChatSession;
   let initialRungIndex = 0;
   let resolvedKeys: LadderKeys | null = null;
   let resolvedLadder: string[] | null = null;
   try {
-    inner = await startAiChatSingle(opts);
+    inner = await startAiChatSingle({ ...opts, signal: effectiveInitialSignal });
   } catch (err) {
-    if (opts.noGatewayFallback || !isAccountLevelError(err)) throw err;
+    if (opts.noGatewayFallback || opts.signal?.aborted || !isAccountLevelError(err)) throw err;
     resolvedKeys = await ladderKeys(opts);
     resolvedLadder = await buildLadder(opts.modelRef, resolvedKeys, ladderConfig);
     let lastErr: unknown = err;
@@ -2249,14 +2296,26 @@ export async function startAiChat(opts: StartAiChatOpts): Promise<AiChatSession>
       if (migrated) return migrated.sendUser(text);
       let accumulatedUsage = emptyUsage();
       try {
-        const r = await inner.sendUser(text);
-        successfulTurns++;
-        return r;
+        const useTurn1Timeout = Boolean(turn1Controller && successfulTurns === 0 && initialRungIndex === 0);
+        const turn1Timer = useTurn1Timeout
+          ? setTimeout(
+              () => turn1Controller!.abort(new DOMException("Turn 1 timeout após 22000ms", "TimeoutError")),
+              22_000,
+            )
+          : null;
+        turn1Timer?.unref?.();
+        try {
+          const r = await inner.sendUser(text);
+          successfulTurns++;
+          return r;
+        } finally {
+          if (turn1Timer) clearTimeout(turn1Timer);
+        }
       } catch (err) {
         let lastErr: unknown = err;
         const initialUsage = aiUsageFromError(err);
         if (initialUsage) accumulatedUsage = addAiUsage(accumulatedUsage, initialUsage);
-        if (successfulTurns > 0 || !isAccountLevelError(err)) throw err;
+        if (successfulTurns > 0 || opts.signal?.aborted || !isAccountLevelError(err)) throw err;
         const keys = resolvedKeys || await ladderKeys(opts);
         const ladder = resolvedLadder || await buildLadder(opts.modelRef, keys, ladderConfig);
         for (const rung of ladder.slice(initialRungIndex + 1)) {
@@ -2777,11 +2836,11 @@ function startOpenAICompatibleChat(opts: StartAiChatOpts, model: string, deps: O
     } catch (err: any) {
       const emsg = String(err?.message || err);
       const isToolError = /tool|function/i.test(emsg);
-      const isReasoningError = /reason|thinking/i.test(emsg);
+      const isReasoningError = isReasoningParamUnsupportedError(err, body);
       // Erro relacionado a reasoning/thinking sem erro de ferramenta → retenta COM tools e SEM applyReasoning.
-      if (isReasoningError && !isToolError && rMode > 0) {
+      if (isReasoningError && !isToolError) {
         console.warn(`[ai-provider] Modelo ${providerLabel} "${model}" recusou parâmetro de raciocínio (${emsg}). Reenviando sem reasoning.`);
-        const bodyNoReason: Record<string, any> = { model, messages };
+        const bodyNoReason: Record<string, any> = stripReasoningPayloadFields({ model, messages });
         if (tools && !toolsDisabled) { bodyNoReason.tools = tools; bodyNoReason.tool_choice = "auto"; }
         if (temp !== undefined) bodyNoReason.temperature = temp;
         if (body.max_tokens !== undefined) bodyNoReason.max_tokens = body.max_tokens;

@@ -6,10 +6,14 @@ import {
   isKnownBrokenOrTextOnlyAutonomousModel,
   resolveAutonomousPreviewModels,
 } from "@/lib/sites/autonomous-models";
+import { isSafeTenantArchivePath } from "@/lib/sites/preview-archive";
 import {
   readAutonomousWorkerHealth,
+  sanitizePreviewLiveLogEntries,
   type PreviewArchiveMetadata,
   type PreviewBrandSummary,
+  type PreviewLiveLogLevel,
+  type PreviewLiveLogSource,
   type PreviewStageEntry,
   type PreviewStageKey,
   type WorkerHealthSummary,
@@ -128,6 +132,15 @@ interface PreviewListItem {
   hasZip: boolean;
   zipBytes: number | null;
   hasRecoverableHtml: boolean;
+  liveLogLast: {
+    ts: string;
+    source: PreviewLiveLogSource;
+    level: PreviewLiveLogLevel;
+    message: string;
+  } | null;
+  activeMode: "build" | "repair" | "rebuild" | "edit" | null;
+  liveModelUsed: string | null;
+  versionsCount: number;
 }
 
 function sanitizePostgrestSearchTerm(raw: string): string {
@@ -241,6 +254,56 @@ function extractLightBrand(rawBrand: unknown): PreviewBrandSummary | null {
   };
 }
 
+function extractLiveLogLast(rawLast: unknown): PreviewListItem["liveLogLast"] {
+  const rec = asNullableRecord(rawLast);
+  if (!rec) return null;
+  const sanitized = sanitizePreviewLiveLogEntries([rec]);
+  if (sanitized.length === 0) return null;
+  const entry = sanitized[0];
+  return {
+    ts: entry.ts,
+    source: entry.source,
+    level: entry.level,
+    message: entry.message,
+  };
+}
+
+function resolveActiveMode(
+  job: Record<string, unknown>,
+  previaStatus: string | null
+): PreviewListItem["activeMode"] {
+  if (job.retry_mode === "edit") return "edit";
+  if (job.retry_mode === "repair") return "repair";
+  if (job.retry_mode === "rebuild") return "rebuild";
+  if (previaStatus && ACTIVE_PREVIA_STATUSES.has(previaStatus)) return "build";
+  return null;
+}
+
+function countValidPreviewVersions(
+  rawVersions: unknown,
+  clientId: string,
+  leadId: number
+): number {
+  if (!Array.isArray(rawVersions)) return 0;
+  const prefix = `${clientId}/lead-${leadId}/`;
+  let count = 0;
+  for (const item of rawVersions) {
+    const rec = asNullableRecord(item);
+    if (!rec) continue;
+    const versionId = nonEmptyString(rec.versionId);
+    const archivePath = nonEmptyString(rec.archivePath);
+    if (
+      versionId &&
+      archivePath &&
+      isSafeTenantArchivePath(archivePath, clientId) &&
+      archivePath.startsWith(prefix)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function mapLeadRowToPreviewListItem(
   row: Record<string, unknown>,
   clientId: string,
@@ -317,6 +380,10 @@ function mapLeadRowToPreviewListItem(
     hasZip: hasValidArchive,
     zipBytes,
     hasRecoverableHtml: Boolean(job.has_recoverable_html),
+    liveLogLast: extractLiveLogLast(job.live_log_last),
+    activeMode: resolveActiveMode(job, previaStatus),
+    liveModelUsed: nonEmptyString(job.live_model_used) || nonEmptyString(job.modelUsed) || null,
+    versionsCount: countValidPreviewVersions(bd.preview_versions, clientId, id),
   };
 }
 

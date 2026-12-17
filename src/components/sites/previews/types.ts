@@ -136,6 +136,192 @@ export interface WorkerHealthSummary {
   } | null;
 }
 
+export type PreviewLiveLogLevel =
+  | "info"
+  | "step"
+  | "tool"
+  | "success"
+  | "warn"
+  | "error";
+
+export type PreviewLiveLogSource =
+  | "pipeline"
+  | "maps"
+  | "brand"
+  | "opencode"
+  | "bridge"
+  | "impeccable"
+  | "qa"
+  | "vercel"
+  | "edit";
+
+export interface PreviewLiveLogEntry {
+  seq: number;
+  ts: string;
+  source: PreviewLiveLogSource;
+  level: PreviewLiveLogLevel;
+  message: string;
+  stage?: PreviewStageKey | null;
+}
+
+export interface PreviewLiveLogLast {
+  ts: string;
+  source: PreviewLiveLogSource;
+  level: PreviewLiveLogLevel;
+  message: string;
+}
+
+export type PreviewActiveMode = "build" | "repair" | "edit";
+
+export type PreviewEditCommand =
+  | "freeform"
+  | "fix"
+  | "polish"
+  | "layout"
+  | "colorize"
+  | "bolder"
+  | "quieter"
+  | "animate"
+  | "harden"
+  | "typeset"
+  | "critique";
+
+export type PreviewEditScope = "both" | "desktop" | "mobile";
+
+export interface PreviewEditRequest {
+  instruction: string;
+  command: PreviewEditCommand;
+  scope: PreviewEditScope;
+  includeVisualContext?: boolean;
+  requestedAt: string;
+}
+
+export interface PreviewVersionSnapshot {
+  versionId: string;
+  createdAt: string;
+  label: string;
+  archivePath: string;
+  targetUrl: string | null;
+  deploymentId: string | null;
+  qaScore: number | null;
+  modelUsed: string | null;
+  command?: PreviewEditCommand | null;
+  instruction?: string | null;
+}
+
+export interface PreviewEditCommandOption {
+  id: PreviewEditCommand;
+  tag: string;
+  label: string;
+  hint: string;
+}
+
+export const PREVIEW_EDIT_COMMAND_OPTIONS: ReadonlyArray<PreviewEditCommandOption> = [
+  {
+    id: "freeform",
+    tag: "Livre",
+    label: "Instrução livre",
+    hint: "Descreva exatamente a alteração visual, estrutural ou de texto desejada.",
+  },
+  {
+    id: "fix",
+    tag: "Corrigir bug",
+    label: "Corrigir defeito",
+    hint: "Corrige quebras de layout, sobreposição, contraste ou elementos visuais com falha.",
+  },
+  {
+    id: "polish",
+    tag: "/polish",
+    label: "Polimento final",
+    hint: "Refina alinhamento, espaçamento e acabamento antes da entrega ao cliente.",
+  },
+  {
+    id: "layout",
+    tag: "/layout",
+    label: "Hierarquia e grade",
+    hint: "Melhora ritmo, respiro entre seções e distribuição dos blocos na página.",
+  },
+  {
+    id: "colorize",
+    tag: "/colorize",
+    label: "Cor estratégica",
+    hint: "Ajusta acentos, superfícies e contraste preservando as cores da marca.",
+  },
+  {
+    id: "bolder",
+    tag: "/bolder",
+    label: "Mais impactante",
+    hint: "Amplifica presença visual e contraste tipográfico em seções neutras.",
+  },
+  {
+    id: "quieter",
+    tag: "/quieter",
+    label: "Mais contido",
+    hint: "Reduz ruído visual, excessos decorativos ou blocos muito carregados.",
+  },
+  {
+    id: "animate",
+    tag: "/animate",
+    label: "Movimento sutil",
+    hint: "Adiciona transições e revelações suaves respeitando prefers-reduced-motion.",
+  },
+  {
+    id: "harden",
+    tag: "/harden",
+    label: "Blindar mobile",
+    hint: "Elimina overflow horizontal, quebras de texto e problemas em telas pequenas.",
+  },
+  {
+    id: "typeset",
+    tag: "/typeset",
+    label: "Tipografia",
+    hint: "Aperfeiçoa escala, peso, altura de linha e legibilidade dos títulos e textos.",
+  },
+  {
+    id: "critique",
+    tag: "/critique",
+    label: "Revisão crítica",
+    hint: "Audita e corrige falhas de UX, clareza da oferta e hierarquia de leitura.",
+  },
+];
+
+export function previewLiveLogSourceLabel(source: PreviewLiveLogSource): string {
+  switch (source) {
+    case "pipeline":
+      return "Pipeline";
+    case "maps":
+      return "Maps";
+    case "brand":
+      return "Marca";
+    case "opencode":
+      return "OpenCode";
+    case "bridge":
+      return "Bridge IA";
+    case "impeccable":
+      return "Impeccable";
+    case "qa":
+      return "Check Físico";
+    case "vercel":
+      return "Vercel";
+    case "edit":
+      return "Editor IA";
+    default:
+      return source;
+  }
+}
+
+export function formatLogTimePt(iso: string | null | undefined): string {
+  if (!iso) return "--:--:--";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "--:--:--";
+  return new Date(ts).toLocaleTimeString("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 export interface PreviewListItem {
   id: number;
   nomeNegocio: string;
@@ -162,6 +348,10 @@ export interface PreviewListItem {
   hasZip: boolean;
   zipBytes: number | null;
   hasRecoverableHtml?: boolean;
+  liveLogLast?: PreviewLiveLogLast | null;
+  activeMode?: PreviewActiveMode | null;
+  liveModelUsed?: string | null;
+  versionsCount?: number;
 }
 
 export interface PreviewQaViolation {
@@ -275,7 +465,14 @@ export interface PreviewDetail {
   modelUsed: string | null;
   attempts?: number;
   error: string | null;
+  hasZip?: boolean;
   hasRecoverableHtml?: boolean;
+  liveLogs?: PreviewLiveLogEntry[];
+  liveModelUsed?: string | null;
+  activeMode?: PreviewActiveMode | null;
+  lastEditError?: string | null;
+  lastEditRequest?: PreviewEditRequest | null;
+  versions?: PreviewVersionSnapshot[];
   updatedAt: string | null;
   createdAt: string | null;
 }

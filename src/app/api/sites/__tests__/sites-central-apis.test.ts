@@ -80,6 +80,8 @@ const mocks = vi.hoisted(() => ({
   cancelSitePreviewJob: vi.fn(),
   retryOrRegenerateSitePreview: vi.fn(),
   deleteOrClearSitePreview: vi.fn(),
+  requestSitePreviewEdit: vi.fn(),
+  rollbackSitePreviewVersion: vi.fn(),
   executeOpenCodeBridgeChat: vi.fn(),
   invalidateAgentConfigCache: vi.fn(),
   getPreviewTrackRecord: vi.fn(),
@@ -134,25 +136,43 @@ vi.mock("@/lib/preview-tracking", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/sites/worker-telemetry", () => ({
-  readAutonomousWorkerHealth: mocks.readAutonomousWorkerHealth,
-  patchLeadBusinessDetails: mocks.patchLeadBusinessDetails,
-}));
+vi.mock("@/lib/sites/worker-telemetry", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sites/worker-telemetry")>();
+  return {
+    ...actual,
+    readAutonomousWorkerHealth: mocks.readAutonomousWorkerHealth,
+    patchLeadBusinessDetails: mocks.patchLeadBusinessDetails,
+  };
+});
 
-vi.mock("@/lib/sites/preview-archive", () => ({
-  resolveOrBackfillPreviewZipDownload: mocks.resolveOrBackfillPreviewZipDownload,
-}));
+vi.mock("@/lib/sites/preview-archive", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sites/preview-archive")>();
+  return {
+    ...actual,
+    resolveOrBackfillPreviewZipDownload: mocks.resolveOrBackfillPreviewZipDownload,
+  };
+});
 
-vi.mock("@/lib/sites/autonomous-worker-engine", () => ({
-  deliverApprovedPreviewToLead: mocks.deliverApprovedPreviewToLead,
-  cancelSitePreviewJob: mocks.cancelSitePreviewJob,
-  retryOrRegenerateSitePreview: mocks.retryOrRegenerateSitePreview,
-  deleteOrClearSitePreview: mocks.deleteOrClearSitePreview,
-}));
+vi.mock("@/lib/sites/autonomous-worker-engine", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sites/autonomous-worker-engine")>();
+  return {
+    ...actual,
+    deliverApprovedPreviewToLead: mocks.deliverApprovedPreviewToLead,
+    cancelSitePreviewJob: mocks.cancelSitePreviewJob,
+    retryOrRegenerateSitePreview: mocks.retryOrRegenerateSitePreview,
+    deleteOrClearSitePreview: mocks.deleteOrClearSitePreview,
+    requestSitePreviewEdit: mocks.requestSitePreviewEdit,
+    rollbackSitePreviewVersion: mocks.rollbackSitePreviewVersion,
+  };
+});
 
-vi.mock("@/lib/sites/opencode-bridge", () => ({
-  executeOpenCodeBridgeChat: mocks.executeOpenCodeBridgeChat,
-}));
+vi.mock("@/lib/sites/opencode-bridge", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sites/opencode-bridge")>();
+  return {
+    ...actual,
+    executeOpenCodeBridgeChat: mocks.executeOpenCodeBridgeChat,
+  };
+});
 
 vi.mock("@/lib/supabase_admin", () => {
   function createQuery(table: string) {
