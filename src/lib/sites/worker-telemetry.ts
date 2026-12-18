@@ -121,6 +121,7 @@ export interface PreviewEditRequest {
   command: PreviewEditCommand;
   scope: PreviewEditScope;
   includeVisualContext?: boolean;
+  referenceImagesCount?: number;
   requestedAt: string;
 }
 

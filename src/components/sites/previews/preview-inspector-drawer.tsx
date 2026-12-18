@@ -124,6 +124,7 @@ function normalizeQaViolations(
 export interface PreviewInspectorDrawerProps {
   leadId: number | null;
   initialView?: "preview" | "logs";
+  activeEditModel?: string | null;
   onClose: () => void;
   onMutated?: () => void;
 }
@@ -131,6 +132,7 @@ export interface PreviewInspectorDrawerProps {
 export function PreviewInspectorDrawer({
   leadId,
   initialView = "preview",
+  activeEditModel = null,
   onClose,
   onMutated,
 }: PreviewInspectorDrawerProps): React.JSX.Element | null {
@@ -1181,10 +1183,12 @@ export function PreviewInspectorDrawer({
                 {/* 3. Editor Cirúrgico com IA (/impeccable) */}
                 {detail && hasEditableBase && (
                   <PreviewAiEditorPanel
+                    key={detail.id}
                     detail={detail}
                     isActive={isDetailActive}
                     compatibleModels={compatibleModels}
                     modelsLoading={aiModelsLoading}
+                    activeEditModel={activeEditModel}
                     onEditSubmitted={() => {
                       if (leadId !== null) {
                         void loadDetail(leadId, undefined, { silent: true });

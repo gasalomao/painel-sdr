@@ -2115,6 +2115,7 @@ export function PreviewsHub({ initialInspectLeadId = null }: PreviewsHubProps): 
       <PreviewInspectorDrawer
         leadId={inspectedLeadId}
         initialView={initialInspectView}
+        activeEditModel={activeRepairModel || activeBuildModel || null}
         onClose={closeInspector}
         onMutated={() => void fetchPreviews()}
       />

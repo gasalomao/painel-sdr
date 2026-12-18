@@ -17,6 +17,10 @@ import {
 } from "@/lib/sites/autonomous-worker-engine";
 import { isSafeTenantArchivePath } from "@/lib/sites/preview-archive";
 import {
+  MAX_EDIT_REQUEST_JSON_BYTES,
+  parseEditReferenceImagesInput,
+} from "@/lib/sites/edit-reference-images";
+import {
   PREVIEW_EDIT_COMMANDS,
   sanitizePreviewLiveLogEntries,
   type PreviewArchiveMetadata,
@@ -383,6 +387,12 @@ function extractLastEditRequest(rawReq: unknown): PreviewEditRequest | null {
   const scope: PreviewEditScope = VALID_EDIT_SCOPES.has(scopeRaw as PreviewEditScope)
     ? (scopeRaw as PreviewEditScope)
     : "both";
+  const refCount =
+    typeof rec.referenceImagesCount === "number" &&
+    Number.isFinite(rec.referenceImagesCount) &&
+    rec.referenceImagesCount > 0
+      ? Math.min(3, Math.trunc(rec.referenceImagesCount))
+      : undefined;
   return {
     instruction: stripControlChars(typeof rec.instruction === "string" ? rec.instruction : "").slice(0, 1500),
     command,
@@ -390,6 +400,7 @@ function extractLastEditRequest(rawReq: unknown): PreviewEditRequest | null {
     ...(typeof rec.includeVisualContext === "boolean"
       ? { includeVisualContext: rec.includeVisualContext }
       : {}),
+    ...(refCount !== undefined ? { referenceImagesCount: refCount } : {}),
     requestedAt: nonEmptyString(rec.requestedAt) || "",
   };
 }
@@ -598,11 +609,15 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
     return jsonNoStore({ ok: false, error: "Identificador de lead inválido." }, 400);
   }
 
-  const parsedBody = await readJsonObject(req, 32 * 1024);
+  const parsedBody = await readJsonObject(req, MAX_EDIT_REQUEST_JSON_BYTES);
   if (!parsedBody.ok) return parsedBody.response;
 
   const body = parsedBody.body;
   const action = nonEmptyString(body.action).toLowerCase();
+
+  if (action !== "edit" && Buffer.byteLength(JSON.stringify(body), "utf8") > 32 * 1024) {
+    return jsonNoStore({ ok: false, error: "Corpo da requisição excede o limite permitido." }, 413);
+  }
 
   if (action === "cancel") {
     try {
@@ -781,9 +796,14 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
       }
       instruction = stripControlChars(body.instruction).slice(0, 1500);
     }
-    if (command === "freeform" && !instruction) {
+    const parsedRefs = parseEditReferenceImagesInput(body.referenceImages);
+    if (!parsedRefs.ok) {
+      return jsonNoStore({ ok: false, error: parsedRefs.error }, 400);
+    }
+
+    if (command === "freeform" && !instruction && parsedRefs.images.length === 0) {
       return jsonNoStore(
-        { ok: false, error: "instruction é obrigatória quando command='freeform'." },
+        { ok: false, error: "Informe uma instrução ou anexe uma imagem de referência quando command='freeform'." },
         400,
       );
     }
@@ -845,6 +865,7 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
         command,
         scope,
         includeVisualContext,
+        ...(parsedRefs.images.length > 0 ? { referenceImages: parsedRefs.images } : {}),
         ...(overrideModel !== undefined ? { overrideModel } : {}),
       });
       const httpStatus = resolveHttpStatus(result.status, Boolean(result.ok));
@@ -855,6 +876,9 @@ export async function POST(req: NextRequest, context: RouteContext): Promise<Nex
           leadId,
           ...(result.runId ? { runId: result.runId } : {}),
           ...(result.previaStatus ? { previaStatus: result.previaStatus } : {}),
+          ...(typeof result.referenceImagesCount === "number" && result.referenceImagesCount > 0
+            ? { referenceImagesCount: result.referenceImagesCount }
+            : {}),
           ...(result.message ? { message: result.message } : {}),
           ...(result.error ? { error: result.error } : {}),
         },

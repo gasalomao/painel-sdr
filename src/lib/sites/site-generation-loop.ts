@@ -1717,6 +1717,8 @@ export interface EditSiteWithImpeccableOptions {
   scope: PreviewEditScope;
   includeVisualContext?: boolean;
   modelSupportsVision?: boolean;
+  /** Referências visuais enviadas pelo operador (relativas ao workspace, ex.: .impeccable/edit-refs/ref-1.png). */
+  referenceImages?: string[];
   buildStage?: SiteBuildStage;
   timeoutMs?: number;
   bridge?: OpenCodeRunOptions["bridge"];
@@ -1879,6 +1881,10 @@ export async function editSiteWithImpeccable(
       `Executando edição cirúrgica (/impeccable) [${opts.command}] no OpenCode...`
     );
 
+    const referenceImages = Array.isArray(opts.referenceImages)
+      ? opts.referenceImages.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 3)
+      : [];
+
     const editRun = await runOpenCodeHeadless({
       workspaceDir: opts.workspaceDir,
       leadName: opts.leadName,
@@ -1890,6 +1896,7 @@ export async function editSiteWithImpeccable(
       editScope: opts.scope,
       editDomContext,
       ...(editScreenshots.length > 0 ? { editScreenshots } : {}),
+      ...(referenceImages.length > 0 ? { editReferenceImages: referenceImages } : {}),
       timeoutMs: opts.timeoutMs,
       bridge: opts.bridge,
       signal: opts.signal,
@@ -2092,6 +2099,9 @@ export async function editSiteWithImpeccable(
     for (const shotPath of tempShotPaths) {
       await fs.rm(shotPath, { force: true }).catch(() => {});
     }
+    await fs
+      .rm(path.join(opts.workspaceDir, ".impeccable", "edit-refs"), { recursive: true, force: true })
+      .catch(() => {});
     if (ownsSession) {
       await browserSession.close();
     }

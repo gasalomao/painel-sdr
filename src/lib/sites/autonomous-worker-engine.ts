@@ -65,6 +65,15 @@ import type {
   OpenCodeBridgeSwitchEvent,
 } from "./opencode-bridge";
 import { isModelLevelFatalError, recordSiteBuilderOutcome } from "@/lib/ai-smart-free-router";
+import { getCachedOpenRouterModels } from "@/lib/openrouter-model-discovery";
+import { getCachedNvidiaModels } from "@/lib/nvidia-model-discovery";
+import {
+  deleteEditReferenceImagesBundle,
+  isSafeEditRefBundlePath,
+  materializeEditReferenceImagesToWorkspace,
+  uploadEditReferenceImagesBundle,
+  type ValidatedEditReferenceImage,
+} from "./edit-reference-images";
 import type { OpenCodeBridgeConfig, StructuredOpenCodeLog } from "./opencode-runner";
 
 function safeGetBridgeSessionSummary(sessionKey: string): OpenCodeBridgeSessionSummary | null {
@@ -898,6 +907,7 @@ export interface RequestSitePreviewEditParams {
   command?: PreviewEditCommand;
   scope?: PreviewEditScope;
   includeVisualContext?: boolean;
+  referenceImages?: ValidatedEditReferenceImage[];
   overrideModel?: string | null;
   supabase?: typeof supabaseAdmin;
 }
@@ -910,6 +920,7 @@ export interface RequestSitePreviewEditResult {
   previaStatus?: string;
   command?: PreviewEditCommand;
   scope?: PreviewEditScope;
+  referenceImagesCount?: number;
   overrideModel?: string | null;
   requestedAt?: string;
   message?: string;
@@ -1048,6 +1059,35 @@ function isVisionCapableEditModelRef(modelRef: string | null | undefined): boole
   const clean = (modelRef || "").trim();
   if (!clean || isKnownBrokenOrTextOnlyAutonomousModel(clean)) return false;
   if (/^combo:/i.test(clean)) return true;
+
+  const lower = clean.toLowerCase();
+  try {
+    if (lower.startsWith("openrouter:") && typeof getCachedOpenRouterModels === "function") {
+      const targetId = lower.slice("openrouter:".length).trim();
+      const cached = getCachedOpenRouterModels(true).find(
+        (m) => m.id.trim().toLowerCase() === targetId,
+      );
+      if (cached && Array.isArray(cached.inputModalities) && cached.inputModalities.length > 0) {
+        return cached.inputModalities.some((mod) => mod.trim().toLowerCase() === "image");
+      }
+    } else if (lower.startsWith("nvidia:") && typeof getCachedNvidiaModels === "function") {
+      const targetId = lower.slice("nvidia:".length).trim();
+      const cached = getCachedNvidiaModels().find(
+        (m) => m.id.trim().toLowerCase() === targetId,
+      );
+      if (cached) {
+        if (Array.isArray(cached.inputModalities) && cached.inputModalities.length > 0) {
+          return cached.inputModalities.some((mod) => mod.trim().toLowerCase() === "image");
+        }
+        if (typeof cached.supportsVision === "boolean") {
+          return cached.supportsVision;
+        }
+      }
+    }
+  } catch {
+    // fallback para heurística de nome abaixo
+  }
+
   return EDIT_VISION_MODEL_RE.test(clean);
 }
 
@@ -2033,6 +2073,10 @@ export async function processSingleLeadPreview(
   let unsubscribeBridgeSwitch: (() => void) | null = null;
   let preEditVersionSnapshot: PreviewVersionSnapshot | null = null;
   let workspaceBrandSummary: unknown = prevBusinessDetails.preview_brand ?? null;
+  let activeEditRefBundlePath: string | null =
+    isEditMode && typeof rawEditRequest?.referenceImagesBundlePath === "string"
+      ? rawEditRequest.referenceImagesBundlePath.trim() || null
+      : null;
   const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
 
   try {
@@ -2312,15 +2356,47 @@ export async function processSingleLeadPreview(
         autonomousModels.repairModelRef || autonomousModels.buildModelRef || "";
       const modelSupportsVision = isVisionCapableEditModelRef(editModelRef);
 
+      let materializedReferencePaths: string[] = [];
+      if (
+        activeEditRefBundlePath &&
+        isSafeEditRefBundlePath(activeEditRefBundlePath, policyClientId, leadIdKey)
+      ) {
+        const materialized = await materializeEditReferenceImagesToWorkspace({
+          clientId: policyClientId,
+          leadId: leadIdKey,
+          bundlePath: activeEditRefBundlePath,
+          workspaceDir,
+          supabase: db,
+        });
+        materializedReferencePaths = materialized.relativePaths;
+        if (materializedReferencePaths.length > 0) {
+          liveLogBuffer.push({
+            source: "edit",
+            level: modelSupportsVision ? "info" : "warn",
+            stage: "opencode",
+            message: modelSupportsVision
+              ? `Anexando ${materializedReferencePaths.length} imagem(ns) de referência visual do operador ao OpenCode.`
+              : `Aviso: ${materializedReferencePaths.length} imagem(ns) de referência anexada(s), mas o modelo atual (${editModelRef || "padrão"}) opera sem visão — troque para um modelo com visão para enxergar prints.`,
+          });
+        }
+      }
+
       const editResult = await editSiteWithImpeccable({
         workspaceDir,
         leadName: nome,
         niche,
-        instruction: editInstruction,
+        instruction:
+          editInstruction ||
+          (materializedReferencePaths.length > 0
+            ? "Analise as imagens de referência visual anexadas pelo operador e aplique os ajustes correspondentes no site atual."
+            : ""),
         command: editCommand,
         scope: editScope,
         includeVisualContext,
         modelSupportsVision,
+        ...(materializedReferencePaths.length > 0
+          ? { referenceImages: materializedReferencePaths }
+          : {}),
         buildStage: "preview",
         timeoutMs: repairTimeoutMs,
         bridge: bridgeConfig,
@@ -3968,6 +4044,15 @@ export async function processSingleLeadPreview(
       safeClearBridgeSession(`${activeBridgeJobId}:repair`);
       safeClearBridgeSession(`${activeBridgeJobId}:small`);
     }
+    if (activeEditRefBundlePath) {
+      await deleteEditReferenceImagesBundle({
+        clientId: policyClientId,
+        leadId: leadIdKey,
+        bundlePath: activeEditRefBundlePath,
+        supabase: db,
+      }).catch(() => false);
+      activeEditRefBundlePath = null;
+    }
     // Limpeza de disco do workspace temporário
     if (workspaceDir) {
       try {
@@ -4103,6 +4188,22 @@ export async function cancelSitePreviewJob(
       status: 500,
       error: "Não foi possível registrar o cancelamento da prévia.",
     };
+  }
+
+  if (isCancellingEdit) {
+    const cancelEditReq = asBusinessDetails(existingJob.edit_request);
+    const cancelBundlePath =
+      typeof cancelEditReq.referenceImagesBundlePath === "string"
+        ? cancelEditReq.referenceImagesBundlePath.trim()
+        : "";
+    if (cancelBundlePath) {
+      await deleteEditReferenceImagesBundle({
+        clientId: cleanClientId,
+        leadId: params.leadId,
+        bundlePath: cancelBundlePath,
+        supabase: db,
+      }).catch(() => false);
+    }
   }
 
   await logAutonomousSiteEvent(
@@ -4423,11 +4524,12 @@ export async function requestSitePreviewEdit(
           .slice(0, 1500)
       : "";
 
-  if (command === "freeform" && !sanitizedInstruction) {
+  const referenceImages = Array.isArray(params.referenceImages) ? params.referenceImages : [];
+  if (command === "freeform" && !sanitizedInstruction && referenceImages.length === 0) {
     return {
       ok: false,
       status: 400,
-      error: "Instrução de edição é obrigatória quando o comando é livre ('freeform').",
+      error: "Informe uma instrução ou anexe ao menos uma imagem de referência quando o comando é livre ('freeform').",
     };
   }
 
@@ -4510,6 +4612,27 @@ export async function requestSitePreviewEdit(
   const nowIso = new Date().toISOString();
   const includeVisualContext = params.includeVisualContext === true;
 
+  let uploadedRefBundlePath: string | null = null;
+  let uploadedRefCount = 0;
+  if (referenceImages.length > 0) {
+    const uploadRes = await uploadEditReferenceImagesBundle({
+      clientId: cleanClientId,
+      leadId: params.leadId,
+      runId: newRunId,
+      images: referenceImages,
+      supabase: db,
+    });
+    if (!uploadRes.ok || !uploadRes.bundlePath) {
+      return {
+        ok: false,
+        status: 500,
+        error: uploadRes.error || "Não foi possível salvar as imagens de referência da edição.",
+      };
+    }
+    uploadedRefBundlePath = uploadRes.bundlePath;
+    uploadedRefCount = uploadRes.count ?? referenceImages.length;
+  }
+
   await patchLeadBusinessDetails(
     params.leadId,
     cleanClientId,
@@ -4531,6 +4654,12 @@ export async function requestSitePreviewEdit(
           command,
           scope,
           includeVisualContext,
+          ...(uploadedRefCount > 0
+            ? {
+                referenceImagesCount: uploadedRefCount,
+                referenceImagesBundlePath: uploadedRefBundlePath,
+              }
+            : {}),
           requestedAt: nowIso,
         },
         last_edit_error: null,
@@ -4570,6 +4699,14 @@ export async function requestSitePreviewEdit(
     .eq("client_id", cleanClientId);
 
   if (updateErr) {
+    if (uploadedRefBundlePath) {
+      await deleteEditReferenceImagesBundle({
+        clientId: cleanClientId,
+        leadId: params.leadId,
+        bundlePath: uploadedRefBundlePath,
+        supabase: db,
+      }).catch(() => false);
+    }
     return {
       ok: false,
       status: 500,
@@ -4579,9 +4716,15 @@ export async function requestSitePreviewEdit(
 
   await logAutonomousSiteEvent(
     lead,
-    `[Site IA] ✏️ Edição cirúrgica (/${command}, escopo=${scope}) solicitada (runId=${newRunId}).`,
+    `[Site IA] ✏️ Edição cirúrgica (/${command}, escopo=${scope}${uploadedRefCount > 0 ? `, ${uploadedRefCount} ref(s) visual(is)` : ""}) solicitada (runId=${newRunId}).`,
     "info",
-    { runId: newRunId, command, scope, overrideModel: nextOverrideModel || null },
+    {
+      runId: newRunId,
+      command,
+      scope,
+      referenceImagesCount: uploadedRefCount,
+      overrideModel: nextOverrideModel || null,
+    },
     db
   );
 
@@ -4593,6 +4736,7 @@ export async function requestSitePreviewEdit(
     previaStatus: "PREVIA_SOLICITADA",
     command,
     scope,
+    ...(uploadedRefCount > 0 ? { referenceImagesCount: uploadedRefCount } : {}),
     overrideModel: nextOverrideModel || null,
     requestedAt: nowIso,
     message: `Edição (/${command}) enfileirada imediatamente. A prévia atual permanece no ar até a aprovação.`,
@@ -5122,7 +5266,7 @@ export async function deleteOrClearSitePreview(
         if (Array.isArray(listed?.data)) {
           for (const item of listed.data) {
             const name = typeof item?.name === "string" ? item.name.trim() : "";
-            if (!name || name === "versions") continue;
+            if (!name || name === "versions" || name === "edit-refs") continue;
             const fullPath = `${prefix}/${name}`;
             if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
               storagePaths.add(fullPath);
@@ -5135,6 +5279,17 @@ export async function deleteOrClearSitePreview(
             const name = typeof item?.name === "string" ? item.name.trim() : "";
             if (!name) continue;
             const fullPath = `${prefix}/versions/${name}`;
+            if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
+              storagePaths.add(fullPath);
+            }
+          }
+        }
+        const listedEditRefs = await bucketClient.list(`${prefix}/edit-refs`).catch(() => null);
+        if (Array.isArray(listedEditRefs?.data)) {
+          for (const item of listedEditRefs.data) {
+            const name = typeof item?.name === "string" ? item.name.trim() : "";
+            if (!name) continue;
+            const fullPath = `${prefix}/edit-refs/${name}`;
             if (isSafeTenantStoragePath(cleanClientId, fullPath)) {
               storagePaths.add(fullPath);
             }

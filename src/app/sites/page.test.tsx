@@ -1655,4 +1655,101 @@ describe("Sites IA — Central Única de Prévias Autônomas", () => {
       });
     });
   });
+
+  it("permite colar imagem com Ctrl+V ou anexar na Instrução cirúrgica, alerta modelo sem visão e envia referenceImages", async () => {
+    const postPayloads: Array<Record<string, unknown>> = [];
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/sites/previews/42" && init?.method === "POST") {
+        const payload = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+        postPayloads.push(payload);
+        return Response.json({
+          ok: true,
+          action: "edit",
+          leadId: 42,
+          runId: "run-edit-img-1",
+          previaStatus: "PREVIA_SOLICITADA",
+          referenceImagesCount: 1,
+          message: "Edição (/freeform) enfileirada imediatamente.",
+        });
+      }
+      if (url === "/api/sites/previews/42") {
+        return Response.json({
+          ok: true,
+          preview: samplePreviewDetail,
+        });
+      }
+      return Response.json({
+        ok: true,
+        items: [samplePreviewItem],
+        total: 1,
+        counts: { all: 1, active: 0, ready: 1, awaitingDelivery: 0, failed: 0, test: 0 },
+        workerHealth: { state: "online", hints: [] },
+        activeModels: { build: "openrouter:anthropic/claude-sonnet-4", compatible: true },
+        setupReady: { hasAiProvider: true, hasModel: true, hasVercelToken: true },
+      });
+    });
+
+    render(<SitesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Visualizar/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const drawer = within(dialog);
+
+    const textarea = await drawer.findByLabelText(/Instrução cirúrgica/i);
+    const applyBtn = drawer.getByRole("button", { name: /Aplicar ajuste com IA/i });
+    expect(applyBtn).toBeDisabled();
+
+    // Simula Ctrl+V com print PNG no textarea
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const pastedFile = new File([pngBytes], "bug-hero.png", { type: "image/png" });
+
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => pastedFile,
+          },
+        ],
+      },
+    });
+
+    // Miniatura aparece + aviso de que é apenas referência visual + botão habilita mesmo sem texto
+    expect(await drawer.findByAltText(/Referência visual: bug-hero\.png/i)).toBeInTheDocument();
+    expect(
+      drawer.getByText(/Somente referência visual para a IA — não entra no site publicado nem no ZIP/i),
+    ).toBeInTheDocument();
+    expect(applyBtn).not.toBeDisabled();
+
+    // Selecionar modelo sem visão exibe aviso imediato
+    fireEvent.change(drawer.getByLabelText(/Modelo para este ajuste/i), {
+      target: { value: "openrouter:meta/text-only-model" },
+    });
+    expect(await drawer.findByText(/Modelo selecionado não tem visão/i)).toBeInTheDocument();
+
+    // Troca de volta para modelo com visão e envia
+    fireEvent.change(drawer.getByLabelText(/Modelo para este ajuste/i), {
+      target: { value: "gemini-2.5-pro" },
+    });
+    expect(drawer.queryByText(/Modelo selecionado não tem visão/i)).not.toBeInTheDocument();
+
+    fireEvent.click(applyBtn);
+
+    await waitFor(() => {
+      const editPayload = postPayloads.find((p) => p.action === "edit");
+      expect(editPayload).toBeDefined();
+      expect(editPayload?.overrideModel).toBe("gemini-2.5-pro");
+      const refs = editPayload?.referenceImages as Array<{ name: string; dataUrl: string }>;
+      expect(Array.isArray(refs)).toBe(true);
+      expect(refs).toHaveLength(1);
+      expect(refs[0].name).toBe("bug-hero.png");
+      expect(refs[0].dataUrl).toMatch(/^data:image\/png;base64,/);
+    });
+  });
 });

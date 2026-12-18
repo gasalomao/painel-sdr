@@ -98,6 +98,8 @@ export interface OpenCodeRunOptions {
   editDomContext?: string;
   /** Até 2 screenshots relativos ao workspaceDir para contexto visual do modo "edit". */
   editScreenshots?: string[];
+  /** Até 3 imagens de referência coladas/anexadas pelo operador (caminhos relativos, ex.: .impeccable/edit-refs/ref-1.png). */
+  editReferenceImages?: string[];
   /** Sinal de abortamento externo para encerrar a árvore de processos sem zumbis. */
   signal?: AbortSignal;
   onLog?: (line: string) => void;
@@ -234,6 +236,13 @@ export function formatOpenCodeJsonEvent(rawLine: string): StructuredOpenCodeLog 
           source: "impeccable",
           level: "tool",
           message: sanitizePreviewLiveLogMessage(`Inspecionando captura visual ${base} (.impeccable/review)`),
+        };
+      }
+      if (normalizedPath.includes(".impeccable/edit-refs/")) {
+        return {
+          source: "edit",
+          level: "tool",
+          message: sanitizePreviewLiveLogMessage(`Inspecionando referência visual do operador (${base})`),
         };
       }
       return {
@@ -437,6 +446,8 @@ export function buildWorkspaceOpencodeConfig(
       "*.webp": "deny",
       ".impeccable/review/*": "allow",
       ".impeccable/review/**": "allow",
+      ".impeccable/edit-refs/*": "allow",
+      ".impeccable/edit-refs/**": "allow",
       ".env": "deny",
       ".env*": "deny",
       "**/.env*": "deny",
@@ -705,7 +716,7 @@ export function buildEditAgentsMd(command: PreviewEditCommand): string {
 5. MODO 100% HEADLESS:
    - PROIBIDO chamar \`question\`.
    - PROIBIDO executar \`impeccable live\`, \`serve-question\`, \`live-server\`, \`impeccable login\` ou \`component-review\`.
-   - PROIBIDO ler fotos do cliente (\`fotos/*\`, \`fotos/**\`, \`contact-sheets/**\`) com \`read\`; capturas próprias de revisão em \`.impeccable/review/*.png\` são liberadas.
+   - PROIBIDO ler fotos do cliente (\`fotos/*\`, \`fotos/**\`, \`contact-sheets/**\`) com \`read\`; capturas próprias de revisão em \`.impeccable/review/*.png\` e referências do operador em \`.impeccable/edit-refs/*\` são liberadas (somente para referência visual — NUNCA use arquivos de \`.impeccable/\` em \`<img src>\`).
 `;
 }
 
@@ -720,6 +731,8 @@ export function buildEditPrompt(opts: {
   scope?: PreviewEditScope;
   domContext?: string;
   hasVisualScreenshots?: boolean;
+  referenceImageFiles?: string[];
+  screenshotFiles?: string[];
 }): string {
   const leadName = opts.leadName ?? "Empresa";
   const command: PreviewEditCommand =
@@ -748,6 +761,13 @@ export function buildEditPrompt(opts: {
     ? escapePromptDelimiter(opts.domContext.trim(), "dom_context")
     : "";
 
+  const referenceImageFiles = Array.isArray(opts.referenceImageFiles)
+    ? opts.referenceImageFiles.filter((f) => typeof f === "string" && f.trim().length > 0)
+    : [];
+  const screenshotFiles = Array.isArray(opts.screenshotFiles)
+    ? opts.screenshotFiles.filter((f) => typeof f === "string" && f.trim().length > 0)
+    : [];
+
   return [
     `/impeccable "Edição cirúrgica (${command}) em index.html para ${safeLead}"`,
     ``,
@@ -758,9 +778,14 @@ export function buildEditPrompt(opts: {
     `- Leia ${refList} antes de editar \`index.html\`.`,
     `- Comando selecionado: \`${command}\`.`,
     `- Escopo de viewport (\`${scope}\`): ${scopeGuidance}`,
+    ...(referenceImageFiles.length > 0
+      ? [
+          `- **REFERÊNCIAS VISUAIS ENVIADAS PELO OPERADOR (${referenceImageFiles.length} imagem(ns): ${referenceImageFiles.join(", ")})**: estas imagens foram anexadas diretamente a este prompt pelo operador como **REFERÊNCIA VISUAL / PRINT DE AJUSTE** (ex.: área com bug apontada, estilo ou layout desejado). Use-as SOMENTE para enxergar o ajuste pedido — **PROIBIDO** inserir ou referenciar arquivos de \`.impeccable/edit-refs/*\` no HTML (\`<img src>\`), e **PROIBIDO** remover ou substituir fotos reais em \`./fotos/*\` por essas imagens de referência.`,
+        ]
+      : []),
     ...(opts.hasVisualScreenshots
       ? [
-          `- Screenshots atuais da prévia foram anexados diretamente ao prompt para inspeção visual (NÃO abra imagens com \`read\`).`,
+          `- **PRINTS DO SITE ATUAL**${screenshotFiles.length > 0 ? ` (${screenshotFiles.join(", ")})` : ""}: anexados diretamente ao prompt para inspeção visual do estado atual da prévia antes da sua alteração (NÃO abra fotos de \`fotos/**\` com \`read\`).`,
         ]
       : []),
     ``,
@@ -1120,8 +1145,9 @@ export function buildOpenCodeRunArgs(opts: {
   cliModelArg?: string;
   workspaceDir?: string;
   editScreenshots?: string[];
+  editReferenceImages?: string[];
 }): string[] {
-  const { mode, attachments, cliModelArg, workspaceDir, editScreenshots } = opts;
+  const { mode, attachments, cliModelArg, workspaceDir, editScreenshots, editReferenceImages } = opts;
   const args = [
     "run",
     "--standalone",
@@ -1149,22 +1175,40 @@ export function buildOpenCodeRunArgs(opts: {
     }
 
     const validationRoot = workspaceDir ? path.resolve(workspaceDir) : path.resolve("/__virtual_ws__");
+    const attachedImages: string[] = [];
+
+    // 1) Prioridade máxima: imagens de referência visual enviadas pelo operador (até 3)
+    const candidateRefs = Array.isArray(editReferenceImages) ? editReferenceImages : [];
+    for (const rawRef of candidateRefs) {
+      if (attachedImages.length >= 3) break;
+      if (typeof rawRef !== "string" || !rawRef.trim()) continue;
+      const rel = toWorkspaceRelativePosix(validationRoot, rawRef.trim());
+      if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
+      if (!attachedImages.includes(rel)) {
+        attachedImages.push(rel);
+      }
+    }
+
+    // 2) Screenshots automáticos do estado atual da prévia (até 2, sem duplicar referências)
     const candidateShots =
       Array.isArray(editScreenshots) && editScreenshots.length > 0
         ? editScreenshots
-        : attachments.imageFiles;
-    const attachedShots: string[] = [];
+        : candidateRefs.length === 0
+          ? attachments.imageFiles
+          : [];
+    let attachedShotsCount = 0;
     for (const rawShot of candidateShots) {
-      if (attachedShots.length >= 2) break;
+      if (attachedShotsCount >= 2 || attachedImages.length >= MAX_ROUTER_IMAGES) break;
       if (typeof rawShot !== "string" || !rawShot.trim()) continue;
       const rel = toWorkspaceRelativePosix(validationRoot, rawShot.trim());
       if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
-      if (!attachedShots.includes(rel)) {
-        attachedShots.push(rel);
+      if (!attachedImages.includes(rel)) {
+        attachedImages.push(rel);
+        attachedShotsCount += 1;
       }
     }
-    for (const shot of attachedShots) {
-      args.push("-f", shot);
+    for (const img of attachedImages) {
+      args.push("-f", img);
     }
   }
 
@@ -1226,6 +1270,7 @@ export async function runOpenCodeHeadless(
     editScope = "both",
     editDomContext,
     editScreenshots,
+    editReferenceImages,
     signal,
     bridge,
     onLog,
@@ -1281,6 +1326,22 @@ export async function runOpenCodeHeadless(
 
   const beforeEdit = await readIndexHtmlFingerprint(indexHtmlPath);
 
+  const validatedEditReferenceImages: string[] = [];
+  if (mode === "edit" && Array.isArray(editReferenceImages)) {
+    for (const rawRef of editReferenceImages) {
+      if (validatedEditReferenceImages.length >= 3) break;
+      if (typeof rawRef !== "string" || !rawRef.trim()) continue;
+      const rel = toWorkspaceRelativePosix(workspaceDir, rawRef.trim());
+      if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
+      try {
+        const st = await fs.stat(path.join(workspaceDir, rel));
+        if (st.isFile() && !validatedEditReferenceImages.includes(rel)) {
+          validatedEditReferenceImages.push(rel);
+        }
+      } catch {}
+    }
+  }
+
   const validatedEditScreenshots: string[] = [];
   if (mode === "edit" && Array.isArray(editScreenshots)) {
     for (const rawShot of editScreenshots) {
@@ -1290,7 +1351,11 @@ export async function runOpenCodeHeadless(
       if (!rel || !IMAGE_FILE_RE.test(rel)) continue;
       try {
         const st = await fs.stat(path.join(workspaceDir, rel));
-        if (st.isFile() && !validatedEditScreenshots.includes(rel)) {
+        if (
+          st.isFile() &&
+          !validatedEditScreenshots.includes(rel) &&
+          !validatedEditReferenceImages.includes(rel)
+        ) {
           validatedEditScreenshots.push(rel);
         }
       } catch {}
@@ -1308,6 +1373,8 @@ export async function runOpenCodeHeadless(
             scope: editScope,
             domContext: editDomContext,
             hasVisualScreenshots: validatedEditScreenshots.length > 0,
+            referenceImageFiles: validatedEditReferenceImages,
+            screenshotFiles: validatedEditScreenshots,
           })
         : buildAutonomousSitePrompt({
             leadName,
@@ -1359,11 +1426,12 @@ export async function runOpenCodeHeadless(
         docFiles.push("DESIGN.md");
       } catch {}
     }
+    const combinedEditImages = [...validatedEditReferenceImages, ...validatedEditScreenshots];
     attachments = {
       docFiles,
-      imageFiles: validatedEditScreenshots,
+      imageFiles: combinedEditImages,
       contactSheetsCount: 0,
-      individualPhotosCount: validatedEditScreenshots.length,
+      individualPhotosCount: combinedEditImages.length,
       hasCatalog: false,
     };
   }
@@ -1374,6 +1442,7 @@ export async function runOpenCodeHeadless(
     cliModelArg,
     workspaceDir,
     editScreenshots: validatedEditScreenshots,
+    editReferenceImages: validatedEditReferenceImages,
   });
 
   let stdout = "";

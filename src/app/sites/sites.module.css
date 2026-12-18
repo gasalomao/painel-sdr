@@ -2908,12 +2908,142 @@
   font-variant-numeric: tabular-nums;
 }
 
-.editorTextarea {
+.editorComposer {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-input);
+  border-radius: 8px;
+  background-color: var(--surface-input);
+  overflow: hidden;
+  transition: border-color 150ms ease-out, box-shadow 150ms ease-out, background-color 150ms ease-out;
+}
+
+.editorComposer:focus-within {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 1px rgba(110, 231, 183, 0.24);
+}
+
+.editorComposer[data-drag-active="true"] {
+  border-color: #6ee7b7;
+  border-style: dashed;
+  background-color: rgba(22, 44, 32, 0.45);
+  box-shadow: 0 0 0 2px rgba(110, 231, 183, 0.18);
+}
+
+.editorComposer .editorTextarea,
+.editorComposer .editorTextarea:focus {
   width: 100%;
-  min-height: 84px;
-  padding: 9px 11px;
+  min-height: 82px;
+  padding: 10px 11px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  outline: none;
+  box-shadow: none;
   resize: vertical;
   line-height: 1.5;
+}
+
+.editorAttachmentStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 10px 4px;
+}
+
+.editorAttachmentThumb {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  border-radius: 7px;
+  border: 1px solid #303f35;
+  background: #0d1510;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.editorAttachmentImg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.editorAttachmentRemove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: rgba(10, 14, 11, 0.86);
+  color: #edf2ee;
+  cursor: pointer;
+}
+
+.editorAttachmentRemove:hover:not(:disabled) {
+  border-color: #fda4af;
+  background: rgba(127, 29, 29, 0.92);
+  color: #fff;
+}
+
+.editorComposerBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-top: 1px solid rgba(48, 63, 53, 0.65);
+  background: rgba(12, 18, 14, 0.55);
+}
+
+.editorAttachBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid #303f35;
+  border-radius: 6px;
+  background: #111a14;
+  color: #d6e2d9;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.editorAttachBtn:hover:not(:disabled) {
+  border-color: #4b6553;
+  background: #1a261e;
+  color: #ffffff;
+}
+
+.editorAttachBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.editorAttachHint {
+  font-size: 11px;
+  color: #8fa194;
+}
+
+.editorHiddenFileInput {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .scopeTabs {
