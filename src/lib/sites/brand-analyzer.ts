@@ -1052,7 +1052,7 @@ async function callVision(
     subset: Array<VisionAttachmentDescriptor & { mime: string; data: Buffer }>,
     includeReasoningEffort: boolean
   ) => {
-    const timeoutSignal = AbortSignal.timeout(45_000);
+    const timeoutSignal = AbortSignal.timeout(75_000);
     const signal =
       opts.signal && typeof AbortSignal.any === "function"
         ? AbortSignal.any([opts.signal, timeoutSignal])
@@ -1067,10 +1067,18 @@ async function callVision(
     if (includeReasoningEffort) {
       body.reasoning = { effort: "low" };
     }
+    const modelRefStr = String(opts.modelRef || "");
+    const isFreeModel =
+      modelRefStr.toLowerCase().includes(":free") ||
+      modelRefStr.trim().toLowerCase() === "auto:free" ||
+      modelRefStr.trim().toLowerCase().startsWith("combo:auto:free") ||
+      modelRefStr.trim().toLowerCase().startsWith("nvidia:");
     return executeOpenCodeBridgeChat(body, {
-      resolvedModelRef: opts.modelRef as string,
+      resolvedModelRef: modelRefStr,
       signal,
       requireVision: true,
+      allowFreeEmergencyFallback: isFreeModel,
+      taskProfile: "site_builder",
     });
   };
 

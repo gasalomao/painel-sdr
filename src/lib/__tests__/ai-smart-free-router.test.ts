@@ -928,5 +928,97 @@ describe("ai-provider + Smart Free Router — Soberania do Seletor, Quarentena e
     ).rejects.toThrow(/cancelled/i);
     expect(isModelUnavailable("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b")).toBe(false);
   });
+
+  it("perfil site_builder desqualifica modelos mini (< 6B ativos, ex.: Flint 2.5B e Lightning 3B)", () => {
+    const flintParsed = extractModelParameterBillions(
+      "recursive/flint-v1.1:free",
+      "Recursive: Flint 1.1",
+      "Flint 1.1 is an open-weight mixture-of-experts model from Recursive, with about 2.5B active parameters out of 39.8B total.",
+    );
+    expect(flintParsed).toEqual({ totalBillions: 39.8, activeBillions: 2.5 });
+
+    const lightningParsed = extractModelParameterBillions(
+      "nvidia/nemotron-3.5-lightning:free",
+      "NVIDIA: Nemotron 3.5 Lightning",
+      "NVIDIA Nemotron 3.5 Lightning is an open mixture-of-experts model from NVIDIA, with 3B active parameters out of 30B total.",
+    );
+    expect(lightningParsed).toEqual({ totalBillions: 30, activeBillions: 3 });
+
+    const flintSiteScore = scoreFreeModelCandidate(
+      {
+        provider: "openrouter",
+        rawId: "recursive/flint-v1.1:free",
+        name: "Recursive: Flint 1.1",
+        description: "with about 2.5B active parameters out of 39.8B total",
+        contextLength: 262_000,
+        supportsTools: true,
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(flintSiteScore).toBe(-1);
+
+    const lightningSiteScore = scoreFreeModelCandidate(
+      {
+        provider: "openrouter",
+        rawId: "nvidia/nemotron-3.5-lightning:free",
+        name: "NVIDIA: Nemotron 3.5 Lightning",
+        description: "with 3B active parameters out of 30B total",
+        contextLength: 1_000_000,
+        supportsTools: true,
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(lightningSiteScore).toBe(-1);
+
+    const boltScore = scoreFreeModelCandidate(
+      {
+        provider: "nvidia",
+        rawId: "nvidia/nemotron-3.5-bolt-e4b",
+        name: "Nemotron 3.5 Bolt E4B",
+        contextLength: 131_072,
+        supportsTools: true,
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(boltScore).toBe(-1);
+
+    const xsScore = scoreFreeModelCandidate(
+      {
+        provider: "nvidia",
+        rawId: "poolside/laguna-xs-2.1",
+        name: "Laguna XS 2.1",
+        contextLength: 131_072,
+        supportsTools: true,
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(xsScore).toBe(-1);
+
+    const calibrationScore = scoreFreeModelCandidate(
+      {
+        provider: "nvidia",
+        rawId: "nvidia/ising-calibration-1.5-31b",
+        name: "ising-calibration-1.5-31b (NVIDIA)",
+        contextLength: 32_768,
+        supportsTools: true,
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(calibrationScore).toBe(-1);
+
+    const superVlScore = scoreFreeModelCandidate(
+      {
+        provider: "openrouter",
+        rawId: "nvidia/nemotron-3.5-super-vl:free",
+        name: "NVIDIA: Nemotron 3.5 Super VL",
+        description: "with 12B active parameters out of 120B total",
+        contextLength: 1_000_000,
+        supportsTools: true,
+        inputModalities: ["text", "image"],
+      },
+      { profile: "site_builder", requireTools: true },
+    );
+    expect(superVlScore).toBeGreaterThanOrEqual(70);
+  });
 });
 

@@ -208,6 +208,17 @@ export async function verifyScraperRuntime(targetRoot, options = {}) {
         launchExtra.use(StealthPlugin());
       }
       let browser = null;
+      let page = null;
+      let closingBrowser = false;
+      const onCloseUnhandledRejection = (reason) => {
+        if (!closingBrowser) return;
+        const name = reason && typeof reason === "object" ? String(reason.name ?? "") : "";
+        const msg = String(reason?.message ?? reason ?? "");
+        if (name === "TargetCloseError" || /Target closed|Session closed/i.test(msg)) {
+          return;
+        }
+        throw reason;
+      };
       try {
         browser = await launchExtra.launch({
           headless: true,
@@ -234,26 +245,41 @@ export async function verifyScraperRuntime(targetRoot, options = {}) {
             "--disable-crash-reporter",
           ],
         });
-        const page = await browser.newPage();
+        page = await browser.newPage();
         await page.goto("about:blank", { waitUntil: "domcontentloaded", timeout: 15_000 });
+        await page.evaluate(() => Boolean(navigator.webdriver));
+        // Dá tempo para os hooks assíncronos `onPageCreated` do plugin stealth concluírem antes do close.
+        await new Promise((resolve) => setTimeout(resolve, 350));
         chromiumLaunch = `ok (${executablePath})`;
       } finally {
-        if (browser) {
-          let closeTimer = null;
-          const closeGracefully = browser.close().catch(() => {});
-          const closeTimeout = new Promise((resolve) => {
-            closeTimer = setTimeout(() => {
-              try {
-                browser.process?.()?.kill("SIGKILL");
-              } catch {}
-              resolve();
-            }, 5_000);
-            closeTimer.unref?.();
-          });
-          await Promise.race([closeGracefully, closeTimeout]);
-          if (closeTimer) clearTimeout(closeTimer);
+        closingBrowser = true;
+        // O puppeteer-extra-plugin-stealth dispara listeners `targetcreated` sem await;
+        // ao encerrar o Chromium no smoke-test, promessas residuais podem rejeitar com TargetCloseError.
+        process.on("unhandledRejection", onCloseUnhandledRejection);
+        try {
+          if (page) {
+            await page.close().catch(() => {});
+          }
+          if (browser) {
+            let closeTimer = null;
+            const closeGracefully = browser.close().catch(() => {});
+            const closeTimeout = new Promise((resolve) => {
+              closeTimer = setTimeout(() => {
+                try {
+                  browser.process?.()?.kill("SIGKILL");
+                } catch {}
+                resolve();
+              }, 5_000);
+              closeTimer.unref?.();
+            });
+            await Promise.race([closeGracefully, closeTimeout]);
+            if (closeTimer) clearTimeout(closeTimer);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        } finally {
+          process.off("unhandledRejection", onCloseUnhandledRejection);
+          fs.rmSync(launchTmpDir, { recursive: true, force: true });
         }
-        fs.rmSync(launchTmpDir, { recursive: true, force: true });
       }
     }
   }

@@ -2954,6 +2954,7 @@ export async function processSingleLeadPreview(
           qaModelRef: autonomousModels.qaModelRef,
           enableVisionCritique: externalVisionEnabled,
           enableFinishReview: process.env.SITE_IMPECCABLE_FINISH_REVIEW !== "false",
+          requireSkillActivation: process.env.SITE_REQUIRE_SKILL_ACTIVATION !== "false",
           bridge: bridgeConfig,
           signal: jobAbortController.signal,
           onLog: (line) => {

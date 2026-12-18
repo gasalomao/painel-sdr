@@ -365,9 +365,9 @@ describe("Wave 3 — OpenCode Runner, Impeccable Detector & Site Quality Gate", 
     expect(correction).toContain("EM-PLACE");
   });
 
-  it("resolveOpenCodeTimeoutMs usa 480s/240s configuráveis e killProcessTree encerra grupo de processos sem zumbis", () => {
-    expect(resolveOpenCodeTimeoutMs("build")).toBe(480_000);
-    expect(resolveOpenCodeTimeoutMs("repair")).toBe(240_000);
+  it("resolveOpenCodeTimeoutMs usa padrão 0 (sem guilhotina fixa) configurável por env e killProcessTree encerra grupo de processos sem zumbis", () => {
+    expect(resolveOpenCodeTimeoutMs("build")).toBe(0);
+    expect(resolveOpenCodeTimeoutMs("repair")).toBe(0);
     process.env.OPENCODE_BUILD_TIMEOUT_MS = "300000";
     process.env.OPENCODE_REPAIR_TIMEOUT_MS = "120000";
     expect(resolveOpenCodeTimeoutMs("build")).toBe(300_000);
@@ -674,7 +674,16 @@ describe("OpenCode bridge — config, env efêmero, skill impeccable e QA", () =
       baseURL: "{env:OPENCODE_BRIDGE_BASE_URL}",
       apiKey: "{env:OPENCODE_BRIDGE_TOKEN}",
     });
-    expect(Object.keys(bridge?.models ?? {}).sort()).toEqual(["build", "repair", "small"]);
+    expect(Object.keys(bridge?.models ?? {}).sort()).toEqual([
+      "build",
+      "build-2",
+      "repair",
+      "repair-2",
+      "repair-3",
+      "repair-4",
+      "review",
+      "small",
+    ]);
     for (const model of Object.values(bridge?.models ?? {})) {
       expect(model.attachment).toBe(true);
       expect(model.modalities).toEqual({ input: ["text", "image"], output: ["text"] });

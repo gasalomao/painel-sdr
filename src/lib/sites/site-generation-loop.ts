@@ -1288,7 +1288,8 @@ export async function generateSiteWithAutoCorrection(
   const runOnce = (
     mode: "build" | "repair",
     additionalPrompt?: string,
-    repairAttemptIndex?: number
+    repairAttemptIndex?: number,
+    buildAttemptIndex?: number
   ) =>
     runOpenCodeHeadless({
       workspaceDir: opts.workspaceDir,
@@ -1304,6 +1305,7 @@ export async function generateSiteWithAutoCorrection(
         ? { inactivityTimeoutMs: opts.inactivityTimeoutMs }
         : {}),
       ...(repairAttemptIndex !== undefined ? { repairAttemptIndex } : {}),
+      ...(buildAttemptIndex !== undefined ? { buildAttemptIndex } : {}),
       additionalPrompt,
       bridge: opts.bridge,
       signal: opts.signal,
@@ -1312,22 +1314,110 @@ export async function generateSiteWithAutoCorrection(
     });
 
   let attempts = 1;
-  const buildRun = await runOnce("build");
+  let buildRun = await runOnce("build");
   let run = buildRun;
   accumulateUsage(buildRun);
   let everSkillActivated = buildRun.skillActivated === true;
-  if (buildRun.skillActivated === false) {
-    opts.onLog?.(
-      "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no build (seguindo sem bloqueio)."
-    );
-  }
 
-  const validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
-  const buildTimedOutWithValidHtml =
+  let validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
+  let buildTimedOutWithValidHtml =
     !opts.signal?.aborted &&
     !buildRun.success &&
     validHtmlAfterBuild &&
     /timeout/i.test(buildRun.error || "");
+
+  const initialBuildMissingHtmlOnly =
+    !opts.signal?.aborted &&
+    !buildRun.success &&
+    !validHtmlAfterBuild &&
+    /sem gerar index\.html/i.test(buildRun.error || "") &&
+    maxLoops > 0;
+  if (initialBuildMissingHtmlOnly) {
+    opts.onLog?.(
+      "[Quality Gate] 🔄 Agente encerrou apenas em texto sem gravar index.html — executando nova tentativa obrigatória com write + skill impeccable..."
+    );
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "qa",
+      "warn",
+      "OpenCode encerrou sem gravar index.html; iniciando reconstrução com rotação no bridge."
+    );
+    const missingHtmlRetryNote = [
+      "ATENÇÃO CRÍTICA: Na tentativa anterior o agente planejou em texto mas NÃO chamou `write` para gravar `./index.html`.",
+      "1. Invoque `skill({ name: \"impeccable\" })` primeiro;",
+      "2. Escolha a direção e escreva OBRIGATORIAMENTE `./index.html` completo com `write` antes de encerrar.",
+      "NÃO responda em texto descrevendo o plano sem antes gravar `./index.html`!",
+    ].join("\n");
+    const retryMissingBuild = await runOnce("build", missingHtmlRetryNote, undefined, 2);
+    attempts += 1;
+    accumulateUsage(retryMissingBuild);
+    if (retryMissingBuild.skillActivated === true) {
+      everSkillActivated = true;
+    }
+    buildRun = retryMissingBuild;
+    run = retryMissingBuild;
+    validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
+    buildTimedOutWithValidHtml =
+      !opts.signal?.aborted &&
+      !buildRun.success &&
+      validHtmlAfterBuild &&
+      /timeout/i.test(buildRun.error || "");
+  }
+
+  const MANDATORY_SKILL_REBUILD_NOTE = [
+    "ATENÇÃO CRÍTICA (TENTATIVA ANTERIOR REJEITADA): Você NÃO invocou a skill oficial `impeccable`.",
+    "Sua PRIMEIRA ação obrigatória AGORA deve ser chamar `skill({ name: \"impeccable\" })`.",
+    "Ler `SKILL.md` via `read` NÃO conta. Ative a tool `skill` primeiro, execute o fluxo completo (`craft-floor.md`, `animate.md`, `concept-roll.txt`, `PRODUCT.md`, `impeccable first-viewport`/`detect`) e gere um `index.html` autoral.",
+  ].join("\n");
+
+  // Só força rebuild obrigatório por falta de skillActivated se o build realmente concluiu
+  // produzindo HTML (não quando já houve erro fatal de infraestrutura/execução sem HTML).
+  const initialBuildCompletedWithOutput = buildRun.success || buildTimedOutWithValidHtml;
+  if (
+    requireSkillActivation &&
+    !everSkillActivated &&
+    initialBuildCompletedWithOutput &&
+    maxLoops > 0 &&
+    !opts.signal?.aborted
+  ) {
+    const preSkillRebuildBackup = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+    opts.onLog?.(
+      "[Quality Gate] 🚫 Build inicial não ativou a skill oficial impeccable (obrigatória). Reconstruindo do zero exigindo skill({ name: \"impeccable\" })..."
+    );
+    emitGateStructuredLog(
+      opts.onStructuredLog,
+      "impeccable",
+      "warn",
+      "Build inicial ignorou a skill impeccable (obrigatória); reconstruindo do zero exigindo ativação."
+    );
+    await fs.rm(htmlPath, { force: true }).catch(() => {});
+    const skillRebuildRun = await runOnce("build", MANDATORY_SKILL_REBUILD_NOTE, undefined, 2);
+    attempts += 1;
+    accumulateUsage(skillRebuildRun);
+    if (skillRebuildRun.skillActivated === true) {
+      everSkillActivated = true;
+    }
+    const rebuildHasHtml = await hasValidHtmlOnDisk(htmlPath);
+    if (!rebuildHasHtml && preSkillRebuildBackup) {
+      await fs.writeFile(htmlPath, preSkillRebuildBackup, "utf-8").catch(() => {});
+    }
+    buildRun = skillRebuildRun;
+    run = skillRebuildRun;
+    validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
+    buildTimedOutWithValidHtml =
+      !opts.signal?.aborted &&
+      !buildRun.success &&
+      validHtmlAfterBuild &&
+      /timeout/i.test(buildRun.error || "");
+  }
+
+  if (!everSkillActivated) {
+    opts.onLog?.(
+      requireSkillActivation
+        ? "[Quality Gate] ⚠️ Skill impeccable não reportada via tool-calling no build — exigência obrigatória ativa."
+        : "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no build (seguindo sem bloqueio)."
+    );
+  }
 
   if (buildTimedOutWithValidHtml) {
     opts.onLog?.(
@@ -1625,11 +1715,21 @@ export async function generateSiteWithAutoCorrection(
         `Iniciando reparo cirúrgico ${repairCount}/${maxLoops} (${evaluation.violations.length} violação(ões), peso ${prevWeight}).`
       );
 
-      // Nunca forçar nextMode="build" por falso negativo de skillActivated — sempre repair cirúrgico!
+      // Em modo padrão (requireSkillActivation=false), nunca força nextMode="build" por falso negativo de skillActivated;
+      // somente quando a skill é obrigatória e NUNCA foi ativada em nenhuma rodada anterior força reconstrução com a skill.
+      const missingMandatorySkill = requireSkillActivation && !everSkillActivated;
+      const nextMode: "build" | "repair" = missingMandatorySkill ? "build" : "repair";
+      const correctionPrompt = buildQualityCorrectionPrompt(
+        evaluation.violations,
+        repairCount,
+        maxLoops,
+        prevHtml ?? undefined
+      );
       const repairRun = await runOnce(
-        "repair",
-        buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops, prevHtml ?? undefined),
-        repairCount
+        nextMode,
+        missingMandatorySkill ? `${MANDATORY_SKILL_REBUILD_NOTE}\n\n${correctionPrompt}` : correctionPrompt,
+        nextMode === "repair" ? repairCount : undefined,
+        nextMode === "build" ? 2 : undefined
       );
       run = repairRun;
       accumulateUsage(repairRun);
@@ -1637,7 +1737,9 @@ export async function generateSiteWithAutoCorrection(
       attempts += 1;
       if (repairRun.skillActivated === false) {
         opts.onLog?.(
-          "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no repair (seguindo sem bloqueio)."
+          requireSkillActivation
+            ? "[Quality Gate] ⚠️ Skill impeccable não reportada via tool-calling neste ciclo."
+            : "[Quality Gate] ℹ️ Skill impeccable não reportada via tool-calling no repair (seguindo sem bloqueio)."
         );
       }
 
@@ -1843,7 +1945,11 @@ export async function generateSiteWithAutoCorrection(
       };
     }
 
-    const passed = evaluation.violations.length === 0 && evaluation.cssValid && evaluation.geometryPassed;
+    const passed =
+      evaluation.violations.length === 0 &&
+      evaluation.cssValid &&
+      evaluation.geometryPassed &&
+      (!requireSkillActivation || everSkillActivated);
     if (passed) {
       await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
         leadName: opts.leadName,

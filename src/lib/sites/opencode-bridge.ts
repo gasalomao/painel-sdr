@@ -41,8 +41,8 @@ import {
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 const GEMINI_OPENAI_CHAT_URL =
   "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 60_000;
-export const FALLBACK_STREAM_CONNECT_TIMEOUT_MS = 35_000;
+const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 120_000;
+export const FALLBACK_STREAM_CONNECT_TIMEOUT_MS = 90_000;
 export const DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS = 120_000;
 
 export function getOpenCodeBridgeTimeoutMs(): number {
@@ -1277,12 +1277,14 @@ function wrapStreamWithIdleTimeout(
   body: ReadableStream<Uint8Array>,
   idleMs: number,
   candidate: BridgeUpstreamCandidate,
+  startedAt: number,
   sessionKey?: string,
   outerSignal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+  let sawSubstantiveChunk = false;
 
   const clearIdleTimer = (): void => {
     if (timer !== null) {
@@ -1384,11 +1386,21 @@ function wrapStreamWithIdleTimeout(
               clearIdleTimer();
               closed = true;
               cleanupAll();
+              if (sawSubstantiveChunk) {
+                clearEndpointCooldown(candidate.endpointId);
+                clearEndpointCooldown(candidate.coolId);
+                recordModelSuccess(
+                  candidate.provider,
+                  candidate.upstreamModel,
+                  Date.now() - startedAt,
+                );
+              }
               controller.close();
               return;
             }
             if (value) {
               if (chunkHasSubstantiveSsePayload(value)) {
+                sawSubstantiveChunk = true;
                 armIdleTimer();
               }
               controller.enqueue(value);
@@ -1550,10 +1562,6 @@ async function tryCandidate(
       return handleHttpFailure(candidate, peeked.status, peeked.message);
     }
 
-    clearEndpointCooldown(candidate.endpointId);
-    clearEndpointCooldown(candidate.coolId);
-    recordModelSuccess(candidate.provider, candidate.upstreamModel, Date.now() - startedAt);
-
     const sseHeaders: Record<string, string> = {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
@@ -1565,6 +1573,7 @@ async function tryCandidate(
       peeked.stream,
       idleMs,
       candidate,
+      startedAt,
       sessionKey,
       signal,
     );
@@ -1747,7 +1756,7 @@ export async function executeOpenCodeBridgeChat(
       stickyRef &&
       !stickyExcluded &&
       !isStepIncompatible(stickyRef) &&
-      !isModelQuarantined(stickyParsed.provider, stickyParsed.model) &&
+      !isModelUnavailable(stickyParsed.provider, stickyParsed.model) &&
       stickyVisionOk;
     if (stickyAllowed) {
       const idx = steps.findIndex((s) => s.toLowerCase() === stickyRef.toLowerCase());
@@ -1917,17 +1926,25 @@ export async function executeOpenCodeBridgeChat(
       stepRef.toLowerCase() !== steps[0].toLowerCase() ||
       (lastError !== null && stepRef.toLowerCase() !== opts.resolvedModelRef.toLowerCase());
 
-    // Em degraus de fallback SSE já após falha do titular, limita espera de headers a 35s para proteger reasoning lento sem travar em endpoints mortos.
+    // Em degraus de fallback SSE já após falha do titular, limita espera de headers a 90s para proteger reasoning lento sem travar em endpoints mortos.
     const connectTimeoutMs =
       stepIdx > 0 && reqBody.stream === true
         ? Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS)
         : undefined;
 
-    // Quando a chamada NÃO exige visão estrita (`strictRequireVision !== true`, ex.: build/repair que
-    // já trazem FOTOS-CATALOGO.json e INFORMACOES-DO-NEGOCIO.txt), qualquer passo somente-texto (titular
-    // ou fallback) pode operar em modo texto removendo anexos de imagem sem HTTP 400/404 nem quarentena.
-    // Quando `strictRequireVision === true` (Finish Reviewer / inspeção visual), NUNCA removemos imagens.
-    const allowTextOnlyStrip = !strictRequireVision && hasImages;
+    // Quando a chamada NÃO exige visão estrita (`strictRequireVision !== true`), permite operar em modo texto:
+    // - no titular explícito text-only (ex.: openrouter:z-ai/glm-5.3:free); ou
+    // - nos degraus finais text-only do failover de emergência quando não resta nenhum degrau com visão adiante.
+    // Quando há um modelo com visão mais adiante no combo/auto:free, preserva as imagens e faz failover para ele.
+    const isExplicitPrimaryStep =
+      stepIdx === 0 &&
+      !isComboAutoFreeRef(opts.resolvedModelRef) &&
+      stepRef.toLowerCase() === opts.resolvedModelRef.trim().toLowerCase();
+    const hasLaterVisionStep = steps.slice(stepIdx + 1).some((s) => modelRefSupportsVision(s));
+    const allowTextOnlyStrip =
+      !strictRequireVision &&
+      hasImages &&
+      (isExplicitPrimaryStep || (!hasLaterVisionStep && Boolean(opts.allowFreeEmergencyFallback)));
 
     for (const candidate of activeCandidates) {
       const stripImagesUpfront =

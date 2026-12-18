@@ -446,7 +446,7 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
           stdout: "",
           stderr: "",
           durationMs: 250,
-          skillActivated: false,
+          skillActivated: true,
         };
       }
       // Repair corrompe parcialmente e dá timeout!

@@ -57,6 +57,7 @@ import {
   isFreeModelRef,
   stripImagesFromMessagesForTextOnlyModel,
 } from "../opencode-bridge";
+import { isModelUnavailable, resetSmartRouterHealth } from "@/lib/ai-smart-free-router";
 import { invalidateNvidiaModelsCache, seedNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import {
   invalidateOpenRouterModelsCache,
@@ -942,6 +943,86 @@ describe("OpenCode Bridge Core", () => {
         await expect(readStreamText(res.body)).rejects.toThrow(/ocioso/i);
       }
       clearOpenCodeBridgeSession("idle-job:build");
+    });
+
+    it("não limpa cooldown ao abrir SSE se o stream travar no meio e evita reusar modelo sticky em cooldown", async () => {
+      process.env.OPENCODE_BRIDGE_STREAM_IDLE_MS = "60";
+      resetSmartRouterHealth();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          nvidia: "nvapi-test-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-test-1" }],
+          aiCombos: [
+            {
+              id: "combo-sticky",
+              name: "Combo Sticky",
+              models: [
+                { modelRef: "nvidia:z-ai/glm-5.3-flash", enabled: true },
+                { modelRef: "nvidia:minimaxai/minimax-m3.1-flash", enabled: true },
+              ],
+            },
+          ],
+        }),
+      );
+
+      let callNum = 0;
+      const calledModels: string[] = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        callNum += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string };
+        calledModels.push(String(body.model || ""));
+        if (callNum === 1) {
+          const midStallStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode('data: {"choices":[{"delta":{"content":"oi"}}]}\n\n'),
+              );
+              // Emite primeiro chunk válido e depois trava indefinidamente
+            },
+          });
+          return new Response(midStallStream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const first = await executeOpenCodeBridgeChat(
+          { stream: true, messages: [{ role: "user", content: "Stream" }] },
+          {
+            resolvedModelRef: "combo:combo-sticky",
+            sessionKey: "sticky-cooldown-job:build",
+          },
+        );
+        expect(first.ok).toBe(true);
+        expect(isModelUnavailable("nvidia", "z-ai/glm-5.3-flash")).toBe(false);
+        if (first.ok && first.stream) {
+          await expect(readStreamText(first.body)).rejects.toThrow(/ocioso/i);
+        }
+        expect(isModelUnavailable("nvidia", "z-ai/glm-5.3-flash")).toBe(true);
+
+        const second = await executeOpenCodeBridgeChat(
+          { stream: true, messages: [{ role: "user", content: "Próximo turno" }] },
+          {
+            resolvedModelRef: "combo:combo-sticky",
+            sessionKey: "sticky-cooldown-job:build",
+          },
+        );
+        expect(second.ok).toBe(true);
+        expect(second.modelUsed).toBe("nvidia:minimaxai/minimax-m3.1-flash");
+        if (second.ok && second.stream) {
+          await readStreamText(second.body);
+        }
+        expect(calledModels).toEqual(["z-ai/glm-5.3-flash", "minimaxai/minimax-m3.1-flash"]);
+      } finally {
+        clearOpenCodeBridgeSession("sticky-cooldown-job:build");
+        resetSmartRouterHealth();
+      }
     });
 
     it("remove anexos de imagem automaticamente quando modelo explícito é somente texto (ex.: openrouter:z-ai/glm-5.3:free) sem quarentena falsa", async () => {

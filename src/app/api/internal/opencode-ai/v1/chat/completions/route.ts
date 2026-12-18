@@ -52,10 +52,19 @@ function resolveTargetModelRef(
     let reasoningEffort: "low" | "medium" | "high" | undefined;
     let excludeModelRefs: string[] | undefined;
 
+    const buildMatch = clean.match(/^(?:painel-sdr\/)?build(?:-(\d+))?$/i);
     const repairMatch = clean.match(/^(?:painel-sdr\/)?repair(?:-(\d+))?$/i);
-    if (clean === "painel-sdr/build" || clean === "build") {
+    if (buildMatch) {
       mapped = auth.payload.models.build;
       roleKey = "build";
+      const buildAttemptNum = buildMatch[1] ? Number.parseInt(buildMatch[1], 10) : 1;
+      if (Number.isFinite(buildAttemptNum) && buildAttemptNum >= 2) {
+        sessionKeyOverride = `${auth.payload.jobId}:build-${buildAttemptNum}`;
+        const tried = getBridgeSessionTriedModels(`${auth.payload.jobId}:build`);
+        if (tried.length > 0) {
+          excludeModelRefs = tried;
+        }
+      }
     } else if (repairMatch) {
       mapped = auth.payload.models.repair;
       roleKey = "repair";

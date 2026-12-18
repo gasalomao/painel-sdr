@@ -914,4 +914,92 @@ describe("Impeccable Autônomo V4 — Timeouts, Animate, Finish Reviewer, Snippe
     expect(seen.some((s) => s.model === "recursive/flint-v1.1:free" && s.hasImg === false)).toBe(true);
     clearOpenCodeBridgeSession("job-mm-text-bench:build");
   });
+
+  it("12. Trava de obrigatoriedade da skill + bloqueio de texto vazado do briefing (NÃO invente / Acervo real)", async () => {
+    // 12a. scanHtmlStatic bloqueia meta-frases vazadas do briefing
+    const leakedHtml = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>União</title><style>:root{--t:200ms cubic-bezier(0.16,1,0.3,1);}</style></head><body><h1>União Locação</h1><p>Acervo real de 11 fotos — selecionadas 8 para esta composição média.</p><p>Horário de funcionamento: NÃO informado no Google Maps — NÃO invente dias ou horários.</p></body></html>`;
+    const leakScan = scanHtmlStatic(leakedHtml, {
+      requirePhotos: false,
+      buildStage: "preview",
+      requireInteractiveModules: false,
+    });
+    expect(leakScan.some((v) => v.code === "internal-meta-copy-leak")).toBe(true);
+
+    // 12b. requireSkillActivation=true força rebuild com buildAttemptIndex=2 quando 1ª build não ativa skill
+    const ws = await mkTmp("v4-mandatory-skill-");
+    const healthyHtml = buildHealthyAnimatedHtml();
+    const seenCalls: Array<{ mode?: string; buildAttemptIndex?: number }> = [];
+
+    hoisted.mockRunOpenCodeHeadless.mockImplementation(
+      async (opts: { workspaceDir: string; mode?: string; buildAttemptIndex?: number }) => {
+        seenCalls.push({ mode: opts.mode, buildAttemptIndex: opts.buildAttemptIndex });
+        await fs.writeFile(path.join(opts.workspaceDir, "index.html"), healthyHtml, "utf-8");
+        // 1ª execução NÃO ativa a skill; 2ª (rebuild build-2) ATIVA!
+        const activated = seenCalls.length >= 2;
+        return {
+          success: true,
+          generatedFiles: ["index.html"],
+          stdout: "",
+          stderr: "",
+          durationMs: 40,
+          skillActivated: activated,
+        };
+      }
+    );
+    hoisted.mockDetectImpeccableAntiPatterns.mockResolvedValue({
+      clean: true,
+      issuesCount: 0,
+      blockingIssues: 0,
+      advisoryIssues: 0,
+      issues: [],
+      findings: [],
+      rawOutput: "[]",
+    });
+
+    const session: QaBrowserSession = {
+      auditLocalHtml: async () => [
+        {
+          viewport: "desktop",
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5527999999999"],
+          hasHorizontalOverflow: false,
+          title: "União Locação",
+          hasH1: true,
+          keyframes: 1,
+        },
+        {
+          viewport: "mobile",
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5527999999999"],
+          hasHorizontalOverflow: false,
+          title: "União Locação",
+          hasH1: true,
+          keyframes: 1,
+        },
+      ],
+      close: async () => {},
+      getLaunchCount: () => 0,
+    };
+
+    const res = await generateSiteWithAutoCorrection({
+      workspaceDir: ws,
+      leadName: "União Locação",
+      niche: "Locação de Máquinas",
+      requireSkillActivation: true,
+      enableFinishReview: false,
+      maxLoops: 2,
+      browserSession: session,
+    });
+
+    expect(seenCalls[0]).toEqual({ mode: "build", buildAttemptIndex: undefined });
+    expect(seenCalls[1]).toEqual({ mode: "build", buildAttemptIndex: 2 });
+    expect(res.success).toBe(true);
+    expect(res.run.skillActivated).toBe(true);
+  });
 });

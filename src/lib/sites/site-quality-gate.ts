@@ -189,6 +189,26 @@ const INTERNAL_META_COPY_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> 
     label: "telefone cru sem máscara (55...)",
     re: /(?<!\d|\+)55\d{10,11}(?!\d)|(?<!\d|\+)55\d{2}\s+\d{4,5}-\d{4}(?!\d)/,
   },
+  {
+    label: "instrução interna (não informado no Google Maps)",
+    re: /\bn[aã]o\s+informado\s+no\s+google\s+maps\b/i,
+  },
+  {
+    label: "instrução interna (não invente dias/horários)",
+    re: /\bn[aã]o\s+invente\s+(?:dias|hor[aá]rios)\b/i,
+  },
+  {
+    label: "instrução interna do briefing (extrair apenas do texto real)",
+    re: /\bextrair\s+apenas\s+do\s+texto\s+real\b/i,
+  },
+  {
+    label: "meta-texto de acervo de fotos",
+    re: /\bacervo\s+(?:real|atual)\s+de\s+\d+\s+foto/i,
+  },
+  {
+    label: "meta-texto de composição de fotos",
+    re: /\bselecionadas\s+\d+\s+para\s+esta\s+composi[çc][aã]o\b/i,
+  },
 ];
 
 function findInternalMetaCopyLeak(html: string): string | null {

@@ -100,7 +100,7 @@ const FREE_ONLY_KEY_TTL_MS = 6 * 60 * 60 * 1000;    // 6h sem retestar pago em c
 const PROVIDER_UNREACHABLE_TTL_MS = 3 * 60 * 1000;  // 3 min sem travar em DNS/rede morta
 
 const DISQUALIFIED_MODEL_REGEX =
-  /\b(embed|embedding|rerank|bge-|whisper|tts|stt|voicechat|guard|moderation|safety|shield|reward|clip|diffusion|sdxl|flux|imagen|audio-only|vision-only)\b/i;
+  /\b(embed|embedding|rerank|bge-|whisper|tts|stt|voicechat|guard|moderation|safety|shield|reward|calibration|clip|diffusion|sdxl|flux|imagen|audio-only|vision-only)\b/i;
 
 const UNSTABLE_FINE_TUNE_REGEX =
   /\b(roleplay|uncensored|abliterated|nsfw|erotica|lumimaid|mythomax|venice-edition)\b/i;
@@ -153,6 +153,15 @@ export function extractModelParameterBillions(
     }
   }
 
+  // 1b) Sufixo "-e4b" (effective/active parameters, ex.: nemotron-3.5-bolt-e4b)
+  const effectiveActiveMatch = primaryText.match(/(?:^|[-_ ])e(\d{1,2}(?:\.\d+)?)b(?:$|[^a-z0-9])/i);
+  if (effectiveActiveMatch) {
+    const active = parseFloat(effectiveActiveMatch[1]);
+    if (Number.isFinite(active) && active > 0 && active <= 64) {
+      return { totalBillions: Math.max(active * 3, 9), activeBillions: active };
+    }
+  }
+
   // 2) Padrão Mixtral-style MoE: "8x22b", "8x7b"
   const mixMatch = primaryText.match(/(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3}(?:\.\d+)?)b(?:$|[^a-z0-9])/i);
   if (mixMatch) {
@@ -175,12 +184,42 @@ export function extractModelParameterBillions(
     return { totalBillions: Math.max(...parsedSizes), activeBillions: null };
   }
 
-  // 4) Busca secundária na descrição curta ("70 billion parameters" / "70B")
-  const descMatch = fullText.match(/\b(\d{1,4}(?:\.\d+)?)\s*(?:b|billion)\s*(?:param|par[aâ]metro)/i);
+  // 4) Busca secundária na descrição curta ("2.5B active parameters out of 39.8B total", "70 billion parameters")
+  const activeTotalMatch = fullText.match(
+    /(\d{1,3}(?:\.\d+)?)\s*b\s+active(?:\s+parameters?)?[^.]{0,40}?\b(?:out\s+of|of)\s+(\d{1,4}(?:\.\d+)?)\s*b\b/i,
+  );
+  if (activeTotalMatch) {
+    const activeVal = parseFloat(activeTotalMatch[1]);
+    const totalVal = parseFloat(activeTotalMatch[2]);
+    if (Number.isFinite(totalVal) && totalVal >= 0.5 && totalVal <= 2500) {
+      return {
+        totalBillions: totalVal,
+        activeBillions: Number.isFinite(activeVal) && activeVal > 0 ? activeVal : null,
+      };
+    }
+  }
+
+  const descActiveOnlyMatch = fullText.match(/\b(\d{1,3}(?:\.\d+)?)\s*b\s+active(?:\s+parameters?)?/i);
+  const descMatch = fullText.match(
+    /\b(\d{1,4}(?:\.\d+)?)\s*(?:-\s*)?(?:b|billion)(?:\s*-\s*|\s+)(?:param|par[aâ]metro)/i,
+  );
   if (descMatch) {
     const val = parseFloat(descMatch[1]);
     if (Number.isFinite(val) && val >= 0.5 && val <= 2500) {
-      return { totalBillions: val, activeBillions: null };
+      const activeOnly = descActiveOnlyMatch ? parseFloat(descActiveOnlyMatch[1]) : Number.NaN;
+      return {
+        totalBillions: val,
+        activeBillions: Number.isFinite(activeOnly) && activeOnly > 0 && activeOnly < val ? activeOnly : null,
+      };
+    }
+  }
+  if (descActiveOnlyMatch) {
+    const activeVal = parseFloat(descActiveOnlyMatch[1]);
+    if (Number.isFinite(activeVal) && activeVal > 0 && activeVal <= 2500) {
+      return {
+        totalBillions: Math.max(activeVal * 6, 12),
+        activeBillions: activeVal,
+      };
     }
   }
 
@@ -188,10 +227,13 @@ export function extractModelParameterBillions(
   if (/\b(ultra|opus|behemoth|max|large|maverick|sonnet|pro|gpt-5|gpt-4o|deepseek-v[3-9]|deepseek-chat|kimi-k[2-9]|glm-[4-9])\b/i.test(primaryText)) {
     return { totalBillions: 120, activeBillions: null };
   }
-  if (/\b(super|plus|medium|scout|flash|small|haiku|lightning|note|instruct|chat)\b/i.test(primaryText)) {
+  if (/\b(lightning|bolt)\b/i.test(primaryText)) {
+    return { totalBillions: 12, activeBillions: 3 };
+  }
+  if (/\b(super|plus|medium|scout|flash|small|haiku|note|instruct|chat)\b/i.test(primaryText)) {
     return { totalBillions: 32, activeBillions: null };
   }
-  if (/\b(mini|lite|nano|micro|tiny)\b/i.test(primaryText)) {
+  if (/\b(xs|extra[- ]small|mini|lite|nano|micro|tiny)\b/i.test(primaryText)) {
     return { totalBillions: 9, activeBillions: null };
   }
 
@@ -246,9 +288,16 @@ export function scoreFreeModelCandidate(
     candidate.description,
   );
 
-  // Desqualifica modelos ultra-pequenos incapazes de seguir prompt complexo de SDR
+  // Desqualifica modelos ultra-pequenos incapazes de seguir prompt complexo de SDR;
+  // para `site_builder` exige ainda mínimo de 6B ativos para sustentar OpenCode + Skill Impeccable.
   const minBillions = profile === "fast" ? 3 : 7;
   if (totalBillions < minBillions) {
+    return -1;
+  }
+  if (
+    profile === "site_builder" &&
+    ((activeBillions !== null && activeBillions < 6) || /\b(lightning|nano|bolt|xs)\b/i.test(combinedId))
+  ) {
     return -1;
   }
 

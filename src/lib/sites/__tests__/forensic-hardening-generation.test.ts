@@ -385,8 +385,8 @@ describe("Forensic Hardening — Docker, OpenCode Runner & Bridge", () => {
   });
 
   describe("3. opencode-bridge — requireVision, stickyRef multimodal, timeouts SSE e HTTP 400 context_length", () => {
-    it("eleva FALLBACK_STREAM_CONNECT_TIMEOUT_MS para 35_000 e DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS para 120_000", () => {
-      expect(FALLBACK_STREAM_CONNECT_TIMEOUT_MS).toBe(35_000);
+    it("eleva FALLBACK_STREAM_CONNECT_TIMEOUT_MS para 90_000 e DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS para 120_000", () => {
+      expect(FALLBACK_STREAM_CONNECT_TIMEOUT_MS).toBe(90_000);
       expect(DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS).toBe(120_000);
       expect(getOpenCodeBridgeStreamIdleMs()).toBe(120_000);
     });
