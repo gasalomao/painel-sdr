@@ -197,7 +197,8 @@ describe("analyzeBrandIdentity", () => {
     expectAa(r.palette);
     const args = bridge.exec.mock.calls[0];
     expect(args[0].stream).toBe(false);
-    expect(args[0].max_tokens).toBe(2048);
+    expect(args[0].max_tokens).toBe(4096);
+    expect(args[0].reasoning).toEqual({ effort: "low" });
   });
 
   it("solid_white logo -> light + light_multiply", async () => {

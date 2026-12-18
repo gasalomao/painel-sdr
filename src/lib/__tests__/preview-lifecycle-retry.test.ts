@@ -382,17 +382,14 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(catalog.photos.find((p) => p.origin === "instagram_avatar")?.category).toBe("logo_perfil");
     expect(catalog.photos.find((p) => p.origin === "whatsapp_profile")?.category).toBe("logo_perfil");
 
-    // 20 fotos -> ceil(20/16) = 2 sheets; 120 fotos -> cap em 6 sheets (<= teto 8 do 9Router)
+    // Sem Chromium (useChromium: false), NUNCA gera contact sheet fake de quadrados coloridos: retorna [] para fallback com fotos individuais reais.
     const manyPhotos = Array.from({ length: 100 }, (_, i) => ({
       ...downloaded[0],
       fileName: `foto-${String(i + 1).padStart(2, "0")}.png`,
       sha256: `sha-${i}`,
     }));
     const sheets = await generateContactSheets(manyPhotos, { useChromium: false });
-    expect(sheets).toHaveLength(6);
-    expect(sheets[0].columns).toBe(4);
-    expect(sheets[0].rows).toBe(4);
-    expect(sheets[0].data.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))).toBe(true);
+    expect(sheets).toEqual([]);
   });
 
   it("provisionLeadWorkspace não pula hspqX quando validPhotos >= 5, isola apenas skill impeccable e separa guidelines", async () => {
@@ -439,7 +436,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     scrapeGoogleMapsPlaceForKitMock.mockResolvedValue({
       photos: ["https://lh3.googleusercontent.com/p/AF1QipNew1"],
     });
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       new Response(new Uint8Array(buildPngHeaderBuffer(800, 600, 0x44)), {
         status: 200,
         headers: { "content-type": "image/png" },
@@ -533,11 +530,58 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       };
     });
 
-    generateSiteWithAutoCorrectionMock.mockResolvedValue({
-      success: true,
-      attempts: 1,
-      violations: [],
-      run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 1200 },
+    const passingLocalQaReport = {
+      passed: true,
+      score: 91,
+      http: { status: 200, responseTimeMs: 40, ok: true },
+      dom: {
+        totalImages: 3,
+        brokenImages: [],
+        whatsappLinks: ["https://wa.me/5511999990001"],
+        hasHorizontalOverflow: false,
+        title: "Oficina Retry",
+        hasH1: true,
+      },
+      geometry: {
+        desktop: {
+          viewport: "desktop" as const,
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5511999990001"],
+          hasHorizontalOverflow: false,
+          title: "Oficina Retry",
+          hasH1: true,
+          keyframes: 1,
+        },
+        mobile: {
+          viewport: "mobile" as const,
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5511999990001"],
+          hasHorizontalOverflow: false,
+          title: "Oficina Retry",
+          hasH1: true,
+          keyframes: 1,
+        },
+      },
+      css: { valid: true, errors: [] },
+      critique: { score: 91, strengths: ["OK"], weaknesses: [], summary: "Aprovado no QA local." },
+    };
+
+    generateSiteWithAutoCorrectionMock.mockImplementation(async (opts: { workspaceDir: string }) => {
+      await fs.writeFile(path.join(opts.workspaceDir, "index.html"), recoverableHtmlSample, "utf-8");
+      return {
+        success: true,
+        attempts: 1,
+        violations: [],
+        hasValidHtml: true,
+        run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 1200 },
+        localQaReport: passingLocalQaReport,
+      };
     });
     deployToVercelMock.mockResolvedValue({
       success: true,
@@ -649,7 +693,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
     expect(admJid).toBe("5511988887777@s.whatsapp.net");
     expect(admInst).toBe("wa-main");
     expect(String(admMsg)).toContain("Oficina Retry");
-    expect(String(admMsg)).toContain("Reparo cirúrgico em-place reprovou o site");
+    expect(String(admMsg)).toContain("Reprovado no QA");
     expect(String(admMsg)).toContain("leadId=777");
     createdDirs.push(path.resolve(process.cwd(), "storage", "previews", "777"));
   });
@@ -667,11 +711,24 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       insights: { linksAgendamento: [], regrasPix: [], diferenciaisServicos: [], restricoesAtendimento: [], mensagensIntegraisCliente: [], rawSummary: "" },
       leadData: { nomeNegocio: "Clínica Alpha" },
     });
+    const okLocalQaReport = {
+      passed: true,
+      score: 94,
+      http: { status: 200, responseTimeMs: 90, ok: true },
+      dom: { totalImages: 6, brokenImages: [], whatsappLinks: ["https://wa.me/5511999990002"], hasHorizontalOverflow: false, title: "Clínica Alpha", hasH1: true },
+      geometry: {
+        desktop: { viewport: "desktop" as const, ok: true, violations: [], totalImages: 6, brokenImages: [], whatsappLinks: ["https://wa.me/5511999990002"], hasHorizontalOverflow: false, title: "Clínica Alpha", hasH1: true, keyframes: 1 },
+        mobile: { viewport: "mobile" as const, ok: true, violations: [], totalImages: 6, brokenImages: [], whatsappLinks: ["https://wa.me/5511999990002"], hasHorizontalOverflow: false, title: "Clínica Alpha", hasH1: true, keyframes: 1 },
+      },
+      css: { valid: true, errors: [] },
+      critique: { score: 94, strengths: ["Excelente"], weaknesses: [], summary: "OK" },
+    };
     generateSiteWithAutoCorrectionMock.mockResolvedValue({
       success: true,
       attempts: 1,
       violations: [],
       run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 800 },
+      localQaReport: okLocalQaReport,
     });
     deployToVercelMock.mockResolvedValue({
       success: true,
@@ -681,15 +738,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       projectName: "clinica-alpha",
       buildStage: "preview",
     });
-    inspectAutonomousSitePreviewMock.mockResolvedValue({
-      passed: true,
-      score: 94,
-      http: { status: 200, responseTimeMs: 90, ok: true },
-      dom: { totalImages: 6, brokenImages: [], whatsappLinks: ["https://wa.me/5511999990002"], hasHorizontalOverflow: false, title: "Clínica Alpha", hasH1: true },
-      geometry: { desktop: { violations: [] }, mobile: { violations: [] } },
-      css: { valid: true, errors: [] },
-      critique: { score: 94, strengths: ["Excelente"], weaknesses: [], summary: "OK" },
-    });
+    inspectAutonomousSitePreviewMock.mockResolvedValue(okLocalQaReport);
 
     const leadRow: Record<string, unknown> = {
       id: 888,
@@ -954,20 +1003,7 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
       },
       leadData: { nomeNegocio: "Clínica CAS WhatsApp" },
     });
-    generateSiteWithAutoCorrectionMock.mockResolvedValue({
-      success: true,
-      attempts: 1,
-      violations: [],
-      run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 20, skillActivated: true },
-    });
-    deployToVercelMock.mockResolvedValue({
-      success: true,
-      url: "https://clinica-cas-wa.vercel.app",
-      targetUrl: "https://clinica-cas-wa.vercel.app",
-      deploymentId: "dpl_cas_wa",
-      projectName: "clinica-cas-wa",
-    });
-    inspectAutonomousSitePreviewMock.mockResolvedValue({
+    const casLocalQaReport = {
       passed: true,
       score: 94,
       http: { ok: true, status: 200, responseTimeMs: 80 },
@@ -979,8 +1015,28 @@ describe("Kit Site Completo, Retry 1->3, Delivery Timing & Takedown Guard", () =
         title: "Clínica CAS",
         hasH1: true,
       },
+      geometry: {
+        desktop: { viewport: "desktop" as const, ok: true, violations: [], totalImages: 3, brokenImages: [], whatsappLinks: ["https://wa.me/5511977770099"], hasHorizontalOverflow: false, title: "Clínica CAS", hasH1: true, keyframes: 1 },
+        mobile: { viewport: "mobile" as const, ok: true, violations: [], totalImages: 3, brokenImages: [], whatsappLinks: ["https://wa.me/5511977770099"], hasHorizontalOverflow: false, title: "Clínica CAS", hasH1: true, keyframes: 1 },
+      },
+      css: { valid: true, errors: [] },
       critique: { score: 94, strengths: ["OK"], weaknesses: [], summary: "OK" },
+    };
+    generateSiteWithAutoCorrectionMock.mockResolvedValue({
+      success: true,
+      attempts: 1,
+      violations: [],
+      run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 20, skillActivated: true },
+      localQaReport: casLocalQaReport,
     });
+    deployToVercelMock.mockResolvedValue({
+      success: true,
+      url: "https://clinica-cas-wa.vercel.app",
+      targetUrl: "https://clinica-cas-wa.vercel.app",
+      deploymentId: "dpl_cas_wa",
+      projectName: "clinica-cas-wa",
+    });
+    inspectAutonomousSitePreviewMock.mockResolvedValue(casLocalQaReport);
 
     const leadRow: Record<string, unknown> = {
       id: 799,

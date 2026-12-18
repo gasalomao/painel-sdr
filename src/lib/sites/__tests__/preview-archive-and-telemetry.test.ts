@@ -1242,6 +1242,15 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
         attempts: 1,
         violations: [],
         run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 500 },
+        localQaReport: {
+          passed: true,
+          score: 88,
+          http: { status: 200, responseTimeMs: 70, ok: true },
+          dom: { totalImages: 0, brokenImages: [], whatsappLinks: [], hasHorizontalOverflow: false, title: "FailOpen", hasH1: true },
+          geometry: { desktop: { violations: [] }, mobile: { violations: [] } },
+          css: { valid: true, errors: [] },
+          critique: { score: 88, strengths: ["OK"], weaknesses: [], summary: "Aprovado" },
+        },
       };
     });
 
@@ -1508,6 +1517,15 @@ describe("autonomous-worker-engine: manualOverride, overrideModel, testMode, ZIP
         attempts: 1,
         violations: [],
         run: { success: true, generatedFiles: ["index.html"], stdout: "", stderr: "", durationMs: 800 },
+        localQaReport: {
+          passed: true,
+          score: 92,
+          http: { status: 200, responseTimeMs: 90, ok: true },
+          dom: { totalImages: 0, brokenImages: [], whatsappLinks: [], hasHorizontalOverflow: false, title: "Local Forced Test", hasH1: true },
+          geometry: { desktop: { violations: [] }, mobile: { violations: [] } },
+          css: { valid: true, errors: [] },
+          critique: { score: 92, strengths: ["OK"], weaknesses: [], summary: "Aprovado" },
+        },
       };
     });
     hoisted.inspectAutonomousSitePreview.mockResolvedValue({

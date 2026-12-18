@@ -8,6 +8,7 @@ import { extractGeminiUsage } from "@/lib/token-usage";
 import { validateHtmlCss } from "./impeccable-detector";
 import { executeOpenCodeBridgeChat } from "./opencode-bridge";
 import { formatAutonomousProviderLabel, resolveAutonomousPreviewModels } from "./autonomous-models";
+import { isAllowedDeployRelativePath } from "./vercel-deployer";
 
 export type QaViewport = "desktop" | "mobile";
 
@@ -28,6 +29,8 @@ export interface ViewportAudit {
   hasH1: boolean;
   keyframes: number;
   screenshotBase64?: string;
+  /** Avisos não bloqueantes coletados no viewport (ex.: /favicon.ico 404). */
+  warnings?: string[];
 }
 
 export interface VisionCritiqueResult {
@@ -464,9 +467,27 @@ export function buildGeometryScript(vw: number, vh: number): string {
     await sleep(80);
   } catch (e) {}
 
-  // 6. Blocker: horizontal-overflow (> vw + 4px) listando top-3 culpados
+  // 6. Blocker: horizontal-overflow (> vw + 4px) OU elementos visíveis vazando sob overflow-x: clip/hidden (> vw + 12px ou < -12px)
   var docWidth = document.documentElement ? document.documentElement.scrollWidth : 0;
   var hasHorizontalOverflow = docWidth > vw + 4;
+  function hasScrollableXAncestor(el) {
+    var cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      var pcs = getComputedStyle(cur);
+      if (pcs.overflowX === "auto" || pcs.overflowX === "scroll") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function hasNonRootClipAncestor(el) {
+    var cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      var pcs = getComputedStyle(cur);
+      if (pcs.overflowX === "hidden" || pcs.overflowX === "clip") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
   if (hasHorizontalOverflow) {
     var offenders = [];
     var allEls = document.querySelectorAll("body *");
@@ -498,6 +519,55 @@ export function buildGeometryScript(vw: number, vh: number): string {
       "Overflow horizontal (" + docWidth + "px > " + vw + "px)" +
         (ranked.length > 0 ? ". Top culpados: " + ranked.join(", ") : ".")
     );
+  } else {
+    // Mesmo quando html/body usam overflow-x: clip/hidden, detecta elementos visíveis saindo > vw + 12px ou < -12px
+    try {
+      var clippedOffenders = [];
+      var bodyEls = document.querySelectorAll("body *");
+      for (var co = 0; co < bodyEls.length; co++) {
+        var coe = bodyEls[co];
+        if (!(coe instanceof HTMLElement)) continue;
+        var coTag = coe.tagName.toLowerCase();
+        if (coTag === "script" || coTag === "style" || coTag === "noscript" || coTag === "template") continue;
+        if (isIntentionallyHidden(coe)) continue;
+        var coCs = getComputedStyle(coe);
+        if (coCs.visibility === "hidden" || parseFloat(coCs.opacity || "1") < 0.1) continue;
+        if (hasScrollableXAncestor(coe) || hasNonRootClipAncestor(coe)) continue;
+        var coRect = coe.getBoundingClientRect();
+        if (coRect.width < 24 || coRect.height < 14) continue;
+        // Ignora drawers/modais off-canvas intencionalmente ocultos fora da tela
+        var coIdCls = ((coe.id || "") + " " + (typeof coe.className === "string" ? coe.className : "")).toLowerCase();
+        if (
+          coCs.position === "fixed" &&
+          (coRect.left >= vw - 2 || coRect.right <= 2) &&
+          (coCs.pointerEvents === "none" || /(?:drawer|modal|mobile-nav|mobile-menu|off-canvas|lightbox)/.test(coIdCls))
+        ) {
+          continue;
+        }
+        var coSpillRight = coRect.right - vw;
+        var coSpillLeft = -coRect.left;
+        var coSpill = Math.max(coSpillRight, coSpillLeft);
+        // Só acusa quando parte do elemento intersecta/pertence à área da página ou excede > 12px fora de clip
+        if (coSpill > 12 && (coRect.left < vw || coRect.right > 0)) {
+          clippedOffenders.push({ el: coe, label: describe(coe) + " (+" + Math.round(coSpill) + "px)", spill: coSpill });
+        }
+      }
+      var leafClipped = clippedOffenders.filter(function (cand) {
+        return !clippedOffenders.some(function (other) { return other.el !== cand.el && cand.el.contains(other.el); });
+      });
+      if (leafClipped.length > 0) {
+        hasHorizontalOverflow = true;
+        var rankedClipped = leafClipped
+          .sort(function (a, b) { return b.spill - a.spill; })
+          .slice(0, 3)
+          .map(function (x) { return x.label; });
+        add(
+          "horizontal-overflow",
+          "Overflow horizontal mascarado por overflow-x: clip/hidden (> " + vw + "px + 12px). Top culpados: " +
+            rankedClipped.join(", ") + "."
+        );
+      }
+    } catch (e) {}
   }
 
   // 7. Blocker: broken-images (ignorando containers intencionalmente ocultos; inclui <img src=""> visível)
@@ -625,36 +695,69 @@ export function buildGeometryScript(vw: number, vh: number): string {
     }
   } catch (e) {}
 
-  // 10. Blocker objetivo: texto vazando horizontalmente para fora do card/bloco não rolável
+  // 10. Blocker objetivo: texto vazando horizontal ou verticalmente para fora do card/bloco não rolável
   try {
     var cardCandidates = Array.from(
-      document.querySelectorAll('article, blockquote, [class*="card"], [class*="review"], [class*="depo"], [class*="testim"], [class*="service"]')
+      document.querySelectorAll('article, blockquote, [class*="card"], [class*="review"], [class*="depo"], [class*="testim"], [class*="service"], [class*="item"]')
     );
     var textOverflowOffenders = [];
     for (var cc = 0; cc < cardCandidates.length; cc++) {
       var cel = cardCandidates[cc];
       if (!(cel instanceof HTMLElement) || !isVisiblyRendered(cel)) continue;
       var cCs = getComputedStyle(cel);
-      if (cCs.overflowX === "auto" || cCs.overflowX === "scroll") continue;
-      if (cel.clientWidth < 120 || cel.scrollWidth <= cel.clientWidth + 8) continue;
       var cRect = cel.getBoundingClientRect();
       var descendants = cel.querySelectorAll("*");
-      var hasTextSpill = false;
-      for (var d = 0; d < descendants.length; d++) {
-        var del = descendants[d];
-        if (!(del instanceof HTMLElement) || !isVisiblyRendered(del)) continue;
-        if (!(del.textContent || "").trim()) continue;
-        var dCs = getComputedStyle(del);
-        if (dCs.textOverflow === "ellipsis" && (dCs.overflowX === "hidden" || dCs.overflowX === "clip")) continue;
-        var dRect = del.getBoundingClientRect();
-        if (dRect.right > cRect.right + 6 || (del.clientWidth > 0 && del.scrollWidth > del.clientWidth + 6)) {
-          hasTextSpill = true;
-          break;
+      var hasHorizSpill = false;
+      var hasVertSpill = false;
+
+      if (cCs.overflowX !== "auto" && cCs.overflowX !== "scroll" && cel.clientWidth >= 80) {
+        if (cel.scrollWidth > cel.clientWidth + 6) {
+          for (var d = 0; d < descendants.length; d++) {
+            var del = descendants[d];
+            if (!(del instanceof HTMLElement) || !isVisiblyRendered(del)) continue;
+            if (!(del.textContent || "").trim()) continue;
+            var dCs = getComputedStyle(del);
+            if (dCs.textOverflow === "ellipsis" && (dCs.overflowX === "hidden" || dCs.overflowX === "clip")) continue;
+            var dRect = del.getBoundingClientRect();
+            if (dRect.right > cRect.right + 6 || (del.clientWidth > 0 && del.scrollWidth > del.clientWidth + 6)) {
+              hasHorizSpill = true;
+              break;
+            }
+          }
+          if (!hasHorizSpill && (cel.textContent || "").trim()) {
+            // Caso o texto esteja diretamente no card sem wrapper filho
+            if (!(cCs.textOverflow === "ellipsis" && (cCs.overflowX === "hidden" || cCs.overflowX === "clip"))) {
+              hasHorizSpill = true;
+            }
+          }
         }
       }
-      if (hasTextSpill) {
-        var spillPx = Math.round(cel.scrollWidth - cel.clientWidth);
-        textOverflowOffenders.push({ el: cel, label: describe(cel) + " (+" + spillPx + "px)" });
+
+      if (cCs.overflowY !== "auto" && cCs.overflowY !== "scroll" && cel.clientHeight >= 40) {
+        var clippedY = cCs.overflowY === "hidden" || cCs.overflowY === "clip";
+        if (cel.scrollHeight > cel.clientHeight + 10) {
+          for (var dv = 0; dv < descendants.length; dv++) {
+            var dvel = descendants[dv];
+            if (!(dvel instanceof HTMLElement) || !isVisiblyRendered(dvel)) continue;
+            if (!(dvel.textContent || "").trim()) continue;
+            var dvTag = dvel.tagName.toLowerCase();
+            if (dvTag === "img" || dvTag === "svg" || dvTag === "picture" || dvTag === "figure") continue;
+            var dvCs = getComputedStyle(dvel);
+            if (dvCs.webkitLineClamp && dvCs.webkitLineClamp !== "none" && dvCs.display === "-webkit-box") continue;
+            var dvRect = dvel.getBoundingClientRect();
+            if (dvRect.bottom > cRect.bottom + 8 || (clippedY && dvel.clientHeight > 0 && dvel.scrollHeight > dvel.clientHeight + 10)) {
+              hasVertSpill = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (hasHorizSpill || hasVertSpill) {
+        var spillParts = [];
+        if (hasHorizSpill) spillParts.push("X +" + Math.max(0, Math.round(cel.scrollWidth - cel.clientWidth)) + "px");
+        if (hasVertSpill) spillParts.push("Y +" + Math.max(0, Math.round(cel.scrollHeight - cel.clientHeight)) + "px");
+        textOverflowOffenders.push({ el: cel, label: describe(cel) + " (" + spillParts.join(", ") + ")" });
       }
     }
     var leafTextOverflow = textOverflowOffenders.filter(function (cand) {
@@ -663,28 +766,83 @@ export function buildGeometryScript(vw: number, vh: number): string {
     if (leafTextOverflow.length > 0) {
       add(
         "element-text-overflow",
-        "Texto vazando para fora do container em: " + leafTextOverflow.slice(0, 3).map(function (x) { return x.label; }).join(", ") + "."
+        leafTextOverflow.length + " container(es) com texto vazando da borda: " +
+          leafTextOverflow.slice(0, 3).map(function (x) { return x.label; }).join(", ") + "."
       );
     }
   } catch (e) {}
 
-  // 11. Blocker objetivo (mobile): <header> esconde links do <nav> sem expor nenhum botão/gatilho de menu visível
+  // Helper: identifica gatilho real de menu mobile (ignorando botões CTA / WhatsApp no header)
+  function isMobileMenuTriggerEl(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    var tag = el.tagName.toLowerCase();
+    var href = (el.getAttribute("href") || "").toLowerCase();
+    var txt = (el.textContent || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    var attrs = (
+      (el.id || "") + " " +
+      (typeof el.className === "string" ? el.className : "") + " " +
+      (el.getAttribute("aria-label") || "") + " " +
+      (el.getAttribute("title") || "")
+    ).toLowerCase();
+    if (
+      href.indexOf("wa.me") !== -1 ||
+      href.indexOf("whatsapp") !== -1 ||
+      href.indexOf("tel:") === 0 ||
+      /(?:whatsapp|or[çc]amento|agendar|solicitar|chamar|ligar|falar\\s+conosco|fale\\s+conosco)/.test(txt + " " + attrs)
+    ) {
+      return false;
+    }
+    if (
+      el.hasAttribute("aria-controls") ||
+      el.hasAttribute("aria-expanded") ||
+      href === "#menu" ||
+      tag === "summary" ||
+      (tag === "label" && el.hasAttribute("for")) ||
+      /(?:menu|hambur|burger|drawer|nav-toggle|mobile-nav|mobile-menu|toggle-nav|bars)/.test(attrs) ||
+      /[☰≡]/.test(el.textContent || "") ||
+      txt === "menu"
+    ) {
+      return true;
+    }
+    if (tag === "button" || el.getAttribute("role") === "button") {
+      if (txt.length <= 12 && (el.querySelector("svg") || el.querySelectorAll("span").length >= 2)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 11. Blocker objetivo (mobile): <header> esconde links de navegação sem expor botão funcional de menu visível
   if (vw <= 500) {
     try {
       var siteHeader = document.querySelector("header");
       if (siteHeader && isVisiblyRendered(siteHeader)) {
-        var navLinks = Array.from(siteHeader.querySelectorAll("nav a[href]"));
+        var navTagLinks = Array.from(siteHeader.querySelectorAll("nav a[href]"));
+        var extraMenuLinks = Array.from(
+          siteHeader.querySelectorAll('ul a[href], [class*="nav"] a[href], [class*="menu"] a[href]')
+        ).filter(function (lnk) {
+          var h = (lnk.getAttribute("href") || "").toLowerCase();
+          var cls = typeof lnk.className === "string" ? lnk.className.toLowerCase() : "";
+          if (h.indexOf("wa.me") !== -1 || h.indexOf("whatsapp") !== -1 || h.indexOf("tel:") === 0) return false;
+          if (/(?:logo|brand|wordmark|cta|btn-wa|whatsapp)/.test(cls)) return false;
+          return true;
+        });
+        var navLinks = navTagLinks.length >= 2 ? navTagLinks : extraMenuLinks;
         if (navLinks.length >= 2) {
           var anyNavLinkVisible = navLinks.some(function (lnk) { return isVisiblyRendered(lnk); });
           if (!anyNavLinkVisible) {
-            var menuTriggers = Array.from(
+            var rawTriggers = Array.from(
               siteHeader.querySelectorAll('button, [role="button"], summary, label[for], [aria-controls], [aria-expanded], a[href="#menu"]')
             );
+            var menuTriggers = rawTriggers.filter(isMobileMenuTriggerEl);
             var hasVisibleTrigger = menuTriggers.some(function (trg) { return isVisiblyRendered(trg); });
             if (!hasVisibleTrigger) {
+              var hasHiddenMenuBtn = menuTriggers.length > 0;
+              var codeMobileNav = navTagLinks.length >= 2 ? "missing-mobile-nav" : "missing-mobile-menu";
               add(
-                "missing-mobile-nav",
-                "Links do <nav> foram ocultados no mobile (" + vw + "px) sem botão/drawer de menu visível no <header>."
+                codeMobileNav,
+                "Links de navegação foram ocultados no mobile (" + vw + "px) sem botão de menu visível no <header>" +
+                  (hasHiddenMenuBtn ? " (botão de menu preso em display:none/oculto)." : ".")
               );
             }
           }
@@ -693,32 +851,178 @@ export function buildGeometryScript(vw: number, vh: number): string {
     } catch (e) {}
   }
 
-  // 12. Blocker objetivo (desktop): grid do hero com >=2 colunas mas apenas 1 filho visível deixando coluna vazia
+  // Helper para contar colunas reais (> 40px) em grid-template-columns computado
+  function countRealGridTracks(gridTemplateColumns) {
+    var parts = (gridTemplateColumns || "").trim().split(/\\s+/).filter(Boolean);
+    var real = 0;
+    for (var gi = 0; gi < parts.length; gi++) {
+      var val = parseFloat(parts[gi]);
+      if (!Number.isNaN(val) && val > 40) real += 1;
+    }
+    return real;
+  }
+
+  function getVisibleInFlowChildren(container) {
+    return Array.from(container.children).filter(function (ch) {
+      if (!(ch instanceof HTMLElement) || !isVisiblyRendered(ch)) return false;
+      var chTag = ch.tagName.toLowerCase();
+      if (chTag === "script" || chTag === "style" || chTag === "noscript" || chTag === "template") return false;
+      var chCs = getComputedStyle(ch);
+      if (chCs.position === "absolute" || chCs.position === "fixed") return false;
+      return true;
+    });
+  }
+
+  // 12a. Blocker objetivo (desktop): grid ou flex-row do hero (inclusive wrapper interno) com 1 filho deixando coluna vazia
+  var flaggedHeroGrid = null;
   if (vw >= 1200 && visibleH1) {
     try {
-      var heroContainer = visibleH1.closest("section, header, main > div");
-      if (heroContainer && heroContainer !== document.body && heroContainer.tagName.toLowerCase() !== "main") {
-        var heroCs = getComputedStyle(heroContainer);
-        if (heroCs.display === "grid") {
-          var gridCols = (heroCs.gridTemplateColumns || "").trim().split(/\\s+/).filter(Boolean);
-          if (gridCols.length >= 2) {
-            var directChildren = Array.from(heroContainer.children).filter(function (ch) {
-              return ch instanceof HTMLElement && isVisiblyRendered(ch);
-            });
-            if (directChildren.length === 1) {
-              var heroRect = heroContainer.getBoundingClientRect();
-              var onlyChildRect = directChildren[0].getBoundingClientRect();
-              if (heroRect.width >= 900 && onlyChildRect.width < heroRect.width * 0.68) {
-                add(
-                  "broken-hero-layout",
-                  "Hero (" + describe(heroContainer) + ") declara grid com " + gridCols.length +
-                    " colunas mas possui apenas 1 filho visível (" + describe(directChildren[0]) +
-                    ", " + Math.round(onlyChildRect.width) + "px de " + Math.round(heroRect.width) + "px), deixando coluna vazia."
-                );
-              }
+      var heroSection = visibleH1.closest("section, header");
+      var curHero = visibleH1.parentElement;
+      var depthHero = 0;
+      while (curHero && curHero !== document.body && curHero.tagName.toLowerCase() !== "main" && depthHero < 5) {
+        var hCs = getComputedStyle(curHero);
+        var hRect = curHero.getBoundingClientRect();
+        var hChildren = getVisibleInFlowChildren(curHero);
+        if ((hCs.display === "grid" || hCs.display === "inline-grid") && countRealGridTracks(hCs.gridTemplateColumns) >= 2) {
+          if (hChildren.length === 1 && hRect.width >= 760) {
+            var onlyRect = hChildren[0].getBoundingClientRect();
+            if (onlyRect.width < hRect.width * 0.68) {
+              flaggedHeroGrid = curHero;
+              add(
+                "broken-hero-layout",
+                "Hero (" + describe(curHero) + ") declara grid com " + countRealGridTracks(hCs.gridTemplateColumns) +
+                  " colunas mas possui apenas 1 filho visível (" + describe(hChildren[0]) +
+                  ", " + Math.round(onlyRect.width) + "px de " + Math.round(hRect.width) + "px), deixando coluna vazia."
+              );
+              break;
             }
           }
+        } else if (
+          (hCs.display === "flex" || hCs.display === "inline-flex") &&
+          (hCs.flexDirection === "row" || hCs.flexDirection === "row-reverse") &&
+          hCs.justifyContent !== "center" &&
+          hChildren.length === 1 &&
+          hRect.width >= 900
+        ) {
+          var flexChildRect = hChildren[0].getBoundingClientRect();
+          if (flexChildRect.width < hRect.width * 0.58 && (flexChildRect.left - hRect.left) < 120) {
+            flaggedHeroGrid = curHero;
+            add(
+              "broken-hero-layout",
+              "Hero flex-row (" + describe(curHero) + ") possui apenas 1 filho visível (" + describe(hChildren[0]) +
+                ", " + Math.round(flexChildRect.width) + "px de " + Math.round(hRect.width) + "px), deixando metade vazia."
+            );
+            break;
+          }
         }
+        if (heroSection && curHero === heroSection) break;
+        curHero = curHero.parentElement;
+        depthHero += 1;
+      }
+    } catch (e) {}
+  }
+
+  // 12b. Blocker objetivo (desktop): largura da página colapsada (< 760px no <main> ou na maioria das seções)
+  if (vw >= 1200) {
+    try {
+      var mainEl = document.querySelector("main");
+      var mainCollapsed = false;
+      if (mainEl && isVisiblyRendered(mainEl)) {
+        var mainRect = mainEl.getBoundingClientRect();
+        if (mainRect.height >= 350 && mainRect.width < 760) {
+          mainCollapsed = true;
+          add(
+            "collapsed-page-width",
+            "Largura desktop colapsada: <main> renderiza com apenas " + Math.round(mainRect.width) + "px (< 760px em viewport " + vw + "px)."
+          );
+        }
+      }
+      if (!mainCollapsed) {
+        var visibleSections = Array.from(document.querySelectorAll("main > section, body > section, section")).filter(function (sec) {
+          if (!(sec instanceof HTMLElement) || !isVisiblyRendered(sec)) return false;
+          if (sec.closest("header, footer, nav")) return false;
+          var r = sec.getBoundingClientRect();
+          return r.height >= 120 && r.width > 0;
+        });
+        // Deduplica seções aninhadas mantendo apenas seções de topo
+        var topSections = visibleSections.filter(function (sec) {
+          return !visibleSections.some(function (other) { return other !== sec && other.contains(sec); });
+        });
+        if (topSections.length >= 2) {
+          var narrowSections = [];
+          for (var si = 0; si < topSections.length; si++) {
+            var secEl = topSections[si];
+            var secRect = secEl.getBoundingClientRect();
+            var effectiveWidth = secRect.width;
+            if (effectiveWidth >= 760) {
+              var inFlowKids = getVisibleInFlowChildren(secEl);
+              if (inFlowKids.length > 0) {
+                var minL = Infinity;
+                var maxR = -Infinity;
+                for (var ki = 0; ki < inFlowKids.length; ki++) {
+                  var kr = inFlowKids[ki].getBoundingClientRect();
+                  if (kr.width < 10 || kr.height < 10) continue;
+                  if (kr.left < minL) minL = kr.left;
+                  if (kr.right > maxR) maxR = kr.right;
+                }
+                if (Number.isFinite(minL) && Number.isFinite(maxR) && maxR > minL) {
+                  effectiveWidth = Math.min(effectiveWidth, maxR - minL);
+                }
+              }
+            }
+            if (effectiveWidth < 760) {
+              narrowSections.push(describe(secEl) + " (" + Math.round(effectiveWidth) + "px)");
+            }
+          }
+          if (narrowSections.length > topSections.length / 2) {
+            add(
+              "collapsed-page-width",
+              narrowSections.length + " de " + topSections.length + " seções principais colapsadas em < 760px no desktop (" +
+                vw + "px): " + narrowSections.slice(0, 3).join(", ") + "."
+            );
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // 12c. Blocker objetivo (desktop): coluna vazia em grid multi-coluna em qualquer <section> ou container interno
+  if (vw >= 1200) {
+    try {
+      var gridCandidates = Array.from(
+        document.querySelectorAll("section, section > div, section > div > div, main > div")
+      );
+      var emptyGridOffenders = [];
+      for (var gc = 0; gc < gridCandidates.length; gc++) {
+        var gEl = gridCandidates[gc];
+        if (!(gEl instanceof HTMLElement) || !isVisiblyRendered(gEl)) continue;
+        if (gEl === flaggedHeroGrid) continue;
+        if (gEl.closest("header, footer, nav")) continue;
+        var gCs = getComputedStyle(gEl);
+        if (gCs.display !== "grid" && gCs.display !== "inline-grid") continue;
+        var tracks = countRealGridTracks(gCs.gridTemplateColumns);
+        if (tracks < 2) continue;
+        var gRect = gEl.getBoundingClientRect();
+        if (gRect.width < 700 || gRect.height < 100) continue;
+        var gChildren = getVisibleInFlowChildren(gEl);
+        if (gChildren.length === 1) {
+          var gChildRect = gChildren[0].getBoundingClientRect();
+          var emptyFrac = (gRect.width - gChildRect.width) / gRect.width;
+          if (emptyFrac >= 0.40) {
+            emptyGridOffenders.push(
+              describe(gEl) + " (" + tracks + " colunas, 1 filho ocupa " + Math.round(gChildRect.width) +
+              "px de " + Math.round(gRect.width) + "px, " + Math.round(emptyFrac * 100) + "% vazio)"
+            );
+          }
+        }
+      }
+      if (emptyGridOffenders.length > 0) {
+        add(
+          "empty-grid-column",
+          emptyGridOffenders.length + " grid(s) multi-coluna com apenas 1 filho deixando >= 40% vazio: " +
+            emptyGridOffenders.slice(0, 3).join("; ") + "."
+        );
       }
     } catch (e) {}
   }
@@ -795,6 +1099,380 @@ export function buildGeometryScript(vw: number, vh: number): string {
     }
   } catch (e) {}
 
+  // 14. Blocker objetivo: CTA primário coberto/ocluído por <img> ou elemento irmão (elementsFromPoint)
+  try {
+    var primaryCtas = [];
+    var heroScope = visibleH1 ? visibleH1.closest("section, main > div") : null;
+    var waCtas = Array.from(document.querySelectorAll('a[href*="wa.me"], a[href*="whatsapp.com"]'));
+    var heroActionCtas = heroScope
+      ? Array.from(heroScope.querySelectorAll('a[href], button:not([disabled]), [role="button"]'))
+      : [];
+    var mergedCtas = heroActionCtas.concat(waCtas);
+    for (var pc = 0; pc < mergedCtas.length && primaryCtas.length < 8; pc++) {
+      var ctaEl = mergedCtas[pc];
+      if (!(ctaEl instanceof HTMLElement) || !isVisiblyRendered(ctaEl)) continue;
+      if (primaryCtas.indexOf(ctaEl) !== -1) continue;
+      if (ctaEl.closest("nav") && !(ctaEl.getAttribute("href") || "").match(/wa\\.me|whatsapp/i)) continue;
+      var ctaB = ctaEl.getBoundingClientRect();
+      if (ctaB.width < 44 || ctaB.height < 24) continue;
+      primaryCtas.push(ctaEl);
+    }
+    var occludedCtas = [];
+    var didScrollForCta = false;
+    for (var oc = 0; oc < primaryCtas.length; oc++) {
+      var targetCta = primaryCtas[oc];
+      var rCta = targetCta.getBoundingClientRect();
+      if (rCta.top < 4 || rCta.bottom > vh - 4 || rCta.left < 0 || rCta.right > vw) {
+        try {
+          targetCta.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+          didScrollForCta = true;
+          rCta = targetCta.getBoundingClientRect();
+        } catch (e) {}
+      }
+      if (rCta.bottom <= 0 || rCta.top >= vh || rCta.right <= 0 || rCta.left >= vw) continue;
+      var samplePoints = [
+        [Math.max(1, Math.min(vw - 2, rCta.left + rCta.width * 0.5)), Math.max(1, Math.min(vh - 2, rCta.top + rCta.height * 0.5))],
+        [Math.max(1, Math.min(vw - 2, rCta.left + rCta.width * 0.78)), Math.max(1, Math.min(vh - 2, rCta.top + rCta.height * 0.5))]
+      ];
+      var blockerLabel = null;
+      for (var sp = 0; sp < samplePoints.length && !blockerLabel; sp++) {
+        var stack = document.elementsFromPoint(samplePoints[sp][0], samplePoints[sp][1]);
+        for (var si2 = 0; si2 < stack.length; si2++) {
+          var hit = stack[si2];
+          if (hit === targetCta || targetCta.contains(hit)) break;
+          if (hit.contains(targetCta)) continue;
+          if (!(hit instanceof HTMLElement)) continue;
+          var hitCs = getComputedStyle(hit);
+          if (hitCs.visibility === "hidden" || parseFloat(hitCs.opacity || "1") <= 0.15) continue;
+          var hitTag = hit.tagName.toLowerCase();
+          var hasOpaquePaint =
+            hitTag === "img" ||
+            hitTag === "picture" ||
+            hitTag === "figure" ||
+            hitTag === "svg" ||
+            hitTag === "video" ||
+            hitTag === "iframe" ||
+            (hitCs.backgroundImage && hitCs.backgroundImage !== "none") ||
+            (hitCs.backgroundColor && hitCs.backgroundColor !== "rgba(0, 0, 0, 0)" && hitCs.backgroundColor !== "transparent");
+          if (hasOpaquePaint || (hit.textContent || "").trim().length > 0) {
+            blockerLabel = describe(targetCta) + " coberto por " + describe(hit);
+            break;
+          }
+        }
+      }
+      if (blockerLabel && occludedCtas.indexOf(blockerLabel) === -1) {
+        occludedCtas.push(blockerLabel);
+      }
+    }
+    if (didScrollForCta) {
+      try { window.scrollTo(0, 0); } catch (e) {}
+    }
+    if (occludedCtas.length > 0) {
+      add(
+        "cta-occluded",
+        occludedCtas.length + " CTA(s) primário(s) ocluído(s)/coberto(s) por outro elemento: " +
+          occludedCtas.slice(0, 3).join("; ") + "."
+      );
+    }
+  } catch (e) {}
+
+  // 15. Blocker objetivo: colisão/sobreposição (> 8px em X e Y) entre logo/marca e CTA/menu dentro de <header>
+  try {
+    var hdr = document.querySelector("header");
+    if (hdr && isVisiblyRendered(hdr)) {
+      var brandCandidates = Array.from(
+        hdr.querySelectorAll('[class*="logo"], [class*="brand"], [class*="wordmark"], h1, a:first-of-type')
+      ).filter(function (el) {
+        if (!(el instanceof HTMLElement) || !isVisiblyRendered(el)) return false;
+        var h = (el.getAttribute("href") || "").toLowerCase();
+        if (h.indexOf("wa.me") !== -1 || h.indexOf("whatsapp") !== -1) return false;
+        var br = el.getBoundingClientRect();
+        return br.width >= 24 && br.height >= 14;
+      });
+      // Prefere o primeiro candidato de marca mais específico (que não contém outro candidato de marca)
+      var brandEl = brandCandidates.find(function (cand) {
+        return !brandCandidates.some(function (other) { return other !== cand && cand.contains(other); });
+      }) || brandCandidates[0] || null;
+
+      function paintedBox(el) {
+        var b = el.getBoundingClientRect();
+        var left = b.left, right = b.right, top = b.top, bottom = b.bottom;
+        var cs = getComputedStyle(el);
+        if (cs.overflowX !== "hidden" && cs.overflowX !== "clip") {
+          if (el.scrollWidth > el.clientWidth + 2) {
+            right = Math.max(right, left + el.scrollWidth);
+          }
+          try {
+            var rng = document.createRange();
+            rng.selectNodeContents(el);
+            var tr = rng.getBoundingClientRect();
+            if (tr.width > 0 && tr.height > 0) {
+              right = Math.max(right, tr.right);
+              left = Math.min(left, tr.left);
+            }
+          } catch (e) {}
+        }
+        return { left: left, right: right, top: top, bottom: bottom };
+      }
+
+      var headerCtrls = Array.from(hdr.querySelectorAll('a[href], button, [role="button"]')).filter(function (el) {
+        if (!(el instanceof HTMLElement) || !isVisiblyRendered(el)) return false;
+        var r = el.getBoundingClientRect();
+        return r.width >= 20 && r.height >= 16;
+      });
+
+      var headerCollisions = [];
+      if (brandEl) {
+        var bBox = paintedBox(brandEl);
+        for (var hc = 0; hc < headerCtrls.length; hc++) {
+          var ctrl = headerCtrls[hc];
+          if (ctrl === brandEl || brandEl.contains(ctrl) || ctrl.contains(brandEl)) continue;
+          var cBox = paintedBox(ctrl);
+          var oxH = Math.min(bBox.right, cBox.right) - Math.max(bBox.left, cBox.left);
+          var oyH = Math.min(bBox.bottom, cBox.bottom) - Math.max(bBox.top, cBox.top);
+          if (oxH > 8 && oyH > 8) {
+            headerCollisions.push(
+              describe(brandEl) + " x " + describe(ctrl) + " (sobreposição " + Math.round(oxH) + "x" + Math.round(oyH) + "px)"
+            );
+          }
+        }
+      }
+      // Também verifica colisão entre controles irmãos dentro do <header> (ex.: botão WhatsApp x botão menu)
+      for (var c1 = 0; c1 < headerCtrls.length; c1++) {
+        for (var c2 = c1 + 1; c2 < headerCtrls.length; c2++) {
+          var e1 = headerCtrls[c1], e2 = headerCtrls[c2];
+          if (e1.contains(e2) || e2.contains(e1)) continue;
+          var r1 = paintedBox(e1), r2 = paintedBox(e2);
+          var oxC = Math.min(r1.right, r2.right) - Math.max(r1.left, r2.left);
+          var oyC = Math.min(r1.bottom, r2.bottom) - Math.max(r1.top, r2.top);
+          if (oxC > 8 && oyC > 8) {
+            var lblC = describe(e1) + " x " + describe(e2) + " (" + Math.round(oxC) + "x" + Math.round(oyC) + "px)";
+            if (headerCollisions.indexOf(lblC) === -1) headerCollisions.push(lblC);
+          }
+        }
+      }
+      // Também verifica clipping horizontal de filhos visíveis do <header> (mesmo sob html/body overflow-x: clip)
+      var headerVisibleItems = [];
+      if (brandEl) headerVisibleItems.push(brandEl);
+      for (var hci = 0; hci < headerCtrls.length; hci++) {
+        if (headerVisibleItems.indexOf(headerCtrls[hci]) === -1) headerVisibleItems.push(headerCtrls[hci]);
+      }
+      for (var hvi = 0; hvi < headerVisibleItems.length; hvi++) {
+        var hvEl = headerVisibleItems[hvi];
+        var hvRect = hvEl.getBoundingClientRect();
+        if (hvRect.width < 12 || hvRect.height < 12) continue;
+        if (hvRect.right > vw + 2 || hvRect.left < -2) {
+          var clipDetail =
+            describe(hvEl) +
+            " cortado fora da viewport (" +
+            (hvRect.right > vw + 2
+              ? "right=" + Math.round(hvRect.right) + "px > " + vw + "px"
+              : "left=" + Math.round(hvRect.left) + "px < 0px") +
+            ")";
+          if (headerCollisions.indexOf(clipDetail) === -1) headerCollisions.push(clipDetail);
+        }
+      }
+      if (headerCollisions.length > 0) {
+        add(
+          "header-collision",
+          "Colisão ou corte horizontal no <header>: " + headerCollisions.slice(0, 3).join("; ") + "."
+        );
+      }
+    }
+  } catch (e) {}
+
+  // 16. Blocker objetivo: contraste computado real no DOM (dom-low-contrast) sobre fundos sólidos computáveis
+  try {
+    function parseCssColor(raw) {
+      if (!raw || raw === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+      var m = raw.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:\\s*[,/]\\s*([\\d.]+))?\\s*\\)/i);
+      if (m) {
+        return {
+          r: Math.max(0, Math.min(255, parseFloat(m[1]))),
+          g: Math.max(0, Math.min(255, parseFloat(m[2]))),
+          b: Math.max(0, Math.min(255, parseFloat(m[3]))),
+          a: m[4] !== undefined ? Math.max(0, Math.min(1, parseFloat(m[4]))) : 1
+        };
+      }
+      var ms = raw.match(/color\\(srgb\\s+([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)(?:\\s*\\/\\s*([\\d.]+))?\\s*\\)/i);
+      if (ms) {
+        return {
+          r: Math.max(0, Math.min(255, parseFloat(ms[1]) * 255)),
+          g: Math.max(0, Math.min(255, parseFloat(ms[2]) * 255)),
+          b: Math.max(0, Math.min(255, parseFloat(ms[3]) * 255)),
+          a: ms[4] !== undefined ? Math.max(0, Math.min(1, parseFloat(ms[4]))) : 1
+        };
+      }
+      return null;
+    }
+    function compositeOver(fg, bg) {
+      var a = fg.a + bg.a * (1 - fg.a);
+      if (a <= 0) return { r: 255, g: 255, b: 255, a: 0 };
+      return {
+        r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a,
+        g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a,
+        b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a,
+        a: a
+      };
+    }
+    function relLuminance(c) {
+      var vals = [c.r / 255, c.g / 255, c.b / 255].map(function (v) {
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2];
+    }
+    function contrastRatio(c1, c2) {
+      var l1 = relLuminance(c1);
+      var l2 = relLuminance(c2);
+      var hi = Math.max(l1, l2);
+      var lo = Math.min(l1, l2);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+    function resolveSolidBackground(el) {
+      var layers = [];
+      var cur = el;
+      var reachedOpaque = false;
+      while (cur && cur.nodeType === 1) {
+        var cs = getComputedStyle(cur);
+        var bgCol = parseCssColor(cs.backgroundColor);
+        var hasBgImg = cs.backgroundImage && cs.backgroundImage !== "none";
+        if (hasBgImg && (!bgCol || bgCol.a < 0.95)) {
+          return null;
+        }
+        if (bgCol && bgCol.a > 0) {
+          layers.push(bgCol);
+          if (bgCol.a >= 0.95) {
+            reachedOpaque = true;
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      var acc = { r: 255, g: 255, b: 255, a: 1 };
+      for (var li = layers.length - 1; li >= 0; li--) {
+        acc = compositeOver(layers[li], acc);
+      }
+      if (!reachedOpaque) {
+        var rect = el.getBoundingClientRect();
+        if (rect.top >= 0 && rect.bottom <= vh && rect.left >= 0 && rect.right <= vw) {
+          var hitStack = document.elementsFromPoint(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+          for (var hi2 = 0; hi2 < hitStack.length; hi2++) {
+            var hEl = hitStack[hi2];
+            if (hEl === el || el.contains(hEl)) continue;
+            var hTag = hEl.tagName ? hEl.tagName.toLowerCase() : "";
+            if (hTag === "img" || hTag === "video" || hTag === "picture" || hTag === "canvas") {
+              return null;
+            }
+            var hCs = getComputedStyle(hEl);
+            if (hCs.backgroundImage && hCs.backgroundImage !== "none") return null;
+            var hBg = parseCssColor(hCs.backgroundColor);
+            if (hBg && hBg.a >= 0.95) break;
+          }
+        }
+      }
+      return acc;
+    }
+    function hasDirectText(el) {
+      for (var cn = 0; cn < el.childNodes.length; cn++) {
+        var ch = el.childNodes[cn];
+        if (ch.nodeType === 3 && (ch.nodeValue || "").trim().length > 0) return true;
+      }
+      return false;
+    }
+    var contrastNodes = Array.from(
+      document.querySelectorAll('h1, h2, h3, h4, p, a, button, [role="button"], span, small, strong, li, label, blockquote, figcaption, [class*="star"], [class*="estrel"], [class*="rating"], [class*="avaliac"]')
+    );
+    var lowContrastIssues = [];
+    var checkedContrast = 0;
+    for (var cn2 = 0; cn2 < contrastNodes.length && checkedContrast < 250; cn2++) {
+      var cel2 = contrastNodes[cn2];
+      if (!(cel2 instanceof HTMLElement) || !isVisiblyRendered(cel2)) continue;
+      if (!hasDirectText(cel2)) continue;
+      var cCls2 = typeof cel2.className === "string" ? cel2.className : "";
+      if (/(?:sr-only|visually-hidden)/i.test(cCls2)) continue;
+      var txtVal = (cel2.textContent || "").trim();
+      if (!txtVal) continue;
+      var r2c = cel2.getBoundingClientRect();
+      if (r2c.width < 8 || r2c.height < 8) continue;
+      var cs2 = getComputedStyle(cel2);
+      var fontSizePx = parseFloat(cs2.fontSize || "16");
+      if (Number.isNaN(fontSizePx) || fontSizePx < 6) continue;
+      var fgParsed = parseCssColor(cs2.color);
+      if (!fgParsed) continue;
+      var effBg = resolveSolidBackground(cel2);
+      if (!effBg) continue;
+      checkedContrast += 1;
+      // Compõe opacidade efetiva da cadeia ancestral sobre a cor do texto
+      var effOpacity = 1;
+      var opCur = cel2;
+      while (opCur && opCur.nodeType === 1) {
+        var opv = parseFloat(getComputedStyle(opCur).opacity || "1");
+        if (!Number.isNaN(opv)) effOpacity *= opv;
+        opCur = opCur.parentElement;
+      }
+      var fgEff = compositeOver({ r: fgParsed.r, g: fgParsed.g, b: fgParsed.b, a: fgParsed.a * effOpacity }, effBg);
+      var ratio = contrastRatio(fgEff, effBg);
+      var weightNum = parseInt(cs2.fontWeight || "400", 10) || 400;
+      var isStarOrRating = /[★☆]/.test(txtVal) || /(?:star|estrel|rating|avaliac)/i.test(cCls2 + " " + (cel2.id || ""));
+      var isLarge = fontSizePx >= 24 || (fontSizePx >= 18.66 && weightNum >= 700);
+      var minRequired = (isStarOrRating || isLarge) ? 2.5 : 4.0;
+      if (ratio < minRequired) {
+        lowContrastIssues.push({
+          ratio: ratio,
+          label: describe(cel2) + " (" + ratio.toFixed(2) + ":1 < " + minRequired.toFixed(1) + ":1)"
+        });
+      }
+    }
+    if (lowContrastIssues.length > 0) {
+      lowContrastIssues.sort(function (a, b) { return a.ratio - b.ratio; });
+      add(
+        "dom-low-contrast",
+        lowContrastIssues.length + " elemento(s) com contraste baixo no DOM: " +
+          lowContrastIssues.slice(0, 4).map(function (x) { return x.label; }).join(", ") + "."
+      );
+    }
+  } catch (e) {}
+
+  // 17. Blocker objetivo: distorção extrema de aspect-ratio em imagens visíveis (esticadas > 1.8x ou crop > 2.8x)
+  try {
+    var distortedImgs = [];
+    for (var di = 0; di < allImgs.length; di++) {
+      var dImg = allImgs[di];
+      if (!isVisiblyRendered(dImg)) continue;
+      if (dImg.naturalWidth < 80 || dImg.naturalHeight < 80) continue;
+      var dSrc = (dImg.currentSrc || dImg.getAttribute("src") || "").toLowerCase();
+      if (/\\.svg(?:\\?|$)|^data:image\\/svg/.test(dSrc)) continue;
+      var dAltCls = ((dImg.getAttribute("alt") || "") + " " + (typeof dImg.className === "string" ? dImg.className : "")).toLowerCase();
+      if (dImg.closest("header") && /(?:logo|brand|marca)/.test(dAltCls)) continue;
+      var iRect = dImg.getBoundingClientRect();
+      if (iRect.width < 60 || iRect.height < 40) continue;
+      var natRatio = dImg.naturalWidth / dImg.naturalHeight;
+      var renRatio = iRect.width / iRect.height;
+      var ratioFactor = Math.max(natRatio / renRatio, renRatio / natRatio);
+      var iCs = getComputedStyle(dImg);
+      var fit = (iCs.objectFit || "fill").toLowerCase();
+      if (fit !== "cover" && fit !== "contain" && fit !== "scale-down") {
+        if (ratioFactor > 1.8) {
+          distortedImgs.push(
+            describe(dImg) + " (esticada " + ratioFactor.toFixed(2) + "x sem object-fit: cover/contain)"
+          );
+        }
+      } else if (fit === "cover" && ratioFactor > 2.8) {
+        distortedImgs.push(
+          describe(dImg) + " (crop extremo " + ratioFactor.toFixed(2) + "x em box " +
+            Math.round(iRect.width) + "x" + Math.round(iRect.height) + ")"
+        );
+      }
+    }
+    if (distortedImgs.length > 0) {
+      add(
+        "image-aspect-distortion",
+        distortedImgs.length + " imagem(ns) com distorção extrema de proporção: " +
+          distortedImgs.slice(0, 3).join("; ") + "."
+      );
+    }
+  } catch (e) {}
+
   var keyframes = 0;
   var sheets = Array.from(document.styleSheets);
   for (var s = 0; s < sheets.length; s++) {
@@ -823,6 +1501,265 @@ export function buildGeometryScript(vw: number, vh: number): string {
     hasH1: h1Nodes.length > 0,
     keyframes: keyframes
   };
+})()`;
+}
+
+/**
+ * Script assíncrono executado APÓS o screenshot inicial no viewport mobile (390×844):
+ * clica no botão hambúrguer/menu mobile visível e valida que um drawer/menu legível abre
+ * com `width >= 180px`, `height >= 100px`, fundo legível (não totalmente transparente sobre o hero)
+ * e pelo menos 2 links clicáveis com `width > 20px && height > 16px`.
+ */
+export function buildMobileMenuInteractionScript(vw: number, vh: number): string {
+  return `(async () => {
+  var vw = ${vw}, vh = ${vh};
+  function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  function describe(el) {
+    var tag = el.tagName ? el.tagName.toLowerCase() : "el";
+    var id = el.id ? "#" + el.id : "";
+    var cls = typeof el.className === "string" && el.className.trim()
+      ? "." + el.className.trim().split(/\\s+/).slice(0, 2).join(".")
+      : "";
+    return tag + id + cls;
+  }
+  function isIntentionallyHidden(el) {
+    if (!el || !(el instanceof Element)) return true;
+    if (el.closest('[hidden], [aria-hidden="true"], template, noscript, dialog:not([open]), details:not([open])')) {
+      return true;
+    }
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (getComputedStyle(cur).display === "none") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function isVisiblyRendered(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    if (isIntentionallyHidden(el)) return false;
+    var cs = getComputedStyle(el);
+    if (cs.visibility === "hidden") return false;
+    var opVal = parseFloat(cs.opacity || "1");
+    if (!Number.isNaN(opVal) && opVal < 0.1) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  function isMobileMenuTriggerEl(el) {
+    if (!(el instanceof HTMLElement) || !isVisiblyRendered(el)) return false;
+    var tag = el.tagName.toLowerCase();
+    var href = (el.getAttribute("href") || "").toLowerCase();
+    var txt = (el.textContent || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    var attrs = (
+      (el.id || "") + " " +
+      (typeof el.className === "string" ? el.className : "") + " " +
+      (el.getAttribute("aria-label") || "") + " " +
+      (el.getAttribute("title") || "")
+    ).toLowerCase();
+    if (
+      href.indexOf("wa.me") !== -1 ||
+      href.indexOf("whatsapp") !== -1 ||
+      href.indexOf("tel:") === 0 ||
+      /(?:whatsapp|or[çc]amento|agendar|solicitar|chamar|ligar|falar\\s+conosco|fale\\s+conosco)/.test(txt + " " + attrs)
+    ) {
+      return false;
+    }
+    if (
+      el.hasAttribute("aria-controls") ||
+      el.hasAttribute("aria-expanded") ||
+      href === "#menu" ||
+      tag === "summary" ||
+      (tag === "label" && el.hasAttribute("for")) ||
+      /(?:menu|hambur|burger|drawer|nav-toggle|mobile-nav|mobile-menu|toggle-nav|bars)/.test(attrs) ||
+      /[☰≡]/.test(el.textContent || "") ||
+      txt === "menu"
+    ) {
+      return true;
+    }
+    if (tag === "button" || el.getAttribute("role") === "button") {
+      if (txt.length <= 12 && (el.querySelector("svg") || el.querySelectorAll("span").length >= 2)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function parseAlpha(raw) {
+    if (!raw || raw === "transparent") return 0;
+    var m = raw.match(/rgba?\\(\\s*[\\d.]+[,\\s]+[\\d.]+[,\\s]+[\\d.]+(?:\\s*[,/]\\s*([\\d.]+))?\\s*\\)/i);
+    if (m) return m[1] !== undefined ? parseFloat(m[1]) : 1;
+    var ms = raw.match(/color\\(srgb\\s+[\\d.]+\\s+[\\d.]+\\s+[\\d.]+(?:\\s*\\/\\s*([\\d.]+))?\\s*\\)/i);
+    if (ms) return ms[1] !== undefined ? parseFloat(ms[1]) : 1;
+    return 0;
+  }
+  function hasReadableBackground(el) {
+    var cs = getComputedStyle(el);
+    if (parseAlpha(cs.backgroundColor) >= 0.45) return true;
+    if (cs.backgroundImage && cs.backgroundImage !== "none") return true;
+    if (cs.backdropFilter && cs.backdropFilter !== "none") return true;
+    // Também aceita painel filho interno de tamanho válido com fundo sólido
+    var kids = Array.from(el.children);
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (!(k instanceof HTMLElement) || !isVisiblyRendered(k)) continue;
+      var kr = k.getBoundingClientRect();
+      if (kr.width >= 180 && kr.height >= 100) {
+        var kCs = getComputedStyle(k);
+        if (parseAlpha(kCs.backgroundColor) >= 0.45 || (kCs.backgroundImage && kCs.backgroundImage !== "none") || (kCs.backdropFilter && kCs.backdropFilter !== "none")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  try { window.scrollTo(0, 0); } catch (e) {}
+  var header = document.querySelector("header");
+  var scope = header && isVisiblyRendered(header) ? header : document.body;
+  var candidates = Array.from(
+    scope.querySelectorAll('button, [role="button"], summary, label[for], [aria-controls], [aria-expanded], a[href="#menu"]')
+  ).filter(function (el) {
+    if (!isMobileMenuTriggerEl(el)) return false;
+    var r = el.getBoundingClientRect();
+    return r.top >= -4 && r.top <= 160;
+  });
+
+  if (candidates.length === 0) {
+    return { menuInteractionTested: false, violations: [] };
+  }
+
+  var trigger = candidates[0];
+  var triggerRect = trigger.getBoundingClientRect();
+  var preClickViolations = [];
+  if (triggerRect.right > vw + 2 || triggerRect.left < -2) {
+    preClickViolations.push({
+      code: "broken-mobile-drawer",
+      message:
+        "Botão de menu mobile (" +
+        describe(trigger) +
+        ") está cortado fora da viewport (" +
+        (triggerRect.right > vw + 2
+          ? "right=" + Math.round(triggerRect.right) + "px > " + vw + "px"
+          : "left=" + Math.round(triggerRect.left) + "px < 0px") +
+        ")."
+    });
+  }
+  var beforeVisibleLinks = new Set();
+  var allAnchorsBefore = Array.from(document.querySelectorAll("a[href]"));
+  for (var ab = 0; ab < allAnchorsBefore.length; ab++) {
+    var lnkB = allAnchorsBefore[ab];
+    if (isVisiblyRendered(lnkB)) {
+      var rb = lnkB.getBoundingClientRect();
+      if (rb.width > 20 && rb.height > 16 && rb.right > 0 && rb.left < vw && rb.bottom > 0 && rb.top < vh) {
+        beforeVisibleLinks.add(lnkB);
+      }
+    }
+  }
+
+  try {
+    trigger.click();
+  } catch (e) {
+    return {
+      menuInteractionTested: true,
+      violations: [{ code: "broken-mobile-drawer", message: "Erro ao clicar no botão de menu mobile (" + describe(trigger) + "): " + String(e) }]
+    };
+  }
+  await sleep(280);
+
+  var drawerSelectors = 'nav, [role="dialog"], [role="menu"], [class*="drawer"], [id*="drawer"], [class*="mobile-nav"], [id*="mobile-nav"], [class*="mobile-menu"], [id*="mobile-menu"], [class*="nav-menu"], [class*="menu-panel"], [class*="nav-links"], header ul, aside';
+  var controlledId = trigger.getAttribute("aria-controls") || "";
+  var panelCandidates = [];
+  if (controlledId) {
+    var ctrlTarget = document.getElementById(controlledId);
+    if (ctrlTarget) panelCandidates.push(ctrlTarget);
+  }
+  var matchedDrawers = Array.from(document.querySelectorAll(drawerSelectors));
+  for (var md = 0; md < matchedDrawers.length; md++) {
+    if (panelCandidates.indexOf(matchedDrawers[md]) === -1) panelCandidates.push(matchedDrawers[md]);
+  }
+
+  var newlyVisibleLinks = Array.from(document.querySelectorAll("a[href]")).filter(function (lnk) {
+    if (beforeVisibleLinks.has(lnk) || !isVisiblyRendered(lnk)) return false;
+    var r = lnk.getBoundingClientRect();
+    return r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
+  });
+  for (var nl = 0; nl < newlyVisibleLinks.length; nl++) {
+    var anc = newlyVisibleLinks[nl].closest("nav, ul, div, aside, section, header");
+    if (anc && anc !== document.body && panelCandidates.indexOf(anc) === -1) {
+      panelCandidates.push(anc);
+    }
+  }
+
+  var bestPanel = null;
+  var bestScore = -1;
+  var bestIssues = [];
+
+  for (var pc = 0; pc < panelCandidates.length; pc++) {
+    var panel = panelCandidates[pc];
+    if (!(panel instanceof HTMLElement) || !isVisiblyRendered(panel)) continue;
+    var pRect = panel.getBoundingClientRect();
+    if (pRect.right <= 0 || pRect.left >= vw || pRect.bottom <= 0 || pRect.top >= vh) continue;
+
+    var panelLinks = Array.from(panel.querySelectorAll('a[href], button:not([disabled])')).filter(function (el) {
+      if (el === trigger || el.contains(trigger)) return false;
+      if (!isVisiblyRendered(el)) return false;
+      var csL = getComputedStyle(el);
+      if (csL.pointerEvents === "none") return false;
+      return true;
+    });
+    var clickableLinks = panelLinks.filter(function (el) {
+      var lr = el.getBoundingClientRect();
+      return lr.width > 20 && lr.height > 16 && lr.right > 0 && lr.left < vw && lr.bottom > 0 && lr.top < vh;
+    });
+    var hasAnyNewLink = panelLinks.some(function (el) { return !beforeVisibleLinks.has(el); });
+    var isControlledOrExpanded =
+      (controlledId && panel.id === controlledId) ||
+      panel.classList.contains("open") ||
+      panel.classList.contains("active") ||
+      panel.classList.contains("is-open") ||
+      panel.getAttribute("data-open") === "true" ||
+      panel.getAttribute("aria-hidden") === "false";
+
+    if (!hasAnyNewLink && !isControlledOrExpanded) continue;
+
+    var sizeOk = pRect.width >= 180 && pRect.height >= 100;
+    var bgOk = hasReadableBackground(panel);
+    var linksOk = clickableLinks.length >= 2;
+    var score = (sizeOk ? 4 : 0) + (bgOk ? 2 : 0) + (linksOk ? 4 : 0) + Math.min(3, clickableLinks.length);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestPanel = panel;
+      bestIssues = [];
+      if (!sizeOk) bestIssues.push("dimensões insuficientes (" + Math.round(pRect.width) + "x" + Math.round(pRect.height) + "px, mínimo 180x100px)");
+      if (!bgOk) bestIssues.push("fundo totalmente transparente sobre o hero");
+      if (!linksOk) bestIssues.push("apenas " + clickableLinks.length + " link(s) clicável(is) com >20x16px (mínimo 2)");
+    }
+  }
+
+  if (!bestPanel) {
+    return {
+      menuInteractionTested: true,
+      violations: preClickViolations.concat([
+        {
+          code: "broken-mobile-drawer",
+          message: "Botão de menu mobile (" + describe(trigger) + ") foi clicado em " + vw + "x" + vh + ", mas nenhum drawer/menu válido abriu (0 links revelados)."
+        }
+      ])
+    };
+  }
+
+  if (bestIssues.length > 0) {
+    return {
+      menuInteractionTested: true,
+      violations: preClickViolations.concat([
+        {
+          code: "broken-mobile-drawer",
+          message: "Drawer mobile (" + describe(bestPanel) + ") abriu quebrado ao clicar em " + describe(trigger) + ": " + bestIssues.join("; ") + "."
+        }
+      ])
+    };
+  }
+
+  return { menuInteractionTested: true, violations: preClickViolations };
 })()`;
 }
 
@@ -878,12 +1815,46 @@ export async function auditSingleViewportOnPage(
   const spec = QA_VIEWPORTS[viewport];
   const runtimeErrors: string[] = [];
   const failedImageStatus = new Map<string, number>();
+  const failedSameOriginAssets = new Map<string, string>();
+  const nonBlockingWarnings: string[] = [];
+
+  let targetOrigin = "";
+  try {
+    targetOrigin = new URL(targetUrl).origin;
+  } catch {}
+
+  const isFaviconPath = (rawUrl: string): boolean => {
+    try {
+      const p = new URL(rawUrl).pathname.toLowerCase();
+      return p === "/favicon.ico" || p.endsWith("/favicon.ico");
+    } catch {
+      return /\/favicon\.ico(?:\?|$)/i.test(rawUrl);
+    }
+  };
+
+  const isSameOriginUrl = (rawUrl: string): boolean => {
+    if (!targetOrigin) return false;
+    try {
+      return new URL(rawUrl).origin === targetOrigin;
+    } catch {
+      return false;
+    }
+  };
+
+  const formatAssetLabel = (rawUrl: string): string => {
+    try {
+      const u = new URL(rawUrl);
+      return u.pathname + (u.search || "");
+    } catch {
+      return rawUrl;
+    }
+  };
 
   const onPageError = (err: unknown) => {
     const msg =
       err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "Erro JS");
     const clean = msg.replace(/\s+/g, " ").trim().slice(0, 180);
-    if (clean && !runtimeErrors.includes(clean) && runtimeErrors.length < 5) {
+    if (clean && !runtimeErrors.includes(clean) && runtimeErrors.length < 8) {
       runtimeErrors.push(clean);
     }
   };
@@ -895,15 +1866,40 @@ export async function auditSingleViewportOnPage(
       if (status >= 400 && typeof r?.url === "function") {
         const resUrl = r.url();
         const resType = typeof r?.request === "function" ? r.request()?.resourceType?.() : "";
-        if (!resType || resType === "image" || /\.(?:png|jpe?g|webp|gif|svg)(?:\?|$)/i.test(resUrl)) {
+        if (isFaviconPath(resUrl)) {
+          const warnMsg = `favicon.ico retornou HTTP ${status}`;
+          if (!nonBlockingWarnings.includes(warnMsg)) nonBlockingWarnings.push(warnMsg);
+          return;
+        }
+        const isImg = resType === "image" || /\.(?:png|jpe?g|webp|gif|svg|avif)(?:\?|$)/i.test(resUrl);
+        if (!resType || isImg) {
           failedImageStatus.set(resUrl, status);
         }
+        if (isSameOriginUrl(resUrl) && resType !== "document") {
+          failedSameOriginAssets.set(resUrl, `${formatAssetLabel(resUrl)} (HTTP ${status})`);
+        }
+      }
+    } catch {}
+  };
+
+  const onRequestFailed = (req: unknown) => {
+    try {
+      const rq = req as { url?: () => string; resourceType?: () => string; failure?: () => { errorText?: string } | null };
+      const resUrl = typeof rq?.url === "function" ? rq.url() : "";
+      if (!resUrl || isFaviconPath(resUrl) || !isSameOriginUrl(resUrl)) return;
+      const resType = typeof rq?.resourceType === "function" ? rq.resourceType() : "";
+      if (resType === "document") return;
+      const errText = rq?.failure?.()?.errorText || "request failed";
+      if (/aborted/i.test(errText)) return;
+      if (!failedSameOriginAssets.has(resUrl)) {
+        failedSameOriginAssets.set(resUrl, `${formatAssetLabel(resUrl)} (${errText})`);
       }
     } catch {}
   };
 
   page.on?.("pageerror", onPageError);
   page.on?.("response", onResponse);
+  page.on?.("requestfailed", onRequestFailed);
 
   try {
     await page.setViewport({
@@ -935,7 +1931,25 @@ export async function auditSingleViewportOnPage(
       }
     }
 
-    if (runtimeErrors.length > 0) {
+    // Recursos same-origin quebrados (CSS, JS, fontes, JSON ou background-image 404 não cobertos por brokenImages)
+    const unmatchedBrokenAssets: string[] = [];
+    for (const [assetUrl, label] of failedSameOriginAssets.entries()) {
+      const alreadyInBrokenImgs = (result.brokenImages || []).some(
+        (b) => b === assetUrl || assetUrl.endsWith(b) || b.endsWith(formatAssetLabel(assetUrl))
+      );
+      if (!alreadyInBrokenImgs) {
+        unmatchedBrokenAssets.push(label);
+      }
+    }
+    if (unmatchedBrokenAssets.length > 0) {
+      violations.push({
+        code: "broken-asset",
+        message: `${unmatchedBrokenAssets.length} recurso(s) same-origin falhou(aram) ao carregar: ${unmatchedBrokenAssets.slice(0, 5).join(", ")}`,
+      });
+    }
+
+    const loadRuntimeErrorsCount = runtimeErrors.length;
+    if (loadRuntimeErrorsCount > 0) {
       violations.unshift({
         code: "js-runtime-error",
         message: `Erro(s) JS não tratado(s) em runtime: ${runtimeErrors.slice(0, 3).join(" | ")}`,
@@ -945,6 +1959,33 @@ export async function auditSingleViewportOnPage(
     let screenshotBase64: string | undefined;
     if (opts?.captureScreenshot) {
       screenshotBase64 = await captureViewportThumbnail(page, spec).catch(() => undefined);
+    }
+
+    // Teste interativo real do menu mobile (390×844) APÓS capturar o screenshot em repouso
+    if (viewport === "mobile") {
+      try {
+        const menuRes = await page.evaluate<{
+          menuInteractionTested?: boolean;
+          violations?: GeometryViolation[];
+        }>(buildMobileMenuInteractionScript(spec.width, spec.height));
+        opts?.signal?.throwIfAborted();
+        if (menuRes && menuRes.menuInteractionTested === true && Array.isArray(menuRes.violations)) {
+          for (const mv of menuRes.violations) {
+            if (!violations.some((existing) => existing.code === mv.code && existing.message === mv.message)) {
+              violations.push(mv);
+            }
+          }
+        }
+        if (runtimeErrors.length > loadRuntimeErrorsCount) {
+          const interactionErrors = runtimeErrors.slice(loadRuntimeErrorsCount);
+          violations.push({
+            code: "runtime-js-error",
+            message: `Erro(s) JS ao interagir com o menu mobile: ${interactionErrors.slice(0, 3).join(" | ")}`,
+          });
+        }
+      } catch (err: unknown) {
+        if (opts?.signal?.aborted) throw err;
+      }
     }
 
     return {
@@ -959,10 +2000,12 @@ export async function auditSingleViewportOnPage(
       hasH1: Boolean(result.hasH1),
       keyframes: result.keyframes ?? 0,
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
+      ...(nonBlockingWarnings.length > 0 ? { warnings: nonBlockingWarnings } : {}),
     };
   } finally {
     page.off?.("pageerror", onPageError);
     page.off?.("response", onResponse);
+    page.off?.("requestfailed", onRequestFailed);
   }
 }
 
@@ -1073,6 +2116,11 @@ export async function inspectLocalHtmlGeometry(
       if (!insideBase) {
         res.statusCode = 403;
         res.end("Forbidden");
+        return;
+      }
+      if (!isAllowedDeployRelativePath(rel, { excludeVercelJson: true })) {
+        res.statusCode = 404;
+        res.end("Not found");
         return;
       }
       const ext = path.extname(candidate).toLowerCase();
@@ -1385,7 +2433,7 @@ Responda ESTRITAMENTE em JSON válido (sem markdown extra):
               temperature: 0.2,
               max_tokens: VISION_MAX_TOKENS,
             },
-            { resolvedModelRef: qaModelRef, signal: linked.signal }
+            { resolvedModelRef: qaModelRef, signal: linked.signal, requireVision: true }
           );
 
           if (bridgeRes.ok && !bridgeRes.stream) {
@@ -1563,7 +2611,8 @@ export const evaluateVisualQuality = critiqueWithVision;
 
 /**
  * Monta um `TripleQAReport` canônico a partir da auditoria local pré-deploy (Desktop + Mobile + Vision)
- * ou pós-deploy. Quando `critique.infraDegraded` é true e toda a geometria/CSS passou, não derruba o site.
+ * ou pós-deploy. Penaliza violações físicas, achados do Impeccable Detector e avisos de forma honesta;
+ * quando `critique.infraDegraded` ocorre mas há violações ou achados bloqueantes do detector, NÃO aprova com 82.
  */
 export function buildQaReportFromAudits(params: {
   http: { status: number; responseTimeMs: number; ok: boolean };
@@ -1572,16 +2621,46 @@ export function buildQaReportFromAudits(params: {
   mobile: ViewportAudit;
   critique: VisionCritiqueResult;
   browserFailed?: boolean;
+  detector?: {
+    clean?: boolean;
+    blockingIssues?: number;
+    advisoryIssues?: number;
+    issues?: string[];
+  };
+  /** Violações adicionais fora da geometria (ex.: estáticas ou regras objetivas do detector). */
+  extraViolationsCount?: number;
+  /** Avisos não bloqueantes extras (ex.: favicon 404). */
+  warningsCount?: number;
 }): TripleQAReport {
-  const { http: httpResult, css, desktop, mobile, critique } = params;
+  const { http: httpResult, css, desktop, mobile, critique, detector } = params;
   const browserFailed =
     params.browserFailed ??
     (desktop.violations.some((v) => v.code === "qa-browser-failed") ||
       mobile.violations.some((v) => v.code === "qa-browser-failed"));
   const infraDegraded = critique.infraDegraded === true;
   const visionFailed = !infraDegraded && critique.score <= 0;
+  const extraViolationsCount = Math.max(0, params.extraViolationsCount ?? 0);
+  const detectorBlocking = Math.max(
+    detector?.clean === false ? 1 : 0,
+    Math.max(0, detector?.blockingIssues ?? 0)
+  );
+  const detectorAdvisory = Math.max(0, detector?.advisoryIssues ?? 0);
+  const viewportWarnings =
+    (desktop.warnings?.length ?? 0) + (mobile.warnings?.length ?? 0);
+  const totalWarnings = Math.max(viewportWarnings, Math.max(0, params.warningsCount ?? 0));
+  const hasAnyViolations =
+    !css.valid ||
+    desktop.violations.length > 0 ||
+    mobile.violations.length > 0 ||
+    extraViolationsCount > 0 ||
+    desktop.brokenImages.length > 0 ||
+    mobile.brokenImages.length > 0 ||
+    desktop.hasHorizontalOverflow ||
+    mobile.hasHorizontalOverflow;
+  const hasDetectorFindings = detector?.clean === false || detectorBlocking > 0;
 
-  // Se Vision degradou por infra (429/503/timeout), parte de base determinística 82 sujeita às penalidades reais.
+  // Se Vision degradou por infra (429/503/timeout), parte de base 82 somente quando limpo;
+  // se houver violações ou achados do detector, nunca aprova com 82!
   let finalScore = infraDegraded ? 82 : critique.score;
 
   if (!httpResult.ok || browserFailed || visionFailed) finalScore = 0;
@@ -1590,8 +2669,23 @@ export function buildQaReportFromAudits(params: {
   if (mobile.brokenImages.length > 0) finalScore -= mobile.brokenImages.length * 15;
   if (desktop.hasHorizontalOverflow || mobile.hasHorizontalOverflow) finalScore -= 20;
   if (!desktop.hasH1 && !mobile.hasH1) finalScore -= 10;
-  finalScore -= Math.min(30, desktop.violations.length * 10);
-  finalScore -= Math.min(30, mobile.violations.length * 10);
+  finalScore -= Math.min(40, desktop.violations.length * 12);
+  finalScore -= Math.min(40, mobile.violations.length * 12);
+  finalScore -= Math.min(40, extraViolationsCount * 12);
+  if (detectorBlocking > 0) {
+    finalScore -= Math.min(18, detectorBlocking * 4);
+  }
+  if (detectorAdvisory > 0) {
+    finalScore -= Math.min(6, detectorAdvisory * 2);
+  }
+  if (totalWarnings > 0) {
+    finalScore -= Math.min(4, totalWarnings * 2);
+  }
+
+  // Quando Vision está degradada e existem violações ou achados do detector, bloqueia aprovação fake com 82
+  if (infraDegraded && (hasAnyViolations || hasDetectorFindings)) {
+    finalScore = Math.min(finalScore, hasAnyViolations ? 60 : 72);
+  }
 
   if (finalScore < 0) finalScore = 0;
   if (finalScore > 100) finalScore = 100;
@@ -1603,10 +2697,12 @@ export function buildQaReportFromAudits(params: {
     css.valid &&
     desktop.ok &&
     mobile.ok &&
+    extraViolationsCount === 0 &&
     desktop.brokenImages.length === 0 &&
     mobile.brokenImages.length === 0 &&
     !desktop.hasHorizontalOverflow &&
     !mobile.hasHorizontalOverflow &&
+    !(infraDegraded && (hasAnyViolations || hasDetectorFindings)) &&
     finalScore >= 75;
 
   const errorMessage = browserFailed

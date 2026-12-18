@@ -141,8 +141,8 @@ describe("Site Studio Hardening & Bugfixes 2026", () => {
 
       expect(res.success).toBe(true);
       expect(deployPostBody?.name).toBe("oficina-sao-jose-tenant-a-l42");
-      const uploadedFiles = (deployPostBody?.files || []).map((f) => f.file);
-      expect(uploadedFiles).toEqual(["index.html"]);
+      const uploadedFiles = (deployPostBody?.files || []).map((f) => f.file).sort();
+      expect(uploadedFiles).toEqual(["index.html", "vercel.json"]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

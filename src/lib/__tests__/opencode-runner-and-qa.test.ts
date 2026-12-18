@@ -678,7 +678,7 @@ describe("OpenCode bridge — config, env efêmero, skill impeccable e QA", () =
     for (const model of Object.values(bridge?.models ?? {})) {
       expect(model.attachment).toBe(true);
       expect(model.modalities).toEqual({ input: ["text", "image"], output: ["text"] });
-      expect(model.limit).toEqual({ context: 200000, output: 16384 });
+      expect(model.limit).toEqual({ context: 128000, output: 65536 });
     }
 
     const serialized = JSON.stringify(config);

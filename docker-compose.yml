@@ -31,6 +31,7 @@ services:
       - AUTONOMOUS_SITE_WORKER_EXTERNAL=${AUTONOMOUS_SITE_WORKER_EXTERNAL:-true}
       - VERCEL_TOKEN=${VERCEL_TOKEN:-}
       - VERCEL_TEAM_ID=${VERCEL_TEAM_ID:-}
+      - PUPPETEER_DANGEROUS_NO_SANDBOX=1
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/api/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
@@ -53,6 +54,8 @@ services:
       - NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
       - NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - AUTH_SECRET=${AUTH_SECRET}
+      - INTERNAL_SECRET=${INTERNAL_SECRET:-}
       - REDIS_URL=${REDIS_URL:-}
       - OPENCODE_MAX_CONCURRENCY=${OPENCODE_MAX_CONCURRENCY:-1}
       - BROWSER_MAX_CONCURRENCY=${BROWSER_MAX_CONCURRENCY:-1}
@@ -64,6 +67,7 @@ services:
       - VERCEL_TEAM_ID=${VERCEL_TEAM_ID:-}
       - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
       - PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+      - PUPPETEER_DANGEROUS_NO_SANDBOX=1
     volumes:
       - autonomous_worker_previews:/app/storage/previews
     shm_size: "512m"

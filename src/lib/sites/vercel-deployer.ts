@@ -309,11 +309,34 @@ function buildPreviewNoindexVercelJson(existingJsonRaw?: string): string {
   return JSON.stringify({ headers: [noindexRule] }, null, 2);
 }
 
+const MAX_DYNAMIC_FOTOS_INCLUDE = 60;
+
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function decodeCorpusPercentSequences(corpus: string): string {
+  return corpus.replace(/(?:%[0-9a-f]{2})+/gi, (seq) => safeDecodeUriComponent(seq));
+}
+
+export function hasDynamicFotosReference(corpus: string): boolean {
+  if (!corpus) return false;
+  return (
+    /fotos\/[^"'`\r\n]*\$\{/i.test(corpus) ||
+    /["'`][^"'`\r\n]*fotos\/["'`]\s*(?:\+|\.\s*concat\s*\()/i.test(corpus) ||
+    /(?:const|let|var)\s+[a-z0-9_$]+\s*=\s*["'`]\.?\/?fotos\/["'`]/i.test(corpus)
+  );
+}
+
 /**
  * Lê recursivamente os arquivos do workspace, escaneia referências a `fotos/*`
- * em `.html`, `.css` e `.js`/`.mjs`, calcula SHA-1 + size e injeta `vercel.json`
- * com `X-Robots-Tag: noindex, nofollow` quando `buildStage === "preview"`.
- * Quando `buildStage === "final"`, exclui `vercel.json` para empacotamento offline/produção limpa.
+ * em `.html`, `.css` e `.js`/`.mjs` (com suporte a nomes URL-decoded e referências dinâmicas),
+ * calcula SHA-1 + size e injeta `vercel.json` com `X-Robots-Tag: noindex, nofollow` quando
+ * `buildStage === "preview"`. Quando `buildStage === "final"`, exclui `vercel.json`.
  */
 export async function collectFilesForDeploy(
   workspaceDir: string,
@@ -341,6 +364,10 @@ export async function collectFilesForDeploy(
   }
 
   const referenceCorpus = referenceChunks.join("\n");
+  const referenceCorpusLower = referenceCorpus.toLowerCase();
+  const decodedReferenceCorpusLower = decodeCorpusPercentSequences(referenceCorpus).toLowerCase();
+  const dynamicFotos = hasDynamicFotosReference(referenceCorpus);
+  let dynamicFotosCount = 0;
   const collected: CollectedFileEntry[] = [];
 
   for (const item of rawFiles) {
@@ -349,8 +376,26 @@ export async function collectFilesForDeploy(
     }
     if (item.relPath.startsWith("fotos/") && referenceCorpus) {
       const fileName = path.basename(item.relPath);
-      if (!referenceCorpus.includes(item.relPath) && !referenceCorpus.includes(fileName)) {
-        continue;
+      const lowerRel = item.relPath.toLowerCase();
+      const lowerFileName = fileName.toLowerCase();
+      const encodedFileNameLower = encodeURIComponent(fileName).toLowerCase();
+      const isDirectlyReferenced =
+        referenceCorpusLower.includes(lowerRel) ||
+        referenceCorpusLower.includes(lowerFileName) ||
+        decodedReferenceCorpusLower.includes(lowerRel) ||
+        decodedReferenceCorpusLower.includes(lowerFileName) ||
+        referenceCorpusLower.includes(encodedFileNameLower);
+
+      if (!isDirectlyReferenced) {
+        if (
+          dynamicFotos &&
+          !/^contact[-_]?sheet/i.test(fileName) &&
+          dynamicFotosCount < MAX_DYNAMIC_FOTOS_INCLUDE
+        ) {
+          dynamicFotosCount += 1;
+        } else {
+          continue;
+        }
       }
     }
 
@@ -502,7 +547,7 @@ export async function deployToVercel(
   }
 
   try {
-    const files = await collectFilesForDeploy(workspaceDir, opts.buildStage);
+    const files = await collectFilesForDeploy(workspaceDir, effectiveBuildStage);
 
     if (files.length === 0 || !files.some((f) => f.file === "index.html")) {
       return {
@@ -588,9 +633,20 @@ export async function deployToVercel(
     }
 
     // Se a Vercel retornou BUILDING/INITIALIZING, faz polling até ficar READY/ERROR/CANCELED (15 × 3s ≈ 45s)
+    // e exige readyState === "READY" antes de retornar success: true.
     const pollMaxAttempts = Math.max(1, Math.floor(opts.pollMaxAttempts ?? 15));
     const pollIntervalMs = Math.max(1, Math.floor(opts.pollIntervalMs ?? 3_000));
-    if (deployData.readyState && deployData.readyState !== "READY" && deploymentId) {
+    let finalReadyState = deployData.readyState;
+
+    if (deployData.readyState && deployData.readyState !== "READY") {
+      if (!deploymentId) {
+        return {
+          success: false,
+          projectName: safeName,
+          buildStage: effectiveBuildStage,
+          error: `Deployment Vercel retornou estado ${deployData.readyState} sem deploymentId para confirmar READY.`,
+        };
+      }
       for (let i = 0; i < pollMaxAttempts; i++) {
         await sleep(pollIntervalMs);
         try {
@@ -602,6 +658,9 @@ export async function deployToVercel(
           );
           if (checkRes.ok) {
             const checkData = (await checkRes.json()) as VercelDeploymentApiResponse;
+            if (checkData.readyState) {
+              finalReadyState = checkData.readyState;
+            }
             if (checkData.readyState === "READY") {
               finalUrl = `https://${checkData.url || deployData.url}`;
               break;
@@ -617,8 +676,18 @@ export async function deployToVercel(
             }
           }
         } catch {
-          // ignora falha de polling
+          // tenta novamente na próxima iteração do polling
         }
+      }
+
+      if (finalReadyState !== "READY") {
+        return {
+          success: false,
+          deploymentId,
+          projectName: safeName,
+          buildStage: effectiveBuildStage,
+          error: `Deployment Vercel não atingiu readyState === "READY" após ${pollMaxAttempts} tentativa(s) (último estado: ${finalReadyState || "desconhecido"}).`,
+        };
       }
     }
 
@@ -1095,6 +1164,7 @@ export interface SmokeBrokenPhoto {
   path: string;
   url: string;
   status: number;
+  reason?: string;
 }
 
 export interface DeployedSiteSmokeResult {
@@ -1109,14 +1179,48 @@ export interface DeployedSiteSmokeResult {
   error?: string;
 }
 
-const SMOKE_PHOTO_REF_RE = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.-]+\.(?:jpe?g|png|webp|gif|svg)/gi;
+const SMOKE_PHOTO_REF_RE = /fotos\/(?!contact[-_]?sheet)[a-z0-9_.%-]+\.(?:jpe?g|png|webp|gif|svg)/gi;
+
+function extractSameOriginStaticAssetRefs(html: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addRef = (rawHref: string | undefined) => {
+    const trimmed = String(rawHref || "").trim();
+    if (
+      !trimmed ||
+      /^(?:https?:|\/\/|data:|javascript:|mailto:|tel:|#)/i.test(trimmed)
+    ) {
+      return;
+    }
+    const clean = trimmed.split(/[?#]/)[0]?.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/^\/+/, "") || "";
+    if (!clean || clean.includes("..") || !/\.(?:css|m?js)$/i.test(clean)) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key) && out.length < 12) {
+      seen.add(key);
+      out.push(clean);
+    }
+  };
+
+  for (const m of html.matchAll(/<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
+    const tag = m[0] || "";
+    const href = m[1];
+    if (/\brel\s*=\s*["'][^"']*\bstylesheet\b[^"']*["']/i.test(tag) || /\.css(?:[?#]|$)/i.test(href || "")) {
+      addRef(href);
+    }
+  }
+  for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) {
+    addRef(m[1]);
+  }
+  return out;
+}
 
 function normalizeExpectedPhotoPaths(expectedPhotos: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of expectedPhotos) {
     if (typeof raw !== "string") continue;
-    const clean = raw
+    const decoded = safeDecodeUriComponent(raw);
+    const clean = decoded
       .trim()
       .replace(/\\/g, "/")
       .replace(/^\.\/+/, "")
@@ -1262,10 +1366,44 @@ export async function verifyDeployedSiteSmoke(
       htmlTimer.cleanup();
     }
 
+    const discoveredPhotoRefs: string[] = [...(htmlBody.match(SMOKE_PHOTO_REF_RE) || [])];
+    const brokenStaticAssets: string[] = [];
+
+    if (status === 200 && htmlValid) {
+      const linkedAssets = extractSameOriginStaticAssetRefs(htmlBody);
+      for (const assetRel of linkedAssets) {
+        opts?.signal?.throwIfAborted();
+        const assetUrl = new URL(assetRel, baseUrlForAssets).toString();
+        const assetTimer = createAbortableTimeout(opts?.signal, requestTimeoutMs);
+        try {
+          const assetRes = await fetch(assetUrl, {
+            method: "GET",
+            signal: assetTimer.signal,
+            headers: { "User-Agent": "Mozilla/5.0 (compatible; SiteSmokeQA/3.0)" },
+          });
+          const assetCt = (assetRes.headers.get("content-type") || "").trim().toLowerCase();
+          if (!assetRes.ok) {
+            brokenStaticAssets.push(`${assetRel} (HTTP ${assetRes.status})`);
+          } else if (assetCt.includes("text/html")) {
+            brokenStaticAssets.push(`${assetRel} (retornou text/html em vez de CSS/JS)`);
+          } else {
+            const assetText = await assetRes.text();
+            const matches = assetText.match(SMOKE_PHOTO_REF_RE) || [];
+            discoveredPhotoRefs.push(...matches);
+          }
+        } catch (err: unknown) {
+          if (opts?.signal?.aborted) throw err;
+          brokenStaticAssets.push(`${assetRel} (erro de rede)`);
+        } finally {
+          assetTimer.cleanup();
+        }
+      }
+    }
+
     const photosToCheck =
       normalizedExplicitPhotos.length > 0
-        ? normalizedExplicitPhotos
-        : normalizeExpectedPhotoPaths(htmlBody.match(SMOKE_PHOTO_REF_RE) || []);
+        ? normalizeExpectedPhotoPaths([...normalizedExplicitPhotos, ...discoveredPhotoRefs])
+        : normalizeExpectedPhotoPaths(discoveredPhotoRefs);
 
     const brokenPhotos: SmokeBrokenPhoto[] = [];
 
@@ -1277,7 +1415,11 @@ export async function verifyDeployedSiteSmoke(
           opts?.signal?.throwIfAborted();
           const relPath = photosToCheck[cursor++];
           if (!relPath) continue;
-          const assetUrl = new URL(relPath, baseUrlForAssets).toString();
+          const encodedRelPath = relPath
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/");
+          const assetUrl = new URL(encodedRelPath, baseUrlForAssets).toString();
           const headTimer = createAbortableTimeout(opts?.signal, requestTimeoutMs);
           try {
             let headRes = await fetch(assetUrl, {
@@ -1296,8 +1438,26 @@ export async function verifyDeployedSiteSmoke(
               });
               await headRes.body?.cancel?.().catch(() => {});
             }
+            const rawCt = (headRes.headers.get("content-type") || "").trim().toLowerCase();
+            const rawLen = headRes.headers.get("content-length");
+            const parsedLen = rawLen !== null && rawLen.trim() !== "" ? Number(rawLen) : null;
+
             if (!headRes.ok) {
               brokenPhotos.push({ path: relPath, url: assetUrl, status: headRes.status });
+            } else if (rawCt && !rawCt.startsWith("image/")) {
+              brokenPhotos.push({
+                path: relPath,
+                url: assetUrl,
+                status: headRes.status,
+                reason: `Content-Type inválido (${rawCt})`,
+              });
+            } else if (parsedLen !== null && (!Number.isFinite(parsedLen) || parsedLen <= 0)) {
+              brokenPhotos.push({
+                path: relPath,
+                url: assetUrl,
+                status: headRes.status,
+                reason: `Content-Length inválido (${rawLen})`,
+              });
             }
           } catch (err: unknown) {
             if (opts?.signal?.aborted) throw err;
@@ -1312,7 +1472,12 @@ export async function verifyDeployedSiteSmoke(
 
     const responseTimeMs = Date.now() - attemptStart;
     const noIndexOk = !requireNoIndex || hasNoIndexHeader;
-    const ok = status === 200 && htmlValid && noIndexOk && brokenPhotos.length === 0;
+    const ok =
+      status === 200 &&
+      htmlValid &&
+      noIndexOk &&
+      brokenPhotos.length === 0 &&
+      brokenStaticAssets.length === 0;
 
     if (ok) {
       return {
@@ -1332,11 +1497,16 @@ export async function verifyDeployedSiteSmoke(
     else if (status !== 200) reasons.push(`HTTP ${status} (esperado 200)`);
     if (status === 200 && !htmlValid) reasons.push("HTML truncado ou inválido");
     if (status === 200 && !noIndexOk) reasons.push("Header X-Robots-Tag: noindex ausente");
+    if (brokenStaticAssets.length > 0) {
+      reasons.push(
+        `${brokenStaticAssets.length} asset(s) CSS/JS indisponível(is): ${brokenStaticAssets.slice(0, 4).join(", ")}`
+      );
+    }
     if (brokenPhotos.length > 0) {
       reasons.push(
         `${brokenPhotos.length} foto(s) indisponível(is) no deploy: ${brokenPhotos
           .slice(0, 4)
-          .map((p) => `${p.path} (HTTP ${p.status})`)
+          .map((p) => `${p.path} (HTTP ${p.status}${p.reason ? `, ${p.reason}` : ""})`)
           .join(", ")}`
       );
     }

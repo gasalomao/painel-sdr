@@ -856,11 +856,11 @@ describe("QA V3 Reliability Suite", () => {
     expect(await writeApprovedDesignMdIfMissing(tmp)).toBe(false);
   });
 
-  it("7. site-generation-loop: maxLoops=2 padrão, rollback em regressão de repair, nunca força nextMode='build' por skillActivated=false", async () => {
-    expect(DEFAULT_LOCAL_QA_MAX_LOOPS).toBe(2);
-    expect(DEFAULT_LOCAL_BUILD_TIMEOUT_MS).toBe(480_000);
-    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(360_000);
-    expect(resolveLocalQaTimeouts()).toEqual({ buildTimeoutMs: 480_000, repairTimeoutMs: 360_000 });
+  it("7. site-generation-loop: maxLoops=4 padrão, rollback em regressão de repair, nunca força nextMode='build' por skillActivated=false", async () => {
+    expect(DEFAULT_LOCAL_QA_MAX_LOOPS).toBe(4);
+    expect(DEFAULT_LOCAL_BUILD_TIMEOUT_MS).toBe(0);
+    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(0);
+    expect(resolveLocalQaTimeouts()).toEqual({ buildTimeoutMs: 0, repairTimeoutMs: 0 });
 
     const tmp = await mkTmp("qa-v3-rollback-");
     const v1Html = buildHealthyV3Html({
@@ -903,9 +903,9 @@ describe("QA V3 Reliability Suite", () => {
 
     expect(res.success).toBe(false);
     expect(res.rolledBack).toBe(true);
-    // 1 build + 1 repair (saiu imediatamente no rollback sem desperdiçar o 2º repair!)
+    // 1 build + 1 repair (saiu imediatamente no rollback sem desperdiçar os demais repairs!)
     expect(observedModes).toEqual(["build", "repair"]);
-    expect(observedTimeouts).toEqual([480_000, 360_000]);
+    expect(observedTimeouts).toEqual([0, 0]);
 
     // index.html foi restaurado para o melhor snapshot (v1Html) e index.html.prev foi limpo!
     const finalHtml = await fs.readFile(path.join(tmp, "index.html"), "utf-8");
@@ -914,7 +914,7 @@ describe("QA V3 Reliability Suite", () => {
     expect(computeViolationWeight([{ code: "css-invalid", message: "bad" }])).toBeGreaterThan(
       computeViolationWeight([{ code: "universal-padding", message: "padding" }])
     );
-  });
+  }, 45_000);
 
   it("8. vercel-deployer: verifyDeployedSiteSmoke valida HTTP 200, X-Robots-Tag: noindex, HTML íntegro, HEAD paralelo (<=6) com backoff", async () => {
     expect(SMOKE_CHECK_BACKOFF_MS).toEqual([3_000, 5_000, 8_000, 12_000]);

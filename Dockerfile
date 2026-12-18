@@ -92,7 +92,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+    PUPPETEER_DANGEROUS_NO_SANDBOX=1
 
 # ===== STAGE 4: Autonomous Site Worker (UID 1002, OpenCode + Impeccable) =
 FROM runtime-base AS autonomous-site-worker
@@ -150,6 +151,9 @@ const cfg = { \
       "*.webp": "deny", \
       ".impeccable/review/*": "allow", \
       ".impeccable/review/**": "allow", \
+      ".impeccable/review/*.jpg": "allow", \
+      ".impeccable/review/*.jpeg": "allow", \
+      ".impeccable/review/*.webp": "allow", \
       ".env": "deny", \
       ".env*": "deny", \
       ".env.*": "deny", \
@@ -257,6 +261,7 @@ ENV NODE_ENV=production \
     INTERNAL_APP_URL=http://sdrapp:3000 \
     OPENCODE_MAX_CONCURRENCY=1 \
     BROWSER_MAX_CONCURRENCY=1 \
+    PUPPETEER_DANGEROUS_NO_SANDBOX=1 \
     AUTONOMOUS_SITE_WORKER_ENABLED=true \
     AUTONOMOUS_SITE_WORKER_EXTERNAL=true
 
@@ -289,6 +294,7 @@ ENV NODE_ENV=production \
     OPENCODE_CONFIG=/app/.opencode/opencode.json \
     OPENCODE_MAX_CONCURRENCY=1 \
     BROWSER_MAX_CONCURRENCY=1 \
+    PUPPETEER_DANGEROUS_NO_SANDBOX=1 \
     WHISPER_MODEL=${WHISPER_MODEL}
 
 # Whisper.cpp + dirs de runtime ficam ANTES do COPY --from=builder para preservar
@@ -337,6 +343,9 @@ const cfg = { \
       "*.webp": "deny", \
       ".impeccable/review/*": "allow", \
       ".impeccable/review/**": "allow", \
+      ".impeccable/review/*.jpg": "allow", \
+      ".impeccable/review/*.jpeg": "allow", \
+      ".impeccable/review/*.webp": "allow", \
       ".env": "deny", \
       ".env*": "deny", \
       ".env.*": "deny", \

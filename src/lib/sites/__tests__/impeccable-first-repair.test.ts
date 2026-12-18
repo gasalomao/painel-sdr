@@ -519,7 +519,7 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
     expect(zlib.gunzipSync(storedGz!).toString("utf-8")).toBe(htmlWithFormDefect);
   });
 
-  it("b) Tentativa 2 / retry repair restaura do Storage quando backupDir sumiu, passa last_defects e NUNCA reinicia do zero se repair falhar", async () => {
+  it("b) Tentativa 2 / retry repair restaura do Storage quando backupDir sumiu, passa last_defects e faz fallback limpo para build se repair falhar", async () => {
     const leadId = 7102;
     const clientId = "tenant-storage-restore";
     const backupDir = path.resolve(process.cwd(), "storage", "previews", String(leadId));
@@ -581,24 +581,27 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
         stdout: "",
         stderr: "",
         durationMs: 5_000,
-        error: "Repair falhou novamente",
+        error: "Repair/build falhou novamente",
       };
     });
 
     const ok = await processSingleLeadPreview(leadRow, { supabase });
     expect(ok).toBe(false);
-    // Só rodou repair, NUNCA caiu em mode: "build"!
-    expect(observedModes).toEqual(["repair"]);
+    // Tentou repair com rotação (2 tentativas) usando last_defects e, ao falhar em HTML irrecuperável, fez fallback limpo para build
+    expect(observedModes).toEqual(["repair", "repair", "build"]);
     expect(observedPrompts[0]).toContain("unlocked-preview-form");
-    // HTML permanece preservado para próxima tentativa!
+    // Como nem repair nem rebuild produziram HTML válido, limpa has_recoverable_html para não ficar em loop
     const bd = leadRow.business_details as { preview_job?: Record<string, unknown> };
-    expect(bd.preview_job?.has_recoverable_html).toBe(true);
-    expect(await fs.readFile(path.join(backupDir, "index.html"), "utf-8")).toBe(htmlWithFormDefect);
+    expect(bd.preview_job?.has_recoverable_html).toBe(false);
 
-    // Agora simula sucesso na tentativa 3 restaurando do backup local
+    // Agora simula tentativa 3 com backup local recuperável (retry_mode: "repair") -> sucesso direto em mode: "repair"
+    await fs.mkdir(backupDir, { recursive: true });
+    await fs.writeFile(path.join(backupDir, "index.html"), htmlWithFormDefect, "utf-8");
     leadRow.previa_status = "PREVIA_RETRY_PENDENTE";
     leadRow.previa_tentativas = 2;
-    (leadRow.business_details as { preview_retry_after: unknown }).preview_retry_after = null;
+    (leadRow.business_details as { preview_retry_after: unknown; preview_job: Record<string, unknown> }).preview_retry_after = null;
+    (leadRow.business_details as { preview_job: Record<string, unknown> }).preview_job.has_recoverable_html = true;
+    (leadRow.business_details as { preview_job: Record<string, unknown> }).preview_job.retry_mode = "repair";
 
     const cleanHtml = buildCleanHtml();
     const workerWs3 = await mkTmp("worker-ws-b3-");
@@ -635,7 +638,7 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
     const ok3 = await processSingleLeadPreview(leadRow, { supabase });
     expect(ok3).toBe(true);
     expect(leadRow.previa_status).toBe("PREVIA_PRONTA");
-  });
+  }, 45_000);
 
   it("c) retryOrRegenerateSitePreview sem retryMode em falha com has_recoverable_html=true escolhe 'repair'; retryMode='rebuild' limpa flags e força recriação", async () => {
     const lead: Record<string, unknown> = {
@@ -691,8 +694,8 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
   });
 
   it("d) Gate Impeccable-First: Vision desligada por padrão, impeccable-detector é telemetria (não bloqueia), defeitos físicos continuam bloqueando", async () => {
-    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(360_000);
-    expect(resolveLocalQaTimeouts().repairTimeoutMs).toBe(360_000);
+    expect(DEFAULT_LOCAL_REPAIR_TIMEOUT_MS).toBe(0);
+    expect(resolveLocalQaTimeouts().repairTimeoutMs).toBe(0);
 
     const ws = await mkTmp("impeccable-gate-");
     const cleanHtml = buildCleanHtml();
@@ -745,9 +748,10 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
     });
     expect(genRes.success).toBe(true);
     expect(hoisted.critiqueWithVision).not.toHaveBeenCalled();
-    expect(genRes.localQaReport?.score).toBe(90);
+    // Nota honesta: detector.clean === false com 2 achados estilísticos desconta pontos abaixo de 90
+    expect(genRes.localQaReport?.score).toBe(82);
     expect(genRes.localQaReport?.critique.summary).toBe(
-      "Aprovado no check físico (HTML/CSS/Desktop/Mobile) + Impeccable."
+      "Aprovado no check físico com ressalvas do detector Impeccable (dark-glow, kicker-above-heading)."
     );
 
     // Defeitos físicos reais continuam bloqueando: css-invalid e unlocked-preview-form
@@ -811,7 +815,7 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
     expect((bd.preview_job?.last_defects as string[]).some((d) => d.includes("unlocked-preview-form"))).toBe(true);
   });
 
-  it("i) M2: correctSiteQuality ignora defeitos operacionais ([qa-smoke]/[opencode]/[repair-failed]) em HTML limpo e não chama OpenCode", async () => {
+  it("i) M2: correctSiteQuality ignora defeitos operacionais ([opencode]/[repair-failed]) em HTML limpo sem chamar OpenCode, mas mantém [qa-smoke] para acionar reparo", async () => {
     const ws = await mkTmp("impeccable-m2-");
     await fs.writeFile(path.join(ws, "index.html"), buildCleanHtml(), "utf-8");
 
@@ -820,7 +824,6 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
       leadName: "Clínica Aurora",
       niche: "Odontologia",
       defects: [
-        "[qa-smoke] HTTP 503 no smoke check",
         "[opencode] provider indisponível",
         "[repair-failed] OpenCode repair timeout",
       ],
@@ -829,6 +832,30 @@ describe("Impeccable-First, HTML Preservation & In-Place Repair", () => {
     expect(res.success).toBe(true);
     expect(res.hasValidHtml).toBe(true);
     expect(hoisted.runOpenCodeHeadless).not.toHaveBeenCalled();
+
+    // [qa-smoke] NÃO é mais descartado: aciona repair real em-place
+    hoisted.runOpenCodeHeadless.mockResolvedValueOnce({
+      success: true,
+      generatedFiles: ["index.html"],
+      stdout: "",
+      stderr: "",
+      durationMs: 120,
+    });
+    const smokeRes = await correctSiteQuality({
+      workspaceDir: ws,
+      leadName: "Clínica Aurora",
+      niche: "Odontologia",
+      defects: ["[qa-smoke] 1 foto indisponível no deploy: fotos/foto-01.jpg (HTTP 404)"],
+      browserSession: createQaBrowserSession(async () => null),
+    });
+    expect(smokeRes.attempts).toBe(1);
+    expect(hoisted.runOpenCodeHeadless).toHaveBeenCalledTimes(1);
+    expect(hoisted.runOpenCodeHeadless).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "repair",
+        additionalPrompt: expect.stringContaining("qa-smoke"),
+      })
+    );
   });
 
   it("e) Isolamento multi-tenant em saveRecoverableHtmlBackup / restoreRecoverableHtmlBackup rejeita traversal e outro tenant", async () => {

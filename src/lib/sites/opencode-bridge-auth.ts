@@ -4,6 +4,7 @@ export interface OpenCodeBridgeTokenModels {
   build: string;
   repair: string;
   small: string;
+  review?: string;
 }
 
 export interface OpenCodeBridgeTokenPayload {
@@ -19,7 +20,7 @@ export type OpenCodeBridgeAuthResult =
   | { ok: false };
 
 const TOKEN_PREFIX = "ocb1";
-const DEFAULT_TTL_MS = 25 * 60_000;
+const DEFAULT_TTL_MS = 120 * 60_000;
 const DEV_FALLBACK_SECRET = "dev-test-opencode-bridge-hmac-secret";
 
 function getOpenCodeBridgeSecret(): string {
@@ -72,6 +73,9 @@ export function signOpenCodeBridgeToken(
       build: String(payload.models.build),
       repair: String(payload.models.repair),
       small: String(payload.models.small),
+      ...(isNonEmptyString(payload.models.review)
+        ? { review: String(payload.models.review).trim() }
+        : {}),
     },
     exp: Date.now() + effectiveTtl,
   };
@@ -141,6 +145,9 @@ export function verifyOpenCodeBridgeToken(token: string): OpenCodeBridgeTokenPay
         build: modelsRecord.build,
         repair: modelsRecord.repair,
         small: modelsRecord.small,
+        ...(isNonEmptyString(modelsRecord.review)
+          ? { review: modelsRecord.review.trim() }
+          : {}),
       },
       exp: record.exp,
     };

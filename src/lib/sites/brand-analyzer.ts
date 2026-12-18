@@ -31,6 +31,8 @@ export interface DetectedBrandLogo {
   kind: LogoKind;
   backgroundType: LogoBackgroundType | null;
   treatment: LogoTreatment;
+  /** Instrução explícita de aplicação e contraste seguro (especialmente em tema/Visual World dark). */
+  treatmentGuidance?: string;
   /** Cor exata do canto (para badge surface sem quadrado destoante). */
   cornerHex: string | null;
   dominantColors: string[];
@@ -85,6 +87,7 @@ export interface BrandColorStrategyGuidance {
   themePreference: "auto" | "light" | "dark";
   wcagMinimum: string;
   note: string;
+  logoContrastRule?: string;
 }
 
 export interface BrandIdentityAnalysis {
@@ -436,17 +439,139 @@ export function getCalibratedPresetPalette(niche?: string, mode?: "dark" | "ligh
 /* Layer A: pixel inspection with Chromium                             */
 /* ------------------------------------------------------------------ */
 
+export const MAX_PIXEL_INSPECTION_PHOTOS = 12;
+
 const ORIGIN_PRIORITY: Record<string, number> = { instagram_avatar: 0, whatsapp_profile: 1 };
 
-function prioritizePhotos(photos: DownloadedPhotoInfo[]): DownloadedPhotoInfo[] {
+function computeLogoCandidatePriority(photo: DownloadedPhotoInfo): number {
+  const originTier = ORIGIN_PRIORITY[photo.origin ?? ""];
+  if (originTier !== undefined) return originTier;
+  if (photo.mimeType.toLowerCase() === "image/png") return 2;
+
+  const w = typeof photo.width === "number" && photo.width > 0 ? photo.width : null;
+  const h = typeof photo.height === "number" && photo.height > 0 ? photo.height : null;
+  const ratio =
+    typeof photo.aspectRatioNumber === "number" && photo.aspectRatioNumber > 0
+      ? photo.aspectRatioNumber
+      : w && h
+        ? w / h
+        : null;
+  const maxDim = w && h ? Math.max(w, h) : null;
+  const isCompact =
+    (maxDim !== null && maxDim <= 1080) || (photo.sizeBytes > 0 && photo.sizeBytes <= 200_000);
+  const isSquareish = ratio !== null && ratio >= 0.78 && ratio <= 1.28;
+  const isWideWordmark = ratio !== null && ratio >= 2.1;
+
+  if ((isSquareish && isCompact) || isWideWordmark) return 3;
+  if (ratio !== null && ratio >= 0.75 && ratio <= 1.33) return 4;
+  if (isCompact) return 5;
+  return 9;
+}
+
+export function prioritizePhotosForLogoInspection(photos: DownloadedPhotoInfo[]): DownloadedPhotoInfo[] {
   return photos
-    .map((p, i) => ({ p, i }))
-    .sort((a, b) => {
-      const pa = ORIGIN_PRIORITY[a.p.origin ?? ""] ?? 9;
-      const pb = ORIGIN_PRIORITY[b.p.origin ?? ""] ?? 9;
-      return pa - pb || a.i - b.i;
-    })
+    .map((p, i) => ({ p, i, tier: computeLogoCandidatePriority(p) }))
+    .sort((a, b) => a.tier - b.tier || a.i - b.i)
     .map((x) => x.p);
+}
+
+function prioritizePhotos(photos: DownloadedPhotoInfo[]): DownloadedPhotoInfo[] {
+  return prioritizePhotosForLogoInspection(photos);
+}
+
+export interface LogoCornerSample {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  hex?: string;
+  /** Desvio absoluto médio interno dos pixels no recorte do canto (0 = sólido perfeito). */
+  mad?: number;
+}
+
+/**
+ * Classifica o tipo de fundo de uma imagem a partir das amostras dos 4 cantos.
+ * Suavizada para tolerar compressão JPEG normal, leve vinheta/gradiente ou 1 canto com
+ * detalhe gráfico sutil em logos reais (evitando falso `photo_busy`), mantendo bloqueio
+ * rigoroso para fotografias com cantos heterogêneos ou textura fotográfica forte.
+ */
+export function classifyLogoCornersBackground(corners: LogoCornerSample[]): {
+  backgroundType: LogoBackgroundType;
+  cornerHex: string;
+} {
+  if (!corners || corners.length === 0) {
+    return { backgroundType: "photo_busy", cornerHex: "#000000" };
+  }
+
+  const transparentCorners = corners.filter((c) => c.a < 250).length;
+  const avgAllR = corners.reduce((s, c) => s + c.r, 0) / corners.length;
+  const avgAllG = corners.reduce((s, c) => s + c.g, 0) / corners.length;
+  const avgAllB = corners.reduce((s, c) => s + c.b, 0) / corners.length;
+  const allCornerHex = rgbToHex(avgAllR, avgAllG, avgAllB);
+
+  if (transparentCorners === corners.length) {
+    return { backgroundType: "transparent", cornerHex: allCornerHex };
+  }
+
+  const mads = corners
+    .map((c) => (typeof c.mad === "number" && Number.isFinite(c.mad) ? c.mad : 0));
+  const avgPatchMad = mads.reduce((s, v) => s + v, 0) / mads.length;
+  if (avgPatchMad > 26) {
+    return { backgroundType: "photo_busy", cornerHex: allCornerHex };
+  }
+
+  const channelDist = (
+    c: { r: number; g: number; b: number },
+    ref: { r: number; g: number; b: number }
+  ) => Math.max(Math.abs(c.r - ref.r), Math.abs(c.g - ref.g), Math.abs(c.b - ref.b));
+
+  const maxDistAll = Math.max(
+    ...corners.map((c) => channelDist(c, { r: avgAllR, g: avgAllG, b: avgAllB }))
+  );
+
+  let consensusHex = allCornerHex;
+  let isUniformBackground = maxDistAll <= 46;
+
+  // Tolerância a 1 canto ligeiramente tocado por sombra/gradiente/elemento gráfico enquanto 3 cantos são uniformes
+  if (!isUniformBackground && corners.length >= 4) {
+    let bestTripletDist = Number.POSITIVE_INFINITY;
+    let bestOutlierDist = Number.POSITIVE_INFINITY;
+    let bestTripletMean = { r: avgAllR, g: avgAllG, b: avgAllB };
+
+    for (let omit = 0; omit < corners.length; omit++) {
+      const subset = corners.filter((_, idx) => idx !== omit);
+      const meanR = subset.reduce((s, c) => s + c.r, 0) / subset.length;
+      const meanG = subset.reduce((s, c) => s + c.g, 0) / subset.length;
+      const meanB = subset.reduce((s, c) => s + c.b, 0) / subset.length;
+      const mean = { r: meanR, g: meanG, b: meanB };
+      const triDist = Math.max(...subset.map((c) => channelDist(c, mean)));
+      const outDist = channelDist(corners[omit], mean);
+      if (triDist < bestTripletDist) {
+        bestTripletDist = triDist;
+        bestOutlierDist = outDist;
+        bestTripletMean = mean;
+      }
+    }
+
+    if (bestTripletDist <= 32 && bestOutlierDist <= 70) {
+      isUniformBackground = true;
+      consensusHex = rgbToHex(bestTripletMean.r, bestTripletMean.g, bestTripletMean.b);
+    }
+  }
+
+  if (!isUniformBackground) {
+    return { backgroundType: "photo_busy", cornerHex: allCornerHex };
+  }
+
+  const lum = relativeLuminanceHex(consensusHex);
+  const chroma = hexToOklch(consensusHex).c;
+  if (lum > 0.78 && chroma < 0.04) {
+    return { backgroundType: "solid_white", cornerHex: consensusHex };
+  }
+  if (lum < 0.05 && chroma < 0.05) {
+    return { backgroundType: "solid_dark", cornerHex: consensusHex };
+  }
+  return { backgroundType: "solid_colored", cornerHex: consensusHex };
 }
 
 function isImageMime(mime: string): boolean {
@@ -458,7 +583,10 @@ export async function inspectPhotosPixelsWithChromium(
   opts?: { useChromium?: boolean }
 ): Promise<PhotoPixelInspection[]> {
   if (opts?.useChromium === false) return [];
-  const targets = prioritizePhotos(photos.filter((p) => isImageMime(p.mimeType) && p.data?.byteLength > 0)).slice(0, 6);
+  const targets = prioritizePhotos(photos.filter((p) => isImageMime(p.mimeType) && p.data?.byteLength > 0)).slice(
+    0,
+    MAX_PIXEL_INSPECTION_PHOTOS
+  );
   if (targets.length === 0) return [];
 
   const executablePath = findChromeExecutable();
@@ -519,7 +647,11 @@ export async function inspectPhotosPixelsWithChromium(
           cr += pd[j]; cg += pd[j + 1]; cb += pd[j + 2]; ca += pd[j + 3];
         }
         var mr = cr / n, mg = cg / n, mb = cb / n, ma = ca / n;
-        corners.push({ r: mr, g: mg, b: mb, a: ma, hex: toHex(mr, mg, mb) });
+        var madSum = 0;
+        for (var j2 = 0; j2 < pd.length; j2 += 4) {
+          madSum += (Math.abs(pd[j2] - mr) + Math.abs(pd[j2 + 1] - mg) + Math.abs(pd[j2 + 2] - mb)) / 3;
+        }
+        corners.push({ r: mr, g: mg, b: mb, a: ma, hex: toHex(mr, mg, mb), mad: madSum / n });
       }
       var top = Object.keys(buckets)
         .map(function(k) { return buckets[k]; })
@@ -545,32 +677,11 @@ export async function inspectPhotosPixelsWithChromium(
           nh: number;
           transparentRatio: number;
           avgLuminance: number;
-          corners: Array<{ r: number; g: number; b: number; a: number; hex: string }>;
+          corners: LogoCornerSample[];
           dominant: string[];
         } | null;
         if (!raw) continue;
-        const cornersTransparent = raw.corners.every((c: { a: number }) => c.a < 250);
-        const avgCornerR = raw.corners.reduce((s: number, c: { r: number }) => s + c.r, 0) / raw.corners.length;
-        const avgCornerG = raw.corners.reduce((s: number, c: { g: number }) => s + c.g, 0) / raw.corners.length;
-        const avgCornerB = raw.corners.reduce((s: number, c: { b: number }) => s + c.b, 0) / raw.corners.length;
-        const cornerHex: string = rgbToHex(avgCornerR, avgCornerG, avgCornerB);
-        const maxDist = Math.max(
-          ...raw.corners.map((c: { r: number; g: number; b: number }) =>
-            Math.max(
-              Math.abs(c.r - avgCornerR),
-              Math.abs(c.g - avgCornerG),
-              Math.abs(c.b - avgCornerB)
-            )
-          )
-        );
-        const lum = relativeLuminanceHex(cornerHex);
-        const chroma = hexToOklch(cornerHex).c;
-        let backgroundType: LogoBackgroundType;
-        if (cornersTransparent) backgroundType = "transparent";
-        else if (maxDist > 28) backgroundType = "photo_busy";
-        else if (lum > 0.8 && chroma < 0.03) backgroundType = "solid_white";
-        else if (lum < 0.03) backgroundType = "solid_dark";
-        else backgroundType = "solid_colored";
+        const { backgroundType, cornerHex } = classifyLogoCornersBackground(raw.corners);
         results.push({
           fileName: photo.fileName,
           width: raw.nw,
@@ -692,22 +803,66 @@ export function validateDetectedLogo(
   };
 }
 
+export interface ResolveLogoTreatmentOptions {
+  /** Cor de fundo real onde a logo será aplicada; impede `light_multiply` em fundo não claro. */
+  surfaceHex?: string | null;
+  themePreference?: "auto" | "light" | "dark";
+}
+
 export function resolveLogoTreatment(
   logo: DetectedBrandLogo,
-  mode: "dark" | "light"
+  mode: "dark" | "light",
+  opts?: ResolveLogoTreatmentOptions
 ): LogoTreatment {
   if (!logo.found) return "none";
   switch (logo.backgroundType) {
     case "transparent":
       return "bare";
-    case "solid_white":
-      return mode === "light" ? "light_multiply" : "badge_surface";
+    case "solid_white": {
+      // Guarda estrita: nunca retornar `light_multiply` em tema dark ou sobre fundo sem luminância clara comprovada
+      if (mode !== "light" || opts?.themePreference === "dark") {
+        return "badge_surface";
+      }
+      const surfaceNorm = normalizeHex(opts?.surfaceHex);
+      if (surfaceNorm && relativeLuminanceHex(surfaceNorm) < 0.72) {
+        return "badge_surface";
+      }
+      const cornerNorm = normalizeHex(logo.cornerHex);
+      if (cornerNorm && relativeLuminanceHex(cornerNorm) < 0.75) {
+        return "badge_surface";
+      }
+      return "light_multiply";
+    }
     case "solid_dark":
     case "solid_colored":
       return "badge_surface";
     default:
       return "none";
   }
+}
+
+/**
+ * Gera instrução explícita de contraste seguro para aplicação da logo em temas claros e escuros.
+ */
+export function buildLogoContrastGuidance(
+  logo: DetectedBrandLogo,
+  mode: "dark" | "light"
+): string {
+  if (!logo.found) {
+    return "Sem logo gráfica confirmada: crie wordmark tipográfico autoral com contraste WCAG AA em header e footer.";
+  }
+  const safeBadgeBg =
+    logo.backgroundType === "solid_white"
+      ? normalizeHex(logo.cornerHex) ?? "#ffffff"
+      : normalizeHex(logo.cornerHex) ?? (mode === "dark" ? "#ffffff" : "#f8fafc");
+
+  if (logo.treatment === "light_multiply") {
+    return `Logo com fundo claro (${safeBadgeBg}): aplique mix-blend-mode: multiply SOMENTE sobre fundo comprovadamente claro (luminância clara, ex.: #ffffff/#f8fafc). PROIBIDO usar mix-blend-mode: multiply em fundo escuro, header escuro, rodapé escuro ou Visual World dark — nesses casos, remova multiply e envolva a logo em selo/badge claro sólido (background: ${safeBadgeBg}; padding: 6px 10px; border-radius: 8px) para garantir contraste.`;
+  }
+  if (logo.treatment === "badge_surface") {
+    return `Em tema ${mode} ou Visual World escuro, PROIBIDO usar mix-blend-mode: multiply. Envolva a logo em selo/badge sólido seguro (background: ${safeBadgeBg}; padding: 6px 10px; border-radius: 8px) mantendo alto contraste no header e no rodapé.`;
+  }
+  return `Logo com fundo transparente (bare): renderize sem caixa quando o contraste com o fundo for nítido; se o tema ${mode} ou Visual World escuro reduzir a visibilidade de traços escuros da logo, envolva-a em selo/badge claro sólido (#ffffff; padding: 6px 10px; border-radius: 8px) sem mix-blend-mode: multiply.`;
 }
 
 function chooseMode(
@@ -730,14 +885,42 @@ function chooseMode(
   return vision ?? fallback;
 }
 
-function buildVisionPrompt(fileNames: string[]): string {
+export interface VisionAttachmentDescriptor {
+  index: number;
+  fileName: string;
+  kind: "photo" | "contact_sheet";
+  photoFiles?: string[];
+}
+
+export function buildBrandVisionPrompt(
+  fileNames: string[],
+  attachments: VisionAttachmentDescriptor[] = []
+): string {
+  const attachmentLines =
+    attachments.length > 0
+      ? [
+          "Mapeamento EXATO 1-para-1 dos anexos (na ordem exata das imagens abaixo):",
+          ...attachments.map((att) => {
+            if (att.kind === "contact_sheet") {
+              const innerFiles = (att.photoFiles || [])
+                .map((f) => f.replace(/^.*[\\/]/, ""))
+                .slice(0, 16)
+                .join(", ");
+              return `- Anexo #${att.index} = ${att.fileName} (folha de contato${innerFiles ? ` contendo: ${innerFiles}` : ""} — leia o rótulo impresso sob a célula e informe o nome foto-XX.* exato; NUNCA retorne "${att.fileName}" como fileName)`;
+            }
+            return `- Anexo #${att.index} = ${att.fileName} (foto individual — se esta imagem for a logo, retorne exatamente fileName: "${att.fileName}")`;
+          }),
+        ]
+      : [];
+
   return [
-    "Você é um diretor de arte. Analise as imagens anexas (avatares/perfil e uma contact sheet) de um negócio.",
-    `Arquivos candidatos a logo: ${fileNames.join(", ") || "(nenhum)"}.`,
+    "Você é um diretor de arte. Analise as imagens anexas (avatares/perfil e eventual folha de contato) de um negócio.",
+    ...attachmentLines,
+    `Arquivos válidos candidatos a logo: ${fileNames.join(", ") || "(nenhum)"}.`,
     "Responda SOMENTE JSON estrito, sem markdown, neste formato:",
     '{"logo":{"found":boolean,"fileName":string,"confidence":0-1,"kind":"wordmark|monogram_emblem|icon_only|not_a_logo","backgroundType":"transparent|solid_white|solid_dark|solid_colored|photo_busy","dominantColors":["#rrggbb"]},',
     '"brandPalette":{"source":"logo|environment","primaryHex":"#rrggbb","secondaryHex":"#rrggbb","recommendedMode":"dark|light","rationale":string}}',
-    "Seja conservador: foto de pessoa, fachada ou produto NÃO é logo (found=false). Nunca invente fileName.",
+    "Seja conservador: foto de pessoa, fachada ou produto NÃO é logo (found=false). Nunca troque o fileName de um anexo pelo de outro e nunca invente fileName.",
   ].join("\n");
 }
 
@@ -754,6 +937,23 @@ function extractJson(text: string): RawVisionPayload | null {
   }
 }
 
+function extractAssistantMessageText(json: Record<string, unknown> | undefined): string {
+  const choices = json?.choices as Array<{ message?: { content?: unknown } }> | undefined;
+  const rawContent = choices?.[0]?.message?.content;
+  if (typeof rawContent === "string") return rawContent.trim();
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) =>
+        part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+          ? (part as { text: string }).text
+          : "",
+      )
+      .join("\n")
+      .trim();
+  }
+  return "";
+}
+
 async function callVision(
   opts: AnalyzeBrandIdentityOptions,
   prioritized: DownloadedPhotoInfo[],
@@ -767,67 +967,147 @@ async function callVision(
     .filter((p) => !avatarCandidates.includes(p) && isImageMime(p.mimeType))
     .filter((p) => {
       const px = pxByFile.get(p.fileName);
+      const ratio =
+        typeof p.aspectRatioNumber === "number" && p.aspectRatioNumber > 0
+          ? p.aspectRatioNumber
+          : p.width && p.height
+            ? p.width / p.height
+            : null;
       return (
         p.mimeType === "image/png" ||
         (px != null && px.backgroundType !== "photo_busy") ||
-        (typeof p.aspectRatioNumber === "number" && p.aspectRatioNumber >= 2.2)
+        (ratio !== null && (ratio >= 2.1 || (ratio >= 0.8 && ratio <= 1.25)))
       );
     });
   const logoCandidates = [...avatarCandidates, ...graphicMapsCandidates].slice(0, 2);
 
   const sheet =
     opts.contactSheets?.find((s) => s.fileName === "contact-sheet-01.jpg") ?? opts.contactSheets?.[0];
-  const images: { mime: string; data: Buffer }[] = logoCandidates.map((p) => ({ mime: p.mimeType, data: p.data }));
-  if (sheet && images.length < 3) images.push({ mime: sheet.mimeType, data: sheet.data });
-  if (images.length === 0) {
-    const first = prioritized.find((p) => isImageMime(p.mimeType));
-    if (first) images.push({ mime: first.mimeType, data: first.data });
+  const attachments: Array<VisionAttachmentDescriptor & { mime: string; data: Buffer }> = [];
+  for (const cand of logoCandidates) {
+    attachments.push({
+      index: attachments.length + 1,
+      fileName: cand.fileName,
+      kind: "photo",
+      mime: cand.mimeType,
+      data: cand.data,
+    });
   }
-  if (images.length === 0) return null;
+  if (sheet && attachments.length < 3) {
+    attachments.push({
+      index: attachments.length + 1,
+      fileName: sheet.fileName,
+      kind: "contact_sheet",
+      photoFiles: sheet.photoFiles,
+      mime: sheet.mimeType,
+      data: sheet.data,
+    });
+  }
+  if (attachments.length === 0) {
+    const first = prioritized.find((p) => isImageMime(p.mimeType));
+    if (first) {
+      attachments.push({
+        index: 1,
+        fileName: first.fileName,
+        kind: "photo",
+        mime: first.mimeType,
+        data: first.data,
+      });
+    }
+  }
+  if (attachments.length === 0) return null;
 
   const promptFileNames = Array.from(
-    new Set([...logoCandidates.map((p) => p.fileName), ...prioritized.slice(0, 16).map((p) => p.fileName)]),
+    new Set([
+      ...attachments.filter((a) => a.kind === "photo").map((a) => a.fileName),
+      ...prioritized.slice(0, 16).map((p) => p.fileName),
+    ]),
   );
-  const content: Array<Record<string, unknown>> = [
-    { type: "text", text: buildVisionPrompt(promptFileNames) },
-    ...images.slice(0, 3).map((img) => ({
-      type: "image_url",
-      image_url: { url: `data:${img.mime};base64,${img.data.toString("base64")}` },
-    })),
-  ];
-  const timeoutSignal = AbortSignal.timeout(45_000);
-  const signal =
-    opts.signal && typeof AbortSignal.any === "function"
-      ? AbortSignal.any([opts.signal, timeoutSignal])
-      : timeoutSignal;
-  const res = await executeOpenCodeBridgeChat(
-    {
+
+  const buildRequestContent = (
+    subset: Array<VisionAttachmentDescriptor & { mime: string; data: Buffer }>
+  ): Array<Record<string, unknown>> => {
+    const reindexed = subset.map((att, idx) => ({ ...att, index: idx + 1 }));
+    return [
+      {
+        type: "text",
+        text: buildBrandVisionPrompt(
+          promptFileNames,
+          reindexed.map(({ index, fileName, kind, photoFiles }) => ({
+            index,
+            fileName,
+            kind,
+            photoFiles,
+          }))
+        ),
+      },
+      ...reindexed.map((img) => ({
+        type: "image_url",
+        image_url: { url: `data:${img.mime};base64,${img.data.toString("base64")}` },
+      })),
+    ];
+  };
+
+  const invokeVisionOnce = async (
+    subset: Array<VisionAttachmentDescriptor & { mime: string; data: Buffer }>,
+    includeReasoningEffort: boolean
+  ) => {
+    const timeoutSignal = AbortSignal.timeout(45_000);
+    const signal =
+      opts.signal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([opts.signal, timeoutSignal])
+        : timeoutSignal;
+    const body: Record<string, unknown> = {
       model: opts.modelRef,
       stream: false,
-      max_tokens: 2048,
+      max_tokens: 4096,
       temperature: 0,
-      messages: [{ role: "user", content }],
-    },
-    { resolvedModelRef: opts.modelRef as string, signal }
-  );
+      messages: [{ role: "user", content: buildRequestContent(subset) }],
+    };
+    if (includeReasoningEffort) {
+      body.reasoning = { effort: "low" };
+    }
+    return executeOpenCodeBridgeChat(body, {
+      resolvedModelRef: opts.modelRef as string,
+      signal,
+      requireVision: true,
+    });
+  };
+
+  const initialAttachments = attachments.slice(0, 3);
+  let res = await invokeVisionOnce(initialAttachments, true);
+
+  // Retry automático sem `reasoning` caso o provedor rejeite o campo com HTTP 400
+  if (!res.ok && res.status === 400) {
+    console.warn("[brand-analyzer] Vision rejeitou payload com reasoning (HTTP 400); tentando sem reasoning...");
+    res = await invokeVisionOnce(initialAttachments, false);
+  }
+
   if (!res.ok || res.stream) {
     console.warn("[brand-analyzer] Vision falhou:", res.ok ? "stream inesperado" : res.error);
     return null;
   }
-  const choices = res.json.choices as Array<{ message?: { content?: unknown } }> | undefined;
-  const rawContent = choices?.[0]?.message?.content;
-  const text =
-    typeof rawContent === "string"
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent
-            .map((part) =>
-              part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
-                ? (part as { text: string }).text
-                : "",
-            )
-            .join("\n")
-        : "";
+
+  let text = extractAssistantMessageText(res.json);
+
+  // Fallback compacto quando o modelo Vision com reasoning retorna `content: ""` com múltiplas imagens
+  if (!text) {
+    const compactTarget =
+      initialAttachments.find((a) => a.kind === "contact_sheet") ?? initialAttachments[0];
+    if (compactTarget && initialAttachments.length > 1) {
+      console.warn(
+        `[brand-analyzer] Vision retornou conteúdo vazio com ${initialAttachments.length} imagens; tentando 1 rodada compacta com ${compactTarget.fileName}...`
+      );
+      let retryRes = await invokeVisionOnce([compactTarget], true);
+      if (!retryRes.ok && retryRes.status === 400) {
+        retryRes = await invokeVisionOnce([compactTarget], false);
+      }
+      if (retryRes.ok && !retryRes.stream) {
+        text = extractAssistantMessageText(retryRes.json);
+      }
+    }
+  }
+
   if (!text) {
     console.warn("[brand-analyzer] Vision retornou conteúdo vazio.");
     return null;
@@ -883,6 +1163,10 @@ export function buildBrandColorStrategyGuidance(params: {
       ? `O bloco palette é uma referência calibrada em OKLCH/WCAG AA, não uma camisa-de-força. O Impeccable pode escolher livremente a estratégia de cor mais fiel ao Visual World (${suggestedColorStrategies.join(", ")}), desde que mantenha contraste WCAG AA em todos os textos e botões.`
       : `Sem logo gráfica confirmada e sem tema travado: NÃO copie tokens pré-definidos nem caia em fundo branco/azul genérico. O Impeccable deve inventar polaridade (light ou dark), superfície e estratégia de cor (${suggestedColorStrategies.join(", ")}) próprias do Visual World escolhido, mantendo contraste WCAG AA em todos os textos e botões.`;
 
+  const logoContrastRule = params.logo.found
+    ? params.logo.treatmentGuidance || buildLogoContrastGuidance(params.logo, params.palette.mode)
+    : undefined;
+
   return {
     brandSwatches,
     suggestedColorStrategies,
@@ -891,7 +1175,8 @@ export function buildBrandColorStrategyGuidance(params: {
       brandSwatches: [...brandSwatches],
       themePreference: explicitTheme,
       wcagMinimum: "WCAG AA (>= 4.5:1 texto normal, >= 3:1 texto grande)",
-      note: `${baseNote} ${swatchNote} ${themeNote}`,
+      note: `${baseNote} ${swatchNote} ${themeNote}${logoContrastRule ? ` ${logoContrastRule}` : ""}`,
+      ...(logoContrastRule ? { logoContrastRule } : {}),
     },
   };
 }
@@ -972,7 +1257,17 @@ export async function analyzeBrandIdentity(opts: AnalyzeBrandIdentityOptions): P
       : getCalibratedPresetPalette(niche, mode);
 
     const finalLogo: DetectedBrandLogo = logo.found
-      ? { ...logo, treatment: resolveLogoTreatment(logo, mode) }
+      ? (() => {
+          const treatment = resolveLogoTreatment(logo, mode, {
+            surfaceHex: palette["--surface-canvas"],
+            themePreference,
+          });
+          const withTreatment: DetectedBrandLogo = { ...logo, treatment };
+          return {
+            ...withTreatment,
+            treatmentGuidance: buildLogoContrastGuidance(withTreatment, mode),
+          };
+        })()
       : logo;
 
     const strategyGuidance = buildBrandColorStrategyGuidance({

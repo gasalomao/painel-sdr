@@ -3,7 +3,6 @@ import os from "os";
 import path from "path";
 import crypto from "node:crypto";
 import net from "node:net";
-import zlib from "node:zlib";
 import JSZip from "jszip";
 import { isPrivateOrLocalHost } from "@/lib/url-guard";
 import {
@@ -179,6 +178,7 @@ export interface EnrichedLeadKitData {
   lng: string;
   placeId: string;
   mapsUrl: string;
+  mapsQuery?: string;
   website: string;
   instagram: string;
   facebook: string;
@@ -451,6 +451,508 @@ function asStringRecord(val: unknown): Record<string, string> {
   return out;
 }
 
+export const MISSING_OPENING_HOURS_WARNING =
+  "Horário de funcionamento: NÃO informado no Google Maps — NÃO invente dias ou horários.";
+
+const BR_STATE_UFS = new Set([
+  "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO",
+  "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI",
+  "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO",
+]);
+
+const BR_STATE_UF_PATTERN =
+  "AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO";
+
+function stripPuaAndControlChars(raw: string): string {
+  return raw
+    .replace(/[\uE000-\uF8FF]/g, "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
+}
+
+function normalizeFoldedText(raw: string): string {
+  return raw
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .trim();
+}
+
+/**
+ * Remove glifos PUA do Google Maps e bullets crus do scraper (`·`, `•`, `-`, `–`, `—`)
+ * do início/meio/fim de endereços antes de gravar no briefing e PRODUCT.md.
+ */
+export function sanitizeMapsAddress(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  let cleaned = stripPuaAndControlChars(raw)
+    .replace(/[\r\n]+/g, ", ")
+    .replace(/^Endere[çc]o\s*:\s*/i, "");
+  cleaned = cleaned.replace(/^\s*(?:[·•‧∙●▪▫\-–—,:;|]\s*)+/, "");
+  cleaned = cleaned.replace(/\s*[·•‧∙●▪▫]+\s*/g, ", ");
+  cleaned = cleaned.replace(/\s*,\s*,+/g, ", ");
+  cleaned = cleaned.replace(/(?:\s*[,;:|·•\-–—]+\s*)+$/, "");
+  return cleaned.replace(/\s+/g, " ").trim();
+}
+
+function normalizeUfCode(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = stripPuaAndControlChars(raw).trim().toUpperCase();
+  return BR_STATE_UFS.has(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeCityName(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = sanitizeMapsAddress(raw)
+    .replace(/\b\d{5}-?\d{3}\b/g, "")
+    .replace(/,?\s*Brasil\s*$/i, "")
+    .replace(/\s*[-/,]\s*$/, "")
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > 60) return undefined;
+  if (/^(?:av\.?|avenida|rua|r\.?|rod\.?|rodovia|trav\.?|travessa|estr\.?|estrada|al\.?|alameda|lote|quadra|sala|loja|n[°ºo]?\.?)\b/i.test(cleaned)) {
+    return undefined;
+  }
+  if (/^\d+$/.test(cleaned)) return undefined;
+  return cleaned;
+}
+
+/**
+ * Extrai cidade e UF brasileiras de textos de endereço, Plus Code (`987H+2W Serrinha, BA`),
+ * região (`Serrinha - BA`) ou URL do Google Maps.
+ */
+export function extractCityStateFromText(
+  raw: string | null | undefined
+): { cidade?: string; estado?: string } {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  const cleaned = sanitizeMapsAddress(raw)
+    .replace(/\b\d{5}-?\d{3}\b/g, " ")
+    .replace(/,?\s*Brasil\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return {};
+
+  // Plus Code do Google Maps: ex. "987H+2W Serrinha - BA" ou "987H+2W Vitória da Conquista, BA"
+  const plusCodeMatch = cleaned.match(
+    new RegExp(
+      `^[23456789CFGHJMPQRVWX]{4,8}\\+[23456789CFGHJMPQRVWX]{2,3}\\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\\s'.-]{1,48}?)(?:\\s*[-/,]\\s*(${BR_STATE_UF_PATTERN}))\\b`,
+      "i"
+    )
+  );
+  if (plusCodeMatch) {
+    const cidade = sanitizeCityName(plusCodeMatch[1]);
+    const estado = normalizeUfCode(plusCodeMatch[2]);
+    if (cidade || estado) return { cidade, estado };
+  }
+
+  // Padrão completo: "..., Cidade - UF" ou "Cidade, UF" ou "Cidade/UF"
+  const cityUfRe = new RegExp(
+    `(?:^|[,;]|\\s-\\s)\\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\\s'.]{1,48}?)\\s*(?:-|/|,)\\s*(${BR_STATE_UF_PATTERN})(?:\\b|$)`,
+    "g"
+  );
+  let lastMatch: RegExpExecArray | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = cityUfRe.exec(cleaned)) !== null) {
+    lastMatch = m;
+  }
+  if (lastMatch) {
+    const rawCity = lastMatch[1].replace(/^.*,\s*/, "").trim();
+    const cidade = sanitizeCityName(rawCity);
+    const estado = normalizeUfCode(lastMatch[2]);
+    if (cidade || estado) return { cidade, estado };
+  }
+
+  return {};
+}
+
+function extractCityStateFromMapsUrl(rawUrl: string | null | undefined): { cidade?: string; estado?: string } {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return {};
+  try {
+    const decoded = decodeURIComponent(rawUrl.replace(/\+/g, " "));
+    const placeMatch = decoded.match(/\/maps\/(?:place|search)\/([^/@?]+)/i);
+    if (placeMatch?.[1]) {
+      return extractCityStateFromText(placeMatch[1]);
+    }
+    const parsed = new URL(rawUrl);
+    const q = parsed.searchParams.get("q") || parsed.searchParams.get("query");
+    if (q) return extractCityStateFromText(q);
+  } catch {
+    // URL inválida — ignora
+  }
+  return {};
+}
+
+function textContainsCity(text: string, cidade: string): boolean {
+  const foldedText = normalizeFoldedText(text);
+  const foldedCity = normalizeFoldedText(cidade);
+  if (!foldedText || !foldedCity) return false;
+  return foldedText.includes(foldedCity);
+}
+
+function textContainsStateUf(text: string, estado: string): boolean {
+  const uf = normalizeUfCode(estado);
+  if (!uf) return false;
+  return new RegExp(`(?:^|[\\s,\\-/])${uf}(?:$|[\\s,\\-/.])`).test(text.toUpperCase());
+}
+
+/**
+ * Monta um endereço completo limpo (sem bullets crus), garantindo que cidade e UF
+ * sejam anexados quando disponíveis nos componentes ou no lead.
+ */
+export function buildCleanFullAddress(
+  rawEndereco: string | null | undefined,
+  components?: MapsKitAddressComponents
+): string {
+  let base = sanitizeMapsAddress(rawEndereco);
+  const rua = sanitizeMapsAddress(components?.rua);
+  const numero = sanitizeMapsAddress(components?.numero);
+  const bairro = sanitizeMapsAddress(components?.bairro);
+  const cidade = sanitizeCityName(components?.cidade);
+  const estado = normalizeUfCode(components?.estado);
+  const cep = sanitizeMapsAddress(components?.cep);
+
+  if (!base) {
+    const street = [rua, numero].filter(Boolean).join(", ");
+    const streetAndNeighborhood = [street, bairro].filter(Boolean).join(" - ");
+    const cityUf = [cidade, estado].filter(Boolean).join(" - ");
+    base = [streetAndNeighborhood, cityUf, cep].filter(Boolean).join(", ");
+    return sanitizeMapsAddress(base);
+  }
+
+  const hasCity = cidade ? textContainsCity(base, cidade) : false;
+  const hasState = estado ? textContainsStateUf(base, estado) : false;
+
+  if (cidade && estado) {
+    if (!hasCity && !hasState) {
+      base = `${base}, ${cidade} - ${estado}`;
+    } else if (hasCity && !hasState) {
+      base = `${base} - ${estado}`;
+    } else if (!hasCity && hasState) {
+      base = `${base}, ${cidade}`;
+    }
+  } else if (cidade && !hasCity) {
+    base = `${base}, ${cidade}`;
+  } else if (estado && !hasState) {
+    base = `${base} - ${estado}`;
+  }
+
+  return sanitizeMapsAddress(base);
+}
+
+/**
+ * Monta a query limpa para links/iframe do Google Maps, garantindo cidade/estado
+ * (e aproveitando bairro + CEP quando cidade/estado não estiverem preenchidos)
+ * para evitar que o mapa abra metade do Brasil com múltiplos pins ambíguos.
+ */
+export function buildCleanMapsQuery(opts: {
+  nomeNegocio?: string | null;
+  endereco?: string | null;
+  addressComponents?: MapsKitAddressComponents;
+  regiao?: string | null;
+  cep?: string | null;
+}): string {
+  const nome = sanitizeMapsAddress(opts.nomeNegocio);
+  const regiaoExtracted = extractCityStateFromText(opts.regiao);
+  const resolvedCidade = sanitizeCityName(opts.addressComponents?.cidade) || regiaoExtracted.cidade;
+  const resolvedEstado = normalizeUfCode(opts.addressComponents?.estado) || regiaoExtracted.estado;
+  const resolvedBairro = sanitizeMapsAddress(opts.addressComponents?.bairro);
+  const resolvedCep = sanitizeMapsAddress(opts.addressComponents?.cep || opts.cep);
+
+  const mergedComponents: MapsKitAddressComponents = {
+    ...opts.addressComponents,
+    cidade: resolvedCidade,
+    estado: resolvedEstado,
+    bairro: resolvedBairro || undefined,
+    cep: resolvedCep || undefined,
+  };
+  const enderecoCompleto = buildCleanFullAddress(opts.endereco, mergedComponents);
+
+  const parts: string[] = [];
+  if (nome) parts.push(nome);
+  if (enderecoCompleto) {
+    if (!nome || !normalizeFoldedText(enderecoCompleto).includes(normalizeFoldedText(nome))) {
+      parts.push(enderecoCompleto);
+    } else {
+      parts[0] = enderecoCompleto;
+    }
+  } else {
+    const cityUf = [resolvedCidade, resolvedEstado].filter(Boolean).join(" - ");
+    if (cityUf) parts.push(cityUf);
+  }
+
+  let query = parts.join(", ").replace(/\s+/g, " ").trim();
+
+  // Quando cidade ou estado estiverem ausentes, ancora a query com bairro e CEP para cravar a rua exata no Maps
+  const missingCityOrState = !resolvedCidade || !resolvedEstado;
+  if (missingCityOrState) {
+    if (resolvedBairro && !textContainsCity(query, resolvedBairro)) {
+      query = query ? `${query}, ${resolvedBairro}` : resolvedBairro;
+    }
+    const cleanCepDigits = resolvedCep.replace(/\D/g, "");
+    const queryDigits = query.replace(/\D/g, "");
+    if (cleanCepDigits.length === 8 && !queryDigits.includes(cleanCepDigits)) {
+      const formattedCep = `${cleanCepDigits.slice(0, 5)}-${cleanCepDigits.slice(5)}`;
+      query = query ? `${query}, ${formattedCep}` : formattedCep;
+    }
+  }
+
+  return query.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Formata telefone brasileiro para exibição legível no briefing/site:
+ * `(DD) 9XXXX-XXXX` (celular) ou `(DD) XXXX-XXXX` (fixo).
+ * Mantém números crus apenas para `wa.me/55...` e `tel:+55...`.
+ */
+export function formatBrazilianPhoneDisplay(
+  rawPhone: string | null | undefined,
+  remoteJid?: string | null
+): string {
+  const cleanedRaw = typeof rawPhone === "string" ? stripPuaAndControlChars(rawPhone).trim() : "";
+  const fromPhone = cleanedRaw.replace(/\D/g, "");
+  const fromJid = typeof remoteJid === "string" ? remoteJid.replace(/@.*$/, "").replace(/\D/g, "") : "";
+  let digits = fromPhone.length >= 10 ? fromPhone : fromJid;
+  if (!digits) return cleanedRaw;
+
+  // Remove DDI 55 quando houver 12 ou 13 dígitos (55 + DD + 8/9 dígitos)
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith("55")) {
+    digits = digits.slice(2);
+  }
+  // Remove zero de tronco nacional (ex: 011999998888 -> 11999998888)
+  if ((digits.length === 11 || digits.length === 12) && digits.startsWith("0") && !/^0[38]00/.test(digits)) {
+    digits = digits.slice(1);
+  }
+
+  if (/^0[38]00\d{7}$/.test(digits)) {
+    return `${digits.slice(0, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
+  }
+  if (digits.length === 11) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+
+  return cleanedRaw || digits;
+}
+
+const VALID_WEEKDAY_KEY_RE =
+  /^(?:seg(?:unda)?|ter(?:[çc]a)?|qua(?:rta)?|qui(?:nta)?|sex(?:ta)?|s[áa]b(?:ado)?|dom(?:ingo)?|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|feriado(?:s)?)(?:-feira)?$/i;
+
+const VALID_TIME_VALUE_RE =
+  /(?:\b\d{1,2}\s*(?::\s*\d{2}|h(?:\s*\d{2})?|am|pm)\b|\b24\s*(?:horas|hours|h)\b)/i;
+
+const VALID_CLOSED_OR_APPOINTMENT_RE =
+  /\b(?:fechado|closed|atendimento\s+24\s*h(?:oras)?|aberto\s+24\s*h(?:oras)?|sob\s+(?:consulta|agendamento)|com\s+hora\s+marcada)\b/i;
+
+const WEEKDAY_IN_TEXT_RE =
+  /\b(?:seg(?:unda)?|ter(?:[çc]a)?|qua(?:rta)?|qui(?:nta)?|sex(?:ta)?|s[áa]b(?:ado)?|dom(?:ingo)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i;
+
+/**
+ * Higieniza `opening_hours`: descarta glifos corrompidos do scraper (ex.: `""`,
+ * ícones PUA `\uE000-\uF8FF`, strings sem dígito/dia real ou apenas ruído de UI).
+ */
+export function sanitizeOpeningHours(
+  rawHours: Record<string, string> | null | undefined
+): Record<string, string> {
+  if (!rawHours || typeof rawHours !== "object" || Array.isArray(rawHours)) return {};
+  const cleanedEntries: Array<[string, string]> = [];
+
+  for (const [rawKey, rawVal] of Object.entries(rawHours)) {
+    if (typeof rawVal !== "string") continue;
+    const key = stripPuaAndControlChars(rawKey)
+      .replace(/^\s*[·•\-–—:]+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const val = stripPuaAndControlChars(rawVal)
+      .replace(/^\s*[·•\-–—:]+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!key || !val) continue;
+    // Rejeita strings que não tenham nenhuma letra ou dígito real
+    if (!/[A-Za-zÀ-ÿ0-9]/.test(val)) continue;
+
+    const isRawKey = key.toLowerCase() === "raw";
+    const isWeekdayKey = VALID_WEEKDAY_KEY_RE.test(key);
+    const hasTimeDigits = VALID_TIME_VALUE_RE.test(val);
+    const hasClosedOrAppt = VALID_CLOSED_OR_APPOINTMENT_RE.test(val);
+    const hasWeekdayInVal = WEEKDAY_IN_TEXT_RE.test(val);
+
+    if (isRawKey) {
+      // Campo `raw` só vale se contiver horário numérico real (ex.: "Seg a Sex 08:00–18:00" ou "08:00 às 18:00")
+      if (!hasTimeDigits) continue;
+      cleanedEntries.push(["raw", val]);
+      continue;
+    }
+
+    if (isWeekdayKey) {
+      if (!hasTimeDigits && !hasClosedOrAppt) continue;
+      cleanedEntries.push([key, val]);
+      continue;
+    }
+
+    // Outras chaves só passam se tiverem dia da semana na chave/valor E horário real
+    if ((WEEKDAY_IN_TEXT_RE.test(key) || hasWeekdayInVal) && (hasTimeDigits || hasClosedOrAppt)) {
+      cleanedEntries.push([key, val]);
+    }
+  }
+
+  const result: Record<string, string> = {};
+  for (const [k, v] of cleanedEntries) {
+    result[k] = v;
+  }
+  if (Object.keys(result).length > 1 && "raw" in result) {
+    delete result.raw;
+  }
+  return result;
+}
+
+/**
+ * Extrai a nota numérica (1..5) de uma avaliação do Google Maps.
+ */
+export function parseReviewRatingNumber(nota: string | number | undefined): number | null {
+  if (typeof nota === "number") {
+    return Number.isFinite(nota) && nota >= 1 && nota <= 5 ? nota : null;
+  }
+  if (typeof nota !== "string") return null;
+  const cleaned = stripPuaAndControlChars(nota).trim().replace(",", ".");
+  const m = cleaned.match(/\b([1-5](?:\.\d+)?)\b/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+const POSITIVE_NEGATION_RE =
+  /\b(?:n[ãa]o\s+tenho\s+(?:nada\s+)?(?:do\s+que|a)\s+reclamar|nada\s+a\s+reclamar|sem\s+reclama[çc][õo]es?|zero\s+reclama[çc][õo]es?|sem\s+problemas?|sem\s+demora|n[ãa]o\s+demor(?:a|ou)|nunca\s+tive\s+problemas?|nunca\s+me\s+decepcion(?:ou|aram))\b/gi;
+
+const NEGATIVE_COMPLAINT_PATTERNS: readonly RegExp[] = [
+  /\b(?:p[ée]ssim[oa]s?|horr[íi]vel|horr[íi]veis|terr[íi]vel|lixo|vergonha|descaso|desrespeito|desrespeitos[oa]|mal\s+educad[oa]|grosseir[oa]|grosseria|arrogante)\b/i,
+  /\b(?:n[ãa]o\s+recomend[oa]|nunca\s+mais|jamais\s+volt|fuja[m]?|evite[m]?|cilada|golpe|engan[ao]|enganos[oa]|fraude|estelionato|procon)\b/i,
+  /\b(?:atendimento\s+(?:ruim|p[ée]ssimo|horr[íi]vel|terr[íi]vel|lixo|demorado|deixou\s+a\s+desejar)|mau\s+atendimento)\b/i,
+  /\b(?:deu\s+trabalho|muito\s+trabalho\s+para|demorou\s+muito|demora\s+absurda|atraso\s+absurdo|n[ãa]o\s+responde(?:m|u|ram)?|pararam\s+de\s+responder|sumi(?:u|ram)|calote)\b/i,
+  /\b(?:decepcionad[oa]|decep[çc][ãa]o|arrependid[oa]|arrependimento|insatisfeit[oa]|frustrad[oa]|revoltad[oa]|indignad[oa]|odiei|detestei|pior\s+(?:experi[êe]ncia|servi[çc]o|atendimento|lugar))\b/i,
+  /\b(?:servi[çc]o\s+(?:ruim|p[ée]ssimo|mal\s+feito|porco)|mal\s+feito|n[ãa]o\s+cumpri(?:u|ram)|n[ãa]o\s+entreg(?:ou|aram)|deixou\s+a\s+desejar)\b/i,
+];
+
+/**
+ * Detecta textos de reclamação ou atendimento ruim para não expô-los como prova social.
+ */
+export function isNegativeOrComplaintReviewText(texto: string | null | undefined): boolean {
+  if (typeof texto !== "string") return false;
+  const cleaned = stripPuaAndControlChars(texto).replace(POSITIVE_NEGATION_RE, " ").trim();
+  if (!cleaned) return false;
+  return NEGATIVE_COMPLAINT_PATTERNS.some((re) => re.test(cleaned));
+}
+
+const REVIEW_UI_CHROME_LEADING_RE =
+  /^(?:Local\s+Guide(?:\s*[·•\-]\s*[^·•\n]+)*|\d+\s+avalia[çc](?:ão|ões)(?:\s*[·•\-]\s*\d+\s+fotos?)?|\d+\s+fotos?)(?:\s*[·•\-]\s*|\s+)/gi;
+
+const REVIEW_UI_CHROME_TRAILING_RE =
+  /(?:\s*[·•|•\-–—]?\s*(?:Gostei(?:\s*\d+)?|Compartilhar|Denunciar|Mais|Ver\s+tradu[çc][ãa]o(?:\s*\(Google\))?|Traduzido\s+pelo\s+Google|Útil(?:\s*\d+)?))+[\s.·•|]*$/gi;
+
+/**
+ * Remove ruídos de UI raspados do Google Maps em textos e nomes de autores de avaliações
+ * (`1 avaliação`, `Local Guide · ...`, `Gostei`, `Compartilhar`, `Denunciar`, `Mais` isolados).
+ */
+export function cleanReviewUiNoise(raw: string | null | undefined, isAuthor = false): string {
+  if (typeof raw !== "string") return "";
+  let text = stripPuaAndControlChars(raw)
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+
+  // Remove badges de Local Guide e contadores de avaliação/fotos do Google Maps
+  text = text.replace(/\bLocal\s+Guide(?:\s*[·•\-]\s*(?:\d+\s+avalia[çc](?:ão|ões)|\d+\s+fotos?|n[íi]vel\s*\d+))*/gi, " ");
+  text = text.replace(/\b\d+\s+avalia[çc](?:ão|ões)\b/gi, " ");
+  text = text.replace(/\b\d+\s+fotos?\b/gi, " ");
+
+  if (!isAuthor) {
+    // Remove botões de ação raspados no fim da avaliação ("Gostei Compartilhar", "Denunciar", "Mais")
+    let prev = "";
+    while (prev !== text) {
+      prev = text;
+      text = text.replace(REVIEW_UI_CHROME_LEADING_RE, "").trim();
+      text = text.replace(REVIEW_UI_CHROME_TRAILING_RE, "").trim();
+    }
+    // Remove ocorrências de UI chrome coladas por separador/ponto ou no fim de frase ("... Excelente! Gostei Compartilhar")
+    text = text.replace(/(?:^|[\s.!?·•|]+)(?:Gostei(?:\s+Compartilhar)?|Compartilhar|Denunciar)(?=$|[\s.!?·•|]+)/gi, " ");
+    text = text.replace(/(?:^|[\s…·•|]+)Mais(?=$|[\s·•|]*$)/g, " ");
+  } else {
+    text = text.replace(/(?:^|[\s·•|]+)(?:Gostei|Compartilhar|Denunciar|Mais)(?=$|[\s·•|]+)/gi, " ");
+  }
+
+  return text
+    .replace(/\s*[·•]+\s*(?=$|[·•])/g, " ")
+    .replace(/^\s*[·•\-–—,:;|]+\s*/, "")
+    .replace(/\s*[·•|]+\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Filtra avaliações negativas (`rating < 4` ou texto de reclamação/atendimento ruim)
+ * e higieniza ruído de UI do Google Maps antes de enviar avaliações como prova social.
+ */
+export function sanitizePositiveReviews(reviews: MapsKitReview[]): MapsKitReview[] {
+  if (!Array.isArray(reviews)) return [];
+  const filtered: MapsKitReview[] = [];
+  for (const rv of reviews) {
+    if (!rv || typeof rv !== "object") continue;
+    const ratingNum = parseReviewRatingNumber(rv.nota);
+    if (ratingNum !== null && ratingNum < 4) continue;
+    const texto = cleanReviewUiNoise(rv.texto || "", false);
+    if (!texto) continue;
+    if (isNegativeOrComplaintReviewText(texto)) continue;
+    const autorLimpo = cleanReviewUiNoise(rv.autor || "", true) || "Cliente Google";
+    const respostaLimpa = rv.respostaDono ? cleanReviewUiNoise(rv.respostaDono, false) : "";
+    filtered.push({
+      ...rv,
+      autor: autorLimpo,
+      texto,
+      ...(respostaLimpa ? { respostaDono: respostaLimpa } : {}),
+    });
+  }
+  return filtered;
+}
+
+/**
+ * Remove destaques de avaliação negativos/reclamações ou com glifos/UI chrome corrompidos.
+ */
+export function sanitizeFeaturedReviews(featured: string[]): string[] {
+  if (!Array.isArray(featured)) return [];
+  return featured
+    .map((item) => cleanReviewUiNoise(sanitizeMapsAddress(item), false))
+    .filter((item) => item.length > 0 && !isNegativeOrComplaintReviewText(item));
+}
+
+/**
+ * Descarta `year_established` sintético (igual ao ano corrente do scrape sem evidência
+ * real explícita no texto institucional do negócio — evita bug "Fundada em 2026").
+ */
+export function sanitizeYearEstablished(
+  rawYear: string | number | null | undefined,
+  opts?: { nowYear?: number; evidenceText?: string }
+): string {
+  const raw = typeof rawYear === "number" ? String(rawYear) : typeof rawYear === "string" ? rawYear.trim() : "";
+  if (!raw) return "";
+  const m = raw.match(/\b(18\d{2}|19\d{2}|20\d{2})\b/);
+  if (!m) return "";
+  const year = Number(m[1]);
+  const currentYear = opts?.nowYear ?? new Date().getFullYear();
+  if (!Number.isFinite(year) || year < 1850 || year > currentYear) return "";
+  if (year >= currentYear) {
+    const evidence = typeof opts?.evidenceText === "string" ? opts.evidenceText : "";
+    const explicitEvidenceRe = new RegExp(
+      `\\b(?:fundad[oa]|inaugurad[oa]|criad[oa]|abert[oa]|desde)\\s+(?:em\\s+)?${year}\\b`,
+      "i"
+    );
+    if (!explicitEvidenceRe.test(evidence)) {
+      return "";
+    }
+  }
+  return String(year);
+}
+
 /**
  * Mescla todos os dados já salvos no banco (`leads_extraidos`) com os dados
  * recém-extraídos do Google Maps (`scraped`), preservando o máximo de informações.
@@ -464,6 +966,10 @@ export function mergeMapsKitData(
   const bd =
     dbLead.business_details && typeof dbLead.business_details === "object" && !Array.isArray(dbLead.business_details)
       ? (dbLead.business_details as Record<string, unknown>)
+      : {};
+  const bdEnrichment =
+    bd.enrichment && typeof bd.enrichment === "object" && !Array.isArray(bd.enrichment)
+      ? (bd.enrichment as Record<string, unknown>)
       : {};
   const intel =
     dbLead.intelligence && typeof dbLead.intelligence === "object" && !Array.isArray(dbLead.intelligence)
@@ -492,36 +998,88 @@ export function mergeMapsKitData(
     ])
   ).filter((c) => c.toLowerCase() !== ramoNegocio.toLowerCase());
 
-  const telefone =
+  const remoteJid = asNonEmptyString(dbLead.remoteJid);
+  const rawTelefone =
     asNonEmptyString(dbLead.telefone) ||
     asNonEmptyString(s.phone);
+  const telefone = formatBrazilianPhoneDisplay(rawTelefone, remoteJid);
 
-  const remoteJid = asNonEmptyString(dbLead.remoteJid);
   const email = asNonEmptyString(dbLead.email);
 
-  const endereco =
+  const rawEndereco =
     asNonEmptyString(s.fullAddress) ||
     asNonEmptyString(dbLead.endereco);
+  const plusCode = stripPuaAndControlChars(
+    asNonEmptyString(s.plusCode) ||
+    asNonEmptyString(dbLead.plus_code) ||
+    asNonEmptyString(bd.plusCode)
+  ).trim();
+  const regiaoRaw =
+    asNonEmptyString(dbLead.regiao) ||
+    asNonEmptyString(dbLead.localizacao) ||
+    asNonEmptyString(bd.regiao) ||
+    asNonEmptyString(bd.localizacao) ||
+    asNonEmptyString(bd.search_region) ||
+    asNonEmptyString(bd.search_city);
+  const rawMapsUrl =
+    asNonEmptyString(s.mapsUrl) ||
+    asNonEmptyString(dbLead.maps_url);
+
+  const fromEndereco = extractCityStateFromText(rawEndereco);
+  const fromPlusCode = extractCityStateFromText(plusCode);
+  const fromRegiao = extractCityStateFromText(regiaoRaw);
+  const fromMapsUrl = extractCityStateFromMapsUrl(rawMapsUrl);
+
+  const resolvedCidade =
+    sanitizeCityName(asNonEmptyString(s.addressComponents?.cidade)) ||
+    sanitizeCityName(asNonEmptyString(dbAddr.cidade)) ||
+    sanitizeCityName(asNonEmptyString(dbAddr.city)) ||
+    sanitizeCityName(asNonEmptyString(dbLead.cidade)) ||
+    sanitizeCityName(asNonEmptyString(dbLead.city)) ||
+    sanitizeCityName(asNonEmptyString(bd.cidade)) ||
+    sanitizeCityName(asNonEmptyString(bd.city)) ||
+    sanitizeCityName(asNonEmptyString(bdEnrichment.cidade)) ||
+    sanitizeCityName(asNonEmptyString(bdEnrichment.municipio)) ||
+    fromEndereco.cidade ||
+    fromPlusCode.cidade ||
+    fromRegiao.cidade ||
+    fromMapsUrl.cidade ||
+    undefined;
+
+  const resolvedEstado =
+    normalizeUfCode(asNonEmptyString(s.addressComponents?.estado)) ||
+    normalizeUfCode(asNonEmptyString(dbAddr.estado)) ||
+    normalizeUfCode(asNonEmptyString(dbAddr.uf)) ||
+    normalizeUfCode(asNonEmptyString(dbAddr.state)) ||
+    normalizeUfCode(asNonEmptyString(dbLead.estado)) ||
+    normalizeUfCode(asNonEmptyString(dbLead.uf)) ||
+    normalizeUfCode(asNonEmptyString(dbLead.state)) ||
+    normalizeUfCode(asNonEmptyString(bd.estado)) ||
+    normalizeUfCode(asNonEmptyString(bd.uf)) ||
+    normalizeUfCode(asNonEmptyString(bdEnrichment.uf)) ||
+    normalizeUfCode(asNonEmptyString(bdEnrichment.estado)) ||
+    fromEndereco.estado ||
+    fromPlusCode.estado ||
+    fromRegiao.estado ||
+    fromMapsUrl.estado ||
+    undefined;
 
   const addressComponents: MapsKitAddressComponents = {
-    rua: asNonEmptyString(s.addressComponents?.rua) || asNonEmptyString(dbAddr.rua) || undefined,
-    numero: asNonEmptyString(s.addressComponents?.numero) || asNonEmptyString(dbAddr.numero) || undefined,
-    bairro: asNonEmptyString(s.addressComponents?.bairro) || asNonEmptyString(dbAddr.bairro) || undefined,
-    cidade: asNonEmptyString(s.addressComponents?.cidade) || asNonEmptyString(dbAddr.cidade) || undefined,
-    estado: asNonEmptyString(s.addressComponents?.estado) || asNonEmptyString(dbAddr.estado) || undefined,
-    cep: asNonEmptyString(s.addressComponents?.cep) || asNonEmptyString(dbAddr.cep) || asNonEmptyString(s.cep) || asNonEmptyString(dbLead.cep) || undefined,
+    rua: sanitizeMapsAddress(asNonEmptyString(s.addressComponents?.rua) || asNonEmptyString(dbAddr.rua)) || undefined,
+    numero: sanitizeMapsAddress(asNonEmptyString(s.addressComponents?.numero) || asNonEmptyString(dbAddr.numero)) || undefined,
+    bairro: sanitizeMapsAddress(asNonEmptyString(s.addressComponents?.bairro) || asNonEmptyString(dbAddr.bairro) || asNonEmptyString(dbLead.bairro)) || undefined,
+    cidade: resolvedCidade,
+    estado: resolvedEstado,
+    cep: sanitizeMapsAddress(asNonEmptyString(s.addressComponents?.cep) || asNonEmptyString(dbAddr.cep) || asNonEmptyString(s.cep) || asNonEmptyString(dbLead.cep)) || undefined,
     pais: asNonEmptyString(s.addressComponents?.pais) || asNonEmptyString(dbAddr.pais) || "Brasil",
   };
+
+  const endereco = buildCleanFullAddress(rawEndereco, addressComponents);
 
   const cep =
     addressComponents.cep ||
     asNonEmptyString(s.cep) ||
     asNonEmptyString(dbLead.cep);
-
-  const plusCode =
-    asNonEmptyString(s.plusCode) ||
-    asNonEmptyString(dbLead.plus_code) ||
-    asNonEmptyString(bd.plusCode);
 
   const lat =
     asNonEmptyString(s.lat) ||
@@ -538,10 +1096,16 @@ export function mergeMapsKitData(
     asNonEmptyString(dbLead.place_id) ||
     asNonEmptyString(bd.placeId);
 
-  const fallbackMapsQuery = encodeURIComponent(`${nomeNegocio} ${endereco}`.trim());
+  const mapsQuery = buildCleanMapsQuery({
+    nomeNegocio,
+    endereco,
+    addressComponents,
+    regiao: regiaoRaw,
+    cep,
+  });
+  const fallbackMapsQuery = encodeURIComponent(mapsQuery || nomeNegocio);
   const mapsUrl =
-    asNonEmptyString(s.mapsUrl) ||
-    asNonEmptyString(dbLead.maps_url) ||
+    rawMapsUrl ||
     `https://www.google.com/maps/search/?api=1&query=${fallbackMapsQuery}`;
 
   const website =
@@ -594,9 +1158,12 @@ export function mergeMapsKitData(
     asNonEmptyString(s.priceRange) ||
     asNonEmptyString(dbLead.price_range);
 
-  const abertoAgora =
+  const rawAbertoAgora =
     asNonEmptyString(s.openNow) ||
     asNonEmptyString(dbLead.open_now);
+  const abertoAgora = stripPuaAndControlChars(rawAbertoAgora)
+    .replace(/^\s*[·•\-–—]+\s*/, "")
+    .trim();
 
   const statusOperacional =
     asNonEmptyString(s.businessStatus) ||
@@ -614,20 +1181,13 @@ export function mergeMapsKitData(
     asNonEmptyString(s.ownerName) ||
     asNonEmptyString(dbLead.owner_name);
 
-  const anoFundacao =
-    asNonEmptyString(s.yearEstablished) ||
-    asNonEmptyString(dbLead.year_established);
-
-  // Horários de funcionamento: mescla banco + extraído ao vivo
+  // Horários de funcionamento: mescla banco + extraído ao vivo e higieniza contra glifos corrompidos
   const dbHours = asStringRecord(dbLead.opening_hours);
   const scrapedHours = asStringRecord(s.openingHours);
-  const horariosFuncionamento: Record<string, string> = {
+  const horariosFuncionamento = sanitizeOpeningHours({
     ...dbHours,
     ...scrapedHours,
-  };
-  if (Object.keys(horariosFuncionamento).length > 1 && "raw" in horariosFuncionamento) {
-    delete horariosFuncionamento.raw;
-  }
+  });
 
   const horariosPico: Record<string, unknown> =
     (s.popularTimes && Object.keys(s.popularTimes).length > 0
@@ -636,13 +1196,25 @@ export function mergeMapsKitData(
         ? (bd.popularTimes as Record<string, unknown>)
         : {});
 
-  const sobre =
+  const sobre = stripPuaAndControlChars(
     asNonEmptyString(s.about) ||
-    asNonEmptyString(bd.about);
+    asNonEmptyString(bd.about)
+  ).trim();
 
-  const descricao =
+  const descricao = stripPuaAndControlChars(
     asNonEmptyString(s.descricao) ||
-    asNonEmptyString(bd.descricao);
+    asNonEmptyString(bd.descricao)
+  ).trim();
+
+  const nowMs = opts?.nowMs ?? Date.now();
+  const nowYear = new Date(nowMs).getFullYear();
+  const rawAnoFundacao =
+    asNonEmptyString(s.yearEstablished) ||
+    asNonEmptyString(dbLead.year_established);
+  const anoFundacao = sanitizeYearEstablished(rawAnoFundacao, {
+    nowYear,
+    evidenceText: `${sobre} ${descricao}`,
+  });
 
   const servicos = Array.from(
     new Set([
@@ -695,20 +1267,22 @@ export function mergeMapsKitData(
     ...(s.reviewTopics || {}),
   };
 
-  const avaliacoesDestaque = Array.from(
-    new Set([
-      ...asStringArray(s.featuredReviews),
-      ...asStringArray(dbLead.featured_reviews),
-    ])
+  const avaliacoesDestaque = sanitizeFeaturedReviews(
+    Array.from(
+      new Set([
+        ...asStringArray(s.featuredReviews),
+        ...asStringArray(dbLead.featured_reviews),
+      ])
+    )
   );
 
-  // Reviews detalhadas (deduplicadas pelo início do texto)
+  // Reviews detalhadas (deduplicadas pelo início do texto e filtradas para prova social positiva)
   const rawReviews: unknown[] = [
     ...(Array.isArray(s.reviews) ? s.reviews : []),
     ...(Array.isArray(dbLead.reviews_detalhes) ? dbLead.reviews_detalhes : []),
   ];
   const seenReviewSigs = new Set<string>();
-  const avaliacoesDetalhes: MapsKitReview[] = [];
+  const collectedReviews: MapsKitReview[] = [];
   for (const item of rawReviews) {
     if (!item || typeof item !== "object") continue;
     const r = item as Record<string, unknown>;
@@ -717,7 +1291,7 @@ export function mergeMapsKitData(
     const sig = texto.slice(0, 80).toLowerCase();
     if (seenReviewSigs.has(sig)) continue;
     seenReviewSigs.add(sig);
-    avaliacoesDetalhes.push({
+    collectedReviews.push({
       autor: asNonEmptyString(r.autor) || asNonEmptyString(r.author) || "Cliente Google",
       nota: asNonEmptyString(r.nota) || asNonEmptyString(r.rating) || "",
       data: asNonEmptyString(r.data) || asNonEmptyString(r.date) || "",
@@ -727,12 +1301,12 @@ export function mergeMapsKitData(
       respostaDono: asNonEmptyString(r.respostaDono) || undefined,
       util: typeof r.util === "number" ? r.util : undefined,
     });
-    if (avaliacoesDetalhes.length >= 40) break;
   }
+  const avaliacoesDetalhes = sanitizePositiveReviews(collectedReviews).slice(0, 40);
 
   // Fotos do estabelecimento: mescla Google Maps + Instagram (avatar + posts) + foto de perfil WhatsApp
   const reviewAttachedPhotos: string[] = [];
-  for (const rv of avaliacoesDetalhes) {
+  for (const rv of collectedReviews) {
     if (rv.fotos) {
       for (const p of rv.fotos) {
         if (isGooglePlacePhotoUrl(p)) reviewAttachedPhotos.push(p);
@@ -747,7 +1321,6 @@ export function mergeMapsKitData(
         ? (bd.instagramEnrichment as Record<string, unknown>)
         : {};
 
-  const nowMs = opts?.nowMs ?? Date.now();
   const normalizedRecentPosts = mergeNormalizedRecentInstagramPosts(
     [
       ...(Array.isArray(s.instagramRecentPosts) ? s.instagramRecentPosts : []),
@@ -871,6 +1444,7 @@ export function mergeMapsKitData(
     lng,
     placeId,
     mapsUrl,
+    mapsQuery,
     website,
     instagram,
     facebook,
@@ -939,18 +1513,46 @@ export function formatLeadKitTxt(
   const hr = "================================================================================";
   const subHr = "--------------------------------------------------------------------------------";
 
+  const enderecoLimpo = buildCleanFullAddress(data.endereco, data.addressComponents);
+  const mapsQueryLimpo =
+    sanitizeMapsAddress(data.mapsQuery) ||
+    buildCleanMapsQuery({
+      nomeNegocio: data.nomeNegocio,
+      endereco: enderecoLimpo,
+      addressComponents: data.addressComponents,
+      cep: data.cep,
+    });
+  const telefoneExibido = formatBrazilianPhoneDisplay(data.telefone, data.remoteJid);
   const phoneDigits = normalizePhoneDigits(data.telefone, data.remoteJid);
   const whatsappUrl = phoneDigits ? `https://wa.me/${phoneDigits}` : "";
   const whatsappCtaUrl = phoneDigits
     ? `https://wa.me/${phoneDigits}?text=${encodeURIComponent(`Olá! Vi o site da ${data.nomeNegocio} e gostaria de mais informações.`)}`
     : "";
 
-  const destinationQuery = data.lat && data.lng
+  const hasValidCoords = Boolean(
+    data.lat && data.lng && Number.isFinite(Number(data.lat)) && Number.isFinite(Number(data.lng))
+  );
+  const hasCityOrStateInQuery = Boolean(
+    data.addressComponents?.cidade ||
+      data.addressComponents?.estado ||
+      extractCityStateFromText(mapsQueryLimpo).cidade ||
+      extractCityStateFromText(mapsQueryLimpo).estado
+  );
+  const destinationQuery = hasValidCoords
     ? `${data.lat},${data.lng}`
-    : encodeURIComponent(`${data.nomeNegocio} ${data.endereco}`.trim());
+    : encodeURIComponent(mapsQueryLimpo || data.nomeNegocio);
   const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${destinationQuery}`;
-  const embedQuery = encodeURIComponent(`${data.nomeNegocio} ${data.endereco}`.trim() || data.nomeNegocio);
+  const embedQuery =
+    !hasCityOrStateInQuery && hasValidCoords
+      ? `${data.lat},${data.lng}`
+      : encodeURIComponent(mapsQueryLimpo || data.nomeNegocio);
   const mapsEmbedHtml = `<iframe src="https://www.google.com/maps?q=${embedQuery}&output=embed" width="100%" height="450" style="border:0;" allowfullscreen="" loading="lazy" referrerpolicy="no-referrer-when-downgrade"></iframe>`;
+  const anoFundacaoSeguro = sanitizeYearEstablished(data.anoFundacao, {
+    evidenceText: `${data.sobre || ""} ${data.descricao || ""}`,
+  });
+  const horariosLimpos = sanitizeOpeningHours(data.horariosFuncionamento);
+  const destaquesPositivos = sanitizeFeaturedReviews(data.avaliacoesDestaque);
+  const depoimentosPositivos = sanitizePositiveReviews(data.avaliacoesDetalhes);
 
   lines.push(hr);
   lines.push(`KIT COMPLETO PARA CRIAÇÃO DE SITE — ${data.nomeNegocio.toUpperCase()}`);
@@ -970,9 +1572,9 @@ export function formatLeadKitTxt(
     lines.push(`Subcategorias / Especialidades: ${data.subcategorias.join(" | ")}`);
   }
   lines.push(`Status Operacional: ${data.statusOperacional}`);
-  if (data.abertoAgora) lines.push(`Status no Momento da Extração: ${data.abertoAgora}`);
+  if (data.abertoAgora) lines.push(`Status no Momento da Extração: ${stripPuaAndControlChars(data.abertoAgora).trim()}`);
   if (data.faixaPreco) lines.push(`Faixa de Preço: ${data.faixaPreco}`);
-  if (data.anoFundacao) lines.push(`Ano de Fundação: ${data.anoFundacao}`);
+  if (anoFundacaoSeguro) lines.push(`Ano de Fundação: ${anoFundacaoSeguro}`);
   if (data.proprietario) lines.push(`Proprietário / Responsável: ${data.proprietario}`);
   if (data.fichaReivindicada !== null) {
     lines.push(`Ficha Verificada pelo Proprietário no Google: ${data.fichaReivindicada ? "Sim" : "Não informada"}`);
@@ -982,10 +1584,9 @@ export function formatLeadKitTxt(
   // 2. CONTATOS, WHATSAPP E REDES SOCIAIS
   lines.push("2. CONTATOS, WHATSAPP E REDES SOCIAIS (PRONTOS PARA BOTÕES DO SITE)");
   lines.push(subHr);
-  lines.push(`Telefone Exibido: ${data.telefone || "Não informado"}`);
+  lines.push(`Telefone Exibido: ${telefoneExibido || "Não informado"}`);
   if (phoneDigits) {
-    lines.push(`Telefone (Apenas Números): +${phoneDigits}`);
-    lines.push(`Link para Ligar (href): tel:+${phoneDigits}`);
+    lines.push(`Link para Ligar (href — usar apenas no atributo href, nunca como texto cru): tel:+${phoneDigits}`);
     lines.push(`Link Direto WhatsApp: ${whatsappUrl}`);
     lines.push(`Link WhatsApp com Mensagem Pronta (CTA): ${whatsappCtaUrl}`);
   }
@@ -1003,16 +1604,17 @@ export function formatLeadKitTxt(
   // 3. LOCALIZAÇÃO E GOOGLE MAPS
   lines.push("3. ENDEREÇO, LOCALIZAÇÃO E LINKS DO GOOGLE MAPS");
   lines.push(subHr);
-  lines.push(`Endereço Completo: ${data.endereco || "Não informado"}`);
-  if (data.addressComponents.rua) lines.push(`Logradouro / Rua: ${data.addressComponents.rua}`);
-  if (data.addressComponents.numero) lines.push(`Número: ${data.addressComponents.numero}`);
-  if (data.addressComponents.bairro) lines.push(`Bairro: ${data.addressComponents.bairro}`);
+  lines.push(`Endereço Completo: ${enderecoLimpo || "Não informado"}`);
+  if (data.addressComponents.rua) lines.push(`Logradouro / Rua: ${sanitizeMapsAddress(data.addressComponents.rua)}`);
+  if (data.addressComponents.numero) lines.push(`Número: ${sanitizeMapsAddress(data.addressComponents.numero)}`);
+  if (data.addressComponents.bairro) lines.push(`Bairro: ${sanitizeMapsAddress(data.addressComponents.bairro)}`);
   if (data.addressComponents.cidade) lines.push(`Cidade: ${data.addressComponents.cidade}`);
   if (data.addressComponents.estado) lines.push(`Estado (UF): ${data.addressComponents.estado}`);
   if (data.cep) lines.push(`CEP: ${data.cep}`);
-  if (data.plusCode) lines.push(`Plus Code (Google): ${data.plusCode}`);
+  if (data.plusCode) lines.push(`Plus Code (Google): ${stripPuaAndControlChars(data.plusCode).trim()}`);
   if (data.lat && data.lng) lines.push(`Coordenadas GPS (Lat, Lng): ${data.lat}, ${data.lng}`);
   if (data.placeId) lines.push(`Google Place ID: ${data.placeId}`);
+  lines.push(`Query Limpa para Google Maps: ${mapsQueryLimpo || data.nomeNegocio}`);
   lines.push(`Link do Google Maps: ${data.mapsUrl}`);
   lines.push(`Link "Como Chegar" (Rotas no Maps): ${directionsUrl}`);
   lines.push(`Código Iframe (Mapa Embutido para o Site):`);
@@ -1022,16 +1624,14 @@ export function formatLeadKitTxt(
   // 4. HORÁRIO DE FUNCIONAMENTO
   lines.push("4. HORÁRIO DE FUNCIONAMENTO");
   lines.push(subHr);
-  const hourEntries = Object.entries(data.horariosFuncionamento);
+  const hourEntries = Object.entries(horariosLimpos);
   if (hourEntries.length > 0) {
     for (const [dia, horario] of hourEntries) {
       const labelDia = dia === "raw" ? "Horário Geral" : dia.charAt(0).toUpperCase() + dia.slice(1);
       lines.push(`  • ${labelDia}: ${horario}`);
     }
-  } else if (data.abertoAgora) {
-    lines.push(`  • Status informado no Maps: ${data.abertoAgora}`);
   } else {
-    lines.push("  • Horário detalhado não listado publicamente na ficha do Google Maps.");
+    lines.push(`  • ${MISSING_OPENING_HOURS_WARNING}`);
   }
 
   if (Object.keys(data.horariosPico).length > 0) {
@@ -1114,11 +1714,12 @@ export function formatLeadKitTxt(
   lines.push(`Nota Média no Google: ${data.avaliacao ? `${data.avaliacao} ★ (de 5.0)` : "Sem nota registrada"}`);
   lines.push(`Total de Avaliações: ${data.totalAvaliacoes || "0"}`);
   if (Object.keys(data.distribuicaoEstrelas).length > 0) {
-    const distStr = ["5estrelas", "4estrelas", "3estrelas", "2estrelas", "1estrelas"]
-      .filter((k) => k in data.distribuicaoEstrelas)
+    // Nunca destacar contagens de 1★/2★/3★ como prova social comercial
+    const distStr = ["5estrelas", "4estrelas"]
+      .filter((k) => k in data.distribuicaoEstrelas && Number(data.distribuicaoEstrelas[k]) > 0)
       .map((k) => `${k.replace("estrelas", "★")}: ${data.distribuicaoEstrelas[k]}`)
       .join(" | ");
-    if (distStr) lines.push(`Distribuição das Notas: ${distStr}`);
+    if (distStr) lines.push(`Avaliações Positivas (4★ e 5★): ${distStr}`);
   }
   if (Object.keys(data.topicosAvaliacoes).length > 0) {
     const topicosStr = Object.entries(data.topicosAvaliacoes)
@@ -1126,17 +1727,17 @@ export function formatLeadKitTxt(
       .join(" | ");
     lines.push(`Tópicos Mais Comentados pelos Clientes: ${topicosStr}`);
   }
-  if (data.avaliacoesDestaque.length > 0) {
+  if (destaquesPositivos.length > 0) {
     lines.push("");
     lines.push("Destaques Selecionados pelo Google:");
-    for (const dest of data.avaliacoesDestaque) {
+    for (const dest of destaquesPositivos) {
       lines.push(`  "${dest}"`);
     }
   }
-  if (data.avaliacoesDetalhes.length > 0) {
+  if (depoimentosPositivos.length > 0) {
     lines.push("");
-    lines.push(`Depoimentos Reais de Clientes (${data.avaliacoesDetalhes.length} coletados — ótimos para seção de Depoimentos):`);
-    data.avaliacoesDetalhes.forEach((rv, idx) => {
+    lines.push(`Depoimentos Reais de Clientes (${depoimentosPositivos.length} positivos selecionados — ótimos para seção de Depoimentos):`);
+    depoimentosPositivos.forEach((rv, idx) => {
       const estrelas = rv.nota ? ` — ${rv.nota}★` : "";
       const dataStr = rv.data ? ` (${rv.data})` : "";
       const textoLimpo = (rv.texto || "").replace(/\s+/g, " ").trim();
@@ -1217,8 +1818,8 @@ export function formatLeadKitTxt(
   lines.push(subHr);
   const cidadeUf = [data.addressComponents.cidade, data.addressComponents.estado].filter(Boolean).join(" - ");
   const seoTitle = `${data.nomeNegocio} | ${data.ramoNegocio}${cidadeUf ? ` em ${cidadeUf}` : ""}`;
-  const seoDesc = `${data.nomeNegocio} — ${data.ramoNegocio}${data.endereco ? ` em ${data.endereco}` : ""}. ${data.avaliacao ? `Avaliação ${data.avaliacao} estrelas no Google.` : ""
-    } Entre em contato${data.telefone ? ` pelo telefone/WhatsApp ${data.telefone}` : ""}!`.trim();
+  const seoDesc = `${data.nomeNegocio} — ${data.ramoNegocio}${enderecoLimpo ? ` em ${enderecoLimpo}` : ""}. ${data.avaliacao ? `Avaliação ${data.avaliacao} estrelas no Google.` : ""
+    } Entre em contato${telefoneExibido ? ` pelo telefone/WhatsApp ${telefoneExibido}` : ""}!`.trim();
   lines.push(`Título SEO Sugerido (<title>): ${seoTitle}`);
   lines.push(`Meta Description Sugerida: ${seoDesc}`);
   lines.push("");
@@ -1228,14 +1829,14 @@ export function formatLeadKitTxt(
     "@type": "LocalBusiness",
     name: data.nomeNegocio,
     description: data.sobre || data.descricao || seoDesc,
-    telephone: data.telefone || undefined,
+    telephone: telefoneExibido || undefined,
     email: data.email || undefined,
     url: data.website || undefined,
     hasMap: data.mapsUrl,
     priceRange: data.faixaPreco || undefined,
     address: {
       "@type": "PostalAddress",
-      streetAddress: [data.addressComponents.rua, data.addressComponents.numero].filter(Boolean).join(", ") || data.endereco || undefined,
+      streetAddress: [sanitizeMapsAddress(data.addressComponents.rua), sanitizeMapsAddress(data.addressComponents.numero)].filter(Boolean).join(", ") || enderecoLimpo || undefined,
       addressLocality: data.addressComponents.cidade || undefined,
       addressRegion: data.addressComponents.estado || undefined,
       postalCode: data.cep || undefined,
@@ -3076,6 +3677,135 @@ function hasRecognizableImageMagicBytes(buf: Buffer): boolean {
   return false;
 }
 
+export interface JpegExifOrientationInfo {
+  orientation: number;
+  valueOffset: number;
+  valueType: number;
+  littleEndian: boolean;
+}
+
+/**
+ * Parser leve (zero dependências npm) da tag EXIF Orientation (`0x0112`, valores 1..8)
+ * em buffers JPEG (suporta ordem de bytes little-endian `"II"` e big-endian `"MM"`).
+ */
+export function parseJpegExifOrientationInfo(buf: Buffer): JpegExifOrientationInfo | null {
+  if (!buf || buf.byteLength < 14) return null;
+  if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+
+  let offset = 2;
+  while (offset + 2 <= buf.byteLength) {
+    // Pula preenchimento 0xFF entre marcadores JPEG
+    while (offset < buf.byteLength && buf[offset] !== 0xff) {
+      offset++;
+    }
+    while (offset < buf.byteLength && buf[offset] === 0xff) {
+      offset++;
+    }
+    if (offset >= buf.byteLength) break;
+
+    const marker = buf[offset];
+    offset += 1;
+
+    // SOS (0xDA) ou EOI (0xD9): fim dos cabeçalhos
+    if (marker === 0xda || marker === 0xd9) break;
+    // Marcadores sem payload (SOI, TEM, RST0..RST7)
+    if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+
+    if (offset + 2 > buf.byteLength) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.byteLength) break;
+
+    if (marker === 0xe1 && segLen >= 16) {
+      const payloadStart = offset + 2;
+      const payloadEnd = offset + segLen;
+      // Verifica assinatura "Exif\0\0"
+      if (
+        buf[payloadStart] === 0x45 &&
+        buf[payloadStart + 1] === 0x78 &&
+        buf[payloadStart + 2] === 0x69 &&
+        buf[payloadStart + 3] === 0x66 &&
+        buf[payloadStart + 4] === 0x00 &&
+        buf[payloadStart + 5] === 0x00
+      ) {
+        const tiffStart = payloadStart + 6;
+        if (tiffStart + 8 <= payloadEnd) {
+          const byteOrder = buf.toString("ascii", tiffStart, tiffStart + 2);
+          if (byteOrder === "II" || byteOrder === "MM") {
+            const littleEndian = byteOrder === "II";
+            const readU16 = (pos: number) =>
+              littleEndian ? buf.readUInt16LE(pos) : buf.readUInt16BE(pos);
+            const readU32 = (pos: number) =>
+              littleEndian ? buf.readUInt32LE(pos) : buf.readUInt32BE(pos);
+
+            const magic = readU16(tiffStart + 2);
+            if (magic === 0x002a) {
+              const ifd0RelOffset = readU32(tiffStart + 4);
+              const ifd0Offset = tiffStart + ifd0RelOffset;
+              if (ifd0Offset >= tiffStart && ifd0Offset + 2 <= payloadEnd) {
+                const entryCount = Math.min(readU16(ifd0Offset), 256);
+                for (let i = 0; i < entryCount; i++) {
+                  const entryOffset = ifd0Offset + 2 + i * 12;
+                  if (entryOffset + 12 > payloadEnd) break;
+                  const tag = readU16(entryOffset);
+                  if (tag === 0x0112) {
+                    const valueType = readU16(entryOffset + 2);
+                    const valueOffset = entryOffset + 8;
+                    let orientation = 1;
+                    if (valueType === 3) {
+                      orientation = readU16(valueOffset);
+                    } else if (valueType === 4) {
+                      orientation = readU32(valueOffset);
+                    } else if (valueType === 1) {
+                      orientation = buf[valueOffset];
+                    }
+                    if (orientation >= 1 && orientation <= 8) {
+                      return { orientation, valueOffset, valueType, littleEndian };
+                    }
+                    return null;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    offset += segLen;
+  }
+
+  return null;
+}
+
+/**
+ * Retorna a orientação EXIF (`1..8`) de um buffer JPEG (1 = normal / não-JPEG / ausente).
+ */
+export function parseJpegExifOrientation(buf: Buffer): number {
+  return parseJpegExifOrientationInfo(buf)?.orientation ?? 1;
+}
+
+/**
+ * Retorna uma cópia do buffer JPEG com a tag EXIF Orientation sobrescrita para `1`,
+ * impedindo dupla rotação quando o canvas do Chromium aplica a rotação explicitamente.
+ */
+export function neutralizeJpegExifOrientation(buf: Buffer): Buffer {
+  const info = parseJpegExifOrientationInfo(buf);
+  if (!info || info.orientation === 1) return buf;
+  const copy = Buffer.from(buf);
+  if (info.valueType === 3 && info.valueOffset + 2 <= copy.byteLength) {
+    if (info.littleEndian) copy.writeUInt16LE(1, info.valueOffset);
+    else copy.writeUInt16BE(1, info.valueOffset);
+  } else if (info.valueType === 4 && info.valueOffset + 4 <= copy.byteLength) {
+    if (info.littleEndian) copy.writeUInt32LE(1, info.valueOffset);
+    else copy.writeUInt32BE(1, info.valueOffset);
+  } else if (info.valueType === 1 && info.valueOffset < copy.byteLength) {
+    copy[info.valueOffset] = 1;
+  }
+  return copy;
+}
+
 export function parseImageDimensions(
   buf: Buffer,
   mimeType = ""
@@ -3121,9 +3851,11 @@ export function parseImageDimensions(
     }
   }
 
-  // JPEG (scan SOF0..SOF3)
+  // JPEG (scan SOF0..SOF3) considerando transposição visual em EXIF Orientation 5..8
   if ((buf[0] === 0xff && buf[1] === 0xd8) || mimeType.toLowerCase().includes("jpeg")) {
     if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+    const exifOrientation = parseJpegExifOrientation(buf);
+    const swapsAxes = exifOrientation >= 5 && exifOrientation <= 8;
     let offset = 2;
     while (offset + 9 < buf.byteLength) {
       if (buf[offset] !== 0xff) {
@@ -3145,9 +3877,13 @@ export function parseImageDimensions(
         (marker >= 0xcd && marker <= 0xcf)
       ) {
         if (offset + 9 <= buf.byteLength) {
-          const height = buf.readUInt16BE(offset + 5);
-          const width = buf.readUInt16BE(offset + 7);
-          if (width > 0 && height > 0) return { width, height };
+          const rawHeight = buf.readUInt16BE(offset + 5);
+          const rawWidth = buf.readUInt16BE(offset + 7);
+          if (rawWidth > 0 && rawHeight > 0) {
+            return swapsAxes
+              ? { width: rawHeight, height: rawWidth }
+              : { width: rawWidth, height: rawHeight };
+          }
         }
         break;
       }
@@ -3301,117 +4037,308 @@ export async function downloadSingleGooglePhoto(
   return null;
 }
 
-async function optimizeOversizedPhotosWithChromium(
+export const MAPS_KIT_HARDENED_CHROMIUM_ARGS: readonly string[] = [
+  "--no-sandbox",
+  "--disable-setuid-sandbox",
+  "--disable-dev-shm-usage",
+  "--no-zygote",
+  "--no-first-run",
+  "--disable-crash-reporter",
+  "--disable-extensions",
+  "--disable-background-networking",
+  "--disable-gpu",
+];
+
+const MAPS_KIT_CHROMIUM_LAUNCH_TIMEOUT_MS = 35_000;
+const MAPS_KIT_CHROMIUM_PROTOCOL_TIMEOUT_MS = 45_000;
+const MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS = 25_000;
+const MAPS_KIT_CHROMIUM_CLOSE_TIMEOUT_MS = 5_000;
+
+let activeMapsKitBrowsers = 0;
+const mapsKitBrowserQueue: Array<() => void> = [];
+
+function getMapsKitBrowserMaxConcurrency(): number {
+  const parsed = Number.parseInt(process.env.BROWSER_MAX_CONCURRENCY || "1", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+async function withMapsKitBrowserSemaphore<T>(fn: () => Promise<T>): Promise<T> {
+  const limit = getMapsKitBrowserMaxConcurrency();
+  if (activeMapsKitBrowsers >= limit) {
+    await new Promise<void>((resolve) => {
+      mapsKitBrowserQueue.push(resolve);
+    });
+  }
+  activeMapsKitBrowsers += 1;
+  try {
+    return await fn();
+  } finally {
+    activeMapsKitBrowsers = Math.max(0, activeMapsKitBrowsers - 1);
+    const next = mapsKitBrowserQueue.shift();
+    if (next) next();
+  }
+}
+
+export function buildMapsKitHardenedChromiumEnv(
+  tmpDir: string,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): Record<string, string | undefined> {
+  return {
+    ...baseEnv,
+    HOME: tmpDir,
+    XDG_CONFIG_HOME: tmpDir,
+    XDG_CACHE_HOME: tmpDir,
+    CHROME_CRASHPAD_PIPE_NAME: "",
+  };
+}
+
+export function buildMapsKitChromiumLaunchOptions(executablePath: string, userDataDir: string): {
+  headless: true;
+  executablePath: string;
+  userDataDir: string;
+  env: Record<string, string | undefined>;
+  args: string[];
+  timeout: number;
+  protocolTimeout: number;
+} {
+  return {
+    headless: true,
+    executablePath,
+    userDataDir,
+    env: buildMapsKitHardenedChromiumEnv(userDataDir),
+    args: [...MAPS_KIT_HARDENED_CHROMIUM_ARGS],
+    timeout: MAPS_KIT_CHROMIUM_LAUNCH_TIMEOUT_MS,
+    protocolTimeout: MAPS_KIT_CHROMIUM_PROTOCOL_TIMEOUT_MS,
+  };
+}
+
+async function closeMapsKitBrowserWithTimeout(
+  browser: { close(): Promise<void>; process?: () => { kill?: (sig?: NodeJS.Signals | number) => boolean } | null } | null | undefined,
+  timeoutMs = MAPS_KIT_CHROMIUM_CLOSE_TIMEOUT_MS
+): Promise<void> {
+  if (!browser) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  try {
+    await Promise.race([
+      browser
+        .close()
+        .catch(() => {})
+        .finally(() => {
+          closed = true;
+        }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          if (!closed) {
+            try {
+              browser.process?.()?.kill?.("SIGKILL");
+            } catch {
+              // ignore kill errors
+            }
+          }
+          resolve();
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+interface HardenedMapsKitChromiumHandle {
+  browser: Awaited<ReturnType<typeof import("puppeteer-core")["default"]["launch"]>>;
+  userDataDir: string;
+  close: () => Promise<void>;
+}
+
+async function launchHardenedMapsKitChromium(
+  executablePath: string
+): Promise<HardenedMapsKitChromiumHandle> {
+  const userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "maps-kit-chromium-"));
+  let browser: Awaited<ReturnType<typeof import("puppeteer-core")["default"]["launch"]>> | null = null;
+
+  const cleanupDir = async () => {
+    await fs.promises
+      .rm(userDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+      .catch(() => {});
+  };
+
+  try {
+    const puppeteerCore = await import("puppeteer-core");
+    browser = await puppeteerCore.default.launch(
+      buildMapsKitChromiumLaunchOptions(executablePath, userDataDir)
+    );
+    let closedOnce = false;
+    return {
+      browser,
+      userDataDir,
+      close: async () => {
+        if (closedOnce) return;
+        closedOnce = true;
+        try {
+          await closeMapsKitBrowserWithTimeout(browser, MAPS_KIT_CHROMIUM_CLOSE_TIMEOUT_MS);
+        } finally {
+          await cleanupDir();
+        }
+      },
+    };
+  } catch (err) {
+    if (browser) {
+      await closeMapsKitBrowserWithTimeout(browser, MAPS_KIT_CHROMIUM_CLOSE_TIMEOUT_MS);
+    }
+    await cleanupDir();
+    throw err;
+  }
+}
+
+const OPTIMIZE_AND_ROTATE_IMAGE_SCRIPT = `(async function(src, maxDim, keepPng, exifOrientation) {
+  var img = new Image();
+  await new Promise(function(resolve, reject) {
+    img.onload = function() { resolve(); };
+    img.onerror = function() { reject(new Error("img load error")); };
+    img.src = src;
+  });
+  var nw = img.naturalWidth || 1;
+  var nh = img.naturalHeight || 1;
+  var scale = Math.min(1, maxDim / Math.max(nw, nh));
+  var dw = Math.max(1, Math.round(nw * scale));
+  var dh = Math.max(1, Math.round(nh * scale));
+  var swaps = exifOrientation >= 5 && exifOrientation <= 8;
+  var targetW = swaps ? dh : dw;
+  var targetH = swaps ? dw : dh;
+  var canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  var ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  switch (exifOrientation) {
+    case 2: ctx.transform(-1, 0, 0, 1, dw, 0); break;
+    case 3: ctx.transform(-1, 0, 0, -1, dw, dh); break;
+    case 4: ctx.transform(1, 0, 0, -1, 0, dh); break;
+    case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
+    case 6: ctx.transform(0, 1, -1, 0, dh, 0); break;
+    case 7: ctx.transform(0, -1, -1, 0, dh, dw); break;
+    case 8: ctx.transform(0, -1, 1, 0, 0, dw); break;
+    default: break;
+  }
+  ctx.drawImage(img, 0, 0, dw, dh);
+  var hasAlpha = false;
+  if (keepPng && exifOrientation === 1) {
+    var px = ctx.getImageData(0, 0, targetW, targetH).data;
+    for (var i = 3; i < px.length; i += 4) {
+      if (px[i] < 250) {
+        hasAlpha = true;
+        break;
+      }
+    }
+  }
+  var quality = exifOrientation > 1 ? 0.88 : 0.84;
+  var outUrl = hasAlpha ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", quality);
+  return { outUrl: outUrl, width: targetW, height: targetH, png: hasAlpha };
+})`;
+
+export async function optimizeOversizedPhotosWithChromium(
   photos: DownloadedPhotoInfo[],
   maxBytes: number,
   maxDimension: number
 ): Promise<DownloadedPhotoInfo[]> {
-  const needsOptimization = photos.some(
-    (p) =>
-      hasRecognizableImageMagicBytes(p.data) &&
-      (p.sizeBytes > maxBytes ||
-        (p.width && p.width > maxDimension) ||
-        (p.height && p.height > maxDimension))
-  );
-  if (!needsOptimization) return photos;
+  const needsProcessing = photos.some((p) => {
+    if (!hasRecognizableImageMagicBytes(p.data)) return false;
+    const exifOrientation = parseJpegExifOrientation(p.data);
+    return (
+      exifOrientation > 1 ||
+      p.sizeBytes > maxBytes ||
+      (p.width && p.width > maxDimension) ||
+      (p.height && p.height > maxDimension)
+    );
+  });
+  if (!needsProcessing) return photos;
 
   const executablePath = findChromeExecutable();
   if (!executablePath) return photos;
 
-  const puppeteerCore = await import("puppeteer-core");
-  let browser: Awaited<ReturnType<typeof puppeteerCore.default.launch>> | null = null;
-  try {
-    browser = await puppeteerCore.default.launch({
-      headless: true,
-      executablePath,
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-    });
-    if (!browser) return photos;
-    const page = await browser.newPage();
+  return withMapsKitBrowserSemaphore(async () => {
+    let handle: HardenedMapsKitChromiumHandle | null = null;
+    try {
+      handle = await launchHardenedMapsKitChromium(executablePath);
+      const page = await handle.browser.newPage();
+      page.setDefaultTimeout(MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS);
+      page.setDefaultNavigationTimeout(MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS);
 
-    const updated: DownloadedPhotoInfo[] = [];
-    for (const photo of photos) {
-      const oversized =
-        hasRecognizableImageMagicBytes(photo.data) &&
-        (photo.sizeBytes > maxBytes ||
-          (photo.width && photo.width > maxDimension) ||
-          (photo.height && photo.height > maxDimension));
-      if (!oversized) {
-        updated.push(photo);
-        continue;
-      }
+      const updated: DownloadedPhotoInfo[] = [];
+      for (const photo of photos) {
+        const hasMagic = hasRecognizableImageMagicBytes(photo.data);
+        const exifOrientation = hasMagic ? parseJpegExifOrientation(photo.data) : 1;
+        const needsExifRotation = exifOrientation > 1;
+        const oversized =
+          hasMagic &&
+          (photo.sizeBytes > maxBytes ||
+            (photo.width && photo.width > maxDimension) ||
+            (photo.height && photo.height > maxDimension));
 
-      try {
-        const dataUri = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
-        const resized = (await page.evaluate(
-          async (src: string, maxDim: number, keepPng: boolean) => {
-            const img = new Image();
-            await new Promise<void>((resolve, reject) => {
-              img.onload = () => resolve();
-              img.onerror = () => reject(new Error("img load error"));
-              img.src = src;
-            });
-            const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-            const targetW = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
-            const targetH = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
-            const canvas = document.createElement("canvas");
-            canvas.width = targetW;
-            canvas.height = targetH;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) return null;
-            ctx.drawImage(img, 0, 0, targetW, targetH);
-            let hasAlpha = false;
-            if (keepPng) {
-              const px = ctx.getImageData(0, 0, targetW, targetH).data;
-              for (let i = 3; i < px.length; i += 4) {
-                if (px[i] < 250) {
-                  hasAlpha = true;
-                  break;
-                }
-              }
-            }
-            const outUrl = hasAlpha ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.84);
-            return { outUrl, width: targetW, height: targetH, png: hasAlpha };
-          },
-          dataUri,
-          maxDimension,
-          photo.mimeType === "image/png"
-        )) as { outUrl: string; width: number; height: number; png?: boolean } | null;
-
-        if (resized?.outUrl) {
-          const base64Part = resized.outUrl.split(",")[1] || "";
-          const optBuf = Buffer.from(base64Part, "base64");
-          if (optBuf.byteLength >= 800 && optBuf.byteLength < photo.sizeBytes) {
-            const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
-            updated.push({
-              ...photo,
-              mimeType: resized.png ? "image/png" : "image/jpeg",
-              sizeBytes: optBuf.byteLength,
-              data: optBuf,
-              sha256: computeBufferSha256(optBuf),
-              width: resized.width,
-              height: resized.height,
-              aspectRatio: ratioInfo.aspectRatio,
-              aspectRatioNumber: ratioInfo.aspectRatioNumber,
-              orientation: ratioInfo.orientation,
-              optimized: true,
-            });
-            continue;
-          }
+        if (!needsExifRotation && !oversized) {
+          updated.push(photo);
+          continue;
         }
-      } catch {
-        // Fallback para imagem original se falhar
+
+        try {
+          // Neutraliza a tag EXIF na entrada para impedir dupla rotação pelo Chromium
+          const inputBuf = needsExifRotation
+            ? neutralizeJpegExifOrientation(photo.data)
+            : photo.data;
+          const dataUri = `data:${photo.mimeType};base64,${inputBuf.toString("base64")}`;
+          const keepPng = photo.mimeType === "image/png" && !needsExifRotation;
+          const resized = (await page.evaluate(
+            `${OPTIMIZE_AND_ROTATE_IMAGE_SCRIPT}(${JSON.stringify(dataUri)}, ${JSON.stringify(maxDimension)}, ${JSON.stringify(keepPng)}, ${JSON.stringify(exifOrientation)})`
+          )) as { outUrl: string; width: number; height: number; png?: boolean } | null;
+
+          if (resized?.outUrl) {
+            const base64Part = resized.outUrl.split(",")[1] || "";
+            const optBuf = Buffer.from(base64Part, "base64");
+            // Em rotação EXIF aceita o buffer re-encodado mesmo se maior que o original para garantir foto em pé
+            const acceptableSize = needsExifRotation
+              ? optBuf.byteLength >= 800
+              : optBuf.byteLength >= 800 && optBuf.byteLength < photo.sizeBytes;
+            if (acceptableSize) {
+              const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
+              updated.push({
+                ...photo,
+                mimeType: resized.png ? "image/png" : "image/jpeg",
+                sizeBytes: optBuf.byteLength,
+                data: optBuf,
+                sha256: computeBufferSha256(optBuf),
+                width: resized.width,
+                height: resized.height,
+                aspectRatio: ratioInfo.aspectRatio,
+                aspectRatioNumber: ratioInfo.aspectRatioNumber,
+                orientation: ratioInfo.orientation,
+                optimized: true,
+              });
+              continue;
+            }
+          }
+        } catch (err) {
+          console.warn(
+            `[lead-maps-kit] Falha ao processar/rotacionar ${photo.fileName}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+        updated.push(photo);
       }
-      updated.push(photo);
+      return updated;
+    } catch (err) {
+      console.warn(
+        "[lead-maps-kit] Falha no Chromium ao otimizar/rotacionar fotos:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return photos;
+    } finally {
+      if (handle) {
+        await handle.close().catch(() => {});
+      }
     }
-    return updated;
-  } catch {
-    return photos;
-  } finally {
-    if (browser) {
-      await browser.close().catch(() => {});
-    }
-  }
+  });
 }
 
 export interface DownloadAllPlacePhotosOptions {
@@ -3587,119 +4514,6 @@ export function buildPhotosCatalog(
   };
 }
 
-const PNG_CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function pngCrc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = PNG_CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function makePngChunk(type: string, data: Buffer): Buffer {
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, "ascii");
-  const crcInput = Buffer.concat([typeBuf, data]);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(pngCrc32(crcInput), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
-}
-
-function renderDeterministicContactSheetPng(
-  items: DownloadedPhotoInfo[],
-  columns = 4,
-  rows = 4
-): { buffer: Buffer; width: number; height: number } {
-  const cellW = 160;
-  const cellH = 160;
-  const pad = 8;
-  const width = columns * cellW;
-  const height = rows * cellH;
-  const stride = width * 3 + 1;
-  const raw = Buffer.alloc(stride * height);
-
-  // Fundo escuro neutro (#0f172a)
-  for (let y = 0; y < height; y++) {
-    const rowOff = y * stride;
-    raw[rowOff] = 0; // filter None
-    for (let x = 0; x < width; x++) {
-      const p = rowOff + 1 + x * 3;
-      raw[p] = 15;
-      raw[p + 1] = 23;
-      raw[p + 2] = 42;
-    }
-  }
-
-  for (let idx = 0; idx < items.length && idx < columns * rows; idx++) {
-    const item = items[idx];
-    const hash = item.sha256 || computeBufferSha256(item.data);
-    const rVal = 40 + (parseInt(hash.slice(0, 2), 16) % 180);
-    const gVal = 40 + (parseInt(hash.slice(2, 4), 16) % 180);
-    const bVal = 40 + (parseInt(hash.slice(4, 6), 16) % 180);
-
-    const col = idx % columns;
-    const row = Math.floor(idx / columns);
-    const x0 = col * cellW + pad;
-    const y0 = row * cellH + pad;
-    const x1 = (col + 1) * cellW - pad;
-    const y1 = (row + 1) * cellH - pad;
-
-    for (let y = y0; y < y1; y++) {
-      const rowOff = y * stride;
-      const isBorder = y === y0 || y === y1 - 1;
-      const isLabelBand = y >= y1 - 24;
-      for (let x = x0; x < x1; x++) {
-        const p = rowOff + 1 + x * 3;
-        const isSideBorder = x === x0 || x === x1 - 1;
-        if (isBorder || isSideBorder) {
-          raw[p] = 226;
-          raw[p + 1] = 232;
-          raw[p + 2] = 240;
-        } else if (isLabelBand) {
-          raw[p] = 17;
-          raw[p + 1] = 24;
-          raw[p + 2] = 39;
-        } else {
-          raw[p] = rVal;
-          raw[p + 1] = gVal;
-          raw[p + 2] = bVal;
-        }
-      }
-    }
-  }
-
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const compressed = zlib.deflateSync(raw, { level: 6 });
-  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const buffer = Buffer.concat([
-    signature,
-    makePngChunk("IHDR", ihdr),
-    makePngChunk("IDAT", compressed),
-    makePngChunk("IEND", Buffer.alloc(0)),
-  ]);
-  return { buffer, width, height };
-}
-
 function escapeSheetHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -3709,8 +4523,9 @@ function escapeSheetHtml(text: string): string {
 }
 
 /**
- * Gera Contact Sheets 4x4 (no máximo `maxSheets` = 6 para respeitar o teto de 8 imagens do 9Router)
- * para que o OpenCode enxergue visualmente todo o catálogo de fotos sem estourar o limite de imagens.
+ * Gera Contact Sheets 4x4 REAIS via Chromium endurecido (no máximo `maxSheets` = 6).
+ * NUNCA gera contact sheet fake de quadrados coloridos: se o Chromium estiver desabilitado,
+ * indisponível ou falhar, loga aviso claro e retorna `[]` para que o runner anexe fotos individuais reais.
  */
 export async function generateContactSheets(
   photos: DownloadedPhotoInfo[],
@@ -3732,96 +4547,91 @@ export async function generateContactSheets(
     photos.some((p) => hasRecognizableImageMagicBytes(p.data));
   const executablePath = canUseChromium ? findChromeExecutable() : undefined;
 
-  if (executablePath) {
-    const puppeteerCore = await import("puppeteer-core");
-    let browser: Awaited<ReturnType<typeof puppeteerCore.default.launch>> | null = null;
-    try {
-      browser = await puppeteerCore.default.launch({
-        headless: true,
-        executablePath,
-        args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-      });
-      if (browser) {
-        const page = await browser.newPage();
-        await page.setViewport({ width: 1200, height: 1200 });
-        const sheets: ContactSheetInfo[] = [];
-
-        for (let sIdx = 0; sIdx < chunks.length; sIdx++) {
-          const chunk = chunks[sIdx];
-          const cardsHtml = chunk
-            .map((photo) => {
-              const safeSrc = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
-              const dimText =
-                photo.width && photo.height ? `${photo.width}x${photo.height}` : photo.aspectRatio || "auto";
-              const originLabel = escapeSheetHtml(photo.origin || "google_maps");
-              const fileLabel = escapeSheetHtml(photo.fileName);
-              const isLogoCell =
-                photo.origin === "instagram_avatar" ||
-                photo.origin === "whatsapp_profile" ||
-                photo.mimeType === "image/png" ||
-                (typeof photo.aspectRatioNumber === "number" && photo.aspectRatioNumber >= 2.2);
-              const imgStyle = isLogoCell ? ` style="object-fit: contain; background: #18181b;"` : "";
-              return `<div class="cell"><img src="${safeSrc}"${imgStyle} /><div class="meta"><span>${fileLabel}</span><span>${dimText} • ${originLabel}</span></div></div>`;
-            })
-            .join("");
-
-          const html = `<!DOCTYPE html><html><head><meta charset="utf-8" /><style>
-            * { box-sizing: border-box; margin: 0; padding: 0; }
-            body { width: 1200px; height: 1200px; background: #0b1120; font-family: system-ui, sans-serif; padding: 14px; }
-            .grid { display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(4, 1fr); gap: 10px; width: 100%; height: 100%; }
-            .cell { position: relative; background: #1e293b; border: 1px solid #334155; border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
-            .cell img { width: 100%; height: calc(100% - 28px); object-fit: cover; display: block; }
-            .meta { height: 28px; padding: 0 8px; display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #f8fafc; background: #0f172a; }
-          </style></head><body><div class="grid">${cardsHtml}</div></body></html>`;
-
-          await page.setContent(html, { waitUntil: "load" });
-          const shot = (await page.screenshot({ type: "jpeg", quality: 80 })) as Buffer;
-          const numStr = String(sIdx + 1).padStart(2, "0");
-          const fileName = `contact-sheet-${numStr}.jpg`;
-          sheets.push({
-            fileName,
-            relativePath: `contact-sheets/${fileName}`,
-            sheetIndex: sIdx + 1,
-            columns: COLUMNS,
-            rows: ROWS,
-            photoCount: chunk.length,
-            photoFiles: chunk.map((p) => `fotos/${p.fileName}`),
-            width: 1200,
-            height: 1200,
-            mimeType: "image/jpeg",
-            sizeBytes: shot.byteLength,
-            data: shot,
-          });
-        }
-        return sheets;
-      }
-    } catch {
-      // Fallback determinístico em Node puro abaixo
-    } finally {
-      if (browser) {
-        await browser.close().catch(() => {});
-      }
-    }
+  if (!executablePath) {
+    console.warn(
+      "[lead-maps-kit] Contact sheets não geradas (Chromium desabilitado/indisponível ou sem imagens válidas) — retornando [] para fallback com fotos individuais reais."
+    );
+    return [];
   }
 
-  return chunks.map((chunk, sIdx) => {
-    const rendered = renderDeterministicContactSheetPng(chunk, COLUMNS, ROWS);
-    const numStr = String(sIdx + 1).padStart(2, "0");
-    const fileName = `contact-sheet-${numStr}.png`;
-    return {
-      fileName,
-      relativePath: `contact-sheets/${fileName}`,
-      sheetIndex: sIdx + 1,
-      columns: COLUMNS,
-      rows: ROWS,
-      photoCount: chunk.length,
-      photoFiles: chunk.map((p) => `fotos/${p.fileName}`),
-      width: rendered.width,
-      height: rendered.height,
-      mimeType: "image/png",
-      sizeBytes: rendered.buffer.byteLength,
-      data: rendered.buffer,
-    };
+  return withMapsKitBrowserSemaphore(async () => {
+    let handle: HardenedMapsKitChromiumHandle | null = null;
+    try {
+      handle = await launchHardenedMapsKitChromium(executablePath);
+      const page = await handle.browser.newPage();
+      page.setDefaultTimeout(MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS);
+      page.setDefaultNavigationTimeout(MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS);
+      await page.setViewport({ width: 1200, height: 1200 });
+      const sheets: ContactSheetInfo[] = [];
+
+      for (let sIdx = 0; sIdx < chunks.length; sIdx++) {
+        const chunk = chunks[sIdx];
+        const cardsHtml = chunk
+          .map((photo) => {
+            const safeSrc = `data:${photo.mimeType};base64,${photo.data.toString("base64")}`;
+            const dimText =
+              photo.width && photo.height ? `${photo.width}x${photo.height}` : photo.aspectRatio || "auto";
+            const originLabel = escapeSheetHtml(photo.origin || "google_maps");
+            const fileLabel = escapeSheetHtml(photo.fileName);
+            const isLogoCell =
+              photo.origin === "instagram_avatar" ||
+              photo.origin === "whatsapp_profile" ||
+              photo.mimeType === "image/png" ||
+              (typeof photo.aspectRatioNumber === "number" && photo.aspectRatioNumber >= 2.2);
+            const imgStyle = isLogoCell ? ` style="object-fit: contain; background: #18181b;"` : "";
+            return `<div class="cell"><img src="${safeSrc}"${imgStyle} /><div class="meta"><span>${fileLabel}</span><span>${dimText} • ${originLabel}</span></div></div>`;
+          })
+          .join("");
+
+        const html = `<!DOCTYPE html><html><head><meta charset="utf-8" /><style>
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+          body { width: 1200px; height: 1200px; background: #0b1120; font-family: system-ui, sans-serif; padding: 14px; }
+          .grid { display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(4, 1fr); gap: 10px; width: 100%; height: 100%; }
+          .cell { position: relative; background: #1e293b; border: 1px solid #334155; border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
+          .cell img { width: 100%; height: calc(100% - 28px); object-fit: cover; display: block; }
+          .meta { height: 28px; padding: 0 8px; display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #f8fafc; background: #0f172a; }
+        </style></head><body><div class="grid">${cardsHtml}</div></body></html>`;
+
+        await page.setContent(html, {
+          waitUntil: "load",
+          timeout: MAPS_KIT_CHROMIUM_PAGE_TIMEOUT_MS,
+        });
+        await page.evaluate(
+          `Promise.all(Array.from(document.images).map(function(img) {
+            if (img.complete) return Promise.resolve();
+            return new Promise(function(res) { img.onload = res; img.onerror = res; });
+          }))`
+        );
+        const shot = Buffer.from((await page.screenshot({ type: "jpeg", quality: 80 })) as Uint8Array);
+        const numStr = String(sIdx + 1).padStart(2, "0");
+        const fileName = `contact-sheet-${numStr}.jpg`;
+        sheets.push({
+          fileName,
+          relativePath: `contact-sheets/${fileName}`,
+          sheetIndex: sIdx + 1,
+          columns: COLUMNS,
+          rows: ROWS,
+          photoCount: chunk.length,
+          photoFiles: chunk.map((p) => `fotos/${p.fileName}`),
+          width: 1200,
+          height: 1200,
+          mimeType: "image/jpeg",
+          sizeBytes: shot.byteLength,
+          data: shot,
+        });
+      }
+      return sheets;
+    } catch (err) {
+      console.warn(
+        "[lead-maps-kit] Falha ao renderizar contact sheets no Chromium — retornando [] para fallback com fotos individuais reais (sem contact sheet fake):",
+        err instanceof Error ? err.message : String(err)
+      );
+      return [];
+    } finally {
+      if (handle) {
+        await handle.close().catch(() => {});
+      }
+    }
   });
 }
 

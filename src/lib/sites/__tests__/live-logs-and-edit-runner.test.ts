@@ -19,6 +19,8 @@ const hoisted = vi.hoisted(() => ({
   spawnHandler: null as null | ((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
     stdoutChunks?: string[];
     stderrChunks?: string[];
+    chunkDelayMs?: number;
+    hang?: boolean;
     exitCode?: number;
     onSpawn?: (cwd: string) => Promise<void> | void;
   }),
@@ -82,10 +84,13 @@ vi.mock("node:child_process", async (importOriginal) => {
           }
           for (const chunk of plan.stdoutChunks ?? []) {
             emitter.stdout.write(chunk);
-            await new Promise((r) => setTimeout(r, 2));
+            await new Promise((r) => setTimeout(r, plan.chunkDelayMs ?? 2));
           }
           for (const chunk of plan.stderrChunks ?? []) {
             emitter.stderr.write(chunk);
+          }
+          if (plan.hang) {
+            return;
           }
           emitter.stdout.end();
           emitter.stderr.end();
@@ -609,7 +614,8 @@ describe("opencode-runner: formatOpenCodeJsonEvent, chunking e modo edit", () =>
     expect(prompt).toContain("&lt;/operator_edit_request&gt;");
     expect(prompt).toContain("mobile (375px/390px)");
     expect(prompt).toContain("<dom_context>");
-    expect(prompt).toContain("Screenshots atuais da prévia foram anexados");
+    expect(prompt).toContain("PRINTS DO SITE ATUAL");
+    expect(prompt).toContain("anexados diretamente ao prompt");
   });
 
   it("buildOpenCodeRunArgs em modo edit anexa PROMPT.md, DESIGN.md (se existir) e até 2 editScreenshots validados", async () => {
@@ -647,7 +653,7 @@ describe("opencode-runner: formatOpenCodeJsonEvent, chunking e modo edit", () =>
     expect(args).not.toContain("../fora-do-workspace.png");
     expect(args).not.toContain("/etc/secret.png");
     expect(args).toContain("painel-sdr/repair");
-    expect(resolveOpenCodeTimeoutMs("edit")).toBe(240_000);
+    expect(resolveOpenCodeTimeoutMs("edit")).toBe(0);
   });
 
   it("runOpenCodeHeadless recompõe JSON partido entre chunks, drena residual no close e suporta mode='edit' com restore de AGENTS.md e SHA-256", async () => {
@@ -739,6 +745,103 @@ describe("opencode-runner: formatOpenCodeJsonEvent, chunking e modo edit", () =>
     });
     expect(unchangedRes.success).toBe(false);
     expect(unchangedRes.error).toContain("sem alterar o index.html");
+  });
+
+  it("runOpenCodeHeadless: watchdog de inatividade reseta a cada chunk com timeoutMs=0 e mata processo silencioso", async () => {
+    const ws = await mkTmp("watchdog-run-");
+    await fs.writeFile(path.join(ws, "index.html"), "<!doctype html><html><body><h1>OK</h1></body></html>", "utf-8");
+
+    // 1. Processo ativo emitindo 4 chunks espaçados por 35ms (total > 120ms) com inactivityTimeoutMs=80ms NÃO morre
+    hoisted.spawnHandler = () => ({
+      stdoutChunks: [
+        JSON.stringify({ type: "step_start" }) + "\n",
+        JSON.stringify({ type: "step_start" }) + "\n",
+        JSON.stringify({ type: "step_start" }) + "\n",
+        JSON.stringify({ type: "text", part: { text: "Concluído sem timeout de relógio." } }) + "\n",
+      ],
+      chunkDelayMs: 35,
+      exitCode: 0,
+    });
+
+    const aliveRes = await runOpenCodeHeadless({
+      workspaceDir: ws,
+      mode: "build",
+      timeoutMs: 0,
+      inactivityTimeoutMs: 80,
+    });
+    expect(aliveRes.success).toBe(true);
+    expect(aliveRes.finalText).toContain("Concluído sem timeout de relógio.");
+
+    // 2. Processo 100% silencioso morre pelo watchdog com erro contendo "timeout"
+    hoisted.spawnHandler = () => ({
+      hang: true,
+    });
+    const hungRes = await runOpenCodeHeadless({
+      workspaceDir: ws,
+      mode: "build",
+      timeoutMs: 0,
+      inactivityTimeoutMs: 50,
+    });
+    expect(hungRes.success).toBe(false);
+    expect(hungRes.error).toMatch(/timeout/i);
+  });
+
+  it("runOpenCodeHeadless mode='review' usa permissão somente-leitura, anexa prints, captura finalText e restaura AGENTS.md/opencode.json", async () => {
+    const ws = await mkTmp("review-run-");
+    const originalAgents = "# AGENTS ORIGINAL";
+    const originalConfig = JSON.stringify({ permission: { write: "allow" } });
+    await fs.writeFile(path.join(ws, "AGENTS.md"), originalAgents, "utf-8");
+    await fs.writeFile(path.join(ws, "opencode.json"), originalConfig, "utf-8");
+    await fs.writeFile(path.join(ws, "index.html"), "<!doctype html><html><body><h1>OK</h1></body></html>", "utf-8");
+    await fs.mkdir(path.join(ws, ".impeccable", "review"), { recursive: true });
+    await fs.writeFile(path.join(ws, ".impeccable", "review", "desktop.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    let agentsDuring = "";
+    let configDuring: { permission?: Record<string, unknown> } = {};
+    let cliArgs: string[] = [];
+
+    hoisted.spawnHandler = (_cmd, args, opts) => {
+      cliArgs = args;
+      return {
+        stdoutChunks: [
+          JSON.stringify({
+            type: "text",
+            part: { text: "disposition: ship\n## evidence\nPrints OK\n## material_fixes\nnone\n## keep\n- Hero" },
+          }) + "\n",
+        ],
+        exitCode: 0,
+        onSpawn: async () => {
+          if (opts.cwd) {
+            agentsDuring = await fs.readFile(path.join(opts.cwd, "AGENTS.md"), "utf-8");
+            configDuring = JSON.parse(await fs.readFile(path.join(opts.cwd, "opencode.json"), "utf-8")) as {
+              permission?: Record<string, unknown>;
+            };
+          }
+        },
+      };
+    };
+
+    const reviewRes = await runOpenCodeHeadless({
+      workspaceDir: ws,
+      mode: "review",
+      leadName: "União Locação",
+      reviewScreenshots: [".impeccable/review/desktop.png"],
+      bridge: {
+        baseUrl: "http://127.0.0.1:3000/api/internal/opencode-ai/v1",
+        token: "ocb1.test.rev",
+        buildModelRef: "openrouter:nvidia/nemotron-3.5-super-vl:free",
+        reviewModelRef: "openrouter:nvidia/nemotron-3.5-super-vl:free",
+      },
+    });
+
+    expect(reviewRes.success).toBe(true);
+    expect(reviewRes.finalText).toContain("disposition: ship");
+    expect(cliArgs).toContain("painel-sdr/review");
+    expect(cliArgs).toContain(".impeccable/review/desktop.png");
+    expect(agentsDuring).toContain("MODO FINISH REVIEWER IMPECCABLE (SOMENTE LEITURA");
+    expect(configDuring.permission?.write).toBe("deny");
+    expect(configDuring.permission?.bash).toBe("deny");
+    expect(await fs.readFile(path.join(ws, "AGENTS.md"), "utf-8")).toBe(originalAgents);
   });
 });
 

@@ -40,10 +40,12 @@ export interface ImpeccableDetectResult {
 export interface ImpeccableDetectOptions {
   /** Força modo fail-closed quando o binário não existe ou falha na execução. */
   strictMode?: boolean;
-  /** Timeout da execução assíncrona em ms (padrão: 15_000). */
+  /** Timeout da execução assíncrona em ms (padrão: 15_000 para arquivo, 25_000 para URL HTTP). */
   timeoutMs?: number;
   /** Override opcional do caminho do binário (útil para testes). */
   binaryPath?: string | null;
+  /** Impede que comentários inline `impeccable-disable*` silenciem regras (padrão: true). */
+  noInlineIgnores?: boolean;
 }
 
 export interface ImpeccableFirstViewportOptions {
@@ -343,17 +345,47 @@ function extractExecFailureOutput(err: unknown): string {
   return (stdout.trim() || stderr.trim() || message.trim() || "").trim();
 }
 
+function quoteWindowsCmdArg(arg: string): string {
+  if (!arg) return '""';
+  // Se já estiver envolto em aspas duplas ou não tiver caracteres especiais de cmd.exe, não precisa mexer
+  if (!/[\s"&|<>^()%!;,=]/.test(arg)) {
+    return arg;
+  }
+  return `"${arg.replace(/"/g, '\\"')}"`;
+}
+
+function normalizeExecArgsForShell(args: string[], useWinShell: boolean): string[] {
+  return useWinShell ? args.map(quoteWindowsCmdArg) : args;
+}
+
+function buildImpeccableSpawnEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PUPPETEER_DANGEROUS_NO_SANDBOX: process.env.PUPPETEER_DANGEROUS_NO_SANDBOX?.trim() || "1",
+  };
+}
+
+function isUnknownNoInlineIgnoresFlagError(rawOutput: string): boolean {
+  return /(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)[^\n]*no-inline-ignores|no-inline-ignores[^\n]*(?:unknown|unrecognized|not supported)/i.test(
+    rawOutput
+  );
+}
+
 /**
  * Executa o detector oficial do Impeccable de forma assíncrona sempre com `--json`.
- * Resultado estritamente de telemetria/diagnóstico: achados estilísticos informam a
- * auto-inspeção e métricas do worker, mas não bloqueiam o build do site.
+ * Aceita tanto caminho de arquivo local quanto URL HTTP local (`http://127.0.0.1:...` em modo browser).
+ * Passa `--no-inline-ignores` por padrão (com fallback caso versão antiga rejeite a flag)
+ * e exporta `PUPPETEER_DANGEROUS_NO_SANDBOX=1` para rodar em container/VPS.
  */
 export async function detectImpeccableAntiPatterns(
-  htmlPath: string,
+  htmlPathOrUrl: string,
   options?: ImpeccableDetectOptions
 ): Promise<ImpeccableDetectResult> {
   const strict = isImpeccableStrictMode(options);
   const bin = options?.binaryPath !== undefined ? options.binaryPath : resolveImpeccableBinary();
+  const isHttpTarget = /^https?:\/\//i.test(htmlPathOrUrl.trim());
+  const timeoutMs = options?.timeoutMs ?? (isHttpTarget ? 25_000 : 15_000);
+  const useNoInlineIgnores = options?.noInlineIgnores !== false;
 
   if (!bin) {
     if (strict) {
@@ -367,7 +399,7 @@ export async function detectImpeccableAntiPatterns(
           {
             rule: "impeccable-binary-missing",
             severity: "error",
-            selector: htmlPath,
+            selector: htmlPathOrUrl,
             message: "Detector binary not found in system (fail-closed).",
             advisory: false,
           },
@@ -388,16 +420,25 @@ export async function detectImpeccableAntiPatterns(
     };
   }
 
-  try {
-    const { stdout } = await execFileAsync(/*turbopackIgnore: true*/ bin, ["detect", "--json", htmlPath], {
+  const runExec = async (withNoInlineIgnores: boolean): Promise<string> => {
+    const rawArgs = withNoInlineIgnores
+      ? ["detect", "--json", "--no-inline-ignores", htmlPathOrUrl]
+      : ["detect", "--json", htmlPathOrUrl];
+    const useWinShell = process.platform === "win32";
+    const args = normalizeExecArgsForShell(rawArgs, useWinShell);
+    const { stdout } = await execFileAsync(/*turbopackIgnore: true*/ bin, args, {
       encoding: "utf-8",
-      shell: process.platform === "win32",
-      timeout: options?.timeoutMs ?? 15_000,
+      shell: useWinShell,
+      timeout: timeoutMs,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
+      env: buildImpeccableSpawnEnv(),
     });
+    return typeof stdout === "string" ? stdout : String(stdout ?? "");
+  };
 
-    const text = typeof stdout === "string" ? stdout : String(stdout ?? "");
+  try {
+    const text = await runExec(useNoInlineIgnores);
     const parsed = parseImpeccableDetectOutput(text);
     return {
       clean: parsed.blockingIssues === 0,
@@ -406,7 +447,24 @@ export async function detectImpeccableAntiPatterns(
       rawOutput: text.trim(),
     };
   } catch (err: unknown) {
-    const rawOutput = extractExecFailureOutput(err);
+    let rawOutput = extractExecFailureOutput(err);
+
+    // Fallback seguro caso versão antiga do binário não suporte `--no-inline-ignores`
+    if (useNoInlineIgnores && isUnknownNoInlineIgnoresFlagError(rawOutput)) {
+      try {
+        const retryText = await runExec(false);
+        const parsedRetry = parseImpeccableDetectOutput(retryText);
+        return {
+          clean: parsedRetry.blockingIssues === 0,
+          ...parsedRetry,
+          diagnosticOnly: true,
+          rawOutput: retryText.trim(),
+        };
+      } catch (retryErr: unknown) {
+        rawOutput = extractExecFailureOutput(retryErr);
+      }
+    }
+
     const parsed = parseImpeccableDetectOutput(rawOutput);
 
     if (parsed.findings.length > 0 || parsed.issuesCount > 0) {
@@ -430,7 +488,7 @@ export async function detectImpeccableAntiPatterns(
           {
             rule: "impeccable-detector-failed",
             severity: "error",
-            selector: htmlPath,
+            selector: htmlPathOrUrl,
             message: msg,
             advisory: false,
           },
@@ -487,8 +545,8 @@ export async function runImpeccableFirstViewport(
       ? htmlPath
       : pathToFileURL(path.resolve(htmlPath)).href;
     const thesisSelector = opts?.thesisSelector?.trim() || "h1";
-    const actionSelector = opts?.actionSelector?.trim() || "a[href], button, [role='button']";
-    const args = [
+    const actionSelector = opts?.actionSelector?.trim() || "a[href],button,[role=button]";
+    const rawArgs = [
       "first-viewport",
       targetUrl,
       "--thesis",
@@ -499,15 +557,18 @@ export async function runImpeccableFirstViewport(
       outDir,
     ];
     if (opts?.viewport?.trim()) {
-      args.push("--viewport", opts.viewport.trim());
+      rawArgs.push("--viewport", opts.viewport.trim());
     }
 
+    const useWinShell = process.platform === "win32";
+    const args = normalizeExecArgsForShell(rawArgs, useWinShell);
     const { stdout, stderr } = await execFileAsync(/*turbopackIgnore: true*/ bin, args, {
       encoding: "utf-8",
-      shell: process.platform === "win32",
+      shell: useWinShell,
       timeout: opts?.timeoutMs ?? 25_000,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
+      env: buildImpeccableSpawnEnv(),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     });
 
@@ -525,9 +586,20 @@ export async function runImpeccableFirstViewport(
       throw err;
     }
     const rawOutput = extractExecFailureOutput(err);
-    const unsupported = /unknown command|not a recognized|unrecognized subcommand|no such command|unknown option/i.test(
+    const unsupported = /unknown command|not a recognized|unrecognized subcommand|no such command|unknown option|unknown argument/i.test(
       rawOutput
     );
+    const entries = await fs.readdir(outDir).catch(() => [] as string[]);
+    if (!unsupported && entries.length > 0) {
+      return {
+        ok: true,
+        supported: true,
+        skipped: false,
+        outDir,
+        files: entries.map((name) => path.join(outDir, name)),
+        rawOutput,
+      };
+    }
     return {
       ok: true,
       supported: !unsupported,
@@ -542,33 +614,71 @@ export async function runImpeccableFirstViewport(
   }
 }
 
+function formatPostcssError(label: string, err: unknown): string {
+  const cssErr =
+    err && typeof err === "object"
+      ? (err as { line?: unknown; column?: unknown; reason?: unknown; message?: unknown })
+      : {};
+  const location = cssErr.line ? ` (linha ${String(cssErr.line)}:${String(cssErr.column ?? 0)})` : "";
+  const reason =
+    typeof cssErr.reason === "string"
+      ? cssErr.reason
+      : typeof cssErr.message === "string"
+        ? cssErr.message
+        : "CSS inválido";
+  return `${label}${location}: ${reason}`;
+}
+
 /**
- * Valida a sintaxe dos blocos `<style>` com o parser real do CSS (postcss).
+ * Valida a sintaxe dos blocos `<style>` (incluindo `<style>` não fechado) e de arquivos CSS externos
+ * com o parser real do CSS (postcss).
  */
-export function validateHtmlCss(html: string): CssValidationResult {
-  const blocks = Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)).map((m) => m[1]);
+export function validateHtmlCss(
+  html: string,
+  extraCssSources?: Array<{ filename: string; content: string }>
+): CssValidationResult {
+  const htmlWithoutScriptsAndComments = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ");
+  const blocks = Array.from(htmlWithoutScriptsAndComments.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)).map(
+    (m) => m[1]
+  );
   const errors: string[] = [];
+
+  // Detecta tag `<style>` aberta sem fechamento `</style>` (navegador engole o resto do documento como CSS!)
+  const remainderAfterClosedStyles = htmlWithoutScriptsAndComments.replace(
+    /<style\b[^>]*>[\s\S]*?<\/style>/gi,
+    " "
+  );
+  if (/<style\b[^>]*>/i.test(remainderAfterClosedStyles)) {
+    errors.push("<style> não fechado (falta </style> no HTML)");
+  }
 
   blocks.forEach((css, index) => {
     try {
       postcss.parse(css);
     } catch (err: unknown) {
-      const cssErr =
-        err && typeof err === "object"
-          ? (err as { line?: unknown; column?: unknown; reason?: unknown; message?: unknown })
-          : {};
-      const location = cssErr.line ? ` (linha ${String(cssErr.line)}:${String(cssErr.column ?? 0)})` : "";
-      const reason =
-        typeof cssErr.reason === "string"
-          ? cssErr.reason
-          : typeof cssErr.message === "string"
-            ? cssErr.message
-            : "CSS inválido";
-      errors.push(`<style> bloco ${index + 1}${location}: ${reason}`);
+      errors.push(formatPostcssError(`<style> bloco ${index + 1}`, err));
     }
   });
 
-  return { valid: errors.length === 0, errors, styleBlocks: blocks.length };
+  const externalCssList = Array.isArray(extraCssSources)
+    ? extraCssSources.filter((src) => src && typeof src.content === "string" && /\.css$/i.test(src.filename))
+    : [];
+
+  for (const extCss of externalCssList) {
+    try {
+      postcss.parse(extCss.content);
+    } catch (err: unknown) {
+      errors.push(formatPostcssError(extCss.filename, err));
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    styleBlocks: blocks.length + externalCssList.length,
+  };
 }
 
 /**

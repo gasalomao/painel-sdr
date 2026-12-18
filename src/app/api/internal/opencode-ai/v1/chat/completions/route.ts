@@ -1,11 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ProviderHttpError } from "@/lib/ai-provider";
 import { isModelCompatibleWithOpenCode } from "@/lib/sites/autonomous-models";
-import { executeOpenCodeBridgeChat } from "@/lib/sites/opencode-bridge";
+import {
+  executeOpenCodeBridgeChat,
+  getBridgeSessionTriedModels,
+  isFreeModelRef,
+  modelRefSupportsVision,
+} from "@/lib/sites/opencode-bridge";
 import { authenticateOpenCodeBridgeHeader } from "@/lib/sites/opencode-bridge-auth";
 
 export const runtime = "nodejs";
-export const maxDuration = 300;
+export const maxDuration = 1800;
 
 type TargetModelResolution =
   | {
@@ -14,6 +19,9 @@ type TargetModelResolution =
       sessionKey?: string;
       allowFreeEmergencyFallback?: boolean;
       taskProfile?: "agent" | "general" | "fast" | "site_builder";
+      requireVision?: boolean;
+      reasoningEffort?: "low" | "medium" | "high";
+      excludeModelRefs?: string[];
     }
   | { ok: false; status: number; message: string };
 
@@ -38,13 +46,33 @@ function resolveTargetModelRef(
 
   if (auth.kind === "bridge_token") {
     let mapped = "";
-    let roleKey: "build" | "repair" | "small";
+    let roleKey: "build" | "repair" | "small" | "review";
+    let sessionKeyOverride: string | undefined;
+    let requireVision = false;
+    let reasoningEffort: "low" | "medium" | "high" | undefined;
+    let excludeModelRefs: string[] | undefined;
+
+    const repairMatch = clean.match(/^(?:painel-sdr\/)?repair(?:-(\d+))?$/i);
     if (clean === "painel-sdr/build" || clean === "build") {
       mapped = auth.payload.models.build;
       roleKey = "build";
-    } else if (clean === "painel-sdr/repair" || clean === "repair") {
+    } else if (repairMatch) {
       mapped = auth.payload.models.repair;
       roleKey = "repair";
+      reasoningEffort = "low";
+      const attemptNum = repairMatch[1] ? Number.parseInt(repairMatch[1], 10) : 1;
+      if (Number.isFinite(attemptNum) && attemptNum >= 2) {
+        sessionKeyOverride = `${auth.payload.jobId}:repair-${attemptNum}`;
+        const tried = getBridgeSessionTriedModels(`${auth.payload.jobId}:repair`);
+        if (tried.length > 0) {
+          excludeModelRefs = tried;
+        }
+      }
+    } else if (clean === "painel-sdr/review" || clean === "review") {
+      mapped = auth.payload.models.review || auth.payload.models.build;
+      roleKey = "review";
+      requireVision = isFreeModelRef(mapped) || modelRefSupportsVision(mapped);
+      reasoningEffort = "low";
     } else if (clean === "painel-sdr/small" || clean === "small") {
       mapped = auth.payload.models.small;
       roleKey = "small";
@@ -67,9 +95,12 @@ function resolveTargetModelRef(
     return {
       ok: true,
       modelRef: mapped,
-      sessionKey: `${auth.payload.jobId}:${roleKey}`,
+      sessionKey: sessionKeyOverride ?? `${auth.payload.jobId}:${roleKey}`,
       allowFreeEmergencyFallback: true,
       taskProfile: roleKey === "small" ? "fast" : "site_builder",
+      ...(requireVision ? { requireVision: true } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(excludeModelRefs ? { excludeModelRefs } : {}),
     };
   }
 
@@ -140,6 +171,9 @@ export async function POST(req: NextRequest): Promise<Response> {
             taskProfile: target.taskProfile,
           }
         : {}),
+      ...(target.requireVision ? { requireVision: true } : {}),
+      ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+      ...(target.excludeModelRefs ? { excludeModelRefs: target.excludeModelRefs } : {}),
     });
 
     if (!result.ok) {

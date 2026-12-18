@@ -7,6 +7,7 @@ import { supabaseAdmin } from "@/lib/supabase_admin";
 import {
   collectFilesForDeploy,
   downloadVercelDeploymentFiles,
+  hasDynamicFotosReference,
   isAllowedDeployRelativePath,
   listVercelDeploymentFiles,
   type VercelApiOptions,
@@ -416,11 +417,52 @@ function buildReadmeContent(leadName?: string, locksStripped = true): string {
 }
 
 /**
- * Normaliza referências absolutas `/fotos/` para `./fotos/` em arquivos HTML/CSS/JS
- * sem alterar URLs externas (`https://.../fotos/`), `./fotos/` ou `../fotos/`.
+ * Normaliza referências absolutas de raiz (`/fotos/`, `/fonts/`, `/assets/`, `/css/`, `/js/`,
+ * `/styles.css`, `/script.js`, etc.) para caminhos relativos (`./...` ou `../...` em subpastas)
+ * em arquivos HTML/CSS/JS sem alterar URLs externas (`https://...`), protocol-relative (`//...`),
+ * `./...` ou `../...`.
  */
-export function normalizeOfflineAssetPaths(content: string): string {
-  return content.replace(/(^|["'`(\s,=:])\/fotos\//g, "$1./fotos/");
+export function normalizeOfflineAssetPaths(content: string, relativeFilePath?: string): string {
+  const cleanRel = String(relativeFilePath || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+  const depth = cleanRel ? Math.max(0, cleanRel.split("/").length - 1) : 0;
+  const prefix = depth > 0 ? "../".repeat(depth) : "./";
+
+  return content.replace(
+    /(^|["'`(\s,=:])\/(?!\/)((?:fotos|fonts|assets|css|js|images|img)\/|[a-z0-9_.-]+\.(?:css|m?js|woff2?|ttf|otf|webmanifest)\b)/gi,
+    `$1${prefix}$2`
+  );
+}
+
+/**
+ * Garante de forma idempotente `<meta name="robots" content="noindex, nofollow">` no `<head>`
+ * do HTML (usado ao restaurar ZIPs offline para edição cirúrgica ou rollback em estágio `preview`).
+ */
+export function ensurePreviewNoIndexMeta(html: string): string {
+  if (!html) return html;
+  const metas = html.match(/<meta\b[^>]*>/gi) || [];
+  const alreadyHasNoIndex = metas.some((tag) => {
+    const isRobots = /\bname\s*=\s*["']robots["']/i.test(tag);
+    const hasNoIndex = /\bcontent\s*=\s*["'][^"']*\bnoindex\b[^"']*["']/i.test(tag);
+    return isRobots && hasNoIndex;
+  });
+  if (alreadyHasNoIndex) {
+    return html;
+  }
+
+  const metaTag = '<meta name="robots" content="noindex, nofollow">';
+  if (/<head\b[^>]*>/i.test(html)) {
+    return html.replace(/<head\b[^>]*>/i, (openHead) => `${openHead}\n  ${metaTag}`);
+  }
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `  ${metaTag}\n</head>`);
+  }
+  if (/<html\b[^>]*>/i.test(html)) {
+    return html.replace(/<html\b[^>]*>/i, (openHtml) => `${openHtml}\n<head>\n  ${metaTag}\n</head>`);
+  }
+  return `${metaTag}\n${html}`;
 }
 
 /**
@@ -520,6 +562,18 @@ export async function buildOfflinePreviewZipFromEntries(
     }
   }
   const referenceCorpus = referenceChunks.join("\n");
+  const referenceCorpusLower = referenceCorpus.toLowerCase();
+  const decodedReferenceCorpusLower = referenceCorpus
+    .replace(/(?:%[0-9a-f]{2})+/gi, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq;
+      }
+    })
+    .toLowerCase();
+  const dynamicFotos = hasDynamicFotosReference(referenceCorpus);
+  let dynamicFotosCount = 0;
 
   const finalEntries: PreviewZipEntryInput[] = [];
   const seenPaths = new Set<string>();
@@ -528,8 +582,21 @@ export async function buildOfflinePreviewZipFromEntries(
     if (seenPaths.has(entry.file)) continue;
     if (entry.file.startsWith("fotos/") && referenceCorpus) {
       const baseName = path.basename(entry.file);
-      if (!referenceCorpus.includes(entry.file) && !referenceCorpus.includes(baseName)) {
-        continue;
+      const lowerRel = entry.file.toLowerCase();
+      const lowerBase = baseName.toLowerCase();
+      const encodedBaseLower = encodeURIComponent(baseName).toLowerCase();
+      const isDirectlyReferenced =
+        referenceCorpusLower.includes(lowerRel) ||
+        referenceCorpusLower.includes(lowerBase) ||
+        decodedReferenceCorpusLower.includes(lowerRel) ||
+        decodedReferenceCorpusLower.includes(lowerBase) ||
+        referenceCorpusLower.includes(encodedBaseLower);
+      if (!isDirectlyReferenced) {
+        if (dynamicFotos && !/^contact[-_]?sheet/i.test(baseName) && dynamicFotosCount < 60) {
+          dynamicFotosCount += 1;
+        } else {
+          continue;
+        }
       }
     }
     seenPaths.add(entry.file);
@@ -537,7 +604,7 @@ export async function buildOfflinePreviewZipFromEntries(
     const ext = path.extname(entry.file).toLowerCase();
     if (OFFLINE_REWRITE_EXTENSIONS.has(ext)) {
       let text = entry.buffer.toString("utf-8");
-      text = normalizeOfflineAssetPaths(text);
+      text = normalizeOfflineAssetPaths(text, entry.file);
       if (ext === ".html" && stripLocks) {
         text = stripHtmlPreviewLocks(text);
       }

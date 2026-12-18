@@ -5,7 +5,9 @@ import * as http from "node:http";
 import * as path from "node:path";
 import postcss from "postcss";
 import {
+  parseImpeccableFinishVerdict,
   runOpenCodeHeadless,
+  type ImpeccableFinishVerdict,
   type OpenCodeRunOptions,
   type OpenCodeRunResult,
   type OpenCodeTokenUsage,
@@ -19,9 +21,11 @@ import {
 } from "./worker-telemetry";
 import {
   detectImpeccableAntiPatterns,
+  isImpeccableStrictMode,
   validateHtmlCss,
   type ImpeccableDetectResult,
 } from "./impeccable-detector";
+import { isAllowedDeployRelativePath } from "./vercel-deployer";
 import {
   auditSingleViewportOnPage,
   buildQaReportFromAudits,
@@ -42,6 +46,7 @@ import {
   type VisionCritiqueResult,
 } from "./qa-inspector";
 import {
+  auditHtmlMotionSignals,
   buildQualityCorrectionPrompt,
   scanHtmlStatic,
   type QualityViolation,
@@ -49,9 +54,9 @@ import {
 
 export { getBrowserMaxConcurrency, withBrowserSemaphore };
 
-export const DEFAULT_LOCAL_QA_MAX_LOOPS = 2;
-export const DEFAULT_LOCAL_BUILD_TIMEOUT_MS = 480_000;
-export const DEFAULT_LOCAL_REPAIR_TIMEOUT_MS = 360_000;
+export const DEFAULT_LOCAL_QA_MAX_LOOPS = 4;
+export const DEFAULT_LOCAL_BUILD_TIMEOUT_MS = 0;
+export const DEFAULT_LOCAL_REPAIR_TIMEOUT_MS = 0;
 
 export interface GenerateSiteOptions {
   /** Bridge interno OpenAI-compatible para o OpenCode CLI. */
@@ -65,20 +70,26 @@ export interface GenerateSiteOptions {
   buildStage?: SiteBuildStage;
   /** Diretrizes aprendidas do tenant (.md 2.0). */
   learnedDesignGuidelines?: string;
+  /** Dados crus do negócio para proteção anti-injection no OpenCode. */
+  businessData?: string;
   /** Folhas de contato explícitas para envio ao OpenCode. */
   contactSheets?: string[];
-  /** Tentativas extras de correção cirúrgica. Default: 2 (env SITE_QA_MAX_LOOPS). */
+  /** Tentativas extras de correção cirúrgica. Default: 4 (env SITE_QA_MAX_LOOPS). */
   maxLoops?: number;
   /** Timeout genérico opcional (sobrescreve build e repair quando informado). */
   timeoutMs?: number;
-  /** Timeout dedicado do build (default: OPENCODE_BUILD_TIMEOUT_MS || 480_000). */
+  /** Timeout dedicado do build (default: OPENCODE_BUILD_TIMEOUT_MS || 0 = sem guilhotina por relógio). */
   buildTimeoutMs?: number;
-  /** Timeout dedicado do repair cirúrgico (default: OPENCODE_REPAIR_TIMEOUT_MS || 360_000). */
+  /** Timeout dedicado do repair cirúrgico (default: OPENCODE_REPAIR_TIMEOUT_MS || 0). */
   repairTimeoutMs?: number;
+  /** Watchdog de inatividade do OpenCode (ms sem saída em stdout/stderr). */
+  inactivityTimeoutMs?: number;
   /** Modelo usado na crítica visual local (Desktop + Mobile). */
   qaModelRef?: string;
   /** Ativa crítica visual local (Desktop + Mobile) 1× antes do deploy. Default: false (opt-in explícito). */
   enableVisionCritique?: boolean;
+  /** Ativa a Sessão 2 nativa do Impeccable Finish Reviewer (olhos frescos sobre Desktop/Mobile). */
+  enableFinishReview?: boolean;
   /** Sessão Chromium customizada (útil para testes). */
   browserSession?: QaBrowserSession;
   /** Sinal de abortamento externo para interromper OpenCode e encerrar o loop imediatamente. */
@@ -116,6 +127,8 @@ export interface GenerateSiteResult {
   hasValidHtml?: boolean;
   /** Mensagem do último repair que falhou ou expirou após o build inicial. */
   lastRepairError?: string;
+  /** Veredito do Finish Reviewer nativo do Impeccable quando habilitado. */
+  finishVerdict?: ImpeccableFinishVerdict;
 }
 
 export type QaBrowserPage = QaPageLike;
@@ -159,39 +172,65 @@ function isPhysicalBlockingViolation(v: QualityViolation): boolean {
     code === "invalid-json-ld-tag" ||
     code === "unloaded-font-preload" ||
     code === "internal-meta-copy-leak" ||
-    code === "detector-low-contrast" ||
-    code === "detector-undersized-ui-text" ||
-    code === "detector-broken-image" ||
+    code === "malformed-details-summary" ||
+    code === "dead-interactive-ui" ||
+    code === "qa-smoke" ||
+    code.startsWith("detector-") ||
     code.endsWith("-broken-images") ||
+    code.endsWith("-broken-asset") ||
     code.endsWith("-horizontal-overflow") ||
     code.endsWith("-stuck-invisible-content") ||
     code.endsWith("-js-runtime-error") ||
+    code.endsWith("-runtime-js-error") ||
     code.endsWith("-clipped-top-element") ||
     code.endsWith("-element-text-overflow") ||
     code.endsWith("-missing-mobile-nav") ||
+    code.endsWith("-missing-mobile-menu") ||
     code.endsWith("-broken-hero-layout") ||
-    code.endsWith("-broken-mobile-drawer")
+    code.endsWith("-broken-mobile-drawer") ||
+    code.endsWith("-missing-hero-or-cta") ||
+    code.endsWith("-qa-browser-failed") ||
+    code.endsWith("-cta-occluded") ||
+    code.endsWith("-header-collision") ||
+    code.endsWith("-collapsed-page-width") ||
+    code.endsWith("-empty-grid-column") ||
+    code.endsWith("-dom-low-contrast") ||
+    code.endsWith("-image-aspect-distortion")
   );
 }
 
 /**
  * Regras estritamente mecânicas/acessibilidade do detector oficial do Impeccable
  * que acionam reparo cirúrgico em-place. Achados estilísticos/estéticos (ex.: dark-glow,
- * kicker-above-heading, hero-eyebrow-chip, overused-font) continuam apenas telemetria.
+ * kicker-above-heading, hero-eyebrow-chip, overused-font) continuam apenas telemetria
+ * (embora descontem pontos na nota honesta do relatório).
  */
 export const OBJECTIVE_DETECTOR_RULES = new Set([
   "low-contrast",
   "undersized-ui-text",
+  "tiny-text",
+  "text-occlusion",
+  "text-overflow",
+  "first-viewport-column-overflow",
+  "content-hidden-at-rest",
+  "script-error",
+  "broken-image",
+]);
+
+const STRICT_DETECTOR_INFRA_RULES = new Set([
+  "impeccable-binary-missing",
+  "impeccable-detector-failed",
 ]);
 
 export function extractObjectiveDetectorViolations(
   detector: ImpeccableDetectResult,
-  audits: ViewportAudit[]
+  _audits: ViewportAudit[],
+  opts?: { strictMode?: boolean }
 ): QualityViolation[] {
   const findings = Array.isArray(detector.findings) ? detector.findings : [];
   if (findings.length === 0) return [];
 
-  const hasBrowserAudits = audits.length > 0;
+  const strict = opts?.strictMode ?? isImpeccableStrictMode();
   const grouped = new Map<string, { count: number; samples: string[] }>();
 
   for (const finding of findings) {
@@ -199,7 +238,7 @@ export function extractObjectiveDetectorViolations(
     const rule = (finding.rule || "").trim().toLowerCase();
     const isPromotedRule =
       OBJECTIVE_DETECTOR_RULES.has(rule) ||
-      (rule === "broken-image" && !hasBrowserAudits);
+      (strict && STRICT_DETECTOR_INFRA_RULES.has(rule));
     if (!isPromotedRule) continue;
 
     const bucket = grouped.get(rule) ?? { count: 0, samples: [] };
@@ -339,9 +378,11 @@ const STATIC_MIME_TYPES: Record<string, string> = {
   ".otf": "font/otf",
 };
 
-function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(raw || "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+function parseNonNegativeIntEnv(raw: string | undefined, fallback: number): number {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 export function resolveLocalQaTimeouts(opts?: {
@@ -352,49 +393,101 @@ export function resolveLocalQaTimeouts(opts?: {
   const buildTimeoutMs =
     opts?.buildTimeoutMs ??
     opts?.timeoutMs ??
-    parsePositiveIntEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, DEFAULT_LOCAL_BUILD_TIMEOUT_MS);
+    parseNonNegativeIntEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, DEFAULT_LOCAL_BUILD_TIMEOUT_MS);
   const repairTimeoutMs =
     opts?.repairTimeoutMs ??
     opts?.timeoutMs ??
-    parsePositiveIntEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, DEFAULT_LOCAL_REPAIR_TIMEOUT_MS);
+    parseNonNegativeIntEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, DEFAULT_LOCAL_REPAIR_TIMEOUT_MS);
   return { buildTimeoutMs, repairTimeoutMs };
 }
 
+function extractViolationInstanceCount(v: QualityViolation): number {
+  const msg = String(v.message || "");
+  const timesMatch = msg.match(/\((\d+)\s*[×x]\)/i);
+  if (timesMatch) {
+    const n = Number.parseInt(timesMatch[1], 10);
+    if (Number.isFinite(n) && n >= 1) return Math.min(50, n);
+  }
+  const leadCountMatch = msg.match(
+    /(?:^|\b(?:desktop|mobile)\]\s*|contém\s+)(\d+)\s+(?:imagem|elemento|container|recurso|cta|grid|form|anti-pattern|bloqueante|seç|erro|ocorrência|instância|card|link|foto)/i
+  );
+  if (leadCountMatch) {
+    const n = Number.parseInt(leadCountMatch[1], 10);
+    if (Number.isFinite(n) && n >= 1) return Math.min(50, n);
+  }
+  const genericCountMatch = msg.match(
+    /(\d+)\s+(?:anti-pattern|bloqueante|imagem\(ns\)|elemento\(s\)|container\(es\)|recurso\(s\)|cta\(s\)|grid\(s\)|foto\(s\))/i
+  );
+  if (genericCountMatch) {
+    const n = Number.parseInt(genericCountMatch[1], 10);
+    if (Number.isFinite(n) && n >= 1) return Math.min(50, n);
+  }
+  return 1;
+}
+
 /**
- * Calcula peso agregado das violações para detectar regressão ou estagnação entre repairs.
+ * Calcula peso agregado das violações escalando pela quantidade de ocorrências/instâncias
+ * para reconhecer progresso real (ex.: corrigir 11 de 12 erros reduz o peso e nunca reverte).
  */
 export function computeViolationWeight(violations: QualityViolation[]): number {
   let total = 0;
   for (const v of violations) {
     const code = v.code || "";
+    const instanceCount = extractViolationInstanceCount(v);
+    let base = 3;
+    let perExtraInstance = 1;
+
     if (code === "css-invalid" || code === "missing-index-html") {
-      total += 50;
+      base = 50;
+      perExtraInstance = 5;
+    } else if (code === "malformed-details-summary") {
+      base = 15;
+      perExtraInstance = 2;
     } else if (
+      code.endsWith("-qa-browser-failed") ||
+      code.endsWith("-missing-hero-or-cta") ||
+      code.endsWith("-cta-occluded") ||
+      code.endsWith("-broken-mobile-drawer") ||
+      code.endsWith("-missing-mobile-menu") ||
+      code.endsWith("-missing-mobile-nav") ||
+      code.endsWith("-header-collision") ||
+      code.endsWith("-collapsed-page-width") ||
+      code.endsWith("-empty-grid-column") ||
       code.endsWith("-js-runtime-error") ||
+      code.endsWith("-runtime-js-error") ||
+      code.endsWith("-broken-asset") ||
+      code === "dead-interactive-ui" ||
+      code === "impeccable-finish-review"
+    ) {
+      base = 12;
+      perExtraInstance = 2;
+    } else if (
       code.endsWith("-stuck-invisible-content") ||
       code.endsWith("-broken-images") ||
-      code.endsWith("-missing-hero-or-cta") ||
       code.endsWith("-horizontal-overflow") ||
       code.endsWith("-clipped-top-element") ||
       code.endsWith("-element-text-overflow") ||
-      code.endsWith("-missing-mobile-nav") ||
       code.endsWith("-broken-hero-layout") ||
-      code.endsWith("-qa-browser-failed")
+      code.endsWith("-dom-low-contrast") ||
+      code.endsWith("-image-aspect-distortion") ||
+      code === "vision-critique" ||
+      code === "detector-impeccable-binary-missing" ||
+      code === "detector-impeccable-detector-failed"
     ) {
-      total += 10;
+      base = 10;
+      perExtraInstance = 2;
     } else if (
-      code === "detector-low-contrast" ||
-      code === "detector-undersized-ui-text" ||
-      code === "detector-broken-image" ||
+      code.startsWith("detector-") ||
       code === "invalid-json-ld-tag" ||
       code === "unloaded-font-preload" ||
-      code === "internal-meta-copy-leak"
+      code === "internal-meta-copy-leak" ||
+      code === "qa-smoke"
     ) {
-      total += 8;
+      base = 8;
+      perExtraInstance = 2;
     } else if (code === "impeccable-detector") {
-      const countMatch = v.message.match(/(\d+)\s+(?:anti-pattern|bloqueante)/i);
-      const count = countMatch ? Math.max(1, Number.parseInt(countMatch[1], 10)) : 1;
-      total += 5 + Math.min(15, count * 2);
+      base = 5;
+      perExtraInstance = 2;
     } else if (
       code === "banned-font" ||
       code === "universal-padding" ||
@@ -407,20 +500,97 @@ export function computeViolationWeight(violations: QualityViolation[]): number {
       code === "missing-reduced-motion" ||
       code === "missing-motion"
     ) {
-      total += 4;
+      base = 4;
+      perExtraInstance = 1;
     } else if (code === "impeccable-skill-not-activated") {
-      total += 2;
-    } else {
-      total += 3;
+      base = 2;
+      perExtraInstance = 0;
     }
+
+    total += base + Math.min(30, Math.max(0, instanceCount - 1) * perExtraInstance);
   }
   return total;
 }
 
 function violationSignature(violations: QualityViolation[]): string {
-  return Array.from(new Set(violations.map((v) => v.code)))
+  return violations
+    .map((v) => {
+      const count = extractViolationInstanceCount(v);
+      const detail = String(v.message || "")
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120);
+      return `${v.code}#${count}:${detail}`;
+    })
     .sort()
     .join("|");
+}
+
+function createDeployFilteredLocalServer(baseDir: string, entryName: string): http.Server {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedEntry = path.resolve(resolvedBase, entryName);
+
+  return http.createServer((req, res) => {
+    res.setHeader("Connection", "close");
+    try {
+      const rawUrl = (req.url || "/").split("?")[0] || "/";
+      const decoded = decodeURIComponent(rawUrl);
+      const rel = decoded === "/" ? entryName : decoded.replace(/^\/+/, "");
+      const candidate = path.resolve(resolvedBase, rel);
+      const insideBase = candidate === resolvedEntry || candidate.startsWith(resolvedBase + path.sep);
+      if (!insideBase) {
+        res.statusCode = 403;
+        res.end("Forbidden");
+        return;
+      }
+      if (!isAllowedDeployRelativePath(rel, { excludeVercelJson: true })) {
+        res.statusCode = 404;
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      const contentType = STATIC_MIME_TYPES[ext];
+      if (!contentType || path.basename(candidate).startsWith(".")) {
+        res.statusCode = 404;
+        res.end("Not found");
+        return;
+      }
+      const data = fsSync.readFileSync(candidate);
+      res.statusCode = 200;
+      res.setHeader("Content-Type", contentType);
+      res.end(data);
+    } catch {
+      res.statusCode = 404;
+      res.end("Not found");
+    }
+  });
+}
+
+async function withDeployFilteredLocalServer<T>(
+  baseDir: string,
+  entryName: string,
+  fn: (baseUrl: string, entryUrl: string) => Promise<T>
+): Promise<T> {
+  const server = createDeployFilteredLocalServer(baseDir, entryName);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  try {
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    if (!port) {
+      throw new Error("Servidor HTTP local não atribuiu porta.");
+    }
+    const baseUrl = `http://127.0.0.1:${port}/`;
+    const entryUrl = `http://127.0.0.1:${port}/${encodeURIComponent(entryName)}`;
+    return await fn(baseUrl, entryUrl);
+  } finally {
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 /**
@@ -481,35 +651,7 @@ export function createQaBrowserSession(
       const baseDir = path.dirname(resolvedEntry);
       const entryName = path.basename(resolvedEntry);
 
-      const server = http.createServer((req, res) => {
-        res.setHeader("Connection", "close");
-        try {
-          const rawUrl = (req.url || "/").split("?")[0] || "/";
-          const decoded = decodeURIComponent(rawUrl);
-          const rel = decoded === "/" ? entryName : decoded.replace(/^\/+/, "");
-          const candidate = path.resolve(baseDir, rel);
-          const insideBase = candidate === resolvedEntry || candidate.startsWith(baseDir + path.sep);
-          if (!insideBase) {
-            res.statusCode = 403;
-            res.end("Forbidden");
-            return;
-          }
-          const ext = path.extname(candidate).toLowerCase();
-          const contentType = STATIC_MIME_TYPES[ext];
-          if (!contentType || path.basename(candidate).startsWith(".")) {
-            res.statusCode = 404;
-            res.end("Not found");
-            return;
-          }
-          const data = fsSync.readFileSync(candidate);
-          res.statusCode = 200;
-          res.setHeader("Content-Type", contentType);
-          res.end(data);
-        } catch {
-          res.statusCode = 404;
-          res.end("Not found");
-        }
-      });
+      const server = createDeployFilteredLocalServer(baseDir, entryName);
 
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
@@ -584,18 +726,33 @@ async function countPhotos(workspaceDir: string): Promise<number> {
 
 async function readExtraStaticSources(workspaceDir: string): Promise<Array<{ filename: string; content: string }>> {
   const results: Array<{ filename: string; content: string }> = [];
-  try {
-    const entries = await fs.readdir(workspaceDir);
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 3 || results.length >= 40) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (!/\.(css|m?js)$/i.test(entry)) continue;
-      const fullPath = path.join(workspaceDir, entry);
+      if (results.length >= 40) break;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, entry.name);
+      const relPath = path.relative(workspaceDir, fullPath).replace(/\\/g, "/");
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        const lower = entry.name.toLowerCase();
+        if (lower === "node_modules" || lower === "contact-sheets" || lower === "fotos") continue;
+        await walk(fullPath, depth + 1);
+        continue;
+      }
+      if (!/\.(css|m?js)$/i.test(entry.name)) continue;
+      if (!isAllowedDeployRelativePath(relPath, { excludeVercelJson: true })) continue;
       const st = await fs.stat(fullPath).catch(() => null);
       if (!st || !st.isFile() || st.size > 512_000) continue;
       const content = await fs.readFile(fullPath, "utf-8").catch(() => null);
       if (content !== null) {
-        results.push({ filename: entry, content });
+        results.push({ filename: relPath, content });
       }
     }
+  };
+  try {
+    await walk(workspaceDir, 0);
   } catch {}
   return results;
 }
@@ -784,19 +941,49 @@ export async function evaluateSiteQuality(
     // BRAND-IDENTITY.json é opcional
   }
 
-  const detector: ImpeccableDetectResult = await detectImpeccableAntiPatterns(htmlPath).catch(
-    (err: unknown): ImpeccableDetectResult => ({
-      clean: true,
-      issuesCount: 0,
-      blockingIssues: 0,
-      advisoryIssues: 0,
-      issues: [],
-      findings: [],
-      rawOutput: err instanceof Error ? err.message : "detector telemetry error",
-    })
-  );
+  const strictDetector = isImpeccableStrictMode();
+  let detector: ImpeccableDetectResult;
+  try {
+    detector = await withDeployFilteredLocalServer(workspaceDir, "index.html", async (baseUrl) =>
+      withBrowserSemaphore(() =>
+        detectImpeccableAntiPatterns(baseUrl, { noInlineIgnores: true })
+      )
+    );
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "detector telemetry error";
+    if (strictDetector) {
+      detector = {
+        clean: false,
+        issuesCount: 1,
+        blockingIssues: 1,
+        advisoryIssues: 0,
+        issues: ["impeccable-detector-failed"],
+        findings: [
+          {
+            rule: "impeccable-detector-failed",
+            severity: "error",
+            selector: htmlPath,
+            message: msg,
+            advisory: false,
+          },
+        ],
+        rawOutput: msg,
+      };
+    } else {
+      detector = {
+        clean: true,
+        issuesCount: 0,
+        blockingIssues: 0,
+        advisoryIssues: 0,
+        issues: [],
+        findings: [],
+        rawOutput: msg,
+      };
+    }
+  }
 
-  const cssValidation = validateHtmlCss(html);
+  const extraCssSources = extraSources.filter((s) => /\.css$/i.test(s.filename));
+  const cssValidation = validateHtmlCss(html, extraCssSources);
   const staticViolations = scanHtmlStatic(html, {
     requirePhotos: photosCount > 0,
     availablePhotosCount: photosCount,
@@ -855,7 +1042,8 @@ function makeAbortedOpenCodeRun(reason?: unknown): OpenCodeRunResult {
 
 function buildLocalReportFromEvaluation(
   evaluation: SiteQualityEvaluation,
-  critique?: VisionCritiqueResult
+  critique?: VisionCritiqueResult,
+  finishVerdict?: ImpeccableFinishVerdict
 ): TripleQAReport {
   const desktop =
     evaluation.audits?.find((a) => a.viewport === "desktop") ?? {
@@ -884,17 +1072,50 @@ function buildLocalReportFromEvaluation(
       keyframes: 0,
     };
 
+  const nonGeometryViolations = evaluation.violations.filter(
+    (v) => !v.code.startsWith("geometry-desktop-") && !v.code.startsWith("geometry-mobile-")
+  );
+  const detectorWeaknesses: string[] = [];
+  if (evaluation.detector && (!evaluation.detector.clean || evaluation.detector.blockingIssues > 0)) {
+    const issueList = evaluation.detector.issues.slice(0, 4).join(", ") || "achados do detector";
+    detectorWeaknesses.push(`[impeccable-detector] ${evaluation.detector.blockingIssues} achado(s): ${issueList}`);
+  }
+  if (evaluation.detector && evaluation.detector.advisoryIssues > 0) {
+    detectorWeaknesses.push(
+      `[impeccable-advisory] ${evaluation.detector.advisoryIssues} aviso(s) editorial(is)`
+    );
+  }
+  const viewportWarnings = [...(desktop.warnings ?? []), ...(mobile.warnings ?? [])];
+
+  const finishPending =
+    Boolean(finishVerdict) &&
+    (finishVerdict?.disposition === "fix" || finishVerdict?.disposition === "rebuild") &&
+    evaluation.violations.some((v) => v.code === "impeccable-finish-review");
+
   const effectiveCritique: VisionCritiqueResult = critique ?? {
-    score: evaluation.violations.length === 0 ? 90 : 0,
+    score: evaluation.violations.length === 0 && !finishPending ? 90 : 0,
     strengths:
-      evaluation.violations.length === 0
-        ? ["Site gerado com Impeccable e aprovado no check físico (HTML/CSS/Desktop/Mobile)."]
+      evaluation.violations.length === 0 && !finishPending
+        ? [
+            ...(finishVerdict?.disposition === "ship"
+              ? ["Finish Reviewer oficial do Impeccable aprovou visual e movimento (`ship`)."]
+              : []),
+            "Site gerado com Impeccable e aprovado no check físico (HTML/CSS/Desktop/Mobile).",
+          ]
         : [],
-    weaknesses: evaluation.violations.map((v) => `[${v.code}] ${v.message}`).slice(0, 5),
+    weaknesses: [
+      ...evaluation.violations.map((v) => `[${v.code}] ${v.message}`),
+      ...detectorWeaknesses,
+      ...viewportWarnings.map((w) => `[warning] ${w}`),
+    ].slice(0, 6),
     summary:
-      evaluation.violations.length === 0
-        ? "Aprovado no check físico (HTML/CSS/Desktop/Mobile) + Impeccable."
-        : "Site reprovado no check físico (HTML/CSS/Desktop/Mobile).",
+      evaluation.violations.length === 0 && !finishPending
+        ? finishVerdict?.disposition === "ship"
+          ? "Aprovado pelo Impeccable Finish Reviewer (ship) e check físico (HTML/CSS/Desktop/Mobile)."
+          : evaluation.detector && !evaluation.detector.clean
+            ? `Aprovado no check físico com ressalvas do detector Impeccable (${evaluation.detector.issues.slice(0, 3).join(", ")}).`
+            : "Aprovado no check físico (HTML/CSS/Desktop/Mobile) + Impeccable."
+        : "Site reprovado no check físico/revisão Impeccable (HTML/CSS/Desktop/Mobile).",
   };
 
   return buildQaReportFromAudits({
@@ -903,6 +1124,9 @@ function buildLocalReportFromEvaluation(
     desktop,
     mobile,
     critique: effectiveCritique,
+    detector: evaluation.detector,
+    extraViolationsCount: nonGeometryViolations.length,
+    warningsCount: viewportWarnings.length,
     browserFailed:
       desktop.violations.some((v) => v.code === "qa-browser-failed") ||
       mobile.violations.some((v) => v.code === "qa-browser-failed"),
@@ -941,10 +1165,77 @@ async function hasValidHtmlOnDisk(htmlPath: string): Promise<boolean> {
   }
 }
 
+async function ensureReviewScreenshotsOnDisk(
+  workspaceDir: string,
+  audits?: ViewportAudit[]
+): Promise<string[]> {
+  const reviewDir = path.join(workspaceDir, ".impeccable", "review");
+  await fs.mkdir(reviewDir, { recursive: true }).catch(() => {});
+
+  const map: Array<{ viewport: "desktop" | "mobile"; filename: string }> = [
+    { viewport: "desktop", filename: "desktop.png" },
+    { viewport: "mobile", filename: "mobile.png" },
+  ];
+
+  const available: string[] = [];
+  for (const item of map) {
+    const targetAbs = path.join(reviewDir, item.filename);
+    const audit = audits?.find((a) => a.viewport === item.viewport);
+    const b64 = audit?.screenshotBase64;
+    if (typeof b64 === "string" && b64.trim()) {
+      const buf = decodeBase64Screenshot(b64);
+      if (buf && buf.byteLength > 0) {
+        await fs.writeFile(targetAbs, buf).catch(() => {});
+      }
+    }
+    try {
+      const st = await fs.stat(targetAbs);
+      if (st.isFile() && st.size > 0) {
+        available.push(`.impeccable/review/${item.filename}`);
+      }
+    } catch {
+      // ignora
+    }
+  }
+  return available;
+}
+
+function buildFinishReviewSensorSummary(evaluation: SiteQualityEvaluation): string {
+  const lines: string[] = [];
+  lines.push(`CSS válido: ${evaluation.cssValid ? "sim" : `não (${(evaluation.cssErrors || []).join("; ")})`}`);
+  lines.push(`Geometria Chromium aprovada: ${evaluation.geometryPassed ? "sim" : "não"}`);
+  if (evaluation.detector) {
+    lines.push(
+      `Impeccable detect: clean=${evaluation.detector.clean}, bloqueantes=${evaluation.detector.blockingIssues}, avisos=${evaluation.detector.advisoryIssues}${evaluation.detector.issues.length > 0 ? ` (${evaluation.detector.issues.slice(0, 6).join(", ")})` : ""}`
+    );
+  }
+  for (const audit of evaluation.audits ?? []) {
+    lines.push(
+      `Viewport ${audit.viewport}: ok=${audit.ok}, overflowHorizontal=${audit.hasHorizontalOverflow}, totalImages=${audit.totalImages}, brokenImages=${audit.brokenImages.length}, keyframes=${audit.keyframes}, violações=[${audit.violations.map((v) => v.code).join(", ") || "nenhuma"}]`
+    );
+  }
+  if (evaluation.violations.length > 0) {
+    lines.push("Violações detectadas:");
+    for (const v of evaluation.violations.slice(0, 12)) {
+      lines.push(`- [${v.code}] ${v.message.slice(0, 220)}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildFinishReviewViolations(verdict: ImpeccableFinishVerdict): QualityViolation[] {
+  const keepNote =
+    verdict.keep.length > 0 ? ` (Preservar sem regressão: ${verdict.keep.slice(0, 3).join("; ")})` : "";
+  return verdict.materialFixes.slice(0, 6).map((fix) => ({
+    code: "impeccable-finish-review",
+    message: `${fix}${keepNote}`,
+  }));
+}
+
 /**
- * Gera o site e, se o gate local reprovar, executa até `maxLoops` (padrão 2) reparos cirúrgicos
- * com proteção anti-regressão/estagnação via snapshot `index.html.prev` + rollback,
- * crítica visual local 1× (Desktop + Mobile, opt-in) antes do deploy e geração pós-aprovação de `DESIGN.md`.
+ * Gera o site e, se o gate local ou Finish Reviewer reprovar, executa até `maxLoops` (padrão 4) reparos cirúrgicos
+ * com proteção anti-regressão/estagnação via snapshot `index.html.prev` + rollback + rotação no bridge,
+ * Finish Reviewer opcional em sessão limpa, crítica visual local opcional e geração pós-aprovação de `DESIGN.md`.
  */
 export async function generateSiteWithAutoCorrection(
   opts: GenerateSiteOptions
@@ -956,6 +1247,7 @@ export async function generateSiteWithAutoCorrection(
   );
   const buildStage = opts.buildStage ?? "preview";
   const shouldRunVision = opts.enableVisionCritique === true;
+  const shouldEnableFinishReview = opts.enableFinishReview === true;
   const requireSkillActivation = opts.requireSkillActivation === true;
   const { buildTimeoutMs, repairTimeoutMs } = resolveLocalQaTimeouts({
     timeoutMs: opts.timeoutMs,
@@ -993,7 +1285,11 @@ export async function generateSiteWithAutoCorrection(
     totalUsage.costUsd = (totalUsage.costUsd ?? 0) + (r.usage.costUsd ?? 0);
   };
 
-  const runOnce = (mode: "build" | "repair", additionalPrompt?: string) =>
+  const runOnce = (
+    mode: "build" | "repair",
+    additionalPrompt?: string,
+    repairAttemptIndex?: number
+  ) =>
     runOpenCodeHeadless({
       workspaceDir: opts.workspaceDir,
       leadName: opts.leadName,
@@ -1001,8 +1297,13 @@ export async function generateSiteWithAutoCorrection(
       mode,
       buildStage,
       learnedDesignGuidelines: opts.learnedDesignGuidelines,
+      businessData: opts.businessData,
       contactSheets: opts.contactSheets,
       timeoutMs: mode === "repair" ? repairTimeoutMs : buildTimeoutMs,
+      ...(opts.inactivityTimeoutMs !== undefined
+        ? { inactivityTimeoutMs: opts.inactivityTimeoutMs }
+        : {}),
+      ...(repairAttemptIndex !== undefined ? { repairAttemptIndex } : {}),
       additionalPrompt,
       bridge: opts.bridge,
       signal: opts.signal,
@@ -1127,7 +1428,7 @@ export async function generateSiteWithAutoCorrection(
       await evaluateSiteQuality(opts.workspaceDir, {
         buildStage,
         browserSession,
-        captureScreenshots: shouldRunVision,
+        captureScreenshots: shouldRunVision || shouldEnableFinishReview,
         signal: opts.signal,
       })
     );
@@ -1135,10 +1436,161 @@ export async function generateSiteWithAutoCorrection(
     evaluation = await maybeEvaluateLocalVision(evaluation);
 
     let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+    let finishVerdict: ImpeccableFinishVerdict | undefined;
+    let initialFinishFixes: string[] = [];
+
+    const runFinishReviewSession = async (
+      currentEval: SiteQualityEvaluation,
+      isVerdictPass: boolean,
+      priorFixes: string[] = []
+    ): Promise<ImpeccableFinishVerdict | null> => {
+      if (!shouldEnableFinishReview || opts.signal?.aborted) return null;
+      const htmlContent = await fs.readFile(htmlPath, "utf-8").catch(() => "");
+      if (!htmlContent.trim()) return null;
+
+      const reviewScreenshots = await ensureReviewScreenshotsOnDisk(
+        opts.workspaceDir,
+        currentEval.audits
+      );
+      const motionSummary = auditHtmlMotionSignals(htmlContent).summary;
+      const sensorSummary = buildFinishReviewSensorSummary(currentEval);
+
+      opts.onLog?.(
+        `[Finish Reviewer] 👁️ Executando ${isVerdictPass ? "Verdict Pass pós-reparo" : "autoavaliação oficial Impeccable com olhos frescos"} (${reviewScreenshots.length} print(s))...`
+      );
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "impeccable",
+        "step",
+        isVerdictPass
+          ? "Finish Reviewer (Verdict Pass): validando correções aplicadas..."
+          : "Finish Reviewer Impeccable: inspecionando prints e motion com olhos frescos..."
+      );
+
+      const reviewRun = await runOpenCodeHeadless({
+        workspaceDir: opts.workspaceDir,
+        leadName: opts.leadName,
+        niche: opts.niche,
+        mode: "review",
+        buildStage,
+        timeoutMs: 0,
+        ...(opts.inactivityTimeoutMs !== undefined
+          ? { inactivityTimeoutMs: opts.inactivityTimeoutMs }
+          : {}),
+        reviewScreenshots,
+        reviewIsVerdictPass: isVerdictPass,
+        reviewSensorSummary: sensorSummary,
+        reviewMotionSummary: motionSummary,
+        reviewPriorFixes: priorFixes,
+        bridge: opts.bridge,
+        signal: opts.signal,
+        onLog: opts.onLog,
+        onStructuredLog: opts.onStructuredLog,
+      });
+      attempts += 1;
+      accumulateUsage(reviewRun);
+
+      // Finish Review é estritamente somente-leitura: garante que nenhum efeito colateral altere index.html.
+      const diskAfterReview = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+      if (htmlContent && diskAfterReview !== htmlContent) {
+        await fs.writeFile(htmlPath, htmlContent, "utf-8").catch(() => {});
+      }
+
+      if (!reviewRun.success) {
+        opts.onLog?.(
+          `[Finish Reviewer] ⚠️ Indisponível (${reviewRun.error || "sem resposta"}) — seguindo com sensores físicos.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "impeccable",
+          "warn",
+          "Finish Reviewer indisponível; seguindo com sensores físicos."
+        );
+        return null;
+      }
+
+      const parsed = parseImpeccableFinishVerdict(reviewRun.finalText || reviewRun.stdout);
+      if (!parsed.parsed || parsed.disposition === "recapture") {
+        opts.onLog?.(
+          `[Finish Reviewer] ⚠️ Parecer inconclusivo (${parsed.disposition}) — seguindo com sensores físicos.`
+        );
+        return null;
+      }
+
+      opts.onLog?.(`[Finish Reviewer] 📋 Veredito: ${parsed.disposition.toUpperCase()} — ${parsed.summary}`);
+      emitGateStructuredLog(
+        opts.onStructuredLog,
+        "impeccable",
+        parsed.disposition === "ship" ? "success" : "warn",
+        `Finish Reviewer: veredito ${parsed.disposition.toUpperCase()} (${parsed.materialFixes.length} ajuste(s)).`
+      );
+      return parsed;
+    };
+
+    const initialReview = await runFinishReviewSession(evaluation, false);
+    if (initialReview) {
+      finishVerdict = initialReview;
+      if (initialReview.disposition === "rebuild" && !opts.signal?.aborted) {
+        opts.onLog?.("[Finish Reviewer] 🔄 Veredito REBUILD — executando reconstrução limpa com direção mais autoral...");
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "impeccable",
+          "warn",
+          "Finish Reviewer solicitou REBUILD por aparência genérica/estrutural; reconstruindo uma vez."
+        );
+        const rebuildNote = [
+          `RECONSTRUÇÃO SOLICITADA PELO FINISH REVIEWER (evite layout genérico):`,
+          ...initialReview.materialFixes.slice(0, 5).map((f) => `- ${f}`),
+          `Aplique fielmente um Visual World marcante, motion autoral (animate.md) e menu mobile 100% funcional.`,
+        ].join("\n");
+        const rebuildRun = await runOnce("build", rebuildNote);
+        attempts += 1;
+        accumulateUsage(rebuildRun);
+        if (rebuildRun.success) {
+          run = rebuildRun;
+          everSkillActivated = everSkillActivated || rebuildRun.skillActivated === true;
+          const rebuiltDiskHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
+          if (rebuiltDiskHtml && (await hasValidHtmlOnDisk(htmlPath))) {
+            bestHtml = rebuiltDiskHtml;
+          }
+        }
+        evaluation = withSkillViolationIfMissing(
+          await evaluateSiteQuality(opts.workspaceDir, {
+            buildStage,
+            browserSession,
+            captureScreenshots: shouldRunVision || shouldEnableFinishReview,
+            signal: opts.signal,
+          })
+        );
+        emitEvaluationStructuredLogs(opts.onStructuredLog, evaluation, "Check pós-rebuild");
+        evaluation = await maybeEvaluateLocalVision(evaluation);
+
+        const reviewAfterRebuild = await runFinishReviewSession(evaluation, false);
+        if (reviewAfterRebuild) {
+          finishVerdict = reviewAfterRebuild;
+          if (reviewAfterRebuild.disposition === "fix" && reviewAfterRebuild.materialFixes.length > 0) {
+            initialFinishFixes = reviewAfterRebuild.materialFixes.slice(0, 6);
+            evaluation = {
+              ...evaluation,
+              violations: mergeViolations(evaluation.violations, buildFinishReviewViolations(reviewAfterRebuild)),
+            };
+          }
+        }
+      } else if (initialReview.disposition === "fix" && initialReview.materialFixes.length > 0) {
+        initialFinishFixes = initialReview.materialFixes.slice(0, 6);
+        evaluation = {
+          ...evaluation,
+          violations: mergeViolations(evaluation.violations, buildFinishReviewViolations(initialReview)),
+        };
+      }
+    }
+
     let bestEvaluation = evaluation;
     let bestWeight = computeViolationWeight(evaluation.violations);
 
     let repairCount = 0;
+    let consecutiveInfraFailures = 0;
+    let stagnationRotations = 0;
     while (evaluation.violations.length > 0 && repairCount < maxLoops) {
       if (opts.signal?.aborted) {
         return {
@@ -1149,6 +1601,7 @@ export async function generateSiteWithAutoCorrection(
           run: makeAbortedOpenCodeRun(opts.signal.reason),
           usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
           ...(visionCritique ? { visionCritique } : {}),
+          ...(finishVerdict ? { finishVerdict } : {}),
           hasValidHtml: await hasValidHtmlOnDisk(htmlPath),
           ...(lastRepairError ? { lastRepairError } : {}),
         };
@@ -1175,7 +1628,8 @@ export async function generateSiteWithAutoCorrection(
       // Nunca forçar nextMode="build" por falso negativo de skillActivated — sempre repair cirúrgico!
       const repairRun = await runOnce(
         "repair",
-        buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops)
+        buildQualityCorrectionPrompt(evaluation.violations, repairCount, maxLoops, prevHtml ?? undefined),
+        repairCount
       );
       run = repairRun;
       accumulateUsage(repairRun);
@@ -1197,6 +1651,7 @@ export async function generateSiteWithAutoCorrection(
         (await hasValidHtmlOnDisk(htmlPath));
 
       if (repairTimedOutWithChangedValidHtml) {
+        consecutiveInfraFailures = 0;
         opts.onLog?.(
           `[Quality Gate] ⏱️ Reparo ${repairCount}/${maxLoops} atingiu timeout, mas index.html foi alterado em disco — avaliando antes de decidir rollback.`
         );
@@ -1208,30 +1663,39 @@ export async function generateSiteWithAutoCorrection(
         );
       } else if (opts.signal?.aborted || !repairRun.success) {
         if (!repairRun.success) {
+          consecutiveInfraFailures += 1;
           lastRepairError = repairRun.error || "Repair do OpenCode falhou ou excedeu timeout.";
           if (bestHtml !== null) {
             await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
             evaluation = bestEvaluation;
             rolledBack = true;
             opts.onLog?.(
-              `[Quality Gate] ↩️ Repair falhou/expirou (${lastRepairError}). Melhor index.html restaurado no disco.`
+              `[Quality Gate] ↩️ Repair ${repairCount}/${maxLoops} falhou (${lastRepairError}). Melhor index.html restaurado.`
             );
             emitGateStructuredLog(
               opts.onStructuredLog,
               "qa",
               "warn",
-              `Reparo falhou/expirou (${lastRepairError}); rollback para melhor snapshot aplicado.`
+              `Reparo ${repairCount}/${maxLoops} falhou (${lastRepairError}); rollback para melhor snapshot aplicado.`
             );
+          }
+          if (!opts.signal?.aborted && repairCount < maxLoops && consecutiveInfraFailures < 2) {
+            opts.onLog?.(
+              `[Quality Gate] 🔀 Rotacionando modelo de reparo para tentativa ${repairCount + 1}/${maxLoops}...`
+            );
+            continue;
           }
         }
         break;
+      } else {
+        consecutiveInfraFailures = 0;
       }
 
       let nextEval = withSkillViolationIfMissing(
         await evaluateSiteQuality(opts.workspaceDir, {
           buildStage,
           browserSession,
-          captureScreenshots: shouldRunVision,
+          captureScreenshots: shouldRunVision || shouldEnableFinishReview,
           signal: opts.signal,
         })
       );
@@ -1240,6 +1704,30 @@ export async function generateSiteWithAutoCorrection(
 
       const nextWeight = computeViolationWeight(nextEval.violations);
       const nextSig = violationSignature(nextEval.violations);
+
+      // Em timeout de repair, só aceita o resultado se passar no gate físico endurecido com 0 violações!
+      if (
+        repairTimedOutWithChangedValidHtml &&
+        (nextEval.violations.length > 0 || !nextEval.cssValid || !nextEval.geometryPassed)
+      ) {
+        lastRepairError =
+          repairRun.error || "Repair atingiu timeout sem zerar as violações físicas do gate.";
+        if (bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+        }
+        evaluation = bestEvaluation;
+        rolledBack = true;
+        opts.onLog?.(
+          `[Quality Gate] ↩️ Reparo expirou com ${nextEval.violations.length} violação(ões) pendente(s) — rascunho parcial descartado e snapshot anterior restaurado.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Reparo expirou sem zerar o gate (${nextEval.violations.length} violação(ões)); rollback aplicado.`
+        );
+        break;
+      }
 
       const isRegression = nextWeight > bestWeight;
       const isStagnation =
@@ -1254,6 +1742,19 @@ export async function generateSiteWithAutoCorrection(
         }
         evaluation = bestEvaluation;
         rolledBack = true;
+        if (isStagnation && stagnationRotations === 0 && repairCount < maxLoops) {
+          stagnationRotations += 1;
+          opts.onLog?.(
+            `[Quality Gate] ↩️ Estagnação no reparo ${repairCount}/${maxLoops} (peso ${prevWeight} → ${nextWeight}). Restaurando snapshot e rotacionando modelo para nova tentativa.`
+          );
+          emitGateStructuredLog(
+            opts.onStructuredLog,
+            "qa",
+            "warn",
+            `Estagnação no reparo ${repairCount}/${maxLoops}; rotacionando modelo.`
+          );
+          continue;
+        }
         opts.onLog?.(
           `[Quality Gate] ↩️ Rollback aplicado (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}). Melhor snapshot restaurado e loop encerrado.`
         );
@@ -1266,11 +1767,62 @@ export async function generateSiteWithAutoCorrection(
         break;
       }
 
+      stagnationRotations = 0;
       evaluation = nextEval;
       if (nextWeight < bestWeight) {
         bestWeight = nextWeight;
         bestEvaluation = nextEval;
         bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+      }
+    }
+
+    // Verdict Pass oficial pós-reparo (somente se Finish Review inicial pediu `fix` e o site zerou os erros físicos)
+    if (
+      shouldEnableFinishReview &&
+      !opts.signal?.aborted &&
+      initialFinishFixes.length > 0 &&
+      evaluation.violations.length === 0 &&
+      evaluation.cssValid &&
+      evaluation.geometryPassed
+    ) {
+      const verdictPass = await runFinishReviewSession(evaluation, true, initialFinishFixes);
+      if (verdictPass) {
+        finishVerdict = verdictPass;
+        if (
+          verdictPass.disposition === "fix" &&
+          verdictPass.materialFixes.length > 0 &&
+          repairCount < maxLoops
+        ) {
+          repairCount += 1;
+          const prevBeforeVerdictFix = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+          const extraFixes = buildFinishReviewViolations(verdictPass);
+          const extraRepairRun = await runOnce(
+            "repair",
+            buildQualityCorrectionPrompt(extraFixes, repairCount, maxLoops, prevBeforeVerdictFix ?? undefined),
+            repairCount
+          );
+          attempts += 1;
+          accumulateUsage(extraRepairRun);
+          if (extraRepairRun.success) {
+            run = extraRepairRun;
+            const postVerdictEval = withSkillViolationIfMissing(
+              await evaluateSiteQuality(opts.workspaceDir, {
+                buildStage,
+                browserSession,
+                captureScreenshots: shouldRunVision,
+                signal: opts.signal,
+              })
+            );
+            if (postVerdictEval.violations.length === 0 && postVerdictEval.cssValid && postVerdictEval.geometryPassed) {
+              evaluation = postVerdictEval;
+              bestEvaluation = postVerdictEval;
+              bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
+            } else if (prevBeforeVerdictFix) {
+              await fs.writeFile(htmlPath, prevBeforeVerdictFix, "utf-8").catch(() => {});
+              rolledBack = true;
+            }
+          }
+        }
       }
     }
 
@@ -1291,7 +1843,7 @@ export async function generateSiteWithAutoCorrection(
       };
     }
 
-    const passed = evaluation.violations.length === 0;
+    const passed = evaluation.violations.length === 0 && evaluation.cssValid && evaluation.geometryPassed;
     if (passed) {
       await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
         leadName: opts.leadName,
@@ -1318,11 +1870,30 @@ export async function generateSiteWithAutoCorrection(
       );
     }
 
-    const localQaReport = buildLocalReportFromEvaluation(evaluation, visionCritique);
-    const baseEffectiveRun =
-      !run.success && buildRun.success && diskHtmlValid
-        ? buildRun
-        : run;
+    const localQaReport = buildLocalReportFromEvaluation(evaluation, visionCritique, finishVerdict);
+    const shouldKeepBuildRun =
+      !run.success &&
+      diskHtmlValid &&
+      (buildRun.success || (buildTimedOutWithValidHtml && (rolledBack || Boolean(lastRepairError))));
+    const selectedRun = shouldKeepBuildRun ? buildRun : run;
+    const mergedSkillActivated =
+      everSkillActivated || buildRun.skillActivated === true || run.skillActivated === true;
+    const mergedUsage =
+      totalUsage.totalTokens > 0
+        ? {
+            promptTokens: totalUsage.promptTokens,
+            completionTokens: totalUsage.completionTokens,
+            totalTokens: totalUsage.totalTokens,
+            ...(totalUsage.cachedTokens ? { cachedTokens: totalUsage.cachedTokens } : {}),
+            ...(totalUsage.costUsd ? { costUsd: totalUsage.costUsd } : {}),
+          }
+        : selectedRun.usage ?? buildRun.usage;
+    const baseEffectiveRun: OpenCodeRunResult = {
+      ...selectedRun,
+      ...(mergedSkillActivated ? { skillActivated: true } : {}),
+      ...(mergedUsage ? { usage: mergedUsage } : {}),
+      ...(totalUsage.model && !selectedRun.modelUsed ? { modelUsed: totalUsage.model } : {}),
+    };
     const effectiveRun: OpenCodeRunResult =
       passed && !baseEffectiveRun.success && diskHtmlValid && buildTimedOutWithValidHtml
         ? {
@@ -1343,6 +1914,7 @@ export async function generateSiteWithAutoCorrection(
       run: effectiveRun,
       usage: totalUsage.totalTokens > 0 ? totalUsage : undefined,
       ...(visionCritique ? { visionCritique } : {}),
+      ...(finishVerdict ? { finishVerdict } : {}),
       localQaReport,
       ...(rolledBack ? { rolledBack } : {}),
       hasValidHtml: diskHtmlValid,
@@ -1376,10 +1948,10 @@ export interface CorrectSiteQualityOptions {
 }
 
 /**
- * Códigos operacionais/transitórios (smoke HTTP, falha de provider/OpenCode, repair abortado) não descrevem
- * defeitos no HTML; repassá-los ao reparo dispararia um OpenCode repair inútil (até 360s) em HTML limpo.
+ * Códigos estritamente operacionais/transitórios (falha de provider/OpenCode, repair abortado) não descrevem
+ * defeitos no HTML. `[qa-smoke]` NÃO é descartado para que falhas de smoke pós-deploy acionem reparo real.
  */
-const NON_HTML_DEFECT_CODES = new Set(["qa-smoke", "opencode", "repair-failed"]);
+const NON_HTML_DEFECT_CODES = new Set(["opencode", "repair-failed"]);
 
 function normalizeExternalDefects(defects?: Array<string | QualityViolation>): QualityViolation[] {
   if (!Array.isArray(defects) || defects.length === 0) return [];
@@ -1473,6 +2045,42 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
   let rolledBack = false;
   let lastRepairError: string | undefined;
 
+  const maybeEvaluateCorrectVision = async (
+    evalResult: SiteQualityEvaluation,
+    currentViolations: QualityViolation[]
+  ): Promise<QualityViolation[]> => {
+    if (!shouldRunVision || currentViolations.length > 0 || opts.signal?.aborted) {
+      return currentViolations;
+    }
+    const desktopShot = evalResult.audits?.find((a) => a.viewport === "desktop")?.screenshotBase64;
+    const mobileShot = evalResult.audits?.find((a) => a.viewport === "mobile")?.screenshotBase64;
+    if (!desktopShot && !mobileShot) return currentViolations;
+
+    opts.onLog?.("[Quality Gate] 👁️ Executando crítica visual local na correção (Desktop + Mobile)...");
+    const critique = await critiqueWithVision({
+      desktopScreenshotBase64: desktopShot,
+      mobileScreenshotBase64: mobileShot,
+      leadName: opts.leadName,
+      niche: opts.niche,
+      qaModelRef: opts.qaModelRef,
+      signal: opts.signal,
+    });
+    visionCritique = critique;
+
+    if (critique.infraDegraded) {
+      opts.onLog?.(
+        `[Quality Gate] ⚠️ Vision API degradada por infraestrutura (${critique.infraError || "429/503/timeout"}) — seguindo sem disparar reparo cego.`
+      );
+      return currentViolations;
+    }
+
+    if (critique.score < 75) {
+      return [...currentViolations, buildVisionViolation(critique)];
+    }
+
+    return currentViolations;
+  };
+
   try {
     let evaluation = await evaluateSiteQuality(opts.workspaceDir, {
       buildStage,
@@ -1482,6 +2090,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
     });
     emitEvaluationStructuredLogs(opts.onStructuredLog, evaluation, "Check pré-correção");
     let activeViolations = mergeViolations(evaluation.violations, externalDefects);
+    activeViolations = await maybeEvaluateCorrectVision(evaluation, activeViolations);
 
     let bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => null);
     let bestViolations = activeViolations;
@@ -1490,6 +2099,8 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
 
     let attempts = 0;
     let run: OpenCodeRunResult | undefined;
+    let consecutiveInfraFailures = 0;
+    let stagnationRotations = 0;
 
     while (activeViolations.length > 0 && attempts < maxLoops) {
       if (opts.signal?.aborted) break;
@@ -1512,13 +2123,19 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         `Iniciando reparo cirúrgico ${attempts}/${maxLoops} (${activeViolations.length} violação(ões), peso ${prevWeight}).`
       );
 
-      const repairPrompt = buildQualityCorrectionPrompt(activeViolations, attempts, maxLoops);
+      const repairPrompt = buildQualityCorrectionPrompt(
+        activeViolations,
+        attempts,
+        maxLoops,
+        prevHtml ?? undefined
+      );
 
-      run = await runOpenCodeHeadless({
+      const runResult = await runOpenCodeHeadless({
         workspaceDir: opts.workspaceDir,
         leadName: opts.leadName,
         niche: opts.niche,
         mode: "repair",
+        repairAttemptIndex: attempts,
         buildStage,
         timeoutMs: repairTimeoutMs,
         additionalPrompt: repairPrompt,
@@ -1527,6 +2144,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         onLog: opts.onLog,
         onStructuredLog: opts.onStructuredLog,
       });
+      run = runResult ?? createZeroOpenCodeRun("OpenCode repair não retornou resultado.");
 
       if (run.modelUsed && !totalUsage.model) totalUsage.model = run.modelUsed;
       if (run.usage) {
@@ -1547,6 +2165,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         (await hasValidHtmlOnDisk(htmlPath));
 
       if (repairTimedOutWithChangedValidHtml) {
+        consecutiveInfraFailures = 0;
         opts.onLog?.(
           `[Quality Gate] ⏱️ Correção ${attempts}/${maxLoops} atingiu timeout, mas index.html foi alterado em disco — avaliando antes de decidir rollback.`
         );
@@ -1558,6 +2177,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         );
       } else if (opts.signal?.aborted || !run.success) {
         if (!run.success) {
+          consecutiveInfraFailures += 1;
           lastRepairError = run.error || "Repair do OpenCode falhou ou excedeu timeout.";
           if (bestHtml !== null) {
             await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
@@ -1568,11 +2188,19 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
               opts.onStructuredLog,
               "qa",
               "warn",
-              `Reparo falhou/expirou (${lastRepairError}); rollback aplicado.`
+              `Reparo ${attempts}/${maxLoops} falhou (${lastRepairError}); rollback aplicado.`
             );
+          }
+          if (!opts.signal?.aborted && attempts < maxLoops && consecutiveInfraFailures < 2) {
+            opts.onLog?.(
+              `[Quality Gate] 🔀 Rotacionando modelo de correção para tentativa ${attempts + 1}/${maxLoops}...`
+            );
+            continue;
           }
         }
         break;
+      } else {
+        consecutiveInfraFailures = 0;
       }
 
       const nextEval = await evaluateSiteQuality(opts.workspaceDir, {
@@ -1582,9 +2210,33 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         signal: opts.signal,
       });
       emitEvaluationStructuredLogs(opts.onStructuredLog, nextEval, `Pós-correção ${attempts}`);
-      const nextViolations = nextEval.violations;
+      const nextViolations = await maybeEvaluateCorrectVision(nextEval, nextEval.violations);
       const nextWeight = computeViolationWeight(nextViolations);
       const nextSig = violationSignature(nextViolations);
+
+      if (
+        repairTimedOutWithChangedValidHtml &&
+        (nextViolations.length > 0 || !nextEval.cssValid || !nextEval.geometryPassed)
+      ) {
+        lastRepairError =
+          run.error || "Correção atingiu timeout sem zerar as violações físicas do gate.";
+        if (bestHtml !== null) {
+          await fs.writeFile(htmlPath, bestHtml, "utf-8").catch(() => {});
+        }
+        evaluation = bestEvaluation;
+        activeViolations = bestViolations;
+        rolledBack = true;
+        opts.onLog?.(
+          `[Quality Gate] ↩️ Correção expirou com ${nextViolations.length} violação(ões) pendente(s) — rascunho parcial descartado e snapshot restaurado.`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "qa",
+          "warn",
+          `Correção expirou sem zerar o gate (${nextViolations.length} violação(ões)); rollback aplicado.`
+        );
+        break;
+      }
 
       const isRegression = nextWeight > bestWeight;
       const isStagnation =
@@ -1600,6 +2252,19 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         evaluation = bestEvaluation;
         activeViolations = bestViolations;
         rolledBack = true;
+        if (isStagnation && stagnationRotations === 0 && attempts < maxLoops) {
+          stagnationRotations += 1;
+          opts.onLog?.(
+            `[Quality Gate] ↩️ Estagnação na correção ${attempts}/${maxLoops} (peso ${prevWeight} → ${nextWeight}). Rotacionando modelo para nova tentativa.`
+          );
+          emitGateStructuredLog(
+            opts.onStructuredLog,
+            "qa",
+            "warn",
+            `Estagnação na correção ${attempts}/${maxLoops}; rotacionando modelo.`
+          );
+          continue;
+        }
         opts.onLog?.(
           `[Quality Gate] ↩️ Rollback na correção (${isRegression ? "regressão" : "estagnação"}: peso ${prevWeight} → ${nextWeight}).`
         );
@@ -1612,6 +2277,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         break;
       }
 
+      stagnationRotations = 0;
       evaluation = nextEval;
       activeViolations = nextViolations;
       if (nextWeight < bestWeight) {
@@ -1619,24 +2285,6 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         bestEvaluation = nextEval;
         bestViolations = nextViolations;
         bestHtml = await fs.readFile(htmlPath, "utf-8").catch(() => bestHtml);
-      }
-    }
-
-    if (!opts.signal?.aborted && activeViolations.length === 0 && shouldRunVision) {
-      const desktopShot = evaluation.audits?.find((a) => a.viewport === "desktop")?.screenshotBase64;
-      const mobileShot = evaluation.audits?.find((a) => a.viewport === "mobile")?.screenshotBase64;
-      if (desktopShot || mobileShot) {
-        visionCritique = await critiqueWithVision({
-          desktopScreenshotBase64: desktopShot,
-          mobileScreenshotBase64: mobileShot,
-          leadName: opts.leadName,
-          niche: opts.niche,
-          qaModelRef: opts.qaModelRef,
-          signal: opts.signal,
-        });
-        if (!visionCritique.infraDegraded && visionCritique.score < 75) {
-          activeViolations = [buildVisionViolation(visionCritique)];
-        }
       }
     }
 
@@ -1657,7 +2305,7 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
       };
     }
 
-    const passed = activeViolations.length === 0;
+    const passed = activeViolations.length === 0 && evaluation.cssValid && evaluation.geometryPassed;
     if (passed) {
       await writeApprovedDesignMdIfMissing(opts.workspaceDir, {
         leadName: opts.leadName,

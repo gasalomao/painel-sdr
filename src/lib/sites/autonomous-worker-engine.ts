@@ -32,6 +32,7 @@ import {
   type ResolvedAutonomousModels,
 } from "./autonomous-models";
 import {
+  ensurePreviewNoIndexMeta,
   isSafeTenantArchivePath,
   PREVIEW_ZIP_BUCKET,
   prunePreviewVersionArchives,
@@ -64,7 +65,11 @@ import type {
   OpenCodeBridgeSessionSummary,
   OpenCodeBridgeSwitchEvent,
 } from "./opencode-bridge";
-import { isModelLevelFatalError, recordSiteBuilderOutcome } from "@/lib/ai-smart-free-router";
+import {
+  AUTO_FREE_MODEL_REF,
+  isModelLevelFatalError,
+  recordSiteBuilderOutcome,
+} from "@/lib/ai-smart-free-router";
 import { getCachedOpenRouterModels } from "@/lib/openrouter-model-discovery";
 import { getCachedNvidiaModels } from "@/lib/nvidia-model-discovery";
 import {
@@ -107,7 +112,7 @@ function safeSubscribeBridgeSwitch(
   } catch {
     // Compatível com mocks parciais em testes unitários
   }
-  return () => {};
+  return () => { };
 }
 import { renderTemplate } from "@/lib/template-vars";
 import { DEFAULT_SITE_PREVIEW_PING_MESSAGE } from "./agreement-detector";
@@ -154,15 +159,17 @@ function isInstagramJidSafe(jid: string | null | undefined): boolean {
   return /^(?:ig:\d{5,30}|ig-pending:[a-z0-9._]{1,30})$/i.test(String(jid).trim());
 }
 
-function parsePositiveTimeoutEnv(raw: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(raw || "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+function parseNonNegativeTimeoutEnv(raw: string | undefined, fallback: number): number {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function resolveWorkerOpenCodeTimeouts(): { buildTimeoutMs: number; repairTimeoutMs: number } {
   return {
-    buildTimeoutMs: parsePositiveTimeoutEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, 480_000),
-    repairTimeoutMs: parsePositiveTimeoutEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, 360_000),
+    buildTimeoutMs: parseNonNegativeTimeoutEnv(process.env.OPENCODE_BUILD_TIMEOUT_MS, 0),
+    repairTimeoutMs: parseNonNegativeTimeoutEnv(process.env.OPENCODE_REPAIR_TIMEOUT_MS, 0),
   };
 }
 
@@ -171,6 +178,107 @@ function formatDefectsList(violations: Array<{ code?: string; message?: string }
     .slice(0, 10)
     .map((v) => `[${v.code || "defect"}] ${String(v.message || "").trim()}`.trim())
     .filter(Boolean);
+}
+
+export const REPAIR_CODE_ARTIFACT_FILES = [
+  "index.html",
+  "styles.css",
+  "tokens.css",
+  "script.js",
+  "main.js",
+  "DESIGN.md",
+] as const;
+
+const REBUILD_CLEANUP_CODE_FILES = [
+  ...REPAIR_CODE_ARTIFACT_FILES,
+  "index.html.prev",
+] as const;
+
+const MAX_PROMPT_BUSINESS_DATA_CHARS = 16_000;
+
+/**
+ * Garante de forma idempotente `<meta name="robots" content="noindex, nofollow">`
+ * no `index.html` de um workspace restaurado de ZIP (cujos locks de prévia foram removidos).
+ */
+export async function ensureWorkspacePreviewNoIndex(workspaceDir: string): Promise<boolean> {
+  const indexPath = path.join(workspaceDir, "index.html");
+  const rawHtml = await fs.readFile(indexPath, "utf-8").catch(() => null);
+  if (!rawHtml) return false;
+  const nextHtml = ensurePreviewNoIndexMeta(rawHtml);
+  if (nextHtml !== rawHtml) {
+    await fs.writeFile(indexPath, nextHtml, "utf-8");
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Restaura SOMENTE artefatos de código do backup local (`backupDir`) para um workspace
+ * recém-provisionado, sem jamais sobrescrever `fotos/`, `BRAND-IDENTITY.json`,
+ * `FOTOS-CATALOGO.json`, `PRODUCT.md`, `INFORMACOES-DO-NEGOCIO.txt` nem `AGENTS.md`.
+ */
+export async function restoreCodeArtifactsFromBackupDir(
+  backupDir: string,
+  targetWorkspaceDir: string
+): Promise<{ restored: boolean; copiedFiles: string[] }> {
+  const backupIndex = path.join(backupDir, "index.html");
+  const indexStat = await fs.lstat(backupIndex).catch(() => null);
+  if (!indexStat || !indexStat.isFile() || indexStat.size <= 200) {
+    return { restored: false, copiedFiles: [] };
+  }
+  const indexHtml = await fs.readFile(backupIndex, "utf-8").catch(() => "");
+  if (!/<\/(?:html|body)\s*>/i.test(indexHtml)) {
+    return { restored: false, copiedFiles: [] };
+  }
+
+  const copiedFiles: string[] = [];
+  for (const fileName of REPAIR_CODE_ARTIFACT_FILES) {
+    const src = path.join(backupDir, fileName);
+    const stat = await fs.lstat(src).catch(() => null);
+    if (!stat || !stat.isFile()) continue;
+    await fs.copyFile(src, path.join(targetWorkspaceDir, fileName));
+    copiedFiles.push(fileName);
+  }
+
+  return {
+    restored: copiedFiles.includes("index.html"),
+    copiedFiles,
+  };
+}
+
+async function removeRestoredCodeArtifacts(workspaceDir: string): Promise<void> {
+  for (const fileName of REBUILD_CLEANUP_CODE_FILES) {
+    await fs.rm(path.join(workspaceDir, fileName), { force: true }).catch(() => { });
+  }
+}
+
+async function readWorkspaceBusinessData(workspace: {
+  workspaceDir: string;
+  txtPath?: string;
+}): Promise<string | undefined> {
+  const candidates = [
+    workspace.txtPath,
+    path.join(workspace.workspaceDir, "INFORMACOES-DO-NEGOCIO.txt"),
+  ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+
+  const seen = new Set<string>();
+  for (const filePath of candidates) {
+    const resolved = path.resolve(filePath);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    try {
+      const raw = await fs.readFile(resolved, "utf-8");
+      const trimmed = raw.trim();
+      if (trimmed) {
+        return trimmed.length > MAX_PROMPT_BUSINESS_DATA_CHARS
+          ? `${trimmed.slice(0, MAX_PROMPT_BUSINESS_DATA_CHARS)}\n[... truncado; consulte INFORMACOES-DO-NEGOCIO.txt para detalhes completos ...]`
+          : trimmed;
+      }
+    } catch {
+      // tenta próximo candidato
+    }
+  }
+  return undefined;
 }
 
 async function persistRecoverableHtmlSnapshot(params: {
@@ -1091,6 +1199,29 @@ function isVisionCapableEditModelRef(modelRef: string | null | undefined): boole
   return EDIT_VISION_MODEL_RE.test(clean);
 }
 
+/**
+ * Seleciona o primeiro modelo com suporte a visão (`isVisionCapableEditModelRef`)
+ * entre `qaModelRef`, `smallModelRef`, `buildModelRef` (e `repairModelRef`),
+ * evitando enviar detecção de logo/paleta para um modelo `text-only`.
+ */
+export function selectVisionBrandAnalysisModelRef(
+  models: Pick<
+    ResolvedAutonomousModels,
+    "qaModelRef" | "smallModelRef" | "buildModelRef" | "repairModelRef"
+  >
+): string | undefined {
+  const candidates = [
+    models.qaModelRef,
+    models.smallModelRef,
+    models.buildModelRef,
+    models.repairModelRef,
+  ]
+    .map((m) => (typeof m === "string" ? m.trim() : ""))
+    .filter(Boolean);
+
+  return candidates.find((ref) => isVisionCapableEditModelRef(ref));
+}
+
 function stageToLiveLogSource(stage: PreviewStageKey): PreviewLiveLogSource {
   switch (stage) {
     case "maps_photos":
@@ -1167,7 +1298,7 @@ function sanitizeStoredPreviewVersions(
       modelUsed:
         typeof rec.modelUsed === "string" && rec.modelUsed.trim() ? rec.modelUsed.trim() : null,
       ...(typeof rec.command === "string" &&
-      PREVIEW_EDIT_COMMAND_SET.has(rec.command as PreviewEditCommand)
+        PREVIEW_EDIT_COMMAND_SET.has(rec.command as PreviewEditCommand)
         ? { command: rec.command as PreviewEditCommand }
         : {}),
       ...(typeof rec.instruction === "string" && rec.instruction.trim()
@@ -1751,8 +1882,8 @@ export async function processSingleLeadPreview(
   }
   const rawEditRequest =
     prevPreviewJob.edit_request &&
-    typeof prevPreviewJob.edit_request === "object" &&
-    !Array.isArray(prevPreviewJob.edit_request)
+      typeof prevPreviewJob.edit_request === "object" &&
+      !Array.isArray(prevPreviewJob.edit_request)
       ? (prevPreviewJob.edit_request as Record<string, unknown>)
       : null;
   const isEditMode = prevPreviewJob.retry_mode === "edit" && rawEditRequest !== null;
@@ -2063,8 +2194,8 @@ export async function processSingleLeadPreview(
       : null;
   let lastDefects: string[] = Array.isArray(prevPreviewJob.last_defects)
     ? prevPreviewJob.last_defects
-        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
-        .slice(0, 10)
+      .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+      .slice(0, 10)
     : [];
   let snapshotPersistedForWorkspace = false;
   let resolvedBuildModelForHistory: string | null = compatibleOverrideModel || null;
@@ -2139,6 +2270,30 @@ export async function processSingleLeadPreview(
               : `Modelo selecionado pelo Bridge: ${ev.to}`,
         });
       });
+      const hasBridgeHelper = (fnName: string): boolean => {
+        try {
+          return (
+            Object.keys(opencodeBridge).includes(fnName) &&
+            typeof (opencodeBridge as Record<string, unknown>)[fnName] === "function"
+          );
+        } catch {
+          return false;
+        }
+      };
+      const supportsVisionSafe = (ref: string): boolean =>
+        hasBridgeHelper("modelRefSupportsVision")
+          ? opencodeBridge.modelRefSupportsVision(ref)
+          : false;
+      const isFreeModelSafe = (ref: string): boolean =>
+        hasBridgeHelper("isFreeModelRef") ? opencodeBridge.isFreeModelRef(ref) : false;
+      const reviewModelRef = supportsVisionSafe(autonomousModels.qaModelRef)
+        ? autonomousModels.qaModelRef
+        : supportsVisionSafe(autonomousModels.buildModelRef)
+          ? autonomousModels.buildModelRef
+          : isFreeModelSafe(autonomousModels.buildModelRef)
+            ? AUTO_FREE_MODEL_REF
+            : autonomousModels.qaModelRef || autonomousModels.buildModelRef;
+
       bridgeConfig = {
         baseUrl: resolveInternalBridgeBaseUrl(),
         token: signOpenCodeBridgeToken(
@@ -2149,12 +2304,14 @@ export async function processSingleLeadPreview(
               build: autonomousModels.buildModelRef,
               repair: autonomousModels.repairModelRef,
               small: autonomousModels.smallModelRef,
+              review: reviewModelRef,
             },
           },
-          90 * 60_000,
+          120 * 60_000,
         ),
         buildModelRef: autonomousModels.buildModelRef,
         repairModelRef: autonomousModels.repairModelRef,
+        reviewModelRef,
         smallModelRef: autonomousModels.smallModelRef,
         providerLabel: autonomousModels.providerLabel,
       };
@@ -2266,9 +2423,13 @@ export async function processSingleLeadPreview(
       if (!editRestoredOk) {
         throw new Error(
           zipRestored.error ||
-            "Não foi possível restaurar o HTML/ZIP da prévia atual para aplicar a edição."
+          "Não foi possível restaurar o HTML/ZIP da prévia atual para aplicar a edição."
         );
       }
+
+      // ZIPs offline removem `<meta name="robots" content="noindex, nofollow">` via stripHtmlPreviewLocks;
+      // restaura de forma idempotente antes do edit em estágio preview para evitar falso [missing-noindex].
+      await ensureWorkspacePreviewNoIndex(workspaceDir);
 
       await ensureWorkspaceOpencode(workspaceDir);
       await fs.mkdir(path.join(workspaceDir, ".impeccable"), { recursive: true });
@@ -2444,7 +2605,7 @@ export async function processSingleLeadPreview(
 
       const editSummary = activeBridgeJobId
         ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:repair`) ??
-          safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
+        safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
         : null;
       if (editSummary?.activeModelRef) {
         activeBridgeBuildSummary = editSummary;
@@ -2455,8 +2616,19 @@ export async function processSingleLeadPreview(
       if (!editResult.success) {
         throw new Error(
           editResult.error ||
-            editResult.run?.error ||
-            "Edição cirúrgica reprovada ou sem alterações válidas."
+          editResult.run?.error ||
+          "Edição cirúrgica reprovada ou sem alterações válidas."
+        );
+      }
+
+      if (!editResult.localQaReport) {
+        throw new Error("QA local não foi concluído; publicação bloqueada por segurança.");
+      }
+
+      if (!editResult.localQaReport.passed) {
+        const qaIssues = buildQaIssuesSummary(editResult.localQaReport);
+        throw new Error(
+          `Edição cirúrgica reprovada no QA local (deploy bloqueado): ${qaIssues || editResult.error || "reprovado"}`
         );
       }
 
@@ -2492,173 +2664,351 @@ export async function processSingleLeadPreview(
         }
       );
     } else {
-    await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
+      await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
-    // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + marca/logo + WhatsApp + TXT)
-    const brandAnalysisModelRef =
-      autonomousModels.qaModelRef ||
-      autonomousModels.smallModelRef ||
-      autonomousModels.buildModelRef ||
-      undefined;
-    const workspace = await provisionLeadWorkspace({
-      lead,
-      supabaseClient: db,
-      brandAnalysisModelRef,
-      themePreference: requestedThemePreference,
-      extraNote: requestedExtraNote,
-      signal: jobAbortController.signal,
-      onStage: async (stage, status, detail, meta) => {
-        await reportStage(stage, status, detail, meta);
-      },
-    });
-    workspaceDir = workspace.workspaceDir;
-    workspaceBrandSummary = workspace.brandSummary ?? workspaceBrandSummary;
-
-    await ensureRunActive("EXECUTANDO_OPENCODE");
-
-    if (workspace.brandSummary) {
-      await patchLeadBusinessDetails(
-        leadIdKey,
-        policyClientId,
-        (current) => {
-          if (!isCurrentJobRunOwned(current, activeRunId)) return current;
-          return {
-            ...current,
-            preview_brand: workspace.brandSummary,
-          };
+      // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + marca/logo + WhatsApp + TXT)
+      const brandAnalysisModelRef = selectVisionBrandAnalysisModelRef(autonomousModels);
+      const workspace = await provisionLeadWorkspace({
+        lead,
+        supabaseClient: db,
+        brandAnalysisModelRef,
+        themePreference: requestedThemePreference,
+        extraNote: requestedExtraNote,
+        signal: jobAbortController.signal,
+        onStage: async (stage, status, detail, meta) => {
+          await reportStage(stage, status, detail, meta);
         },
-        { supabase: db }
-      ).catch(() => null);
-    }
+      });
+      workspaceDir = workspace.workspaceDir;
+      workspaceBrandSummary = workspace.brandSummary ?? workspaceBrandSummary;
 
-    const brandNote = workspace.brandIdentity
-      ? `logo=${workspace.brandIdentity.logo.found ? `${workspace.brandIdentity.logo.fileName} (${workspace.brandIdentity.logo.treatment})` : "tipográfica"}, paleta=${workspace.brandIdentity.palette.source}/${workspace.brandIdentity.palette.mode} (${workspace.brandIdentity.palette.seedHex})`
-      : "paleta padrão";
-    console.log(`[autonomous-worker] #${leadId} Workspace montado: ${workspace.photosCount} fotos em ${workspace.workspaceDir} | ${brandNote}`);
-    await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) + marca analisada (${brandNote})`, "info", undefined, db);
+      await ensureRunActive("EXECUTANDO_OPENCODE");
 
-    // 3. Executa OpenCode CLI headless com a Skill Impeccable (reaproveitando HTML em retry quando existir)
-    await ensureRunActive("EXECUTANDO_OPENCODE");
-    const execHeartbeat = new Date().toISOString();
-    await reportStage(
-      "opencode",
-      "running",
-      `Gerando site com ${autonomousModels.buildModelRef || "OpenCode"}...`,
-      { model: autonomousModels.buildModelRef || null },
-      {
-        heartbeat_at: execHeartbeat,
-        lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
+      if (workspace.brandSummary) {
+        await patchLeadBusinessDetails(
+          leadIdKey,
+          policyClientId,
+          (current) => {
+            if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            return {
+              ...current,
+              preview_brand: workspace.brandSummary,
+            };
+          },
+          { supabase: db }
+        ).catch(() => null);
       }
-    );
-    const { data: opencodeCasRow } = await db
-      .from("leads_extraidos")
-      .update({ previa_status: "EXECUTANDO_OPENCODE" })
-      .eq("id", leadId)
-      .eq("client_id", policyClientId)
-      .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
-      .select("id")
-      .maybeSingle();
-    if (!opencodeCasRow) {
-      throw new PreviewJobCancelledError("Geração cancelada/substituída antes de EXECUTANDO_OPENCODE.");
-    }
 
-    let reusedHtmlPassed = false;
+      const brandNote = workspace.brandIdentity
+        ? `logo=${workspace.brandIdentity.logo.found ? `${workspace.brandIdentity.logo.fileName} (${workspace.brandIdentity.logo.treatment})` : "tipográfica"}, paleta=${workspace.brandIdentity.palette.source}/${workspace.brandIdentity.palette.mode} (${workspace.brandIdentity.palette.seedHex})`
+        : "paleta padrão";
+      console.log(`[autonomous-worker] #${leadId} Workspace montado: ${workspace.photosCount} fotos em ${workspace.workspaceDir} | ${brandNote}`);
+      await logAutonomousSiteEvent(lead, `[Site IA] 🧠 Briefing pronto: ${workspace.photosCount} foto(s) + marca analisada (${brandNote})`, "info", undefined, db);
 
-    const shouldAttemptInPlaceRepair =
-      prevPreviewJob.has_recoverable_html === true &&
-      prevPreviewJob.force_fresh_build !== true &&
-      (attemptNumber > 1 || prevPreviewJob.retry_mode === "repair");
+      // 3. Executa OpenCode CLI headless com a Skill Impeccable (reaproveitando HTML em retry quando existir)
+      await ensureRunActive("EXECUTANDO_OPENCODE");
+      const execHeartbeat = new Date().toISOString();
+      await reportStage(
+        "opencode",
+        "running",
+        `Gerando site com ${autonomousModels.buildModelRef || "OpenCode"}...`,
+        { model: autonomousModels.buildModelRef || null },
+        {
+          heartbeat_at: execHeartbeat,
+          lease_until: new Date(Date.now() + PREVIEW_JOB_LEASE_MS).toISOString(),
+        }
+      );
+      const { data: opencodeCasRow } = await db
+        .from("leads_extraidos")
+        .update({ previa_status: "EXECUTANDO_OPENCODE" })
+        .eq("id", leadId)
+        .eq("client_id", policyClientId)
+        .in("previa_status", [...IN_FLIGHT_PREVIEW_STATUSES])
+        .select("id")
+        .maybeSingle();
+      if (!opencodeCasRow) {
+        throw new PreviewJobCancelledError("Geração cancelada/substituída antes de EXECUTANDO_OPENCODE.");
+      }
 
-    let restoredSource: "local" | "storage" | null = null;
-    if (shouldAttemptInPlaceRepair) {
-      const backupIndex = path.join(backupDir, "index.html");
-      const hasLocalBackup = await fs
-        .stat(backupIndex)
-        .then((s) => s.isFile() && s.size > 200)
-        .catch(() => false);
+      let reusedHtmlPassed = false;
 
-      if (hasLocalBackup) {
+      const shouldAttemptInPlaceRepair =
+        prevPreviewJob.has_recoverable_html === true &&
+        prevPreviewJob.force_fresh_build !== true &&
+        (attemptNumber > 1 || prevPreviewJob.retry_mode === "repair");
+
+      let restoredSource: "local" | "storage" | null = null;
+      if (shouldAttemptInPlaceRepair) {
         try {
-          await fs.cp(backupDir, workspace.workspaceDir, { recursive: true });
-          restoredSource = "local";
+          const localRestore = await restoreCodeArtifactsFromBackupDir(
+            backupDir,
+            workspace.workspaceDir
+          );
+          if (localRestore.restored) {
+            restoredSource = "local";
+          }
         } catch (localRestoreErr: unknown) {
           console.warn(
-            `[autonomous-worker] #${leadId} Falha ao restaurar backup local; tentando Storage durável:`,
+            `[autonomous-worker] #${leadId} Falha ao restaurar artefatos de código do backup local; tentando Storage durável:`,
             getErrorMessage(localRestoreErr)
           );
         }
-      }
-      if (restoredSource === null) {
-        const restoredFromStorage = await restoreRecoverableHtmlBackup({
-          clientId: policyClientId,
-          leadId: leadIdKey,
-          workspaceDir: workspace.workspaceDir,
-          storagePath: recoverableHtmlPath,
-          supabase: db,
-        });
-        if (restoredFromStorage) {
-          restoredSource = "storage";
+        if (restoredSource === null) {
+          const restoredFromStorage = await restoreRecoverableHtmlBackup({
+            clientId: policyClientId,
+            leadId: leadIdKey,
+            workspaceDir: workspace.workspaceDir,
+            storagePath: recoverableHtmlPath,
+            supabase: db,
+          });
+          if (restoredFromStorage) {
+            restoredSource = "storage";
+          }
+        }
+
+        if (restoredSource === null) {
+          console.warn(
+            `[autonomous-worker] #${leadId} has_recoverable_html=true, mas nem o backup local nem o Storage durável puderam ser restaurados; recriando do zero.`
+          );
+          await logAutonomousSiteEvent(
+            lead,
+            `[Site IA] ⚠️ HTML salvo indisponível (disco local e Storage durável falharam ao restaurar) — recriando o site do zero nesta tentativa.`,
+            "warning",
+            { retryMode: prevPreviewJob.retry_mode ?? null },
+            db
+          );
         }
       }
 
-      if (restoredSource === null) {
-        console.warn(
-          `[autonomous-worker] #${leadId} has_recoverable_html=true, mas nem o backup local nem o Storage durável puderam ser restaurados; recriando do zero.`
+      if (restoredSource !== null) {
+        hasRecoverableHtml = true;
+        console.log(
+          `[autonomous-worker] #${leadId} Restaurando artefatos de código salvos (${restoredSource}) para reparo cirúrgico em-place...`
         );
         await logAutonomousSiteEvent(
           lead,
-          `[Site IA] ⚠️ HTML salvo indisponível (disco local e Storage durável falharam ao restaurar) — recriando o site do zero nesta tentativa.`,
-          "warning",
-          { retryMode: prevPreviewJob.retry_mode ?? null },
+          `[Site IA] 🔧 HTML salvo restaurado (${restoredSource === "local" ? "disco local" : "Storage durável"}) — executando reparo cirúrgico em-place...`,
+          "info",
+          { restoredSource },
           db
         );
-      }
-    }
 
-    if (restoredSource !== null) {
-      hasRecoverableHtml = true;
-      console.log(
-        `[autonomous-worker] #${leadId} Restaurando HTML salvo (${restoredSource}) para reparo cirúrgico em-place...`
-      );
-      await logAutonomousSiteEvent(
-        lead,
-        `[Site IA] 🔧 HTML salvo restaurado (${restoredSource === "local" ? "disco local" : "Storage durável"}) — executando reparo cirúrgico em-place...`,
-        "info",
-        { restoredSource },
-        db
-      );
-
-      const prevLastDefects = Array.isArray(prevPreviewJob.last_defects)
-        ? prevPreviewJob.last_defects
+        const prevLastDefects = Array.isArray(prevPreviewJob.last_defects)
+          ? prevPreviewJob.last_defects
             .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
             .slice(0, 10)
-        : [];
+          : [];
 
-      let repairAttempt: Awaited<ReturnType<typeof correctSiteQuality>>;
-      try {
-        repairAttempt = await correctSiteQuality({
+        let repairAttempt: Awaited<ReturnType<typeof correctSiteQuality>> | null = null;
+        let repairFailureReason: string | null = null;
+        try {
+          repairAttempt = await correctSiteQuality({
+            workspaceDir: workspace.workspaceDir,
+            leadName: nome,
+            niche,
+            ...(prevLastDefects.length > 0 ? { defects: prevLastDefects } : {}),
+            timeoutMs: repairTimeoutMs,
+            qaModelRef: autonomousModels.qaModelRef,
+            enableVisionCritique: externalVisionEnabled,
+            bridge: bridgeConfig,
+            signal: jobAbortController.signal,
+            onLog: (line) => {
+              const trimmed = line.trim();
+              if (trimmed) {
+                console.log(`[opencode-repair-log] #${leadId}:`, trimmed.slice(0, 200));
+              }
+            },
+            onStructuredLog: forwardStructuredLog,
+          });
+        } catch (reuseErr: unknown) {
+          if (reuseErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
+            throw reuseErr;
+          }
+          repairFailureReason = getErrorMessage(reuseErr) || "exceção durante reparo cirúrgico em-place";
+        }
+
+        await ensureRunActive("pós-reparo de backup");
+
+        if (repairAttempt?.usage && repairAttempt.usage.totalTokens > 0) {
+          await logTokenUsage({
+            source: "other",
+            sourceId: String(leadId),
+            sourceLabel: "Autonomous Site Worker",
+            clientId: policyClientId,
+            model:
+              repairAttempt.usage.model ||
+              autonomousModels.repairModelRef ||
+              autonomousModels.buildModelRef,
+            provider: formatAutonomousProviderLabel(
+              repairAttempt.usage.model ||
+              autonomousModels.repairModelRef ||
+              autonomousModels.buildModelRef
+            ),
+            promptTokens: repairAttempt.usage.promptTokens,
+            completionTokens: repairAttempt.usage.completionTokens,
+            totalTokens: repairAttempt.usage.totalTokens,
+            cachedTokens: repairAttempt.usage.cachedTokens,
+            costUsd: repairAttempt.usage.costUsd,
+            metadata: {
+              feature: "autonomous-site-worker",
+              stage: "opencode-in-place-repair",
+              lead_id: leadId,
+              attempts: repairAttempt.attempts || 1,
+            },
+          });
+        }
+
+        const repairQaPassed =
+          Boolean(repairAttempt?.success) &&
+          (!repairAttempt?.localQaReport || repairAttempt.localQaReport.passed);
+
+        if (repairAttempt && repairQaPassed) {
+          const snap = await persistRecoverableHtmlSnapshot({
+            workspaceDir: workspace.workspaceDir,
+            backupDir,
+            clientId: policyClientId,
+            leadId: leadIdKey,
+            supabase: db,
+          });
+          snapshotPersistedForWorkspace = true;
+          if (snap.saved || repairAttempt.hasValidHtml) {
+            hasRecoverableHtml = true;
+            if (snap.storagePath) recoverableHtmlPath = snap.storagePath;
+          }
+
+          opencodeAttempts = repairAttempt.attempts || 1;
+          opencodeDurationMs = repairAttempt.run?.durationMs ?? 0;
+          localQaReport = repairAttempt.localQaReport ?? null;
+          if (localQaReport) {
+            lastQaReport = localQaReport;
+          }
+          reusedHtmlPassed = true;
+          lastDefects = [];
+          if (repairAttempt.detector) {
+            const detector = await Promise.resolve(repairAttempt.detector);
+            detectorClean = detector.clean;
+          }
+        } else {
+          const repairDefects = repairAttempt ? formatDefectsList(repairAttempt.violations) : [];
+          const fallbackSummary =
+            repairFailureReason ||
+            repairDefects.slice(0, 6).join(" | ") ||
+            repairAttempt?.lastRepairError ||
+            repairAttempt?.run?.error ||
+            (repairAttempt?.localQaReport && !repairAttempt.localQaReport.passed
+              ? buildQaIssuesSummary(repairAttempt.localQaReport)
+              : "") ||
+            "reparo não atingiu aprovação";
+
+          console.warn(
+            `[autonomous-worker] #${leadId} Reparo cirúrgico em-place não recuperou o HTML (${fallbackSummary}); removendo artefatos irrecuperáveis e executando rebuild limpo do zero.`
+          );
+          liveLogBuffer.push({
+            source: "pipeline",
+            level: "warn",
+            stage: "opencode",
+            message: `Reparo em-place falhou (${fallbackSummary.slice(0, 160)}); iniciando rebuild limpo do zero.`,
+          });
+          await logAutonomousSiteEvent(
+            lead,
+            `[Site IA] 🔄 Reparo cirúrgico em-place não recuperou o HTML (${fallbackSummary.slice(0, 180)}) — descartando artefatos irrecuperáveis e executando rebuild limpo do zero.`,
+            "warning",
+            { fallbackToRebuild: true, restoredSource },
+            db
+          );
+
+          await removeRestoredCodeArtifacts(workspace.workspaceDir);
+          hasRecoverableHtml = false;
+          recoverableHtmlPath = null;
+          snapshotPersistedForWorkspace = false;
+          localQaReport = null;
+          lastDefects = [];
+          reusedHtmlPassed = false;
+        }
+      }
+
+      if (!reusedHtmlPassed) {
+        await ensureRunActive("geração OpenCode");
+        console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
+        await logAutonomousSiteEvent(
+          lead,
+          `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + Check físico Desktop 1440x900 / Mobile 390x844...`,
+          "info",
+          undefined,
+          db
+        );
+        const businessData = await readWorkspaceBusinessData(workspace);
+        const generation = await generateSiteWithAutoCorrection({
           workspaceDir: workspace.workspaceDir,
           leadName: nome,
           niche,
-          ...(prevLastDefects.length > 0 ? { defects: prevLastDefects } : {}),
-          maxLoops: 2,
-          timeoutMs: repairTimeoutMs,
+          ...(workspace.learnedDesignGuidelines
+            ? { learnedDesignGuidelines: workspace.learnedDesignGuidelines }
+            : {}),
+          ...(Array.isArray(workspace.contactSheets) && workspace.contactSheets.length > 0
+            ? { contactSheets: workspace.contactSheets }
+            : {}),
+          ...(businessData ? { businessData } : {}),
+          buildTimeoutMs,
+          repairTimeoutMs,
           qaModelRef: autonomousModels.qaModelRef,
           enableVisionCritique: externalVisionEnabled,
+          enableFinishReview: process.env.SITE_IMPECCABLE_FINISH_REVIEW !== "false",
           bridge: bridgeConfig,
           signal: jobAbortController.signal,
           onLog: (line) => {
             const trimmed = line.trim();
-            if (trimmed) {
-              console.log(`[opencode-repair-log] #${leadId}:`, trimmed.slice(0, 200));
+            if (
+              trimmed.startsWith("[OpenCode]") ||
+              trimmed.startsWith("[Impeccable Detector]") ||
+              trimmed.startsWith("[CSS Validator]") ||
+              trimmed.startsWith("[Quality Gate]") ||
+              trimmed.includes("anti-pattern") ||
+              trimmed.includes("clean") ||
+              trimmed.includes("error") ||
+              trimmed.includes("Error") ||
+              trimmed.includes("done") ||
+              trimmed.includes("create") ||
+              trimmed.includes("write")
+            ) {
+              console.log(`[opencode-log] #${leadId}:`, trimmed.slice(0, 200));
             }
           },
           onStructuredLog: forwardStructuredLog,
         });
-      } catch (reuseErr: unknown) {
-        if (reuseErr instanceof PreviewJobCancelledError || jobAbortController.signal.aborted) {
-          throw reuseErr;
+        const runResult = generation.run;
+        opencodeAttempts = generation.attempts;
+        opencodeDurationMs = runResult.durationMs;
+        localQaReport = generation.localQaReport ?? null;
+        if (localQaReport) {
+          lastQaReport = localQaReport;
         }
+
+        if (generation.usage && generation.usage.totalTokens > 0) {
+          await logTokenUsage({
+            source: "other",
+            sourceId: String(leadId),
+            sourceLabel: "Autonomous Site Worker",
+            clientId: policyClientId,
+            model: generation.usage.model || autonomousModels.buildModelRef,
+            provider: formatAutonomousProviderLabel(generation.usage.model || autonomousModels.buildModelRef),
+            promptTokens: generation.usage.promptTokens,
+            completionTokens: generation.usage.completionTokens,
+            totalTokens: generation.usage.totalTokens,
+            cachedTokens: generation.usage.cachedTokens,
+            costUsd: generation.usage.costUsd,
+            metadata: {
+              feature: "autonomous-site-worker",
+              stage: "opencode-generation",
+              lead_id: leadId,
+              attempts: generation.attempts,
+            },
+          });
+        }
+
+        await ensureRunActive("validação pós-OpenCode");
+
+        // NUNCA descartar index.html gerado (inclusive quando !runResult.success ou !generation.success)
         const snap = await persistRecoverableHtmlSnapshot({
           workspaceDir: workspace.workspaceDir,
           backupDir,
@@ -2667,277 +3017,146 @@ export async function processSingleLeadPreview(
           supabase: db,
         });
         snapshotPersistedForWorkspace = true;
-        if (snap.saved) {
+        if (snap.saved || generation.hasValidHtml) {
           hasRecoverableHtml = true;
           if (snap.storagePath) recoverableHtmlPath = snap.storagePath;
         }
-        throw reuseErr;
-      }
 
-      await ensureRunActive("pós-reparo de backup");
-
-      const snap = await persistRecoverableHtmlSnapshot({
-        workspaceDir: workspace.workspaceDir,
-        backupDir,
-        clientId: policyClientId,
-        leadId: leadIdKey,
-        supabase: db,
-      });
-      snapshotPersistedForWorkspace = true;
-      if (snap.saved || repairAttempt.hasValidHtml) {
-        hasRecoverableHtml = true;
-        if (snap.storagePath) recoverableHtmlPath = snap.storagePath;
-      }
-
-      opencodeAttempts = repairAttempt.attempts || 1;
-      opencodeDurationMs = repairAttempt.run?.durationMs ?? 0;
-      localQaReport = repairAttempt.localQaReport ?? null;
-      if (localQaReport) {
-        lastQaReport = localQaReport;
-      }
-
-      if (repairAttempt.usage && repairAttempt.usage.totalTokens > 0) {
-        await logTokenUsage({
-          source: "other",
-          sourceId: String(leadId),
-          sourceLabel: "Autonomous Site Worker",
-          clientId: policyClientId,
-          model:
-            repairAttempt.usage.model ||
-            autonomousModels.repairModelRef ||
-            autonomousModels.buildModelRef,
-          provider: formatAutonomousProviderLabel(
-            repairAttempt.usage.model ||
-              autonomousModels.repairModelRef ||
-              autonomousModels.buildModelRef
-          ),
-          promptTokens: repairAttempt.usage.promptTokens,
-          completionTokens: repairAttempt.usage.completionTokens,
-          totalTokens: repairAttempt.usage.totalTokens,
-          cachedTokens: repairAttempt.usage.cachedTokens,
-          costUsd: repairAttempt.usage.costUsd,
-          metadata: {
-            feature: "autonomous-site-worker",
-            stage: "opencode-in-place-repair",
-            lead_id: leadId,
-            attempts: opencodeAttempts,
-          },
-        });
-      }
-
-      if (repairAttempt.success) {
-        reusedHtmlPassed = true;
-        lastDefects = [];
-        if (repairAttempt.detector) {
-          const detector = await Promise.resolve(repairAttempt.detector);
-          detectorClean = detector.clean;
+        if (generation.finishVerdict) {
+          liveLogBuffer.push({
+            source: "impeccable",
+            level: generation.finishVerdict.disposition === "ship" ? "success" : "warn",
+            stage: "qa_audit",
+            message: `Impeccable Finish Reviewer: veredito ${generation.finishVerdict.disposition.toUpperCase()} (${generation.finishVerdict.summary})`,
+          });
         }
-      } else {
-        lastDefects = formatDefectsList(repairAttempt.violations);
-        if (lastDefects.length === 0 && repairAttempt.lastRepairError) {
-          lastDefects = [`[repair-failed] ${repairAttempt.lastRepairError}`];
-        }
-        const summary =
-          lastDefects.slice(0, 8).join(" | ") ||
-          repairAttempt.lastRepairError ||
-          repairAttempt.run?.error ||
-          "reparo não atingiu aprovação";
-        throw new Error(`Reparo cirúrgico em-place reprovou o site: ${summary}`);
-      }
-    }
 
-    if (!reusedHtmlPassed) {
-      await ensureRunActive("geração OpenCode");
-      console.log(`[autonomous-worker] #${leadId} Executando OpenCode CLI headless...`);
-      await logAutonomousSiteEvent(
-        lead,
-        `[Site IA] 💻 Executando OpenCode CLI headless com Skill Impeccable + Check físico Desktop 1440x900 / Mobile 390x844...`,
-        "info",
-        undefined,
-        db
-      );
-      const generation = await generateSiteWithAutoCorrection({
-        workspaceDir: workspace.workspaceDir,
-        leadName: nome,
-        niche,
-        buildTimeoutMs,
-        repairTimeoutMs,
-        qaModelRef: autonomousModels.qaModelRef,
-        enableVisionCritique: externalVisionEnabled,
-        bridge: bridgeConfig,
-        signal: jobAbortController.signal,
-        onLog: (line) => {
-          const trimmed = line.trim();
-          if (
-            trimmed.startsWith("[OpenCode]") ||
-            trimmed.startsWith("[Impeccable Detector]") ||
-            trimmed.startsWith("[CSS Validator]") ||
-            trimmed.startsWith("[Quality Gate]") ||
-            trimmed.includes("anti-pattern") ||
-            trimmed.includes("clean") ||
-            trimmed.includes("error") ||
-            trimmed.includes("Error") ||
-            trimmed.includes("done") ||
-            trimmed.includes("create") ||
-            trimmed.includes("write")
-          ) {
-            console.log(`[opencode-log] #${leadId}:`, trimmed.slice(0, 200));
+        if (!generation.success || !runResult.success) {
+          lastDefects = formatDefectsList(generation.violations);
+          if (lastDefects.length === 0 && (generation.lastRepairError || !runResult.success)) {
+            lastDefects = [
+              `[opencode] ${generation.lastRepairError || runResult.error || "Falha na geração/reparo"}`,
+            ];
           }
-        },
-        onStructuredLog: forwardStructuredLog,
-      });
-      const runResult = generation.run;
-      opencodeAttempts = generation.attempts;
-      opencodeDurationMs = runResult.durationMs;
-      localQaReport = generation.localQaReport ?? null;
-      if (localQaReport) {
-        lastQaReport = localQaReport;
-      }
-
-      if (generation.usage && generation.usage.totalTokens > 0) {
-        await logTokenUsage({
-          source: "other",
-          sourceId: String(leadId),
-          sourceLabel: "Autonomous Site Worker",
-          clientId: policyClientId,
-          model: generation.usage.model || autonomousModels.buildModelRef,
-          provider: formatAutonomousProviderLabel(generation.usage.model || autonomousModels.buildModelRef),
-          promptTokens: generation.usage.promptTokens,
-          completionTokens: generation.usage.completionTokens,
-          totalTokens: generation.usage.totalTokens,
-          cachedTokens: generation.usage.cachedTokens,
-          costUsd: generation.usage.costUsd,
-          metadata: {
-            feature: "autonomous-site-worker",
-            stage: "opencode-generation",
-            lead_id: leadId,
-            attempts: generation.attempts,
-          },
-        });
-      }
-
-      await ensureRunActive("validação pós-OpenCode");
-
-      // NUNCA descartar index.html gerado (inclusive quando !runResult.success ou !generation.success)
-      const snap = await persistRecoverableHtmlSnapshot({
-        workspaceDir: workspace.workspaceDir,
-        backupDir,
-        clientId: policyClientId,
-        leadId: leadIdKey,
-        supabase: db,
-      });
-      snapshotPersistedForWorkspace = true;
-      if (snap.saved || generation.hasValidHtml) {
-        hasRecoverableHtml = true;
-        if (snap.storagePath) recoverableHtmlPath = snap.storagePath;
-      }
-
-      if (!generation.success || !runResult.success) {
-        lastDefects = formatDefectsList(generation.violations);
-        if (lastDefects.length === 0 && (generation.lastRepairError || !runResult.success)) {
-          lastDefects = [
-            `[opencode] ${generation.lastRepairError || runResult.error || "Falha na geração/reparo"}`,
-          ];
+        } else {
+          lastDefects = [];
         }
-      } else {
-        lastDefects = [];
-      }
 
-      const buildSummary = activeBridgeJobId
-        ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
-        : null;
-      const repairSummary = activeBridgeJobId
-        ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:repair`)
-        : null;
-      if (buildSummary) {
-        activeBridgeBuildSummary = buildSummary;
-        if (buildSummary.failoverCount > 0 && buildSummary.switches.length > 0) {
-          const switchesDesc = buildSummary.switches
-            .map((s) => `${s.from} -> ${s.to} (${s.reason.slice(0, 80)})`)
+        const buildSummary = activeBridgeJobId
+          ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:build`)
+          : null;
+        const repairSummary = activeBridgeJobId
+          ? safeGetBridgeSessionSummary(`${activeBridgeJobId}:repair`)
+          : null;
+        if (buildSummary) {
+          activeBridgeBuildSummary = buildSummary;
+          if (buildSummary.failoverCount > 0 && buildSummary.switches.length > 0) {
+            const switchesDesc = buildSummary.switches
+              .map((s) => `${s.from} -> ${s.to} (${s.reason.slice(0, 80)})`)
+              .join(" | ");
+            console.log(
+              `[autonomous-worker] 🔀 #${leadId} Failover de continuidade OpenCode (${buildSummary.failoverCount}x): ${switchesDesc}`,
+            );
+            await logAutonomousSiteEvent(
+              lead,
+              `[Site IA] 🔀 Failover contínuo sem retrabalho (${buildSummary.failoverCount}x): ${switchesDesc}`,
+              "warning",
+              {
+                failoverCount: buildSummary.failoverCount,
+                requestedModel: buildSummary.requestedModelRef,
+                activeModel: buildSummary.activeModelRef,
+              },
+              db,
+            );
+          }
+          if (buildSummary.activeModelRef) {
+            resolvedBuildModelForHistory = buildSummary.activeModelRef;
+          }
+        }
+        if (repairSummary && repairSummary.failoverCount > 0 && repairSummary.switches.length > 0) {
+          const repairDesc = repairSummary.switches
+            .map((s) => `${s.from} -> ${s.to}`)
             .join(" | ");
-          console.log(
-            `[autonomous-worker] 🔀 #${leadId} Failover de continuidade OpenCode (${buildSummary.failoverCount}x): ${switchesDesc}`,
-          );
           await logAutonomousSiteEvent(
             lead,
-            `[Site IA] 🔀 Failover contínuo sem retrabalho (${buildSummary.failoverCount}x): ${switchesDesc}`,
+            `[Site IA] 🔀 Failover contínuo no reparo: ${repairDesc}`,
             "warning",
-            {
-              failoverCount: buildSummary.failoverCount,
-              requestedModel: buildSummary.requestedModelRef,
-              activeModel: buildSummary.activeModelRef,
-            },
+            undefined,
             db,
           );
         }
-        if (buildSummary.activeModelRef) {
-          resolvedBuildModelForHistory = buildSummary.activeModelRef;
+
+        if (!runResult.success) {
+          const upstreamHint = buildSummary?.lastError
+            ? ` | Último erro de modelo: ${buildSummary.lastError}`
+            : "";
+          throw new Error(
+            `OpenCode falhou: ${generation.lastRepairError || runResult.error || "index.html não gerado"}${upstreamHint}`
+          );
+        }
+
+        console.log(`[autonomous-worker] #${leadId} OpenCode concluiu (${generation.attempts} execução(ões), ${runResult.generatedFiles.join(", ")}) em ${Math.round(runResult.durationMs / 1000)}s`);
+        await logAutonomousSiteEvent(lead, `[Site IA] 🎨 Código gerado em ${generation.attempts} execução(ões) (${runResult.generatedFiles.join(", ") || "index.html"})`, "success", undefined, db);
+
+        if (!generation.success) {
+          const summary = lastDefects.slice(0, 8).join(" | ");
+          console.warn(`[autonomous-worker] #${leadId} ❌ Gate de qualidade reprovou o site (deploy bloqueado): ${summary}`);
+          await logAutonomousSiteEvent(lead, `[Site IA] ❌ Gate de CSS/layout reprovou após ${generation.attempts} tentativa(s). Deploy bloqueado: ${summary}`, "error", undefined, db);
+          throw new Error(
+            `Gate de qualidade reprovou o site: ${generation.violations.map((v) => v.code).join(", ") || generation.lastRepairError || "reprovado"}`
+          );
+        }
+
+        console.log(`[autonomous-worker] #${leadId} ✅ Gate pré-deploy aprovado: CSS válido + geometria Desktop/Mobile + movimento`);
+        await logAutonomousSiteEvent(lead, `[Site IA] ✅ Gate pré-deploy aprovado (CSS válido, geometria Desktop/Mobile e animações presentes)`, "success", undefined, db);
+
+        if (generation.detector) {
+          const detector = await Promise.resolve(generation.detector);
+          detectorClean = detector.clean;
+          if (detector.clean) {
+            console.log(`[autonomous-worker] #${leadId} 🛡️ Impeccable Detector: 100% LIMPO (Zero anti-patterns detectados)`);
+            await logAutonomousSiteEvent(lead, `[Site IA] 🛡️ Detector Oficial Impeccable: 100% LIMPO (Zero anti-patterns detectados)`, "success", undefined, db);
+          } else {
+            console.log(`[autonomous-worker] #${leadId} ⚠️ Impeccable Detector: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`);
+            await logAutonomousSiteEvent(lead, `[Site IA] ⚠️ Detector Oficial Impeccable: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`, "warning", undefined, db);
+          }
         }
       }
-      if (repairSummary && repairSummary.failoverCount > 0 && repairSummary.switches.length > 0) {
-        const repairDesc = repairSummary.switches
-          .map((s) => `${s.from} -> ${s.to}`)
-          .join(" | ");
-        await logAutonomousSiteEvent(
-          lead,
-          `[Site IA] 🔀 Failover contínuo no reparo: ${repairDesc}`,
-          "warning",
-          undefined,
-          db,
-        );
-      }
 
-      if (!runResult.success) {
-        const upstreamHint = buildSummary?.lastError
-          ? ` | Último erro de modelo: ${buildSummary.lastError}`
-          : "";
+      await ensureRunActive("FAZENDO_DEPLOY");
+
+      if (!localQaReport) {
+        throw new Error("QA local não foi concluído; publicação bloqueada por segurança.");
+      }
+      if (!localQaReport.passed) {
+        const qaIssues = buildQaIssuesSummary(localQaReport);
         throw new Error(
-          `OpenCode falhou: ${generation.lastRepairError || runResult.error || "index.html não gerado"}${upstreamHint}`
+          `QA local reprovou a prévia (deploy bloqueado): ${qaIssues || "reprovado"}`
         );
       }
 
-      console.log(`[autonomous-worker] #${leadId} OpenCode concluiu (${generation.attempts} execução(ões), ${runResult.generatedFiles.join(", ")}) em ${Math.round(runResult.durationMs / 1000)}s`);
-      await logAutonomousSiteEvent(lead, `[Site IA] 🎨 Código gerado em ${generation.attempts} execução(ões) (${runResult.generatedFiles.join(", ") || "index.html"})`, "success", undefined, db);
-
-      if (!generation.success) {
-        const summary = lastDefects.slice(0, 8).join(" | ");
-        console.warn(`[autonomous-worker] #${leadId} ❌ Gate de qualidade reprovou o site (deploy bloqueado): ${summary}`);
-        await logAutonomousSiteEvent(lead, `[Site IA] ❌ Gate de CSS/layout reprovou após ${generation.attempts} tentativa(s). Deploy bloqueado: ${summary}`, "error", undefined, db);
-        throw new Error(
-          `Gate de qualidade reprovou o site: ${generation.violations.map((v) => v.code).join(", ") || generation.lastRepairError || "reprovado"}`
-        );
+      if (!isEditMode) {
+        await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
+          attempts: opencodeAttempts,
+          durationMs: opencodeDurationMs,
+          model: resolvedBuildModelForHistory || autonomousModels.buildModelRef || null,
+          ...(detectorClean !== null ? { detectorClean } : {}),
+        });
       }
-
-      console.log(`[autonomous-worker] #${leadId} ✅ Gate pré-deploy aprovado: CSS válido + geometria Desktop/Mobile + movimento`);
-      await logAutonomousSiteEvent(lead, `[Site IA] ✅ Gate pré-deploy aprovado (CSS válido, geometria Desktop/Mobile e animações presentes)`, "success", undefined, db);
-
-      if (generation.detector) {
-        const detector = await Promise.resolve(generation.detector);
-        detectorClean = detector.clean;
-        if (detector.clean) {
-          console.log(`[autonomous-worker] #${leadId} 🛡️ Impeccable Detector: 100% LIMPO (Zero anti-patterns detectados)`);
-          await logAutonomousSiteEvent(lead, `[Site IA] 🛡️ Detector Oficial Impeccable: 100% LIMPO (Zero anti-patterns detectados)`, "success", undefined, db);
-        } else {
-          console.log(`[autonomous-worker] #${leadId} ⚠️ Impeccable Detector: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`);
-          await logAutonomousSiteEvent(lead, `[Site IA] ⚠️ Detector Oficial Impeccable: ${detector.issuesCount} anti-patterns (${detector.issues.join(", ")})`, "warning", undefined, db);
-        }
-      }
-    }
-
-    await ensureRunActive("FAZENDO_DEPLOY");
-
-    if (!isEditMode) {
-      await reportStage("opencode", "done", `Código gerado e aprovado no gate local (${opencodeAttempts} execução(ões))`, {
-        attempts: opencodeAttempts,
-        durationMs: opencodeDurationMs,
-        model: resolvedBuildModelForHistory || autonomousModels.buildModelRef || null,
-        ...(detectorClean !== null ? { detectorClean } : {}),
-      });
-    }
     } // end else (!isEditMode)
 
     if (!workspaceDir) {
       throw new Error("Workspace temporário não inicializado.");
+    }
+
+    if (!localQaReport) {
+      throw new Error("QA local não foi concluído; publicação bloqueada por segurança.");
+    }
+    if (!localQaReport.passed) {
+      const qaIssues = buildQaIssuesSummary(localQaReport);
+      throw new Error(
+        `QA local reprovou a prévia (deploy bloqueado): ${qaIssues || "reprovado"}`
+      );
     }
 
     // Preserva cópia local + Storage durável dos artefatos gerados para auditoria / recuperação em retry
@@ -3068,52 +3287,10 @@ export async function processSingleLeadPreview(
     });
     await ensureRunActive("pós-smoke-check");
 
-    const baseQaReport: TripleQAReport = localQaReport ?? {
-      passed: true,
-      score: 85,
-      http: { status: smoke.status, responseTimeMs: smoke.responseTimeMs, ok: smoke.ok },
-      dom: {
-        totalImages: smoke.checkedPhotos,
-        brokenImages: [],
-        whatsappLinks: [],
-        hasHorizontalOverflow: false,
-        title: nome,
-        hasH1: true,
-      },
-      geometry: {
-        desktop: {
-          viewport: "desktop",
-          ok: true,
-          violations: [],
-          totalImages: smoke.checkedPhotos,
-          brokenImages: [],
-          whatsappLinks: [],
-          hasHorizontalOverflow: false,
-          title: nome,
-          hasH1: true,
-          keyframes: 1,
-        },
-        mobile: {
-          viewport: "mobile",
-          ok: true,
-          violations: [],
-          totalImages: smoke.checkedPhotos,
-          brokenImages: [],
-          whatsappLinks: [],
-          hasHorizontalOverflow: false,
-          title: nome,
-          hasH1: true,
-          keyframes: 1,
-        },
-      },
-      css: { valid: true, errors: [] },
-      critique: {
-        score: 85,
-        strengths: ["Gate local e smoke check HTTP/HEAD pós-deploy aprovados."],
-        weaknesses: [],
-        summary: "Prévia validada localmente e confirmada no ar via smoke check HTTP/HEAD.",
-      },
-    };
+    if (!localQaReport) {
+      throw new Error("QA local não foi concluído; publicação bloqueada por segurança.");
+    }
+    const baseQaReport: TripleQAReport = localQaReport;
 
     const brokenSmokeUrls = smoke.brokenPhotos.map((p) => `${p.path} (HTTP ${p.status})`);
     const qaReport: TripleQAReport = {
@@ -3201,9 +3378,9 @@ export async function processSingleLeadPreview(
         leadName: nome,
         ...(isEditMode && existingTrackedToken
           ? {
-              existingToken: existingTrackedToken,
-              existingTrackedUrl,
-            }
+            existingToken: existingTrackedToken,
+            existingTrackedUrl,
+          }
           : {}),
       });
 
@@ -3234,7 +3411,7 @@ export async function processSingleLeadPreview(
           ok: true,
           qaScore: qaReport.score,
           latencyMs: runDurationMs,
-        })?.catch?.(() => {});
+        })?.catch?.(() => { });
       }
 
       // MODO EDIÇÃO CIRÚRGICA: atualiza versão, preserva token /p/<token> e NUNCA dispara WhatsApp!
@@ -3727,7 +3904,7 @@ export async function processSingleLeadPreview(
           const cancelNowIso = new Date(cancelNowMs).toISOString();
           const editCmdForHistory =
             isEditMode &&
-            PREVIEW_EDIT_COMMAND_SET.has(String(rawEditRequest?.command || "") as PreviewEditCommand)
+              PREVIEW_EDIT_COMMAND_SET.has(String(rawEditRequest?.command || "") as PreviewEditCommand)
               ? (String(rawEditRequest?.command) as PreviewEditCommand)
               : undefined;
           const editInstForHistory =
@@ -3753,10 +3930,10 @@ export async function processSingleLeadPreview(
               testMode: isTestMode,
               ...(isEditMode
                 ? {
-                    mode: "edit" as const,
-                    editCommand: editCmdForHistory,
-                    editInstruction: editInstForHistory,
-                  }
+                  mode: "edit" as const,
+                  editCommand: editCmdForHistory,
+                  editInstruction: editInstForHistory,
+                }
                 : {}),
             },
             { supabase: db }
@@ -3795,7 +3972,7 @@ export async function processSingleLeadPreview(
         ok: false,
         reason: errMessage,
         fatal: isModelLevelFatalError?.(0, errMessage) ?? false,
-      })?.catch?.(() => {});
+      })?.catch?.(() => { });
     }
 
     if (workspaceDir && !snapshotPersistedForWorkspace && !isEditMode) {
@@ -3827,7 +4004,7 @@ export async function processSingleLeadPreview(
           : "";
       const hasExistingLivePreview = Boolean(
         (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
-          (typeof prevDeployment.targetUrl === "string" && prevDeployment.targetUrl.trim())
+        (typeof prevDeployment.targetUrl === "string" && prevDeployment.targetUrl.trim())
       );
       const restoredStatus = RESTORABLE_EDIT_READY_STATUSES.has(rawPrevStatus)
         ? rawPrevStatus
@@ -3924,20 +4101,27 @@ export async function processSingleLeadPreview(
           policyClientId,
           (current) => {
             if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            const nextJob: Record<string, unknown> = {
+              ...asBusinessDetails(current.preview_job),
+              attempt: attemptNumber,
+              heartbeat_at: nowFailureIso,
+              lease_until: asBusinessDetails(current.preview_job).lease_until ?? leaseUntilIso,
+              last_error: errMessage,
+              has_recoverable_html: hasRecoverableHtml,
+              ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
+              last_defects: lastDefects,
+              force_fresh_build: false,
+            };
+            if (!hasRecoverableHtml) {
+              delete nextJob.recoverable_html_path;
+              if (nextJob.retry_mode === "repair") {
+                nextJob.retry_mode = null;
+              }
+            }
             return {
               ...current,
               preview_retry_after: retryAfterIso,
-              preview_job: {
-                ...asBusinessDetails(current.preview_job),
-                attempt: attemptNumber,
-                heartbeat_at: nowFailureIso,
-                lease_until: asBusinessDetails(current.preview_job).lease_until ?? leaseUntilIso,
-                last_error: errMessage,
-                has_recoverable_html: hasRecoverableHtml,
-                ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
-                last_defects: lastDefects,
-                force_fresh_build: false,
-              },
+              preview_job: nextJob,
             };
           },
           { supabase: db }
@@ -3965,20 +4149,27 @@ export async function processSingleLeadPreview(
           policyClientId,
           (current) => {
             if (!isCurrentJobRunOwned(current, activeRunId)) return current;
+            const nextJob: Record<string, unknown> = {
+              ...asBusinessDetails(current.preview_job),
+              attempt: attemptNumber,
+              heartbeat_at: nowFailureIso,
+              failed_at: nowFailureIso,
+              last_error: errMessage,
+              has_recoverable_html: hasRecoverableHtml,
+              ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
+              last_defects: lastDefects,
+              force_fresh_build: false,
+            };
+            if (!hasRecoverableHtml) {
+              delete nextJob.recoverable_html_path;
+              if (nextJob.retry_mode === "repair") {
+                nextJob.retry_mode = null;
+              }
+            }
             return {
               ...current,
               preview_retry_after: null,
-              preview_job: {
-                ...asBusinessDetails(current.preview_job),
-                attempt: attemptNumber,
-                heartbeat_at: nowFailureIso,
-                failed_at: nowFailureIso,
-                last_error: errMessage,
-                has_recoverable_html: hasRecoverableHtml,
-                ...(recoverableHtmlPath ? { recoverable_html_path: recoverableHtmlPath } : {}),
-                last_defects: lastDefects,
-                force_fresh_build: false,
-              },
+              preview_job: nextJob,
             };
           },
           { supabase: db }
@@ -4038,7 +4229,7 @@ export async function processSingleLeadPreview(
   } finally {
     clearInterval(guardWatcher);
     unsubscribeBridgeSwitch?.();
-    await liveLogBuffer.close().catch(() => {});
+    await liveLogBuffer.close().catch(() => { });
     if (activeBridgeJobId) {
       safeClearBridgeSession(`${activeBridgeJobId}:build`);
       safeClearBridgeSession(`${activeBridgeJobId}:repair`);
@@ -4133,7 +4324,7 @@ export async function cancelSitePreviewJob(
   const isCancellingEdit = existingJob.retry_mode === "edit";
   const hasExistingLivePreview = Boolean(
     (typeof lead.link_previa === "string" && lead.link_previa.trim()) ||
-      (typeof existingDeployment.targetUrl === "string" && existingDeployment.targetUrl.trim())
+    (typeof existingDeployment.targetUrl === "string" && existingDeployment.targetUrl.trim())
   );
   const restoredEditStatus = isCancellingEdit
     ? RESTORABLE_EDIT_READY_STATUSES.has(rawPrevReadyStatus)
@@ -4159,11 +4350,11 @@ export async function cancelSitePreviewJob(
           heartbeat_at: nowIso,
           ...(restoredEditStatus
             ? {
-                retry_mode: null,
-                skip_whatsapp_delivery: false,
-                previous_ready_status: null,
-                last_edit_error: "Edição cancelada pelo operador; versão anterior preservada.",
-              }
+              retry_mode: null,
+              skip_whatsapp_delivery: false,
+              previous_ready_status: null,
+              last_edit_error: "Edição cancelada pelo operador; versão anterior preservada.",
+            }
             : {}),
         },
       };
@@ -4519,9 +4710,9 @@ export async function requestSitePreviewEdit(
   const sanitizedInstruction =
     typeof params.instruction === "string"
       ? params.instruction
-          .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
-          .trim()
-          .slice(0, 1500)
+        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+        .trim()
+        .slice(0, 1500)
       : "";
 
   const referenceImages = Array.isArray(params.referenceImages) ? params.referenceImages : [];
@@ -4656,9 +4847,9 @@ export async function requestSitePreviewEdit(
           includeVisualContext,
           ...(uploadedRefCount > 0
             ? {
-                referenceImagesCount: uploadedRefCount,
-                referenceImagesBundlePath: uploadedRefBundlePath,
-              }
+              referenceImagesCount: uploadedRefCount,
+              referenceImagesBundlePath: uploadedRefBundlePath,
+            }
             : {}),
           requestedAt: nowIso,
         },
@@ -4911,7 +5102,7 @@ export async function rollbackSitePreviewVersion(
           method: "GET",
           signal: AbortSignal.timeout(5_000),
         });
-        await headRes.body?.cancel?.().catch(() => {});
+        await headRes.body?.cancel?.().catch(() => { });
       }
       targetUrlAlive = headRes.status >= 200 && headRes.status < 300;
     } catch {
@@ -4941,6 +5132,10 @@ export async function rollbackSitePreviewVersion(
         error: restored.error || "Não foi possível extrair o pacote ZIP desta versão.",
       };
     }
+
+    // Garante `<meta name="robots" content="noindex, nofollow">` no HTML restaurado do ZIP
+    // antes de republicar prévia na Vercel (o ZIP offline remove noindex via stripHtmlPreviewLocks).
+    await ensureWorkspacePreviewNoIndex(tmpRollbackDir);
 
     if (!targetUrlAlive) {
       const deployResult = await deployToVercel({
@@ -4992,7 +5187,7 @@ export async function rollbackSitePreviewVersion(
       // fail-open se upload do ZIP ativo falhar
     }
   } finally {
-    await fs.rm(tmpRollbackDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmpRollbackDir, { recursive: true, force: true }).catch(() => { });
   }
 
   if (!finalTargetUrl || !isSafePreviewTargetUrl(finalTargetUrl)) {
@@ -5026,9 +5221,9 @@ export async function rollbackSitePreviewVersion(
     leadName: nome,
     ...(existingToken
       ? {
-          existingToken,
-          existingTrackedUrl,
-        }
+        existingToken,
+        existingTrackedUrl,
+      }
       : {}),
   });
 
@@ -5706,9 +5901,9 @@ export async function deliverApprovedPreviewToLead(
   const messageText =
     effectiveMode === "ping"
       ? renderTemplate(
-          agentOptions.pingMessageTemplate || DEFAULT_SITE_PREVIEW_PING_MESSAGE,
-          { nome_negocio: nome }
-        )
+        agentOptions.pingMessageTemplate || DEFAULT_SITE_PREVIEW_PING_MESSAGE,
+        { nome_negocio: nome }
+      )
       : buildDefaultPreviewDeliveryMessage(nome, previewLink);
 
   await updatePreviewJobStage(
