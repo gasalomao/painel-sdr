@@ -1326,28 +1326,47 @@ export async function generateSiteWithAutoCorrection(
     validHtmlAfterBuild &&
     /timeout/i.test(buildRun.error || "");
 
+  const initialBuildError = buildRun.error || "";
+  const isTransientBuildInfraError =
+    /timeout de inatividade|sem saída|upstream timeout|timed out|provider returned error|content safety|safety screening|degraded function|temporarily rate-limited|temporarily unavailable|rate[- ]?limit|http 50[234]|http 429|upstream error|stream sse ocioso|no endpoints|connection reset|econnreset|fetch failed|overloaded/i.test(
+      initialBuildError
+    );
+  const initialBuildStalledOrMissing =
+    /sem gerar index\.html/i.test(initialBuildError) || isTransientBuildInfraError;
   const initialBuildMissingHtmlOnly =
     !opts.signal?.aborted &&
     !buildRun.success &&
     !validHtmlAfterBuild &&
-    /sem gerar index\.html/i.test(buildRun.error || "") &&
+    initialBuildStalledOrMissing &&
     maxLoops > 0;
   if (initialBuildMissingHtmlOnly) {
+    const wasInactivityOrInfra = isTransientBuildInfraError;
     opts.onLog?.(
-      "[Quality Gate] 🔄 Agente encerrou apenas em texto sem gravar index.html — executando nova tentativa obrigatória com write + skill impeccable..."
+      wasInactivityOrInfra
+        ? `[Quality Gate] 🔄 Build inicial interrompido por falha transitória/inatividade (${initialBuildError.slice(0, 140)}) antes de gravar index.html — rotacionando modelo no bridge (build-2)...`
+        : "[Quality Gate] 🔄 Agente encerrou apenas em texto sem gravar index.html — executando nova tentativa obrigatória com write + skill impeccable..."
     );
     emitGateStructuredLog(
       opts.onStructuredLog,
       "qa",
       "warn",
-      "OpenCode encerrou sem gravar index.html; iniciando reconstrução com rotação no bridge."
+      wasInactivityOrInfra
+        ? "Build inicial interrompido por falha transitória/inatividade sem gravar index.html; iniciando reconstrução com rotação no bridge (build-2)."
+        : "OpenCode encerrou sem gravar index.html; iniciando reconstrução com rotação no bridge."
     );
-    const missingHtmlRetryNote = [
-      "ATENÇÃO CRÍTICA: Na tentativa anterior o agente planejou em texto mas NÃO chamou `write` para gravar `./index.html`.",
-      "1. Invoque `skill({ name: \"impeccable\" })` primeiro;",
-      "2. Escolha a direção e escreva OBRIGATORIAMENTE `./index.html` completo com `write` antes de encerrar.",
-      "NÃO responda em texto descrevendo o plano sem antes gravar `./index.html`!",
-    ].join("\n");
+    const missingHtmlRetryNote = wasInactivityOrInfra
+      ? [
+          "ATENÇÃO: A tentativa anterior foi interrompida por instabilidade/inatividade no provedor antes de gravar `./index.html` (esta tentativa já foi rotacionada para outro modelo).",
+          "1. Invoque `skill({ name: \"impeccable\" })` primeiro;",
+          "2. Aproveite `.impeccable/brief.md` se já existir, leia `craft-floor.md` e `animate.md` de forma objetiva e grave OBRIGATORIAMENTE `./index.html` completo com `write` antes de encerrar.",
+          "3. Garanta padding-top no conteúdo principal quando `<header>` for `position: fixed` para nunca sobrepor o `<h1>`.",
+        ].join("\n")
+      : [
+          "ATENÇÃO CRÍTICA: Na tentativa anterior o agente planejou em texto mas NÃO chamou `write` para gravar `./index.html`.",
+          "1. Invoque `skill({ name: \"impeccable\" })` primeiro;",
+          "2. Escolha a direção e escreva OBRIGATORIAMENTE `./index.html` completo com `write` antes de encerrar.",
+          "NÃO responda em texto descrevendo o plano sem antes gravar `./index.html`!",
+        ].join("\n");
     const retryMissingBuild = await runOnce("build", missingHtmlRetryNote, undefined, 2);
     attempts += 1;
     accumulateUsage(retryMissingBuild);

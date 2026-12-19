@@ -19,6 +19,7 @@ import {
   previewStatusLabel,
   type PreviewActiveMode,
   type PreviewEditRequest,
+  type PreviewLiveLogArchiveEntry,
   type PreviewLiveLogEntry,
 } from "./types";
 
@@ -26,6 +27,7 @@ type LogFilter = "all" | "opencode" | "alerts";
 
 export interface PreviewLiveConsoleProps {
   logs: PreviewLiveLogEntry[];
+  history?: PreviewLiveLogArchiveEntry[];
   isActive: boolean;
   status: string | null | undefined;
   activeMode?: PreviewActiveMode | null;
@@ -89,6 +91,7 @@ function logLevelClass(level: PreviewLiveLogEntry["level"]): string {
 
 export function PreviewLiveConsole({
   logs,
+  history = [],
   isActive,
   status,
   activeMode = null,
@@ -98,11 +101,25 @@ export function PreviewLiveConsole({
 }: PreviewLiveConsoleProps): React.JSX.Element {
   const [filter, setFilter] = useState<LogFilter>("all");
   const [autoScroll, setAutoScroll] = useState(true);
+  const [selectedArchiveKey, setSelectedArchiveKey] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const archiveKeyOf = (item: PreviewLiveLogArchiveEntry): string =>
+    `${item.runId}#${item.attempt ?? item.archivedAt}`;
+
+  const selectedArchive = useMemo(
+    () =>
+      selectedArchiveKey
+        ? history.find((item) => archiveKeyOf(item) === selectedArchiveKey) ?? null
+        : null,
+    [history, selectedArchiveKey],
+  );
+
+  const displayedLogs = selectedArchive ? selectedArchive.logs : logs;
+
   const sortedLogs = useMemo(
-    () => [...logs].sort((a, b) => a.seq - b.seq),
-    [logs],
+    () => [...displayedLogs].sort((a, b) => a.seq - b.seq),
+    [displayedLogs],
   );
 
   const alertsCount = useMemo(
@@ -121,14 +138,21 @@ export function PreviewLiveConsole({
   }, [sortedLogs, filter]);
 
   useEffect(() => {
-    if (!autoScroll || !scrollContainerRef.current) return;
+    if (selectedArchive || !autoScroll || !scrollContainerRef.current) return;
     const container = scrollContainerRef.current;
     container.scrollTop = container.scrollHeight;
-  }, [filteredLogs.length, autoScroll]);
+  }, [filteredLogs.length, autoScroll, selectedArchive]);
 
-  const effectiveModel = (liveModelUsed || configuredModel || "").trim();
+  const orderedHistory = useMemo(() => [...history].reverse(), [history]);
+
+  const effectiveModel = (
+    selectedArchive
+      ? selectedArchive.modelUsed || ""
+      : liveModelUsed || configuredModel || ""
+  ).trim();
   const hasFailover = Boolean(
-    liveModelUsed &&
+    !selectedArchive &&
+      liveModelUsed &&
       configuredModel &&
       liveModelUsed.trim().length > 0 &&
       configuredModel.trim().length > 0 &&
@@ -237,7 +261,63 @@ export function PreviewLiveConsole({
         </div>
       </header>
 
-      {lastEditRequest && activeMode === "edit" && (
+      {orderedHistory.length > 0 && (
+        <div className={styles.liveConsoleContextBar}>
+          <div
+            className={styles.viewportTabs}
+            role="group"
+            aria-label="Selecionar tentativa de logs"
+          >
+            <button
+              type="button"
+              className={styles.viewportBtn}
+              aria-pressed={selectedArchive === null}
+              onClick={() => setSelectedArchiveKey(null)}
+            >
+              <span>Atual ({logs.length})</span>
+            </button>
+            {orderedHistory.map((item) => {
+              const modeLabel =
+                item.mode === "edit" ? "Edição" : item.mode === "repair" ? "Reparo" : "Tent.";
+              const itemKey = archiveKeyOf(item);
+              const titleParts = [
+                item.attempt ? `Tentativa ${item.attempt}` : modeLabel,
+                formatLogTimePt(item.archivedAt),
+                item.modelUsed || null,
+                item.lastError || null,
+              ].filter(Boolean);
+              return (
+                <button
+                  key={itemKey}
+                  type="button"
+                  className={styles.viewportBtn}
+                  aria-pressed={selectedArchive !== null && archiveKeyOf(selectedArchive) === itemKey}
+                  onClick={() => setSelectedArchiveKey(itemKey)}
+                  title={titleParts.join(" · ")}
+                >
+                  <span>
+                    {item.attempt ? `${modeLabel} ${item.attempt}` : modeLabel} ({item.logs.length})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {selectedArchive && (
+        <div className={styles.liveConsoleContextBar}>
+          <span>
+            Histórico arquivado em{" "}
+            <strong className="text-[#edf2ee]">{formatLogTimePt(selectedArchive.archivedAt)}</strong>
+            {selectedArchive.attempt ? ` · Tentativa ${selectedArchive.attempt}` : ""}
+            {selectedArchive.modelUsed ? ` · ${selectedArchive.modelUsed}` : ""}
+            {selectedArchive.lastError ? ` · Erro: ${selectedArchive.lastError}` : ""}
+          </span>
+        </div>
+      )}
+
+      {!selectedArchive && lastEditRequest && activeMode === "edit" && (
         <div className={styles.liveConsoleContextBar}>
           <span>
             Edição ativa: <strong className="text-[#edf2ee]">{lastEditRequest.command}</strong>

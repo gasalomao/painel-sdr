@@ -1002,4 +1002,92 @@ describe("Impeccable Autônomo V4 — Timeouts, Animate, Finish Reviewer, Snippe
     expect(res.success).toBe(true);
     expect(res.run.skillActivated).toBe(true);
   });
+
+  it("13. timeout de inatividade sem HTML dispara retry build-2 com rotação de modelo no bridge", async () => {
+    const ws = await mkTmp("v4-inactivity-retry-");
+    const healthyHtml = buildHealthyAnimatedHtml();
+    const seenCalls: Array<{ mode?: string; buildAttemptIndex?: number }> = [];
+
+    hoisted.mockRunOpenCodeHeadless.mockImplementation(
+      async (opts: { workspaceDir: string; mode?: string; buildAttemptIndex?: number }) => {
+        seenCalls.push({ mode: opts.mode, buildAttemptIndex: opts.buildAttemptIndex });
+        if (seenCalls.length === 1) {
+          return {
+            success: false,
+            generatedFiles: [],
+            stdout: "",
+            stderr: "",
+            durationMs: 360_000,
+            skillActivated: true,
+            error: "Timeout de inatividade (360s sem saída) excedido.",
+          };
+        }
+        await fs.writeFile(path.join(opts.workspaceDir, "index.html"), healthyHtml, "utf-8");
+        return {
+          success: true,
+          generatedFiles: ["index.html"],
+          stdout: "",
+          stderr: "",
+          durationMs: 80,
+          skillActivated: true,
+        };
+      }
+    );
+    hoisted.mockDetectImpeccableAntiPatterns.mockResolvedValue({
+      clean: true,
+      issuesCount: 0,
+      blockingIssues: 0,
+      advisoryIssues: 0,
+      issues: [],
+      findings: [],
+      rawOutput: "[]",
+    });
+
+    const session: QaBrowserSession = {
+      auditLocalHtml: async () => [
+        {
+          viewport: "desktop",
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5527999999999"],
+          hasHorizontalOverflow: false,
+          title: "Vidraçaria Teste",
+          hasH1: true,
+          keyframes: 1,
+        },
+        {
+          viewport: "mobile",
+          ok: true,
+          violations: [],
+          totalImages: 3,
+          brokenImages: [],
+          whatsappLinks: ["https://wa.me/5527999999999"],
+          hasHorizontalOverflow: false,
+          title: "Vidraçaria Teste",
+          hasH1: true,
+          keyframes: 1,
+        },
+      ],
+      close: async () => {},
+      getLaunchCount: () => 0,
+    };
+
+    const res = await generateSiteWithAutoCorrection({
+      workspaceDir: ws,
+      leadName: "Vidraçaria Teste",
+      niche: "Vidraçaria",
+      requireSkillActivation: true,
+      enableFinishReview: false,
+      maxLoops: 2,
+      browserSession: session,
+    });
+
+    expect(seenCalls[0]).toEqual({ mode: "build", buildAttemptIndex: undefined });
+    expect(seenCalls[1]).toEqual({ mode: "build", buildAttemptIndex: 2 });
+    expect(res.success).toBe(true);
+    expect(res.attempts).toBe(2);
+    expect(res.run.skillActivated).toBe(true);
+  });
 });

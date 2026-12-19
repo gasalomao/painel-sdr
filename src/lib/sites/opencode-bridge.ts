@@ -16,6 +16,7 @@ import {
   isModelQuarantined,
   isModelUnavailable,
   markModelQuarantined,
+  markModelTemporaryCooldown,
   profileFromAutoModelRef,
   rankFreeModelsFromCatalogs,
   recordModelFailure,
@@ -491,11 +492,30 @@ async function expandAutoFreeModelRef(
     hasGateway,
   });
 
-  const filtered = ranked.filter((candidate) => {
+  let filtered = ranked.filter((candidate) => {
     if (isStepIncompatible(candidate.modelRef)) return false;
     if (requireVision && !candidateSupportsVision(candidate)) return false;
     return true;
   });
+
+  // Se todos os modelos gratuitos estiverem em cooldown temporário simultâneo (ex.: pico de 429),
+  // inclui candidatos não-quarentenados para o bridge sondar/aguardar com probeFallbacks (25s) e retry wave.
+  if (filtered.length === 0) {
+    const fallbackRanked = await rankFreeModelsFromCatalogs({
+      profile,
+      requireTools,
+      maxResults: 12,
+      hasOpenRouter,
+      hasNvidia,
+      hasGateway,
+      includeCoolingDown: true,
+    });
+    filtered = fallbackRanked.filter((candidate) => {
+      if (isStepIncompatible(candidate.modelRef)) return false;
+      if (requireVision && !candidateSupportsVision(candidate)) return false;
+      return true;
+    });
+  }
 
   return filtered.slice(0, 8).map((candidate) => candidate.modelRef);
 }
@@ -949,7 +969,10 @@ function extractUpstreamErrorMessage(rawText: string, status: number): string {
                 : null;
             const innerMsg =
               (typeof innerErr?.message === "string" && innerErr.message.trim()) ||
+              (typeof innerErr?.detail === "string" && innerErr.detail.trim()) ||
               (typeof inner.message === "string" && inner.message.trim()) ||
+              (typeof inner.detail === "string" && inner.detail.trim()) ||
+              (typeof inner.title === "string" && inner.title.trim()) ||
               "";
             if (innerMsg) rawDetail = innerMsg;
           } catch {
@@ -1005,6 +1028,14 @@ function isContextLengthHttp400(status: number, message: string): boolean {
   );
 }
 
+function isDegradedFunctionHttp400(status: number, message: string): boolean {
+  if (status !== 400 && status !== 422 && status !== 503) return false;
+  const msg = (message || "").toLowerCase();
+  return /degraded function|function cannot be invoked|function .* is degraded|function id .* degraded/i.test(
+    msg,
+  );
+}
+
 function isProviderErrorOrSafetyFilterHttp400(status: number, message: string): boolean {
   if (status !== 400 && status !== 422 && status !== 451) return false;
   const msg = (message || "").toLowerCase();
@@ -1029,7 +1060,8 @@ export function isBridgeFailoverableStatus(status: number, message: string): boo
   if (
     isModelIncompatibilityHttp400(status, message) ||
     isContextLengthHttp400(status, message) ||
-    isProviderErrorOrSafetyFilterHttp400(status, message)
+    isProviderErrorOrSafetyFilterHttp400(status, message) ||
+    isDegradedFunctionHttp400(status, message)
   ) {
     return true;
   }
@@ -1093,7 +1125,7 @@ interface CandidateAttemptFailure {
   providerRejected?: boolean;
 }
 
-const INITIAL_SSE_ERROR_PEEK_MAX_MS = 15_000;
+const INITIAL_SSE_ERROR_PEEK_MAX_MS = 45_000;
 
 function parseSseDataLineError(line: string): { status: number; message: string } | null {
   const trimmed = line.trim();
@@ -1285,6 +1317,7 @@ function wrapStreamWithIdleTimeout(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let sawSubstantiveChunk = false;
+  let sawStreamError = false;
 
   const clearIdleTimer = (): void => {
     if (timer !== null) {
@@ -1360,20 +1393,72 @@ function wrapStreamWithIdleTimeout(
       const decoder = new TextDecoder("utf-8");
       let sseLineBuf = "";
 
+      const recordInStreamError = (sseErr: { status: number; message: string }): void => {
+        if (sawStreamError) return;
+        sawStreamError = true;
+        const msg = sseErr.message || `Stream SSE error HTTP ${sseErr.status}`;
+        const isDegraded = isDegradedFunctionHttp400(sseErr.status, msg);
+        const isRateLimit =
+          sseErr.status === 429 || /temporarily rate-limited|rate limit/i.test(msg);
+        const isSafetyOrUnavailable =
+          /content safety|safety screening|temporarily unavailable/i.test(msg);
+        recordModelFailure(candidate.provider, candidate.upstreamModel, {
+          status: sseErr.status,
+          message: msg,
+        });
+        if (isDegraded) {
+          markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 15 * 60_000);
+          markEndpointCooldown(candidate.coolId);
+        } else if (isRateLimit) {
+          markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 45_000);
+          markEndpointCooldown(candidate.coolId, 45_000);
+        } else if (isSafetyOrUnavailable) {
+          markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 90_000);
+          markEndpointCooldown(candidate.coolId, 90_000);
+        } else {
+          markEndpointCooldown(candidate.coolId);
+        }
+        if (sessionKey) {
+          const existing = BRIDGE_SESSION_STATE.get(sessionKey);
+          if (existing) {
+            existing.lastError = msg;
+            existing.updatedAt = Date.now();
+          }
+        }
+        if (process.env.NODE_ENV !== "test") {
+          console.warn(
+            `[opencode-bridge] Erro mid-stream SSE em ${candidate.modelRef} (HTTP ${sseErr.status}): ${msg.slice(0, 160)}`,
+          );
+        }
+      };
+
       const chunkHasSubstantiveSsePayload = (chunk: Uint8Array): boolean => {
         const text = sseLineBuf + decoder.decode(chunk, { stream: true });
         const lines = text.split("\n");
         const tail = lines.pop() ?? "";
-        sseLineBuf = tail.length > 512 ? tail.slice(0, 512) : tail;
+        sseLineBuf = tail.length > 2048 ? tail.slice(0, 2048) : tail;
 
+        let hasContentLine = false;
         for (const rawLine of lines) {
           const trimmed = rawLine.trim();
-          if (trimmed.length > 0 && !trimmed.startsWith(":")) {
-            return true;
+          if (!trimmed || trimmed.startsWith(":")) continue;
+          const sseErr = parseSseDataLineError(trimmed);
+          if (sseErr) {
+            recordInStreamError(sseErr);
+            continue;
           }
+          hasContentLine = true;
         }
         const trimmedTail = sseLineBuf.trim();
-        return trimmedTail.length > 0 && !trimmedTail.startsWith(":");
+        if (trimmedTail.length > 0 && !trimmedTail.startsWith(":")) {
+          const tailErr = parseSseDataLineError(trimmedTail);
+          if (tailErr) {
+            recordInStreamError(tailErr);
+          } else {
+            hasContentLine = true;
+          }
+        }
+        return hasContentLine;
       };
 
       const pump = (): void => {
@@ -1386,7 +1471,7 @@ function wrapStreamWithIdleTimeout(
               clearIdleTimer();
               closed = true;
               cleanupAll();
-              if (sawSubstantiveChunk) {
+              if (sawSubstantiveChunk && !sawStreamError) {
                 clearEndpointCooldown(candidate.endpointId);
                 clearEndpointCooldown(candidate.coolId);
                 recordModelSuccess(
@@ -1399,7 +1484,7 @@ function wrapStreamWithIdleTimeout(
               return;
             }
             if (value) {
-              if (chunkHasSubstantiveSsePayload(value)) {
+              if (chunkHasSubstantiveSsePayload(value) && !sawStreamError) {
                 sawSubstantiveChunk = true;
                 armIdleTimer();
               }
@@ -1660,7 +1745,8 @@ function handleHttpFailure(
 ): CandidateAttemptFailure {
   const modelIncompat = isModelIncompatibilityHttp400(status, message);
   const contextExceeded = isContextLengthHttp400(status, message);
-  const providerRejected = isProviderErrorOrSafetyFilterHttp400(status, message);
+  const degradedFunction = isDegradedFunctionHttp400(status, message);
+  const providerRejected = isProviderErrorOrSafetyFilterHttp400(status, message) || degradedFunction;
   const modelFatal =
     status === 404 ||
     modelIncompat ||
@@ -1677,6 +1763,15 @@ function handleHttpFailure(
     } else if (candidate.provider === "nvidia") {
       invalidateNvidiaModelsCache();
     }
+  } else if (degradedFunction) {
+    recordModelFailure(candidate.provider, candidate.upstreamModel, { status, message });
+    markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 15 * 60_000);
+    markEndpointCooldown(candidate.coolId);
+    if (process.env.NODE_ENV !== "test") {
+      console.warn(
+        `[opencode-bridge] DEGRADED cooldown (15m) em ${candidate.modelRef}: ${message.slice(0, 160)}`,
+      );
+    }
   } else if (
     !contextExceeded &&
     (status === 402 ||
@@ -1688,7 +1783,19 @@ function handleHttpFailure(
       isFailoverableStatus(status, message))
   ) {
     recordModelFailure(candidate.provider, candidate.upstreamModel, { status, message });
-    markEndpointCooldown(candidate.coolId);
+    const isRateLimit =
+      status === 429 || /temporarily rate-limited|rate limit/i.test(message);
+    const isSafetyOrUnavailable =
+      /content safety|safety screening|temporarily unavailable/i.test(message);
+    if (isRateLimit) {
+      markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 45_000);
+      markEndpointCooldown(candidate.coolId, 45_000);
+    } else if (isSafetyOrUnavailable) {
+      markModelTemporaryCooldown(candidate.provider, candidate.upstreamModel, 90_000);
+      markEndpointCooldown(candidate.coolId, 90_000);
+    } else {
+      markEndpointCooldown(candidate.coolId);
+    }
   }
 
   return {
@@ -1783,7 +1890,7 @@ export async function executeOpenCodeBridgeChat(
     return {
       ok: false,
       stream: false,
-      status: 400,
+      status: isComboAutoFreeRef(opts.resolvedModelRef) ? 503 : 400,
       providerLabel: formatAutonomousProviderLabel(opts.resolvedModelRef),
       modelUsed: opts.resolvedModelRef,
       error: errMsg,
@@ -1887,6 +1994,11 @@ export async function executeOpenCodeBridgeChat(
   let lastFailModel: string = opts.resolvedModelRef;
   let anyCandidateBuilt = false;
   const probeFallbacks: BridgeUpstreamCandidate[] = [];
+  const transientRetryCandidates: BridgeUpstreamCandidate[] = [];
+  const retrySeenRefs = new Set<string>();
+  const bridgeRequestStartedAt = Date.now();
+  const MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS = 240_000;
+  let postBudgetQuickProbes = 0;
 
   for (let stepIdx = 0; stepIdx < steps.length; stepIdx++) {
     const stepRef = steps[stepIdx];
@@ -1926,11 +2038,25 @@ export async function executeOpenCodeBridgeChat(
       stepRef.toLowerCase() !== steps[0].toLowerCase() ||
       (lastError !== null && stepRef.toLowerCase() !== opts.resolvedModelRef.toLowerCase());
 
-    // Em degraus de fallback SSE já após falha do titular, limita espera de headers a 90s para proteger reasoning lento sem travar em endpoints mortos.
-    const connectTimeoutMs =
-      stepIdx > 0 && reqBody.stream === true
-        ? Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS)
-        : undefined;
+    // Em degraus de fallback SSE já após falha do titular (ou titular já em cooldown), limita espera de headers
+    // e protege contra múltiplos endpoints travados estourarem o watchdog de 360s do OpenCode.
+    let connectTimeoutMs: number | undefined;
+    if (reqBody.stream === true) {
+      if (modelCooledDown) {
+        connectTimeoutMs = Math.min(getOpenCodeBridgeTimeoutMs(), 25_000);
+      } else if (stepIdx > 0) {
+        const baseFallbackMs = Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS);
+        const elapsedMs = Date.now() - bridgeRequestStartedAt;
+        const remainingBudgetMs = MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS - elapsedMs;
+        if (remainingBudgetMs <= 0) {
+          if (postBudgetQuickProbes >= 2) break;
+          postBudgetQuickProbes += 1;
+          connectTimeoutMs = Math.min(baseFallbackMs, 15_000);
+        } else {
+          connectTimeoutMs = Math.min(baseFallbackMs, Math.max(15_000, remainingBudgetMs));
+        }
+      }
+    }
 
     // Quando a chamada NÃO exige visão estrita (`strictRequireVision !== true`), permite operar em modo texto:
     // - no titular explícito text-only (ex.: openrouter:z-ai/glm-5.3:free); ou
@@ -1979,24 +2105,73 @@ export async function executeOpenCodeBridgeChat(
           error: outcome.error.message,
         };
       }
-      if (outcome.modelFatal || outcome.timedOut || outcome.contextExceeded || outcome.providerRejected) break;
+      if (outcome.modelFatal || outcome.timedOut || outcome.contextExceeded || outcome.providerRejected) {
+        const errMsgLower = outcome.error.message.toLowerCase();
+        const isRetryableTransient =
+          !outcome.modelFatal &&
+          !outcome.contextExceeded &&
+          !/degraded function|function cannot be invoked/i.test(errMsgLower) &&
+          (outcome.timedOut ||
+            /429|rate[- ]?limit|temporarily unavailable|content safety|safety screening|overloaded/i.test(
+              errMsgLower,
+            ));
+        if (isRetryableTransient && !retrySeenRefs.has(candidate.modelRef.toLowerCase())) {
+          retrySeenRefs.add(candidate.modelRef.toLowerCase());
+          transientRetryCandidates.push(candidate);
+        }
+        break;
+      }
+      const errStatus = outcome.error instanceof ProviderHttpError ? outcome.error.status : 0;
+      if (
+        (errStatus === 429 || errStatus === 502 || errStatus === 503 || errStatus === 504) &&
+        !retrySeenRefs.has(candidate.modelRef.toLowerCase())
+      ) {
+        retrySeenRefs.add(candidate.modelRef.toLowerCase());
+        transientRetryCandidates.push(candidate);
+      }
     }
   }
 
   if (!lastError && probeFallbacks.length > 0) {
-    for (const candidate of probeFallbacks) {
+    if (process.env.NODE_ENV !== "test") {
+      console.info(
+        `[opencode-bridge] probeFallbacks=${probeFallbacks.map((c) => c.modelRef).join(",")} (steps=${steps.length}, session=${sessionKey ?? "none"})`,
+      );
+    }
+    for (let probeIdx = 0; probeIdx < probeFallbacks.length; probeIdx++) {
+      const candidate = probeFallbacks[probeIdx];
       const sanitizeCrossModel =
         Boolean(existingSession && existingSession.failoverCount > 0) ||
         candidate.modelRef.toLowerCase() !== steps[0].toLowerCase();
+      const elapsedMs = Date.now() - bridgeRequestStartedAt;
+      const remainingBudgetMs = MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS - elapsedMs;
+      const probeConnectTimeoutMs =
+        reqBody.stream === true
+          ? Math.min(
+              getOpenCodeBridgeTimeoutMs(),
+              25_000,
+              remainingBudgetMs > 0 ? Math.max(15_000, remainingBudgetMs) : 15_000,
+            )
+          : undefined;
+      if (reqBody.stream === true && remainingBudgetMs <= 0 && probeIdx >= 2) break;
+      const probeHasLaterVision = probeFallbacks
+        .slice(probeIdx + 1)
+        .some((c) => modelRefSupportsVision(c.modelRef));
+      const probeAllowTextOnlyStrip =
+        !strictRequireVision &&
+        hasImages &&
+        (!probeHasLaterVision && Boolean(opts.allowFreeEmergencyFallback));
+      const probeStripUpfront =
+        probeAllowTextOnlyStrip && isKnownTextOnlyCatalogCandidate(candidate);
       const outcome = await tryCandidate(
         candidate,
         reqBody,
         opts.signal,
         sanitizeCrossModel,
         sessionKey,
-        undefined,
-        false,
-        false,
+        probeConnectTimeoutMs,
+        probeStripUpfront,
+        probeAllowTextOnlyStrip,
         opts.reasoningEffort,
       );
       if (outcome.ok) {
@@ -2017,6 +2192,67 @@ export async function executeOpenCodeBridgeChat(
           modelUsed: lastFailModel,
           error: outcome.error.message,
         };
+      }
+    }
+  }
+
+  // Última onda rápida de retry (4s backoff) quando TODOS os modelos oscilaram por 429/safety/timeout transitório,
+  // evitando abortar sessões longas do OpenCode por um pico momentâneo do provedor gratuito.
+  if (
+    lastError &&
+    process.env.VITEST !== "true" &&
+    !opts.signal?.aborted &&
+    transientRetryCandidates.length > 0 &&
+    Date.now() - bridgeRequestStartedAt < 200_000
+  ) {
+    const lastMsg = lastError.message || "";
+    const lastStatus = lastError instanceof ProviderHttpError ? lastError.status : 502;
+    const isTransientWave =
+      lastStatus === 429 ||
+      lastStatus === 408 ||
+      lastStatus === 502 ||
+      lastStatus === 503 ||
+      lastStatus === 504 ||
+      /rate[- ]?limit|temporarily unavailable|content safety|safety screening|upstream timeout|overloaded/i.test(
+        lastMsg,
+      );
+    if (isTransientWave) {
+      if (process.env.NODE_ENV !== "test") {
+        console.info(
+          `[opencode-bridge] Onda de retry rápido (4s backoff) em ${Math.min(4, transientRetryCandidates.length)} modelo(s) transitórios...`,
+        );
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 4_000);
+        timer.unref?.();
+        opts.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+      if (!opts.signal?.aborted) {
+        for (const candidate of transientRetryCandidates.slice(0, 4)) {
+          if (opts.signal?.aborted) break;
+          if (isEndpointDead(candidate.endpointId)) continue;
+          const retryOutcome = await tryCandidate(
+            candidate,
+            reqBody,
+            opts.signal,
+            true,
+            sessionKey,
+            25_000,
+            !strictRequireVision && hasImages && isKnownTextOnlyCatalogCandidate(candidate),
+            !strictRequireVision && hasImages && Boolean(opts.allowFreeEmergencyFallback),
+            opts.reasoningEffort,
+          );
+          if (retryOutcome.ok) {
+            recordSessionSuccess(candidate.modelRef, lastError?.message);
+            return retryOutcome.result;
+          }
+          lastError = retryOutcome.error;
+          lastFailProvider = candidate.providerLabel;
+          lastFailModel = candidate.modelRef;
+        }
       }
     }
   }

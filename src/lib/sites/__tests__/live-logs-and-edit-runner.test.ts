@@ -107,10 +107,13 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 import {
   MAX_PREVIEW_LIVE_LOGS,
+  MAX_PREVIEW_LIVE_LOG_ARCHIVES,
   MAX_PREVIEW_VERSIONS,
   PREVIEW_EDIT_COMMANDS,
   appendPreviewHistory,
+  archivePreviewLiveLogs,
   createPreviewLiveLogBuffer,
+  sanitizePreviewLiveLogArchives,
   sanitizePreviewLiveLogEntries,
   sanitizePreviewLiveLogMessage,
   type PreviewHistoryEntry,
@@ -408,6 +411,80 @@ describe("worker-telemetry: logs ao vivo, sanitização, buffer e histórico de 
     buffer2.push({ source: "pipeline", level: "error", message: "Cancelado" });
     await buffer2.close();
     expect(getUpdateCalls()).toBe(0);
+  });
+
+  it("archivePreviewLiveLogs preserva múltiplas tentativas com mesmo runId, ignora vazias e respeita teto MAX_PREVIEW_LIVE_LOG_ARCHIVES", () => {
+    const makeLog = (seq: number, msg: string): PreviewLiveLogEntry => ({
+      seq,
+      ts: `2026-12-19T16:00:0${Math.min(seq, 9)}.000Z`,
+      source: "opencode",
+      level: "info",
+      message: msg,
+    });
+
+    // Tentativa 1 com runId compartilhado
+    let history = archivePreviewLiveLogs(
+      {
+        runId: "run-shared",
+        attempt: 1,
+        live_model_used: "nvidia:minimaxai/minimax-m3.1-flash",
+        last_error: "Timed out waiting for response headers",
+        live_logs: [makeLog(1, "Tentativa 1 passo 1")],
+      },
+      "2026-12-19T16:10:00.000Z",
+    );
+    expect(history).toHaveLength(1);
+
+    // Tentativa vazia não deve criar snapshot fantasma
+    expect(
+      archivePreviewLiveLogs(
+        {
+          runId: "run-shared",
+          attempt: 2,
+          live_logs: [],
+          live_logs_history: history,
+        },
+        "2026-12-19T16:11:00.000Z",
+      ),
+    ).toHaveLength(1);
+
+    // Tentativa 2 com MESMO runId deve preservar tentativa 1 lado a lado
+    history = archivePreviewLiveLogs(
+      {
+        runId: "run-shared",
+        attempt: 2,
+        live_model_used: "nvidia:minimaxai/minimax-m3.1-flash",
+        last_error: "DEGRADED function cannot be invoked",
+        live_logs: [makeLog(1, "Tentativa 2 passo 1")],
+        live_logs_history: history,
+      },
+      "2026-12-19T16:20:00.000Z",
+    );
+    expect(history).toHaveLength(2);
+    expect(history[0].attempt).toBe(1);
+    expect(history[0].logs[0].message).toBe("Tentativa 1 passo 1");
+    expect(history[1].attempt).toBe(2);
+    expect(history[1].lastError).toBe("DEGRADED function cannot be invoked");
+
+    // Respeita MAX_PREVIEW_LIVE_LOG_ARCHIVES
+    for (let i = 3; i <= MAX_PREVIEW_LIVE_LOG_ARCHIVES + 3; i++) {
+      history = archivePreviewLiveLogs(
+        {
+          runId: "run-shared",
+          attempt: i,
+          live_logs: [makeLog(1, `Tentativa ${i}`)],
+          live_logs_history: history,
+        },
+        `2026-12-19T16:${String(i).padStart(2, "0")}:00.000Z`,
+      );
+    }
+    expect(history).toHaveLength(MAX_PREVIEW_LIVE_LOG_ARCHIVES);
+    expect(history[history.length - 1].attempt).toBe(MAX_PREVIEW_LIVE_LOG_ARCHIVES + 3);
+
+    // sanitizePreviewLiveLogArchives descarta itens inválidos ou sem logs
+    expect(
+      sanitizePreviewLiveLogArchives([null, { runId: "x", logs: [] }, ...history]),
+    ).toHaveLength(MAX_PREVIEW_LIVE_LOG_ARCHIVES);
   });
 });
 
@@ -784,6 +861,25 @@ describe("opencode-runner: formatOpenCodeJsonEvent, chunking e modo edit", () =>
     });
     expect(hungRes.success).toBe(false);
     expect(hungRes.error).toMatch(/timeout/i);
+
+    // 3. Se /impeccable já foi ativada e tokens já chegaram antes do stall silencioso, preserva ambos no retorno de timeout
+    hoisted.spawnHandler = () => ({
+      hang: true,
+      stdoutChunks: [
+        JSON.stringify({ type: "tool_use", part: { tool: "skill", state: { input: { name: "impeccable" } } } }) + "\n",
+        JSON.stringify({ type: "step_finish", part: { tokens: { input: 1200, output: 150, reasoning: 50, cache: { read: 0 } } } }) + "\n",
+      ],
+    });
+    const stalledAfterSkill = await runOpenCodeHeadless({
+      workspaceDir: ws,
+      mode: "build",
+      timeoutMs: 0,
+      inactivityTimeoutMs: 60,
+    });
+    expect(stalledAfterSkill.success).toBe(false);
+    expect(stalledAfterSkill.error).toMatch(/timeout de inatividade/i);
+    expect(stalledAfterSkill.skillActivated).toBe(true);
+    expect(stalledAfterSkill.usage?.totalTokens).toBe(1400);
   });
 
   it("runOpenCodeHeadless mode='review' usa permissão somente-leitura, anexa prints, captura finalText e restaura AGENTS.md/opencode.json", async () => {

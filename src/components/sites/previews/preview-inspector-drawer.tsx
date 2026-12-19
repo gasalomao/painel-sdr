@@ -348,6 +348,7 @@ export function PreviewInspectorDrawer({
   const iframeLoaded = Boolean(iframeInstanceKey && iframeLoadedKey === iframeInstanceKey);
   const iframeTimedOut = Boolean(iframeInstanceKey && iframeTimedOutKey === iframeInstanceKey);
   const liveLogs = detail?.liveLogs ?? [];
+  const liveLogsHistory = detail?.liveLogsHistory ?? [];
   const latestLiveLog =
     liveLogs.length > 0 ? liveLogs[liveLogs.length - 1] : null;
 
@@ -811,6 +812,7 @@ export function PreviewInspectorDrawer({
                 ) : activeView === "logs" || (isDetailActive && !embedUrl) ? (
                   <PreviewLiveConsole
                     logs={liveLogs}
+                    history={liveLogsHistory}
                     isActive={isDetailActive}
                     status={detailStatus}
                     activeMode={detail?.activeMode}

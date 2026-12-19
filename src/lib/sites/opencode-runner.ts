@@ -586,7 +586,8 @@ export function buildWorkspaceOpencodeConfig(
       name,
       attachment: true,
       modalities: { input: ["text", "image"], output: ["text"] },
-      limit: { context: 128000, output: 65536 },
+      // 200k/24k evita compactação prematura do OpenCode v2.5.1 (antes: 128k-65k = 62k úteis causava loop de releitura).
+      limit: { context: 200000, output: 24576 },
     });
     return {
       $schema: "https://opencode.ai/config.json",
@@ -733,7 +734,7 @@ export function buildAutonomousSitePrompt(opts: {
     `1. FLUXO OFICIAL IMPECCABLE HEADLESS (ADENDO AUTÔNOMO — SEM INTERAÇÃO HUMANA):`,
     `- **PASSO INICIAL OBRIGATÓRIO (BLOQUEANTE):** Ative APENAS a skill oficial \`impeccable\` via tool calling — sua PRIMEIRA chamada de ferramenta DEVE ser \`skill({ name: "impeccable" })\` (se o schema do seu ambiente exigir \`id\`, use \`id: "impeccable"\`). Apenas ler \`SKILL.md\` via \`read\` NÃO substitui invocar a ferramenta \`skill\` e reprovará a geração. Siga o fluxo nativo de \`reference/new-work.md\` + \`reference/new-work-world.md\` com este adendo headless.`,
     `- **Adendo Headless (sobrescreve qualquer passo interativo de \`new-work.md\` e \`new-work-world.md\`):** as respostas de descoberta (*Persuade*) já vêm consolidadas em \`PRODUCT.md\` e \`INFORMACOES-DO-NEGOCIO.txt\`, e o \`buildPath\` já está travado em \`code\`. Escolha diretamente a direção do \`ASSIGNED INDEX\` em \`.impeccable/concept-roll.txt\` (ou sorteie com \`${impCmd} concept-seed --scope direction --mode persuade\` se ausente), sem criar 3 comps HTML descartáveis e sem chamar \`question\`, \`serve-question\`, \`impeccable live\`, \`live-server\`, \`impeccable login\` ou \`component-review\`.`,
-    `- Os arquivos \`PRODUCT.md\`, \`.impeccable/concept-roll.txt\`, \`BRAND-IDENTITY.json\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\` JÁ foram anexados neste turno. Rode \`${impCmd} context\` (equivalente a \`impeccable context\`) apenas se precisar confirmar o estado, e grave o surface brief via \`${impCmd} surface-brief write index.html <arquivo>\` (nunca copie o direction contract para o HTML final).`,
+    `- Os arquivos \`PRODUCT.md\`, \`.impeccable/concept-roll.txt\`, \`BRAND-IDENTITY.json\`, \`FOTOS-CATALOGO.json\` e \`INFORMACOES-DO-NEGOCIO.txt\` JÁ foram anexados neste turno. Rode \`${impCmd} context\` (equivalente a \`impeccable context\`) apenas se precisar confirmar o estado. Para o surface brief, grave um resumo curto em \`.impeccable/brief.md\` (scope, mode, audience, job, proof, constraints, direction) e execute \`${impCmd} surface-brief write index.html .impeccable/brief.md\` (nunca copie o direction contract para o HTML final e não pesquise o schema do comando em loop).`,
     `- **Leitura obrigatória imediatamente antes de codar:** leia \`.opencode/skills/impeccable/reference/craft-floor.md\` **E** \`.opencode/skills/impeccable/reference/animate.md\`.`,
     `- Nota sobre auto-avaliação: NÃO invoque subagentes inexistentes aqui (\`impeccable-finish-reviewer\`, \`impeccable-documenter\`); após você gerar e validar localmente o \`index.html\`, o orquestrador rodará o **Finish Reviewer** oficial em sessão separada com contexto zerado.`,
     `- Construa \`index.html\` completo em uma única chamada \`write\` (arquivo único completo, responsivo, zero build step). Referencie TODAS as fotos usadas com **caminhos literais explícitos \`./fotos/<nome>\`** (diretamente em \`<img src="./fotos/foto-01.jpg">\` ou em um array JS contendo cada string literal \`"./fotos/<arquivo>"\` por extenso) — **PROIBIDO** montar caminhos por interpolação dinâmica ou concatenação em loop (ex.: \`\` \`./fotos/foto-\${i}.jpg\` \`\` ou \`"./fotos/foto-" + i\`), pois o empacotador da Vercel descarta arquivos não citados literalmente.`,
@@ -1997,6 +1998,22 @@ export async function runOpenCodeHeadless(
       }
     };
 
+    let skillActivated = false;
+    let productMdCreated = false;
+    let stdoutLineBuf = "";
+
+    const buildCurrentUsage = (): OpenCodeTokenUsage | undefined => {
+      const totalTokens = promptTokens + completionTokens;
+      if (totalTokens <= 0) return undefined;
+      return {
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        ...(cachedTokens > 0 ? { cachedTokens } : {}),
+        ...(costUsd > 0 ? { costUsd } : {}),
+      };
+    };
+
     const onAbort = () => {
       if (resolved) return;
       resolved = true;
@@ -2010,6 +2027,9 @@ export async function runOpenCodeHeadless(
         stdout,
         stderr: stderr + "\n[Aborted] Execução do OpenCode abortada.",
         durationMs: Date.now() - startTime,
+        ...(skillActivated ? { skillActivated: true } : {}),
+        usage: buildCurrentUsage(),
+        modelUsed: model,
         error: "Execução do OpenCode abortada via AbortSignal.",
       });
     };
@@ -2032,6 +2052,9 @@ export async function runOpenCodeHeadless(
             stdout,
             stderr: stderr + "\n[Timeout] Execução do OpenCode excedeu o limite de tempo.",
             durationMs: Date.now() - startTime,
+            ...(skillActivated ? { skillActivated: true } : {}),
+            usage: buildCurrentUsage(),
+            modelUsed: model,
             error: `Timeout de ${timeoutMs / 1000}s excedido.`,
           });
         }
@@ -2058,6 +2081,9 @@ export async function runOpenCodeHeadless(
               stderr +
               `\n[Timeout] Execução do OpenCode sem atividade por ${inactivityTimeoutMs / 1000}s (watchdog).`,
             durationMs: Date.now() - startTime,
+            ...(skillActivated ? { skillActivated: true } : {}),
+            usage: buildCurrentUsage(),
+            modelUsed: model,
             error: `Timeout de inatividade (${inactivityTimeoutMs / 1000}s sem saída) excedido.`,
           });
         }
@@ -2065,10 +2091,6 @@ export async function runOpenCodeHeadless(
     };
 
     resetInactivityTimer();
-
-    let skillActivated = false;
-    let productMdCreated = false;
-    let stdoutLineBuf = "";
 
     const processStdoutLine = (rawLine: string): void => {
       const trimmed = rawLine.trim();
@@ -2218,6 +2240,7 @@ export async function runOpenCodeHeadless(
           stdout,
           stderr,
           durationMs: Date.now() - startTime,
+          ...(skillActivated ? { skillActivated: true } : {}),
           error: `OpenCode falhou: ${msg}`,
           usage,
           modelUsed: model,

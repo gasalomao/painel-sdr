@@ -164,6 +164,16 @@ export interface PreviewLiveLogEntry {
   stage?: PreviewStageKey | null;
 }
 
+export interface PreviewLiveLogArchiveEntry {
+  runId: string;
+  attempt: number | null;
+  mode: PreviewActiveMode | null;
+  modelUsed: string | null;
+  lastError: string | null;
+  archivedAt: string;
+  logs: PreviewLiveLogEntry[];
+}
+
 export interface PreviewLiveLogLast {
   ts: string;
   source: PreviewLiveLogSource;
@@ -469,6 +479,7 @@ export interface PreviewDetail {
   hasZip?: boolean;
   hasRecoverableHtml?: boolean;
   liveLogs?: PreviewLiveLogEntry[];
+  liveLogsHistory?: PreviewLiveLogArchiveEntry[];
   liveModelUsed?: string | null;
   activeMode?: PreviewActiveMode | null;
   lastEditError?: string | null;

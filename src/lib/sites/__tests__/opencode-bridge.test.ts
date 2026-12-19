@@ -57,7 +57,7 @@ import {
   isFreeModelRef,
   stripImagesFromMessagesForTextOnlyModel,
 } from "../opencode-bridge";
-import { isModelUnavailable, resetSmartRouterHealth } from "@/lib/ai-smart-free-router";
+import { isModelUnavailable, markModelTemporaryCooldown, resetSmartRouterHealth } from "@/lib/ai-smart-free-router";
 import { invalidateNvidiaModelsCache, seedNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import {
   invalidateOpenRouterModelsCache,
@@ -1025,6 +1025,71 @@ describe("OpenCode Bridge Core", () => {
       }
     });
 
+    it("faz failover imediato e aplica cooldown de 15 min para HTTP 400 DEGRADED function cannot be invoked na NVIDIA", async () => {
+      resetSmartRouterHealth();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          nvidia: "nvapi-key-1",
+          nvidiaAccounts: [
+            { id: "nv1", label: "NV1", apiKey: "nvapi-key-1" },
+            { id: "nv2", label: "NV2", apiKey: "nvapi-key-2" },
+          ],
+          aiCombos: [
+            {
+              id: "combo-degraded",
+              name: "Combo Degraded",
+              models: [
+                { modelRef: "nvidia:minimaxai/minimax-m3.1-flash", enabled: true },
+                { modelRef: "nvidia:z-ai/glm-5.3-flash", enabled: true },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const calledModels: string[] = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string };
+        const model = String(body.model || "");
+        calledModels.push(model);
+        if (model === "minimaxai/minimax-m3.1-flash") {
+          return new Response(
+            JSON.stringify({
+              status: 400,
+              title: "Bad Request",
+              detail: "Function id '948fe171-ce7a-4332-8bc0-5e14e90259f9': DEGRADED function cannot be invoked",
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const res = await executeOpenCodeBridgeChat(
+          { messages: [{ role: "user", content: "Gerar site" }] },
+          {
+            resolvedModelRef: "combo:combo-degraded",
+            sessionKey: "degraded-job:build",
+          },
+        );
+        expect(res.ok).toBe(true);
+        expect(res.modelUsed).toBe("nvidia:z-ai/glm-5.3-flash");
+        // Não deve queimar a 2ª chave NVIDIA na mesma função degradada
+        expect(calledModels).toEqual(["minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"]);
+        expect(isModelUnavailable("nvidia", "minimaxai/minimax-m3.1-flash")).toBe(true);
+      } finally {
+        clearOpenCodeBridgeSession("degraded-job:build");
+        resetSmartRouterHealth();
+      }
+    });
+
     it("remove anexos de imagem automaticamente quando modelo explícito é somente texto (ex.: openrouter:z-ai/glm-5.3:free) sem quarentena falsa", async () => {
       mockGetAiKeys.mockResolvedValue(
         makeKeys({
@@ -1128,6 +1193,161 @@ describe("OpenCode Bridge Core", () => {
       expect(authHeadersSeen).toEqual(["Bearer sk-or-revoked", null]);
       expect(models.map((m) => m.id)).toEqual(["z-ai/glm-5.3:free"]);
       invalidateOpenRouterModelsCache();
+    });
+
+    it("detecta DEGRADED function em metadata.raw.detail do OpenRouter, aplica cooldown e faz failover sem gastar a 2a chave", async () => {
+      resetSmartRouterHealth();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-1",
+          openrouterKeys: ["sk-or-1", "sk-or-2"],
+          aiCombos: [
+            {
+              id: "combo-degraded-or",
+              name: "Combo Degraded OR",
+              models: [
+                { modelRef: "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free", enabled: true },
+                { modelRef: "openrouter:nvidia/nemotron-3.5-super-vl:free", enabled: true },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const calledModels: string[] = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string };
+        calledModels.push(String(body.model || ""));
+        if (body.model === "nvidia/nemotron-3-ultra-550b-a55b:free") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: "Provider returned error",
+                code: 400,
+                metadata: {
+                  raw: JSON.stringify({
+                    status: 400,
+                    title: "Bad Request",
+                    detail: "Function id 'abc-123': DEGRADED function cannot be invoked",
+                  }),
+                },
+              },
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: false, messages: [{ role: "user", content: "Teste" }] },
+        { resolvedModelRef: "combo:combo-degraded-or", sessionKey: "degraded-or:build" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.modelRef).toBe("openrouter:nvidia/nemotron-3.5-super-vl:free");
+      expect(calledModels).toEqual([
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+      ]);
+      expect(isModelUnavailable("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")).toBe(true);
+      clearOpenCodeBridgeSession("degraded-or:build");
+    });
+
+    it("aplica cooldown ao detectar erro mid-stream SSE (ex.: content safety screening) sem marcar sucesso no done", async () => {
+      process.env.OPENCODE_BRIDGE_STREAM_IDLE_MS = "60";
+      resetSmartRouterHealth();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-1",
+          openrouterKeys: ["sk-or-1"],
+        }),
+      );
+
+      const midErrStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": OPENROUTER PROCESSING\n\n"));
+          setTimeout(() => {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"content safety screening is temporarily unavailable"}}}\n\n',
+              ),
+            );
+            controller.close();
+          }, 35);
+        },
+      });
+
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response(midErrStream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          }),
+      ) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: true, messages: [{ role: "user", content: "Teste mid-stream" }] },
+        { resolvedModelRef: "openrouter:z-ai/glm-5.3:free", sessionKey: "mid-err:build" },
+      );
+
+      expect(res.ok).toBe(true);
+      if (res.ok && res.stream) {
+        const text = await readStreamText(res.body);
+        expect(text).toContain("content safety screening");
+      }
+      expect(isModelUnavailable("openrouter", "z-ai/glm-5.3:free")).toBe(true);
+      clearOpenCodeBridgeSession("mid-err:build");
+    });
+
+    it("auto:free não retorna HTTP 400 quando todos os modelos estão em cooldown temporário (fallback via includeCoolingDown)", async () => {
+      resetSmartRouterHealth();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          nvidia: "nvapi-cool-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-cool-1" }],
+        }),
+      );
+      seedNvidiaModelsCache([
+        {
+          id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          name: "Nemotron 3.5 Super VL 120B",
+          contextLength: 131_072,
+          supportsTools: true,
+          supportsVision: true,
+          supportsStructuredOutputs: true,
+          inputModalities: ["text", "image"],
+          isFreeEndpoint: true,
+          available: true,
+        },
+      ]);
+      markModelTemporaryCooldown("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", 45_000);
+
+      globalThis.fetch = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              id: "chatcmpl-recover",
+              choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: false, messages: [{ role: "user", content: "Recuperar" }] },
+        { resolvedModelRef: "auto:free", sessionKey: "all-cool:build", taskProfile: "site_builder" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.modelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
+      clearOpenCodeBridgeSession("all-cool:build");
     });
   });
 });

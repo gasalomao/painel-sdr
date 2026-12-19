@@ -1272,6 +1272,25 @@ export function buildGeometryScript(vw: number, vh: number): string {
           if (headerCollisions.indexOf(clipDetail) === -1) headerCollisions.push(clipDetail);
         }
       }
+      // Também verifica se <header> fixed/sticky no topo está cobrindo o <h1> principal (scrollY=0)
+      var hdrCs = getComputedStyle(hdr);
+      var hdrRect = hdr.getBoundingClientRect();
+      if ((hdrCs.position === "fixed" || hdrCs.position === "sticky") && hdrRect.top <= 4 && hdrRect.height >= 24) {
+        var primaryH1 = document.querySelector("h1");
+        if (primaryH1 && !hdr.contains(primaryH1) && isVisiblyRendered(primaryH1)) {
+          var h1Rect = primaryH1.getBoundingClientRect();
+          var oxHdrH1 = Math.min(hdrRect.right, h1Rect.right) - Math.max(hdrRect.left, h1Rect.left);
+          var oyHdrH1 = Math.min(hdrRect.bottom, h1Rect.bottom) - Math.max(hdrRect.top, h1Rect.top);
+          if (h1Rect.top < vh && oxHdrH1 > 20 && oyHdrH1 > 12) {
+            var occHdrMsg =
+              describe(hdr) +
+              " fixo/sticky sobrepondo o <h1> principal (" +
+              Math.round(oyHdrH1) +
+              "px cobertos no topo; adicione padding-top ao hero/main)";
+            if (headerCollisions.indexOf(occHdrMsg) === -1) headerCollisions.push(occHdrMsg);
+          }
+        }
+      }
       if (headerCollisions.length > 0) {
         add(
           "header-collision",

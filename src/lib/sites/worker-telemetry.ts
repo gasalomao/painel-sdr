@@ -73,6 +73,7 @@ export interface PreviewBrandSummary {
 }
 
 export const MAX_PREVIEW_LIVE_LOGS = 120;
+export const MAX_PREVIEW_LIVE_LOG_ARCHIVES = 5;
 export const MAX_PREVIEW_VERSIONS = 4;
 
 export type PreviewLiveLogLevel = "info" | "step" | "tool" | "success" | "warn" | "error";
@@ -96,6 +97,16 @@ export interface PreviewLiveLogEntry {
   message: string;
   stage?: PreviewStageKey | null;
   meta?: Record<string, string | number | boolean | null>;
+}
+
+export interface PreviewLiveLogArchiveEntry {
+  runId: string;
+  attempt: number | null;
+  mode: "build" | "repair" | "edit" | null;
+  modelUsed: string | null;
+  lastError: string | null;
+  archivedAt: string;
+  logs: PreviewLiveLogEntry[];
 }
 
 export const PREVIEW_EDIT_COMMANDS = [
@@ -432,6 +443,102 @@ export function sanitizePreviewLiveLogEntries(raw: unknown): PreviewLiveLogEntry
   }
 
   return sanitized.slice(-MAX_PREVIEW_LIVE_LOGS);
+}
+
+/**
+ * Sanitiza o histórico de logs arquivados por tentativa (`preview_job.live_logs_history`),
+ * descartando entradas vazias e preservando apenas as últimas `MAX_PREVIEW_LIVE_LOG_ARCHIVES`.
+ */
+export function sanitizePreviewLiveLogArchives(raw: unknown): PreviewLiveLogArchiveEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PreviewLiveLogArchiveEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const logs = sanitizePreviewLiveLogEntries(rec.logs);
+    if (logs.length === 0) continue;
+    const runId = typeof rec.runId === "string" && rec.runId.trim() ? rec.runId.trim() : "";
+    const archivedAt =
+      typeof rec.archivedAt === "string" && rec.archivedAt.trim()
+        ? rec.archivedAt.trim()
+        : logs[logs.length - 1].ts;
+    const attempt =
+      typeof rec.attempt === "number" && Number.isFinite(rec.attempt) && rec.attempt >= 1
+        ? Math.trunc(rec.attempt)
+        : null;
+    const rawMode = typeof rec.mode === "string" ? rec.mode.trim().toLowerCase() : "";
+    const mode: "build" | "repair" | "edit" | null =
+      rawMode === "build" || rawMode === "repair" || rawMode === "edit" ? rawMode : null;
+    const modelUsed =
+      typeof rec.modelUsed === "string" && rec.modelUsed.trim()
+        ? rec.modelUsed.trim().slice(0, 160)
+        : null;
+    const lastError =
+      typeof rec.lastError === "string" && rec.lastError.trim()
+        ? rec.lastError.trim().slice(0, 600)
+        : null;
+
+    out.push({
+      runId: runId || archivedAt,
+      attempt,
+      mode,
+      modelUsed,
+      lastError,
+      archivedAt,
+      logs,
+    });
+  }
+  return out.slice(-MAX_PREVIEW_LIVE_LOG_ARCHIVES);
+}
+
+/**
+ * Antes de limpar `preview_job.live_logs` para uma nova tentativa ou edição,
+ * preserva os logs da execução anterior em `preview_job.live_logs_history` (sem duplicar `runId`).
+ */
+export function archivePreviewLiveLogs(
+  prevJob: Record<string, unknown>,
+  archivedAtIso: string
+): PreviewLiveLogArchiveEntry[] {
+  const existing = sanitizePreviewLiveLogArchives(prevJob.live_logs_history);
+  const prevLogs = sanitizePreviewLiveLogEntries(prevJob.live_logs);
+  if (prevLogs.length === 0) return existing;
+
+  const prevRunId =
+    typeof prevJob.runId === "string" && prevJob.runId.trim()
+      ? prevJob.runId.trim()
+      : archivedAtIso;
+  const attempt =
+    typeof prevJob.attempt === "number" && Number.isFinite(prevJob.attempt) && prevJob.attempt >= 1
+      ? Math.trunc(prevJob.attempt)
+      : null;
+  const rawRetryMode =
+    typeof prevJob.retry_mode === "string" ? prevJob.retry_mode.trim().toLowerCase() : "";
+  const mode: "build" | "repair" | "edit" =
+    rawRetryMode === "edit" ? "edit" : rawRetryMode === "repair" ? "repair" : "build";
+  const modelUsed =
+    (typeof prevJob.live_model_used === "string" && prevJob.live_model_used.trim()) ||
+    (typeof prevJob.modelUsed === "string" && prevJob.modelUsed.trim()) ||
+    (typeof prevJob.overrideModel === "string" && prevJob.overrideModel.trim()) ||
+    null;
+  const lastError =
+    (typeof prevJob.last_edit_error === "string" && prevJob.last_edit_error.trim()) ||
+    (typeof prevJob.last_error === "string" && prevJob.last_error.trim()) ||
+    null;
+
+  const snapshot: PreviewLiveLogArchiveEntry = {
+    runId: prevRunId,
+    attempt,
+    mode,
+    modelUsed: modelUsed ? modelUsed.slice(0, 160) : null,
+    lastError: lastError ? lastError.slice(0, 600) : null,
+    archivedAt: archivedAtIso,
+    logs: prevLogs,
+  };
+
+  const withoutDuplicate = existing.filter(
+    (entry) => !(entry.runId === prevRunId && entry.attempt === attempt)
+  );
+  return [...withoutDuplicate, snapshot].slice(-MAX_PREVIEW_LIVE_LOG_ARCHIVES);
 }
 
 export interface CreatePreviewLiveLogBufferOptions {

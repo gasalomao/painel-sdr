@@ -211,7 +211,7 @@ describe("Forensic Hardening — Docker, OpenCode Runner & Bridge", () => {
       expect(winExplicit.IMPECCABLE_BROWSER).toBe("C:\\chrome.exe");
     });
 
-    it("buildWorkspaceOpencodeConfig define limit { context: 128000, output: 65536 } no bridge e libera .impeccable/review/*.{jpg,jpeg,webp}", () => {
+    it("buildWorkspaceOpencodeConfig define limit { context: 200000, output: 24576 } no bridge (evita compactação prematura) e libera .impeccable/review/*.{jpg,jpeg,webp}", () => {
       const cfg = buildWorkspaceOpencodeConfig({
         bridge: {
           baseUrl: "http://127.0.0.1:3000/api/internal/opencode-ai/v1",
@@ -226,8 +226,8 @@ describe("Forensic Hardening — Docker, OpenCode Runner & Bridge", () => {
       >;
       for (const slot of ["build", "repair", "small"]) {
         expect(provider["painel-sdr"]?.models?.[slot]?.limit).toEqual({
-          context: 128000,
-          output: 65536,
+          context: 200000,
+          output: 24576,
         });
       }
 

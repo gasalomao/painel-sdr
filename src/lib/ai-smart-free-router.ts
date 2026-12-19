@@ -95,7 +95,7 @@ const PROVIDER_UNREACHABLE = new Map<string, number>();
 
 const DEFAULT_MODEL_QUARANTINE_MS = 45 * 60 * 1000; // 45 min para modelo removido/pago
 const DEFAULT_MODEL_COOLDOWN_MS = 90 * 1000;        // 90s inicial para sobrecarga global
-const MAX_MODEL_COOLDOWN_MS = 15 * 60 * 1000;       // teto 15 min
+const MAX_MODEL_COOLDOWN_MS = 45 * 60 * 1000;       // teto 45 min para endpoints caindo/travando repetidamente
 const FREE_ONLY_KEY_TTL_MS = 6 * 60 * 60 * 1000;    // 6h sem retestar pago em chave zerada
 const PROVIDER_UNREACHABLE_TTL_MS = 3 * 60 * 1000;  // 3 min sem travar em DNS/rede morta
 
@@ -565,12 +565,12 @@ export function recordModelFailure(
   }
 
   // Se o modelo deu 2+ falhas/respostas vazias seguidas — ou 1+ timeout real —
-  // esfria o modelo inteiro para subir o próximo :free (5 min para timeout travado; 90s para 429/vazio).
+  // esfria o modelo inteiro para subir o próximo :free (15 min para timeout travado; 90s para 429/vazio).
   if (h.consecutiveFailures >= 2 || (opts?.isTimeout && h.consecutiveFailures >= 1)) {
     markModelTemporaryCooldown(
       provider,
       rawModel,
-      opts?.isTimeout ? Math.max(DEFAULT_MODEL_COOLDOWN_MS, 5 * 60 * 1000) : DEFAULT_MODEL_COOLDOWN_MS,
+      opts?.isTimeout ? Math.max(DEFAULT_MODEL_COOLDOWN_MS, 15 * 60 * 1000) : DEFAULT_MODEL_COOLDOWN_MS,
     );
   }
 }
@@ -1041,6 +1041,12 @@ export interface RankFreeModelsOptions {
   hasNvidia?: boolean;
   hasGateway?: boolean;
   /**
+   * Quando true, mantém candidatos em cooldown temporário (exclui apenas modelos
+   * em quarentena fatal) — usado como fallback extremo no bridge quando todos os
+   * modelos gratuitos entraram em cooldown simultâneo por 429/timeout transitório.
+   */
+  includeCoolingDown?: boolean;
+  /**
    * Em produção é true por padrão (consulta catálogo com cache de 10 min e timeout curto).
    * Em Vitest unitário genérico fica restrito ao cache já populado, exceto quando `allowLiveFetch: true`
    * ou ao resolver `auto:free` explícito — evitando chamadas `/models` inesperadas em mocks de `/chat/completions`.
@@ -1138,7 +1144,7 @@ export async function rankFreeModelsFromCatalogs(
     if (excluded.has(modelRef.toLowerCase()) || excluded.has(c.rawId.toLowerCase())) {
       continue;
     }
-    if (isModelUnavailable(c.provider, c.rawId)) {
+    if (opts.includeCoolingDown ? isModelQuarantined(c.provider, c.rawId) : isModelUnavailable(c.provider, c.rawId)) {
       continue;
     }
 

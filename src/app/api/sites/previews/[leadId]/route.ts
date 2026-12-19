@@ -22,6 +22,7 @@ import {
 } from "@/lib/sites/edit-reference-images";
 import {
   PREVIEW_EDIT_COMMANDS,
+  sanitizePreviewLiveLogArchives,
   sanitizePreviewLiveLogEntries,
   type PreviewArchiveMetadata,
   type PreviewBrandSummary,
@@ -590,6 +591,7 @@ export async function GET(req: NextRequest, context: RouteContext): Promise<Next
       liveModelUsed: nonEmptyString(job.live_model_used) || nonEmptyString(job.modelUsed) || null,
       activeMode: resolveActiveMode(job, previaStatus),
       liveLogs: sanitizePreviewLiveLogEntries(job.live_logs),
+      liveLogsHistory: sanitizePreviewLiveLogArchives(job.live_logs_history),
       lastEditError: nonEmptyString(job.last_edit_error) || null,
       lastEditRequest: extractLastEditRequest(job.edit_request),
       versions: extractSafeVersions(bd.preview_versions, clientId, leadId),

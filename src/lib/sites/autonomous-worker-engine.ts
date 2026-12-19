@@ -44,6 +44,7 @@ import {
 } from "./preview-archive";
 import {
   appendPreviewHistory,
+  archivePreviewLiveLogs,
   createPreviewLiveLogBuffer,
   MAX_PREVIEW_VERSIONS,
   patchLeadBusinessDetails,
@@ -2010,6 +2011,7 @@ export async function processSingleLeadPreview(
     typeof prevPreviewJob.runId === "string" && prevPreviewJob.runId.trim()
       ? prevPreviewJob.runId.trim()
       : crypto.randomUUID();
+  const archivedLiveLogs = archivePreviewLiveLogs(prevPreviewJob, claimNowIso);
   const claimedPreviewJob: Record<string, unknown> = {
     ...prevPreviewJob,
     runId: activeRunId,
@@ -2023,6 +2025,7 @@ export async function processSingleLeadPreview(
     ...(isEditMode ? { last_edit_error: null } : {}),
     live_logs: [],
     live_log_last: null,
+    ...(archivedLiveLogs.length > 0 ? { live_logs_history: archivedLiveLogs } : {}),
     heartbeat_at: claimNowIso,
     lease_until: leaseUntilIso,
   };
@@ -4830,6 +4833,7 @@ export async function requestSitePreviewEdit(
     cleanClientId,
     (current) => {
       const currentJob = asBusinessDetails(current.preview_job);
+      const archivedLiveLogs = archivePreviewLiveLogs(currentJob, nowIso);
       const nextJob: Record<string, unknown> = {
         ...currentJob,
         runId: newRunId,
@@ -4858,6 +4862,7 @@ export async function requestSitePreviewEdit(
         last_error: null,
         live_logs: [],
         live_log_last: null,
+        ...(archivedLiveLogs.length > 0 ? { live_logs_history: archivedLiveLogs } : {}),
         live_model_used: nextOverrideModel || null,
         lease_until: null,
         current_stage: null,
