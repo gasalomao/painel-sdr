@@ -11,6 +11,7 @@ import {
 } from "@/lib/ai-provider";
 import {
   AUTO_FREE_MODEL_REF,
+  getModelHealthSnapshot,
   isAutoFreeModelRef,
   isModelLevelFatalError,
   isModelQuarantined,
@@ -2133,6 +2134,29 @@ export async function executeOpenCodeBridgeChat(
   }
 
   if (!lastError && probeFallbacks.length > 0) {
+    // Prioriza o modelo ativo da sessão e candidatos com menos falhas seguidas / mais sucessos / cooldown mais curto,
+    // evitando queimar 25s por turno em endpoints que já deram múltiplos timeouts seguidos.
+    const activeLower = existingSession?.activeModelRef?.trim().toLowerCase() || "";
+    probeFallbacks.sort((a, b) => {
+      const aActive = activeLower && a.modelRef.toLowerCase() === activeLower ? 1 : 0;
+      const bActive = activeLower && b.modelRef.toLowerCase() === activeLower ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+
+      const ah = getModelHealthSnapshot(a.provider, a.upstreamModel);
+      const bh = getModelHealthSnapshot(b.provider, b.upstreamModel);
+      if (ah.consecutiveFailures !== bh.consecutiveFailures) {
+        return ah.consecutiveFailures - bh.consecutiveFailures;
+      }
+      if (ah.successCount !== bh.successCount) {
+        return bh.successCount - ah.successCount;
+      }
+      if (ah.cooldownUntil !== bh.cooldownUntil) {
+        return ah.cooldownUntil - bh.cooldownUntil;
+      }
+      const aLat = ah.ewmaLatencyMs ?? Number.MAX_SAFE_INTEGER;
+      const bLat = bh.ewmaLatencyMs ?? Number.MAX_SAFE_INTEGER;
+      return aLat - bLat;
+    });
     if (process.env.NODE_ENV !== "test") {
       console.info(
         `[opencode-bridge] probeFallbacks=${probeFallbacks.map((c) => c.modelRef).join(",")} (steps=${steps.length}, session=${sessionKey ?? "none"})`,

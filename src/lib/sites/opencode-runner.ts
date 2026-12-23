@@ -2092,12 +2092,16 @@ export async function runOpenCodeHeadless(
 
     resetInactivityTimer();
 
+    let lastStructuredLogAt = Date.now();
+    let lastUnmappedHeartbeatAt = 0;
+
     const processStdoutLine = (rawLine: string): void => {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
 
       const structured = formatOpenCodeJsonEvent(trimmed);
       if (structured) {
+        lastStructuredLogAt = Date.now();
         if (structured.skillActivated && !skillActivated) {
           skillActivated = true;
           onLog?.("[OpenCode] 🎨 Skill /impeccable ativada com sucesso pelo agente.");
@@ -2123,6 +2127,22 @@ export async function runOpenCodeHeadless(
         if (!productMdCreated && trimmed.includes("PRODUCT.md")) {
           productMdCreated = true;
           onLog?.("[OpenCode] 📋 Impeccable iniciou modelagem de produto (PRODUCT.md).");
+        }
+        const nowMs = Date.now();
+        if (nowMs - lastStructuredLogAt >= 60_000 && nowMs - lastUnmappedHeartbeatAt >= 45_000) {
+          lastUnmappedHeartbeatAt = nowMs;
+          let evtLabel = "atividade";
+          try {
+            const p = JSON.parse(trimmed) as { type?: unknown };
+            if (typeof p?.type === "string" && p.type.trim()) evtLabel = p.type.trim();
+          } catch {
+            // texto simples
+          }
+          onStructuredLog?.({
+            source: "opencode",
+            level: "info",
+            message: sanitizePreviewLiveLogMessage(`OpenCode aguardando/reprocessando (${evtLabel})...`).slice(0, 140),
+          });
         }
       }
 

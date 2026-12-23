@@ -57,7 +57,13 @@ import {
   isFreeModelRef,
   stripImagesFromMessagesForTextOnlyModel,
 } from "../opencode-bridge";
-import { isModelUnavailable, markModelTemporaryCooldown, resetSmartRouterHealth } from "@/lib/ai-smart-free-router";
+import {
+  isModelUnavailable,
+  markModelTemporaryCooldown,
+  recordModelFailure,
+  resetSmartRouterHealth,
+  scoreFreeModelCandidate,
+} from "@/lib/ai-smart-free-router";
 import { invalidateNvidiaModelsCache, seedNvidiaModelsCache } from "@/lib/nvidia-model-discovery";
 import {
   invalidateOpenRouterModelsCache,
@@ -1348,6 +1354,69 @@ describe("OpenCode Bridge Core", () => {
       expect(res.ok).toBe(true);
       expect(res.modelRef).toBe("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b");
       clearOpenCodeBridgeSession("all-cool:build");
+    });
+
+    it("desqualifica meta-router openrouter/free em site_builder e ordena probeFallbacks pelos mais saudáveis", async () => {
+      resetSmartRouterHealth();
+      expect(
+        scoreFreeModelCandidate(
+          {
+            provider: "openrouter",
+            rawId: "openrouter/free",
+            name: "Free Models Router",
+            contextLength: 200_000,
+            supportsTools: true,
+            inputModalities: ["text", "image"],
+            outputModalities: ["text"],
+          },
+          { profile: "site_builder" },
+        ),
+      ).toBe(-1);
+
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          nvidia: "nvapi-sort-1",
+          nvidiaAccounts: [{ id: "nv1", label: "NV1", apiKey: "nvapi-sort-1" }],
+          aiCombos: [
+            {
+              id: "combo-probe-sort",
+              name: "Combo Probe Sort",
+              models: [
+                { modelRef: "nvidia:stepfun-ai/step-5-preview", enabled: true },
+                { modelRef: "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", enabled: true },
+              ],
+            },
+          ],
+        }),
+      );
+
+      // step-5-preview falhou 3x seguidas; nemotron falhou só 1x -> probeFallbacks DEVE tentar nemotron primeiro!
+      recordModelFailure("nvidia", "stepfun-ai/step-5-preview", { isTimeout: true, message: "timeout 1" });
+      recordModelFailure("nvidia", "stepfun-ai/step-5-preview", { isTimeout: true, message: "timeout 2" });
+      recordModelFailure("nvidia", "stepfun-ai/step-5-preview", { isTimeout: true, message: "timeout 3" });
+      recordModelFailure("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", { isTimeout: true, message: "timeout 1" });
+
+      const calledModels: string[] = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string };
+        calledModels.push(String(body.model || ""));
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-sorted",
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: false, messages: [{ role: "user", content: "Ordem" }] },
+        { resolvedModelRef: "combo:combo-probe-sort", sessionKey: "probe-sort:build" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(calledModels).toEqual(["nvidia/nemotron-3.5-super-vl-120b-a12b"]);
+      clearOpenCodeBridgeSession("probe-sort:build");
     });
   });
 });

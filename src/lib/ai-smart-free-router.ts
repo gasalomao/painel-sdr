@@ -273,6 +273,11 @@ export function scoreFreeModelCandidate(
   if (!candidate.rawId.trim() || DISQUALIFIED_MODEL_REGEX.test(combinedId)) {
     return -1;
   }
+  // Meta-router genérico (ex.: openrouter/free) pode rotear para modelos mini (1.7B) ou
+  // travar SSE 120s — nunca deve entrar no ranking de geração pesada OpenCode/Impeccable.
+  if (profile === "site_builder" && /^openrouter\/free$/i.test(candidate.rawId.trim())) {
+    return -1;
+  }
 
   if (
     Array.isArray(candidate.outputModalities) &&
@@ -531,6 +536,30 @@ export function isModelQuarantined(provider: string, rawModel: string): boolean 
   if (!provider || !rawModel) return false;
   const h = MODEL_HEALTH.get(normalizeHealthKey(provider, rawModel));
   return Boolean(h && h.quarantinedUntil > Date.now());
+}
+
+export function getModelHealthSnapshot(
+  provider: string,
+  rawModel: string,
+): {
+  consecutiveFailures: number;
+  successCount: number;
+  cooldownUntil: number;
+  ewmaLatencyMs: number | null;
+} {
+  if (!provider || !rawModel) {
+    return { consecutiveFailures: 0, successCount: 0, cooldownUntil: 0, ewmaLatencyMs: null };
+  }
+  const h = MODEL_HEALTH.get(normalizeHealthKey(provider, rawModel));
+  if (!h) {
+    return { consecutiveFailures: 0, successCount: 0, cooldownUntil: 0, ewmaLatencyMs: null };
+  }
+  return {
+    consecutiveFailures: h.consecutiveFailures,
+    successCount: h.successCount,
+    cooldownUntil: h.cooldownUntil,
+    ewmaLatencyMs: h.ewmaLatencyMs,
+  };
 }
 
 export function recordModelSuccess(provider: string, rawModel: string, latencyMs: number): void {

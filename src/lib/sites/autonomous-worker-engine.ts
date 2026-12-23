@@ -3094,9 +3094,10 @@ export async function processSingleLeadPreview(
           const upstreamHint = buildSummary?.lastError
             ? ` | Último erro de modelo: ${buildSummary.lastError}`
             : "";
-          throw new Error(
-            `OpenCode falhou: ${generation.lastRepairError || runResult.error || "index.html não gerado"}${upstreamHint}`
-          );
+          const rawFailMsg = generation.lastRepairError || runResult.error || "index.html não gerado";
+          const cleanFailMsg =
+            rawFailMsg.replace(/^(?:OpenCode falhou:\s*)+/i, "").trim() || "index.html não gerado";
+          throw new Error(`OpenCode falhou: ${cleanFailMsg}${upstreamHint}`);
         }
 
         console.log(`[autonomous-worker] #${leadId} OpenCode concluiu (${generation.attempts} execução(ões), ${runResult.generatedFiles.join(", ")}) em ${Math.round(runResult.durationMs / 1000)}s`);
