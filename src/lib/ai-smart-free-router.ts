@@ -594,12 +594,12 @@ export function recordModelFailure(
   }
 
   // Se o modelo deu 2+ falhas/respostas vazias seguidas — ou 1+ timeout real —
-  // esfria o modelo inteiro para subir o próximo :free (15 min para timeout travado; 90s para 429/vazio).
+  // esfria o modelo inteiro para subir o próximo :free (20 min para timeout travado; 90s para 429/vazio).
   if (h.consecutiveFailures >= 2 || (opts?.isTimeout && h.consecutiveFailures >= 1)) {
     markModelTemporaryCooldown(
       provider,
       rawModel,
-      opts?.isTimeout ? Math.max(DEFAULT_MODEL_COOLDOWN_MS, 15 * 60 * 1000) : DEFAULT_MODEL_COOLDOWN_MS,
+      opts?.isTimeout ? Math.max(DEFAULT_MODEL_COOLDOWN_MS, 20 * 60 * 1000) : DEFAULT_MODEL_COOLDOWN_MS,
     );
   }
 }
@@ -1020,11 +1020,13 @@ function interleaveByProvider(sorted: RankedFreeCandidate[], maxResults: number)
   out.push(first);
   usedRefs.add(first.modelRef);
 
-  // 2º degrau: melhor candidato competitivo de OUTRO provedor (se score razoável >= 35)
+  // 2º degrau: melhor candidato SAUDÁVEL (liveHealthDelta >= 0) e competitivo de OUTRO provedor
   for (const [prov, list] of buckets.entries()) {
     if (prov === first.provider || list.length === 0) continue;
-    const bestAlt = list[0];
-    if (bestAlt.totalScore >= 35 && !usedRefs.has(bestAlt.modelRef)) {
+    const bestAlt = list.find(
+      (item) => item.liveHealthDelta >= 0 && item.totalScore >= 35 && !usedRefs.has(item.modelRef),
+    );
+    if (bestAlt) {
       out.push(bestAlt);
       usedRefs.add(bestAlt.modelRef);
       break;

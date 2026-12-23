@@ -1980,6 +1980,7 @@ export async function runOpenCodeHeadless(
 
     let wallTimer: ReturnType<typeof setTimeout> | null = null;
     let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+    let bridgePollTimer: ReturnType<typeof setInterval> | null = null;
 
     const clearAllTimers = () => {
       if (wallTimer !== null) {
@@ -1989,6 +1990,10 @@ export async function runOpenCodeHeadless(
       if (inactivityTimer !== null) {
         clearTimeout(inactivityTimer);
         inactivityTimer = null;
+      }
+      if (bridgePollTimer !== null) {
+        clearInterval(bridgePollTimer);
+        bridgePollTimer = null;
       }
     };
 
@@ -2094,6 +2099,69 @@ export async function runOpenCodeHeadless(
 
     let lastStructuredLogAt = Date.now();
     let lastUnmappedHeartbeatAt = 0;
+    let lastStdoutActivityAt = Date.now();
+    let lastSeenBridgeActivityAt = 0;
+    let lastBridgeHeartbeatLogAt = 0;
+    const BRIDGE_SILENT_CLI_CAP_MS = 15 * 60_000;
+
+    if (bridge?.baseUrl && bridge?.token) {
+      const statusUrl = `${bridge.baseUrl.replace(/\/+$/, "")}/status`;
+      let polling = false;
+      bridgePollTimer = setInterval(() => {
+        if (resolved || polling) return;
+        polling = true;
+        fetch(statusUrl, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${bridge.token}` },
+          signal: AbortSignal.timeout(3_000),
+        })
+          .then(async (res) => {
+            if (!res.ok || resolved) return;
+            const json = (await res.json()) as {
+              ok?: boolean;
+              activity?: {
+                lastActivityAt?: number;
+                lastEventLabel?: string;
+                activeModelRef?: string;
+                failoverCount?: number;
+              } | null;
+            };
+            const activity = json?.activity;
+            if (!activity || typeof activity.lastActivityAt !== "number") return;
+            const nowMs = Date.now();
+            if (activity.lastActivityAt > lastSeenBridgeActivityAt) {
+              lastSeenBridgeActivityAt = activity.lastActivityAt;
+              if (nowMs - lastStdoutActivityAt < BRIDGE_SILENT_CLI_CAP_MS) {
+                resetInactivityTimer();
+              }
+            }
+            if (
+              nowMs - lastStructuredLogAt >= 45_000 &&
+              nowMs - lastBridgeHeartbeatLogAt >= 45_000
+            ) {
+              lastBridgeHeartbeatLogAt = nowMs;
+              const label =
+                typeof activity.lastEventLabel === "string" && activity.lastEventLabel.trim()
+                  ? activity.lastEventLabel.trim()
+                  : activity.activeModelRef
+                    ? `aguardando ${activity.activeModelRef}`
+                    : "aguardando resposta do modelo";
+              onStructuredLog?.({
+                source: "opencode",
+                level: "info",
+                message: sanitizePreviewLiveLogMessage(`Bridge ativo: ${label}`).slice(0, 140),
+              });
+            }
+          })
+          .catch(() => {
+            // Falha no poll de telemetria nunca interrompe a geração.
+          })
+          .finally(() => {
+            polling = false;
+          });
+      }, 15_000);
+      bridgePollTimer.unref?.();
+    }
 
     const processStdoutLine = (rawLine: string): void => {
       const trimmed = rawLine.trim();
@@ -2182,6 +2250,7 @@ export async function runOpenCodeHeadless(
     child.stdout.on("data", (chunk) => {
       const text = chunk.toString();
       if (text.trim().length > 0) {
+        lastStdoutActivityAt = Date.now();
         resetInactivityTimer();
       }
       stdout += text;
@@ -2196,6 +2265,7 @@ export async function runOpenCodeHeadless(
     child.stderr.on("data", (chunk) => {
       const text = chunk.toString();
       if (text.trim().length > 0) {
+        lastStdoutActivityAt = Date.now();
         resetInactivityTimer();
       }
       stderr += text;

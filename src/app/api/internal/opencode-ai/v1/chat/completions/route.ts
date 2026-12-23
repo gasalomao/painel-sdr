@@ -57,6 +57,11 @@ function resolveTargetModelRef(
     if (buildMatch) {
       mapped = auth.payload.models.build;
       roleKey = "build";
+      // Em modelos gratuitos de raciocínio (ex.: GLM-5.3, Nemotron 3 Ultra), evita default `max`
+      // que gasta 10–15 min e estoura o teto de saída pensando antes de gravar o index.html.
+      if (isFreeModelRef(mapped)) {
+        reasoningEffort = "low";
+      }
       const buildAttemptNum = buildMatch[1] ? Number.parseInt(buildMatch[1], 10) : 1;
       if (Number.isFinite(buildAttemptNum) && buildAttemptNum >= 2) {
         sessionKeyOverride = `${auth.payload.jobId}:build-${buildAttemptNum}`;

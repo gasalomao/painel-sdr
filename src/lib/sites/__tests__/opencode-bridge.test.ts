@@ -53,6 +53,10 @@ import {
 import {
   clearOpenCodeBridgeSession,
   executeOpenCodeBridgeChat,
+  FAST_PROFILE_STREAM_CONNECT_TIMEOUT_MS,
+  FREE_FALLBACK_STREAM_CONNECT_TIMEOUT_MS,
+  FREE_PRIMARY_STREAM_CONNECT_TIMEOUT_MS,
+  getOpenCodeBridgeJobActivity,
   getOpenCodeBridgeSessionSummary,
   isFreeModelRef,
   stripImagesFromMessagesForTextOnlyModel,
@@ -60,6 +64,7 @@ import {
 import {
   isModelUnavailable,
   markModelTemporaryCooldown,
+  rankFreeModelsFromCatalogs,
   recordModelFailure,
   resetSmartRouterHealth,
   scoreFreeModelCandidate,
@@ -73,6 +78,7 @@ import {
 } from "@/lib/openrouter-model-discovery";
 import { POST as chatCompletionsPost } from "@/app/api/internal/opencode-ai/v1/chat/completions/route";
 import { GET as modelsGet } from "@/app/api/internal/opencode-ai/v1/models/route";
+import { GET as statusGet } from "@/app/api/internal/opencode-ai/v1/status/route";
 import { proxy } from "@/proxy";
 
 function makeKeys(overrides: Partial<AiKeys> = {}): AiKeys {
@@ -1417,6 +1423,153 @@ describe("OpenCode Bridge Core", () => {
       expect(res.ok).toBe(true);
       expect(calledModels).toEqual(["nvidia/nemotron-3.5-super-vl-120b-a12b"]);
       clearOpenCodeBridgeSession("probe-sort:build");
+    });
+
+    it("expoe timeouts menores para modelos gratuitos, status autenticado por jobId e switchReason original", async () => {
+      resetSmartRouterHealth();
+      process.env.INTERNAL_SECRET = "status-secret-123";
+
+      expect(FREE_PRIMARY_STREAM_CONNECT_TIMEOUT_MS).toBe(45_000);
+      expect(FREE_FALLBACK_STREAM_CONNECT_TIMEOUT_MS).toBe(30_000);
+      expect(FAST_PROFILE_STREAM_CONNECT_TIMEOUT_MS).toBe(20_000);
+
+      // Sem auth -> 401
+      const unauth = await statusGet(
+        new NextRequest("http://127.0.0.1:3000/api/internal/opencode-ai/v1/status"),
+      );
+      expect(unauth.status).toBe(401);
+
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-1",
+          openrouterKeys: ["sk-or-1"],
+          aiCombos: [
+            {
+              id: "combo-reason",
+              name: "Combo Reason",
+              models: [
+                { modelRef: "openrouter:z-ai/glm-5.3:free", enabled: true },
+                { modelRef: "openrouter:nvidia/nemotron-3.5-super-vl:free", enabled: true },
+                { modelRef: "openrouter:google/gemma-4-31b-it:free", enabled: true },
+              ],
+            },
+          ],
+        }),
+      );
+
+      let callNum = 0;
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        callNum += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as { model?: string };
+        if (callNum === 1 && body.model === "z-ai/glm-5.3:free") {
+          return new Response(JSON.stringify({ error: { message: "Erro original do titular" } }), {
+            status: 429,
+          });
+        }
+        if (callNum === 2 && body.model === "nvidia/nemotron-3.5-super-vl:free") {
+          return new Response(JSON.stringify({ error: { message: "Erro intermediario" } }), {
+            status: 503,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-reason-ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        { stream: false, messages: [{ role: "user", content: "Teste reason" }] },
+        { resolvedModelRef: "combo:combo-reason", sessionKey: "job-reason:build" },
+      );
+      expect(res.ok).toBe(true);
+      const summary = getOpenCodeBridgeSessionSummary("job-reason:build");
+      expect(summary?.switches[0]?.reason).toContain("Erro original do titular");
+
+      const activity = getOpenCodeBridgeJobActivity("job-reason");
+      expect(activity?.activeModelRef).toBe("openrouter:google/gemma-4-31b-it:free");
+
+      // Token de outro job não pode ler activity de job-reason via query string
+      const otherToken = signOpenCodeBridgeToken({
+        jobId: "job-other",
+        clientId: "client-other",
+        models: { build: "gemini-2.5-pro", repair: "gemini-2.5-pro", small: "gemini-2.5-flash" },
+      });
+      const otherRes = await statusGet(
+        new NextRequest("http://127.0.0.1:3000/api/internal/opencode-ai/v1/status?jobId=job-reason", {
+          headers: { authorization: `Bearer ${otherToken}` },
+        }),
+      );
+      expect(otherRes.status).toBe(200);
+      const otherJson = (await otherRes.json()) as { ok: boolean; activity: unknown };
+      expect(otherJson.activity).toBeNull();
+
+      const sameToken = signOpenCodeBridgeToken({
+        jobId: "job-reason",
+        clientId: "client-1",
+        models: { build: "gemini-2.5-pro", repair: "gemini-2.5-pro", small: "gemini-2.5-flash" },
+      });
+      const sameRes = await statusGet(
+        new NextRequest("http://127.0.0.1:3000/api/internal/opencode-ai/v1/status", {
+          headers: { authorization: `Bearer ${sameToken}` },
+        }),
+      );
+      expect(sameRes.status).toBe(200);
+      const sameJson = (await sameRes.json()) as {
+        ok: boolean;
+        activity: { activeModelRef?: string } | null;
+      };
+      expect(sameJson.activity?.activeModelRef).toBe("openrouter:google/gemma-4-31b-it:free");
+
+      // interleaveByProvider não promove candidato NVIDIA com liveHealthDelta < 0 no 2º degrau
+      resetSmartRouterHealth();
+      seedOpenRouterModelsCache([
+        {
+          id: "nvidia/nemotron-3-ultra-550b-a55b:free",
+          name: "Nemotron 3 Ultra",
+          supportsTools: true,
+          isFree: true,
+          contextLength: 1_000_000,
+          inputModalities: ["text"],
+          outputModalities: ["text"],
+        },
+        {
+          id: "nvidia/nemotron-3.5-super-vl:free",
+          name: "Nemotron 3.5 Super VL",
+          supportsTools: true,
+          isFree: true,
+          contextLength: 1_000_000,
+          inputModalities: ["text", "image"],
+          outputModalities: ["text"],
+        },
+      ]);
+      seedNvidiaModelsCache([
+        {
+          id: "moonshotai/kimi-k3.1-pro",
+          name: "Kimi K3.1 Pro",
+          supportsTools: true,
+          supportsStructuredOutputs: true,
+          inputModalities: ["text", "image"],
+          isFreeEndpoint: true,
+          available: true,
+          contextLength: 128_000,
+          usageCount: 150_000,
+        },
+      ]);
+      recordModelFailure("nvidia", "moonshotai/kimi-k3.1-pro", { message: "erro previo" });
+      const ranked = await rankFreeModelsFromCatalogs({
+        profile: "site_builder",
+        requireTools: true,
+        maxResults: 3,
+        hasOpenRouter: true,
+        hasNvidia: true,
+        hasGateway: false,
+      });
+      expect(ranked[0]?.modelRef).toBe("openrouter:nvidia/nemotron-3.5-super-vl:free");
+      expect(ranked[1]?.modelRef).toBe("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free");
+      clearOpenCodeBridgeSession("job-reason:build");
     });
   });
 });

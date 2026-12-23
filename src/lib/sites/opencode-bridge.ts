@@ -45,6 +45,9 @@ const GEMINI_OPENAI_CHAT_URL =
   "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const DEFAULT_OPENCODE_BRIDGE_TIMEOUT_MS = 120_000;
 export const FALLBACK_STREAM_CONNECT_TIMEOUT_MS = 90_000;
+export const FREE_PRIMARY_STREAM_CONNECT_TIMEOUT_MS = 45_000;
+export const FREE_FALLBACK_STREAM_CONNECT_TIMEOUT_MS = 30_000;
+export const FAST_PROFILE_STREAM_CONNECT_TIMEOUT_MS = 20_000;
 export const DEFAULT_OPENCODE_BRIDGE_STREAM_IDLE_MS = 120_000;
 
 export function getOpenCodeBridgeTimeoutMs(): number {
@@ -164,10 +167,67 @@ interface BridgeSwitchSubscription {
   listener: (event: OpenCodeBridgeSwitchEvent) => void;
 }
 
+export interface OpenCodeBridgeJobActivity {
+  jobId: string;
+  lastActivityAt: number;
+  lastEventLabel: string;
+  activeModelRef?: string;
+  failoverCount: number;
+  lastError?: string;
+}
+
 const BRIDGE_SESSION_STATE = new Map<string, OpenCodeBridgeSessionSummary>();
+const BRIDGE_JOB_ACTIVITY = new Map<string, OpenCodeBridgeJobActivity>();
 const BRIDGE_SWITCH_SUBSCRIPTIONS = new Set<BridgeSwitchSubscription>();
 const BRIDGE_INITIAL_CHOICE_EMITTED = new Set<string>();
 const BRIDGE_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+function extractBridgeJobId(sessionKey?: string): string {
+  const clean = (sessionKey || "").trim();
+  if (!clean) return "";
+  const colonIdx = clean.indexOf(":");
+  return (colonIdx > 0 ? clean.slice(0, colonIdx) : clean).trim();
+}
+
+function recordBridgeActivity(
+  sessionKey: string | undefined,
+  update: {
+    lastEventLabel: string;
+    activeModelRef?: string;
+    failoverCount?: number;
+    lastError?: string;
+  },
+): void {
+  const jobId = extractBridgeJobId(sessionKey);
+  if (!jobId) return;
+  const now = Date.now();
+  const prev = BRIDGE_JOB_ACTIVITY.get(jobId);
+  BRIDGE_JOB_ACTIVITY.set(jobId, {
+    jobId,
+    lastActivityAt: now,
+    lastEventLabel: update.lastEventLabel.slice(0, 120),
+    activeModelRef: update.activeModelRef ?? prev?.activeModelRef,
+    failoverCount:
+      typeof update.failoverCount === "number" ? update.failoverCount : (prev?.failoverCount ?? 0),
+    ...(update.lastError !== undefined
+      ? { lastError: update.lastError.slice(0, 200) }
+      : prev?.lastError
+        ? { lastError: prev.lastError }
+        : {}),
+  });
+}
+
+export function getOpenCodeBridgeJobActivity(jobId: string): OpenCodeBridgeJobActivity | null {
+  const key = (jobId || "").trim();
+  if (!key) return null;
+  const entry = BRIDGE_JOB_ACTIVITY.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.lastActivityAt > BRIDGE_SESSION_TTL_MS) {
+    BRIDGE_JOB_ACTIVITY.delete(key);
+    return null;
+  }
+  return { ...entry };
+}
 
 function isComboAutoFreeRef(modelRef: string): boolean {
   const clean = (modelRef || "").trim();
@@ -217,6 +277,11 @@ function pruneExpiredBridgeSessions(): void {
     if (now - entry.updatedAt > BRIDGE_SESSION_TTL_MS) {
       BRIDGE_SESSION_STATE.delete(key);
       BRIDGE_INITIAL_CHOICE_EMITTED.delete(key);
+    }
+  }
+  for (const [jobId, entry] of BRIDGE_JOB_ACTIVITY.entries()) {
+    if (now - entry.lastActivityAt > BRIDGE_SESSION_TTL_MS) {
+      BRIDGE_JOB_ACTIVITY.delete(jobId);
     }
   }
 }
@@ -274,6 +339,7 @@ export function getBridgeSessionTriedModels(sessionKeyPrefix: string): string[] 
 
 export function resetOpenCodeBridgeSessionsForTests(): void {
   BRIDGE_SESSION_STATE.clear();
+  BRIDGE_JOB_ACTIVITY.clear();
   BRIDGE_SWITCH_SUBSCRIPTIONS.clear();
   BRIDGE_INITIAL_CHOICE_EMITTED.clear();
 }
@@ -1462,6 +1528,9 @@ function wrapStreamWithIdleTimeout(
         return hasContentLine;
       };
 
+      let lastChunkActivityReportAt = 0;
+      let streamBytes = 0;
+
       const pump = (): void => {
         if (closed) return;
         reader
@@ -1480,14 +1549,29 @@ function wrapStreamWithIdleTimeout(
                   candidate.upstreamModel,
                   Date.now() - startedAt,
                 );
+                const kbDone = Math.max(1, Math.round(streamBytes / 1024));
+                recordBridgeActivity(sessionKey, {
+                  lastEventLabel: `stream concluído (${candidate.modelRef}, ${kbDone} KB)`,
+                  activeModelRef: candidate.modelRef,
+                });
               }
               controller.close();
               return;
             }
             if (value) {
+              streamBytes += value.byteLength;
               if (chunkHasSubstantiveSsePayload(value) && !sawStreamError) {
                 sawSubstantiveChunk = true;
                 armIdleTimer();
+                const nowMs = Date.now();
+                if (nowMs - lastChunkActivityReportAt >= 5_000) {
+                  lastChunkActivityReportAt = nowMs;
+                  const kbNow = Math.max(1, Math.round(streamBytes / 1024));
+                  recordBridgeActivity(sessionKey, {
+                    lastEventLabel: `streaming SSE ativo (${candidate.modelRef}, ${kbNow} KB)`,
+                    activeModelRef: candidate.modelRef,
+                  });
+                }
               }
               controller.enqueue(value);
             }
@@ -1527,6 +1611,7 @@ async function tryCandidate(
   stripImages = false,
   allowTextOnlyRetry = false,
   reasoningEffort?: "low" | "medium" | "high",
+  isExplicitPrimaryLabel = true,
 ): Promise<CandidateAttemptOutcome | CandidateAttemptFailure> {
   const isStream = reqBody.stream === true;
   const startedAt = Date.now();
@@ -1610,7 +1695,7 @@ async function tryCandidate(
     ) {
       if (process.env.NODE_ENV !== "test") {
         console.info(
-          `[opencode-bridge] Modelo explícito ${candidate.modelRef} é somente texto — reenviando sem anexos de imagem.`,
+          `[opencode-bridge] ${isExplicitPrimaryLabel ? "Modelo explícito" : "Modelo fallback"} ${candidate.modelRef} é somente texto — reenviando sem anexos de imagem.`,
         );
       }
       return tryCandidate(
@@ -1623,6 +1708,7 @@ async function tryCandidate(
         true,
         false,
         reasoningEffort,
+        isExplicitPrimaryLabel,
       );
     }
     return handleHttpFailure(candidate, res.status, msg);
@@ -1972,6 +2058,11 @@ export async function executeOpenCodeBridgeChat(
     current.activeModelRef = chosenRef;
     current.updatedAt = now;
     BRIDGE_SESSION_STATE.set(sessionKey, current);
+    recordBridgeActivity(sessionKey, {
+      lastEventLabel: `conectado (${chosenRef})`,
+      activeModelRef: chosenRef,
+      failoverCount: current.failoverCount,
+    });
   };
 
   const recordSessionFailure = (errMsg: string): void => {
@@ -1988,17 +2079,31 @@ export async function executeOpenCodeBridgeChat(
     current.lastError = errMsg;
     current.updatedAt = now;
     BRIDGE_SESSION_STATE.set(sessionKey, current);
+    recordBridgeActivity(sessionKey, {
+      lastEventLabel: "falha no bridge",
+      activeModelRef: current.activeModelRef,
+      failoverCount: current.failoverCount,
+      lastError: errMsg,
+    });
   };
 
+  recordBridgeActivity(sessionKey, {
+    lastEventLabel: `iniciando requisição (${steps[0]})`,
+    activeModelRef: existingSession?.activeModelRef ?? steps[0],
+    failoverCount: existingSession?.failoverCount ?? 0,
+  });
+
   let lastError: Error | null = null;
+  let firstFailReason: string | null = null;
   let lastFailProvider: string = formatAutonomousProviderLabel(opts.resolvedModelRef);
   let lastFailModel: string = opts.resolvedModelRef;
   let anyCandidateBuilt = false;
   const probeFallbacks: BridgeUpstreamCandidate[] = [];
-  const transientRetryCandidates: BridgeUpstreamCandidate[] = [];
+  const transientRetryEntries: Array<{ candidate: BridgeUpstreamCandidate; timedOut: boolean }> = [];
   const retrySeenRefs = new Set<string>();
   const bridgeRequestStartedAt = Date.now();
-  const MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS = 240_000;
+  const isFreeRequest = isFreeModelRef(opts.resolvedModelRef, keys.aiCombos);
+  const MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS = isFreeRequest ? 150_000 : 240_000;
   let postBudgetQuickProbes = 0;
 
   for (let stepIdx = 0; stepIdx < steps.length; stepIdx++) {
@@ -2039,14 +2144,22 @@ export async function executeOpenCodeBridgeChat(
       stepRef.toLowerCase() !== steps[0].toLowerCase() ||
       (lastError !== null && stepRef.toLowerCase() !== opts.resolvedModelRef.toLowerCase());
 
-    // Em degraus de fallback SSE já após falha do titular (ou titular já em cooldown), limita espera de headers
-    // e protege contra múltiplos endpoints travados estourarem o watchdog de 360s do OpenCode.
+    // Em modelos gratuitos / fallback SSE, limita a espera apenas dos HEADERS HTTP
+    // (a geração streaming em si segue livre enquanto o SSE entregar chunks dentro de idleMs).
     let connectTimeoutMs: number | undefined;
     if (reqBody.stream === true) {
-      if (modelCooledDown) {
-        connectTimeoutMs = Math.min(getOpenCodeBridgeTimeoutMs(), 25_000);
+      const isFreeStep = isFreeRequest || isFreeModelRef(stepRef, keys.aiCombos);
+      if (opts.taskProfile === "fast" && isFreeStep) {
+        connectTimeoutMs = Math.min(getOpenCodeBridgeTimeoutMs(), FAST_PROFILE_STREAM_CONNECT_TIMEOUT_MS);
+      } else if (modelCooledDown) {
+        connectTimeoutMs = Math.min(getOpenCodeBridgeTimeoutMs(), isFreeStep ? 20_000 : 25_000);
+      } else if (stepIdx === 0 && isFreeStep) {
+        connectTimeoutMs = Math.min(getOpenCodeBridgeTimeoutMs(), FREE_PRIMARY_STREAM_CONNECT_TIMEOUT_MS);
       } else if (stepIdx > 0) {
-        const baseFallbackMs = Math.min(getOpenCodeBridgeTimeoutMs(), FALLBACK_STREAM_CONNECT_TIMEOUT_MS);
+        const baseFallbackMs = Math.min(
+          getOpenCodeBridgeTimeoutMs(),
+          isFreeStep ? FREE_FALLBACK_STREAM_CONNECT_TIMEOUT_MS : FALLBACK_STREAM_CONNECT_TIMEOUT_MS,
+        );
         const elapsedMs = Date.now() - bridgeRequestStartedAt;
         const remainingBudgetMs = MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS - elapsedMs;
         if (remainingBudgetMs <= 0) {
@@ -2074,6 +2187,10 @@ export async function executeOpenCodeBridgeChat(
       (isExplicitPrimaryStep || (!hasLaterVisionStep && Boolean(opts.allowFreeEmergencyFallback)));
 
     for (const candidate of activeCandidates) {
+      recordBridgeActivity(sessionKey, {
+        lastEventLabel: `tentando ${candidate.modelRef}`,
+        activeModelRef: candidate.modelRef,
+      });
       const stripImagesUpfront =
         allowTextOnlyStrip && isKnownTextOnlyCatalogCandidate(candidate);
       const outcome = await tryCandidate(
@@ -2086,14 +2203,23 @@ export async function executeOpenCodeBridgeChat(
         stripImagesUpfront,
         allowTextOnlyStrip,
         opts.reasoningEffort,
+        isExplicitPrimaryStep,
       );
       if (outcome.ok) {
-        recordSessionSuccess(candidate.modelRef, lastError?.message);
+        recordSessionSuccess(candidate.modelRef, firstFailReason ?? lastError?.message);
         return outcome.result;
+      }
+      if (!firstFailReason) {
+        firstFailReason = outcome.error.message;
       }
       lastError = outcome.error;
       lastFailProvider = candidate.providerLabel;
       lastFailModel = candidate.modelRef;
+      recordBridgeActivity(sessionKey, {
+        lastEventLabel: `falha em ${candidate.modelRef}`,
+        activeModelRef: candidate.modelRef,
+        lastError: outcome.error.message,
+      });
       if (!outcome.failoverable) {
         const status = outcome.error instanceof ProviderHttpError ? outcome.error.status : 400;
         recordSessionFailure(outcome.error.message);
@@ -2118,7 +2244,7 @@ export async function executeOpenCodeBridgeChat(
             ));
         if (isRetryableTransient && !retrySeenRefs.has(candidate.modelRef.toLowerCase())) {
           retrySeenRefs.add(candidate.modelRef.toLowerCase());
-          transientRetryCandidates.push(candidate);
+          transientRetryEntries.push({ candidate, timedOut: Boolean(outcome.timedOut) });
         }
         break;
       }
@@ -2128,7 +2254,7 @@ export async function executeOpenCodeBridgeChat(
         !retrySeenRefs.has(candidate.modelRef.toLowerCase())
       ) {
         retrySeenRefs.add(candidate.modelRef.toLowerCase());
-        transientRetryCandidates.push(candidate);
+        transientRetryEntries.push({ candidate, timedOut: false });
       }
     }
   }
@@ -2164,16 +2290,21 @@ export async function executeOpenCodeBridgeChat(
     }
     for (let probeIdx = 0; probeIdx < probeFallbacks.length; probeIdx++) {
       const candidate = probeFallbacks[probeIdx];
+      recordBridgeActivity(sessionKey, {
+        lastEventLabel: `sondando ${candidate.modelRef}`,
+        activeModelRef: candidate.modelRef,
+      });
       const sanitizeCrossModel =
         Boolean(existingSession && existingSession.failoverCount > 0) ||
         candidate.modelRef.toLowerCase() !== steps[0].toLowerCase();
       const elapsedMs = Date.now() - bridgeRequestStartedAt;
       const remainingBudgetMs = MAX_SINGLE_REQUEST_CONNECT_BUDGET_MS - elapsedMs;
+      const probeCapMs = isFreeRequest ? 20_000 : 25_000;
       const probeConnectTimeoutMs =
         reqBody.stream === true
           ? Math.min(
               getOpenCodeBridgeTimeoutMs(),
-              25_000,
+              probeCapMs,
               remainingBudgetMs > 0 ? Math.max(15_000, remainingBudgetMs) : 15_000,
             )
           : undefined;
@@ -2197,10 +2328,14 @@ export async function executeOpenCodeBridgeChat(
         probeStripUpfront,
         probeAllowTextOnlyStrip,
         opts.reasoningEffort,
+        false,
       );
       if (outcome.ok) {
-        recordSessionSuccess(candidate.modelRef, lastError?.message);
+        recordSessionSuccess(candidate.modelRef, firstFailReason ?? lastError?.message);
         return outcome.result;
+      }
+      if (!firstFailReason) {
+        firstFailReason = outcome.error.message;
       }
       lastError = outcome.error;
       lastFailProvider = candidate.providerLabel;
@@ -2220,14 +2355,20 @@ export async function executeOpenCodeBridgeChat(
     }
   }
 
-  // Última onda rápida de retry (4s backoff) quando TODOS os modelos oscilaram por 429/safety/timeout transitório,
-  // evitando abortar sessões longas do OpenCode por um pico momentâneo do provedor gratuito.
+  // Última onda rápida de retry (4s backoff) priorizando falhas rápidas (429/safety/5xx);
+  // evita queimar outro timeout longo em modelos que já estouraram o relógio nesta requisição.
+  const nonTimeoutRetry = transientRetryEntries.filter((e) => !e.timedOut).map((e) => e.candidate);
+  const retryCandidatesToRun =
+    nonTimeoutRetry.length > 0
+      ? nonTimeoutRetry.slice(0, 4)
+      : transientRetryEntries.slice(0, 1).map((e) => e.candidate);
+
   if (
     lastError &&
     process.env.VITEST !== "true" &&
     !opts.signal?.aborted &&
-    transientRetryCandidates.length > 0 &&
-    Date.now() - bridgeRequestStartedAt < 200_000
+    retryCandidatesToRun.length > 0 &&
+    Date.now() - bridgeRequestStartedAt < (isFreeRequest ? 160_000 : 200_000)
   ) {
     const lastMsg = lastError.message || "";
     const lastStatus = lastError instanceof ProviderHttpError ? lastError.status : 502;
@@ -2243,9 +2384,13 @@ export async function executeOpenCodeBridgeChat(
     if (isTransientWave) {
       if (process.env.NODE_ENV !== "test") {
         console.info(
-          `[opencode-bridge] Onda de retry rápido (4s backoff) em ${Math.min(4, transientRetryCandidates.length)} modelo(s) transitórios...`,
+          `[opencode-bridge] Onda de retry rápido (4s backoff) em ${retryCandidatesToRun.length} modelo(s) transitórios...`,
         );
       }
+      recordBridgeActivity(sessionKey, {
+        lastEventLabel: `retry rápido (${retryCandidatesToRun.length} modelo(s))`,
+        activeModelRef: retryCandidatesToRun[0]?.modelRef,
+      });
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 4_000);
         timer.unref?.();
@@ -2255,7 +2400,7 @@ export async function executeOpenCodeBridgeChat(
         }, { once: true });
       });
       if (!opts.signal?.aborted) {
-        for (const candidate of transientRetryCandidates.slice(0, 4)) {
+        for (const candidate of retryCandidatesToRun) {
           if (opts.signal?.aborted) break;
           if (isEndpointDead(candidate.endpointId)) continue;
           const retryOutcome = await tryCandidate(
@@ -2264,17 +2409,18 @@ export async function executeOpenCodeBridgeChat(
             opts.signal,
             true,
             sessionKey,
-            25_000,
+            isFreeRequest ? 20_000 : 25_000,
             !strictRequireVision && hasImages && isKnownTextOnlyCatalogCandidate(candidate),
             !strictRequireVision && hasImages && Boolean(opts.allowFreeEmergencyFallback),
             opts.reasoningEffort,
+            false,
           );
           if (retryOutcome.ok) {
-            recordSessionSuccess(candidate.modelRef, lastError?.message);
+            recordSessionSuccess(candidate.modelRef, firstFailReason ?? lastError?.message);
             return retryOutcome.result;
           }
           lastError = retryOutcome.error;
-          lastFailProvider = candidate.providerLabel;
+          lastFailProvider = retryOutcome.error instanceof ProviderHttpError ? candidate.providerLabel : lastFailProvider;
           lastFailModel = candidate.modelRef;
         }
       }
