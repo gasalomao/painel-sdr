@@ -78,6 +78,8 @@ export interface ProvisionWorkspaceOptions {
   skipConceptSeed?: boolean;
   /** Override opcional do caminho do launcher/binário do Impeccable (útil em testes). */
   impeccableBinaryPath?: string | null;
+  /** Estéticas recentes do tenant para impedir convergência/repetição visual entre sites seguidos. */
+  recentSiteAesthetics?: RecentSiteAesthetic[];
   onStage?: (
     stage: WorkspaceProvisionStage,
     status: "running" | "done",
@@ -227,6 +229,16 @@ function applyThemePreferenceToBrandIdentity(
   };
 }
 
+export interface RecentSiteAesthetic {
+  leadName?: string;
+  niche?: string;
+  paletteMode?: "light" | "dark";
+  seedHex?: string;
+  accentFamily?: string;
+  displayFont?: string;
+  heroPattern?: string;
+}
+
 export interface WorkspaceBrandIdentityFilePayload {
   logo: BrandIdentityAnalysis["logo"];
   visionUsed: boolean;
@@ -240,7 +252,78 @@ export interface WorkspaceBrandIdentityFilePayload {
   observedColorHints?: {
     source: BrandIdentityAnalysis["palette"]["source"];
     dominantSwatches: string[];
+    recommendedPolarity?: "light" | "dark";
     note: string;
+    antiRepetitionNote?: string;
+  };
+}
+
+function classifyHexFamily(hex: string | undefined | null): string | null {
+  if (!hex || typeof hex !== "string") return null;
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return null;
+  const r = Number.parseInt(clean.slice(0, 2), 16) / 255;
+  const g = Number.parseInt(clean.slice(2, 4), 16) / 255;
+  const b = Number.parseInt(clean.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  if (d < 0.08) return max < 0.25 ? "grafite/preto" : max > 0.85 ? "neutro claro" : "cinza";
+  let h = 0;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+  if (h < 25 || h >= 340) return "vermelho/terracota";
+  if (h < 68) return "amarelo/dourado";
+  if (h < 165) return "verde/salvia";
+  if (h < 255) return "azul/petroleo";
+  return "roxo/ameixa";
+}
+
+function pickAntiConvergencePolarity(
+  brandIdentity: BrandIdentityAnalysis,
+  recentSites?: RecentSiteAesthetic[]
+): { recommendedPolarity: "light" | "dark"; antiRepetitionNote: string } {
+  const recent = Array.isArray(recentSites) ? recentSites.slice(0, 6) : [];
+  const darkCount = recent.filter((s) => s.paletteMode === "dark").length;
+  const lightCount = recent.filter((s) => s.paletteMode === "light").length;
+  const yellowCount = recent.filter((s) => {
+    const fam = s.accentFamily || classifyHexFamily(s.seedHex);
+    return fam === "amarelo/dourado";
+  }).length;
+
+  let recommendedPolarity: "light" | "dark" =
+    brandIdentity.palette.mode === "dark" ? "dark" : "light";
+  if (darkCount >= 2 && darkCount >= lightCount) {
+    recommendedPolarity = "light";
+  } else if (lightCount >= 2 && lightCount > darkCount) {
+    recommendedPolarity = "dark";
+  } else if (recent.length > 0 && recent[0]?.paletteMode) {
+    // Alterna polaridade em relação ao último site gerado no tenant quando possível
+    recommendedPolarity = recent[0].paletteMode === "dark" ? "light" : "dark";
+  }
+
+  const parts: string[] = [];
+  if (recent.length > 0) {
+    const summary = recent
+      .slice(0, 4)
+      .map((s) => {
+        const fam = s.accentFamily || classifyHexFamily(s.seedHex);
+        return `${s.niche || s.leadName || "site"} (${s.paletteMode || "n/d"}${fam ? `/${fam}` : ""}${s.displayFont ? `, fonte ${s.displayFont}` : ""})`;
+      })
+      .join("; ");
+    parts.push(`Últimos sites gerados: ${summary}. NÃO repita a mesma combinação de fundo, cor de destaque, fonte nem composição de hero.`);
+  }
+  if (yellowCount >= 1) {
+    parts.push("Evite cair automaticamente em fundo quase preto (#07070a/#111216) com destaque amarelo/dourado — escolha temperatura e paleta que reflitam o ambiente físico real deste negócio.");
+  } else {
+    parts.push("Evite o clichê automático de fundo escuro + amarelo/dourado + split hero quando o negócio pede calor, luz natural, papel editorial, cor mineral ou frescor.");
+  }
+  parts.push(`Sugestão de rotação de polaridade para este lead: \`${recommendedPolarity}\` (ajuste somente se a foto/ofício real exigir claramente o oposto).`);
+
+  return {
+    recommendedPolarity,
+    antiRepetitionNote: parts.join(" "),
   };
 }
 
@@ -253,7 +336,8 @@ export interface WorkspaceBrandIdentityFilePayload {
  */
 export function buildWorkspaceBrandIdentityPayload(
   brandIdentity: BrandIdentityAnalysis,
-  themePreference?: WorkspaceThemePreference
+  themePreference?: WorkspaceThemePreference,
+  recentSiteAesthetics?: RecentSiteAesthetic[]
 ): WorkspaceBrandIdentityFilePayload {
   const hasExplicitTheme = themePreference === "light" || themePreference === "dark";
   if (brandIdentity.logo.found || hasExplicitTheme) {
@@ -270,6 +354,7 @@ export function buildWorkspaceBrandIdentityPayload(
     };
   }
 
+  const polarityHint = pickAntiConvergencePolarity(brandIdentity, recentSiteAesthetics);
   return {
     logo: brandIdentity.logo,
     visionUsed: brandIdentity.visionUsed,
@@ -285,7 +370,9 @@ export function buildWorkspaceBrandIdentityPayload(
     observedColorHints: {
       source: brandIdentity.palette.source,
       dominantSwatches: brandIdentity.brandSwatches,
-      note: "Sem logo gráfica confirmada e sem tema travado: invente a polaridade (light ou dark), a estratégia de cor e a paleta autoral a partir do Visual World do Impeccable (mantendo contraste WCAG AA). Não copie templates claros/azuis genéricos nem trate pixels aleatórios das fotos como cores obrigatórias da marca.",
+      recommendedPolarity: polarityHint.recommendedPolarity,
+      note: "Sem logo gráfica confirmada e sem tema travado: invente a polaridade (light ou dark), a estratégia de cor e a paleta autoral a partir do Visual World do Impeccable e do ambiente real do negócio (mantendo contraste WCAG AA). Não copie templates claros/azuis genéricos nem caia por reflexo em fundo quase preto + amarelo/dourado.",
+      antiRepetitionNote: polarityHint.antiRepetitionNote,
     },
   };
 }
@@ -792,7 +879,11 @@ export async function provisionLeadWorkspace(
     leadRamoNegocio
   );
   const brandIdentityPath = path.join(baseDir, "BRAND-IDENTITY.json");
-  const workspaceBrandPayload = buildWorkspaceBrandIdentityPayload(brandIdentity, opts.themePreference);
+  const workspaceBrandPayload = buildWorkspaceBrandIdentityPayload(
+    brandIdentity,
+    opts.themePreference,
+    opts.recentSiteAesthetics
+  );
   await fs.writeFile(brandIdentityPath, JSON.stringify(workspaceBrandPayload, null, 2), "utf-8");
 
   const logoDataUrl = brandIdentity.logo.found
@@ -827,6 +918,7 @@ export async function provisionLeadWorkspace(
     brandIdentity,
     buildStage,
     themePreference: opts.themePreference,
+    recentSiteAesthetics: opts.recentSiteAesthetics,
   });
   const productMdPath = path.join(baseDir, "PRODUCT.md");
   await fs.writeFile(productMdPath, productMdContent, "utf-8");
@@ -1045,7 +1137,10 @@ export function buildLocalConceptRollFallback(seedHash: string, reason: string):
     `  Each direction joins a durable visual system (color strategy, surface materiality, typography voice,`,
     `  spatial rhythm, and signature interaction) to a concrete first-surface experience grounded in PRODUCT.md.`,
     `  Note: catalog challengers were unavailable offline; invent 3 distinct cross-disciplinary structural challengers`,
-    `  from outside the business category, weigh them honestly against candidate ${buildIndex}, and commit fully to the winner.`,
+    `  inspired by spatial rhythm, editorial pacing, and typography craft from outside the business category —`,
+    `  NEVER import literal props/UI skins from an unrelated industry (e.g., no drum machines, audio equalizers,`,
+    `  arcade HUDs, or developer terminals for pet daycares, glass shops, clinics, bakeries, or salons).`,
+    `  Weigh them honestly against candidate ${buildIndex}, and commit fully to the winner that fits this real business.`,
     `SEED REFERENCE: seed:${seedHash}`,
     `BUILD PATH: code (from .impeccable/config.json)`,
     "",
@@ -1170,6 +1265,7 @@ export interface GenerateProductMdOptions {
   brandIdentity?: BrandIdentityAnalysis;
   buildStage?: WorkspaceBuildStage;
   themePreference?: WorkspaceThemePreference;
+  recentSiteAesthetics?: RecentSiteAesthetic[];
 }
 
 function sanitizeFactLine(raw: string | null | undefined, maxLen = 400): string {
@@ -1268,17 +1364,21 @@ export function generateProductMdForLead(opts: GenerateProductMdOptions): string
     : "Logo em BRAND-IDENTITY.json: logo.found = false (nenhum arquivo gráfico de logo confirmado; criar wordmark tipográfico próprio do negócio).";
 
   const hasExplicitTheme = themePreference === "light" || themePreference === "dark";
+  const polarityHint =
+    !brandIdentity?.logo.found && !hasExplicitTheme && brandIdentity
+      ? pickAntiConvergencePolarity(brandIdentity, opts.recentSiteAesthetics)
+      : null;
   const brandSwatchesLine =
     brandIdentity?.logo.found && brandIdentity.brandSwatches.length > 0
       ? `Swatches reais extraídos da logo confirmada (BRAND-IDENTITY.json): ${brandIdentity.brandSwatches.join(", ")}.`
       : hasExplicitTheme && brandIdentity?.brandSwatches && brandIdentity.brandSwatches.length > 0
         ? `Swatches de referência (BRAND-IDENTITY.json, tema ${themePreference} escolhido pelo operador): ${brandIdentity.brandSwatches.join(", ")}.`
-        : "Paleta visual: livre (sem logo gráfica confirmada nem tema travado — definir polaridade, superfície e paleta autoral a partir do Visual World do Impeccable mantendo contraste WCAG AA).";
+        : `Paleta visual: livre (sem logo gráfica confirmada nem tema travado — definir polaridade${polarityHint ? `, preferencialmente \`${polarityHint.recommendedPolarity}\`` : ""}, superfície e paleta autoral a partir do Visual World do Impeccable e do ambiente real do negócio, mantendo contraste WCAG AA).`;
 
   const themeLine =
     themePreference === "light" || themePreference === "dark"
       ? `Preferência explícita do operador: tema ${themePreference}.`
-      : "Polaridade de tema (claro/escuro): não travada pelo operador; escolher a partir da cena física do negócio.";
+      : `Polaridade de tema (claro/escuro): não travada pelo operador; escolher a partir da cena física do negócio${polarityHint ? ` (${polarityHint.antiRepetitionNote})` : ""}.`;
 
   const stageLines =
     buildStage === "preview"

@@ -54,6 +54,7 @@ function resolveTargetModelRef(
 
     const buildMatch = clean.match(/^(?:painel-sdr\/)?build(?:-(\d+))?$/i);
     const repairMatch = clean.match(/^(?:painel-sdr\/)?repair(?:-(\d+))?$/i);
+    const reviewMatch = clean.match(/^(?:painel-sdr\/)?review(?:-(\d+))?$/i);
     if (buildMatch) {
       mapped = auth.payload.models.build;
       roleKey = "build";
@@ -82,11 +83,19 @@ function resolveTargetModelRef(
           excludeModelRefs = tried;
         }
       }
-    } else if (clean === "painel-sdr/review" || clean === "review") {
+    } else if (reviewMatch) {
       mapped = auth.payload.models.review || auth.payload.models.build;
       roleKey = "review";
       requireVision = isFreeModelRef(mapped) || modelRefSupportsVision(mapped);
       reasoningEffort = "low";
+      const reviewAttemptNum = reviewMatch[1] ? Number.parseInt(reviewMatch[1], 10) : 1;
+      if (Number.isFinite(reviewAttemptNum) && reviewAttemptNum >= 2) {
+        sessionKeyOverride = `${auth.payload.jobId}:review-${reviewAttemptNum}`;
+        const tried = getBridgeSessionTriedModels(`${auth.payload.jobId}:review`);
+        if (tried.length > 0) {
+          excludeModelRefs = tried;
+        }
+      }
     } else if (clean === "painel-sdr/small" || clean === "small") {
       mapped = auth.payload.models.small;
       roleKey = "small";

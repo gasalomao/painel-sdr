@@ -406,6 +406,7 @@ export interface HtmlMotionAudit {
   hasEaseOutBezier: boolean;
   hasReducedMotion: boolean;
   hasScrollMotion: boolean;
+  hasJsScrollFallback: boolean;
   interactiveModulesCount: number;
   summary: string;
 }
@@ -461,11 +462,14 @@ export function auditHtmlMotionSignals(html: string, extraCss = ""): HtmlMotionA
   const transitionCount = transitionMatches.filter((decl) => !/:\s*none\b/i.test(decl)).length;
   const hasEaseOutBezier = hasValidEaseOutBezier(css);
   const hasReducedMotion = /@media\s*\([^)]*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(css);
-  const hasScrollMotion =
-    /(?:animation-timeline\s*:\s*(?:view|scroll)\(|scroll-timeline\s*:)/i.test(css) ||
+  const hasJsScrollFallback =
     /\bIntersectionObserver\b/.test(html) ||
     /\baddEventListener\s*\(\s*["']scroll["']/i.test(html) ||
-    /\bonscroll\s*=/i.test(html);
+    /\bonscroll\s*=/i.test(html) ||
+    (/\brequestAnimationFrame\b/.test(html) && /\b(?:scrollY|pageYOffset|getBoundingClientRect)\b/.test(html));
+  const hasScrollMotion =
+    /(?:animation-timeline\s*:\s*(?:view|scroll)\(|scroll-timeline\s*:)/i.test(css) ||
+    hasJsScrollFallback;
   const interactiveModulesCount = countInteractiveModules(html);
 
   const summary = [
@@ -473,6 +477,7 @@ export function auditHtmlMotionSignals(html: string, extraCss = ""): HtmlMotionA
     `transições=${transitionCount}`,
     `curva_ease_out=${hasEaseOutBezier ? "sim" : "não"}`,
     `scroll_motion=${hasScrollMotion ? "sim" : "não"}`,
+    `js_scroll_fallback=${hasJsScrollFallback ? "sim" : "não"}`,
     `prefers_reduced_motion=${hasReducedMotion ? "sim" : "não"}`,
     `módulos_interativos=${interactiveModulesCount}`,
   ].join(" | ");
@@ -483,6 +488,7 @@ export function auditHtmlMotionSignals(html: string, extraCss = ""): HtmlMotionA
     hasEaseOutBezier,
     hasReducedMotion,
     hasScrollMotion,
+    hasJsScrollFallback,
     interactiveModulesCount,
     summary,
   };
@@ -840,11 +846,15 @@ export function buildQualityCorrectionPrompt(
   violations: QualityViolation[],
   attempt: number,
   maxLoops: number,
-  htmlSource?: string
+  htmlSource?: string,
+  advisoryDetectorNotes?: string[]
 ): string {
   const targetedSnippets = htmlSource
     ? extractTargetedHtmlSnippets(htmlSource, violations)
     : "";
+  const extraDetectorNotes = Array.isArray(advisoryDetectorNotes)
+    ? advisoryDetectorNotes.map((s) => s.trim()).filter(Boolean).slice(0, 6)
+    : [];
 
   return [
     `# CORREÇÃO CIRÚRGICA EM-PLACE (tentativa ${attempt}/${maxLoops})`,
@@ -856,6 +866,13 @@ export function buildQualityCorrectionPrompt(
     "",
     "## Defeitos físicos/comerciais a corrigir",
     ...violations.map((v, i) => `${i + 1}. [${v.code}] ${v.message}`),
+    ...(extraDetectorNotes.length > 0
+      ? [
+          "",
+          "## Avisos adicionais do detector Impeccable (aproveite para limpar sem quebrar o layout)",
+          ...extraDetectorNotes.map((note) => `- ${note}`),
+        ]
+      : []),
     ...(targetedSnippets
       ? [
           "",
@@ -866,6 +883,7 @@ export function buildQualityCorrectionPrompt(
     "",
     "## Diretrizes de reparo mínimo em-place",
     "- **Zero conteúdo preso invisível (`opacity: 0`):** todo elemento `[data-reveal]`, `section`, `img` ou `iframe` visível DEVE terminar em `opacity: 1` após scroll (com fallback seguro caso JS/observer não dispare).",
+    "- **Coreografia de scroll real (`insufficient-scroll-motion`):** quando esse defeito aparecer, adicione movimento ligado ao scroll em pelo menos 3 faixas distintas (ex.: `@supports (animation-timeline: view())` **com** fallback JS leve via `requestAnimationFrame` + `scroll` atualizando `transform`/`clip-path`/barra de progresso — mantendo conteúdo sempre visível em `opacity: 1` e respeitando `@media (prefers-reduced-motion: reduce)`).",
     "- **Hero, Header & Mobile íntegros:** mantenha `<h1>` e CTA/WhatsApp visíveis, desobstruídos (nunca cobertos por `<img>` ou elemento irmão), sem colisão entre logo/título e botão CTA/menu no `<header>`, sem largura desktop colapsada (< 760px), sem grid de 2+ colunas com 1 único filho deixando coluna vazia, sem texto vazando da borda de cards (horizontal ou vertical), sem distorção extrema de aspect-ratio em fotos e com menu mobile realmente clicável em 390px abrindo drawer com `width >= 180px`, `height >= 100px`, fundo sólido legível e `>= 2` links clicáveis (com `<script>` funcional e zero erros JS/assets 404). Qualquer drawer/menu mobile fechado DEVE permanecer oculto por padrão (`display: none` ou `visibility: hidden; pointer-events: none; transform: translateX(100%)` fora de `<header>` com `backdrop-filter` — NUNCA `inset: 0 100% 0 0` que vaza links sobre a página).",
     "- **Contraste, fontes, FAQ e marcação válidos:** contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 texto grande e estrelas/ícones >= 2.5:1, incluindo rodapé), texto legível (>= 12px), `@font-face` completo para qualquer fonte preloaded, `<details><summary>...</summary>...</details>` devidamente fechados e JSON-LD apenas em `<script type=\"application/ld+json\">` (nunca `<json-ld>`).",
     "- **Layout sem overflow:** `*, *::before, *::after { box-sizing: border-box; }` (com `padding: 0` em reset universal se usado), `html, body { overflow-x: clip; width: 100%; }`, `img { max-width: 100%; height: auto; }`, zero overflow horizontal (inclusive sem elementos vazando sob `overflow-x: clip`) em 390px.",

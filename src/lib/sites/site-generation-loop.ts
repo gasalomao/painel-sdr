@@ -70,6 +70,8 @@ export interface GenerateSiteOptions {
   buildStage?: SiteBuildStage;
   /** Diretrizes aprendidas do tenant (.md 2.0). */
   learnedDesignGuidelines?: string;
+  /** Resumo dos últimos sites gerados no tenant (anti-repetição visual). */
+  recentSitesSummary?: string;
   /** Dados crus do negócio para proteção anti-injection no OpenCode. */
   businessData?: string;
   /** Folhas de contato explícitas para envio ao OpenCode. */
@@ -1013,8 +1015,23 @@ export async function evaluateSiteQuality(
 
   const objectiveDetectorViolations = extractObjectiveDetectorViolations(detector, audits);
 
+  // Só aciona violação de scroll tímido quando o Chromium real executou `buildScrollMotionProbeScript`
+  const desktopAuditWithMotion = audits.find((a) => a.viewport === "desktop" && a.scrollMotion);
+  const scrollMotionViolations: QualityViolation[] = [];
+  if (
+    desktopAuditWithMotion?.scrollMotion &&
+    desktopAuditWithMotion.scrollMotion.scrollHeight >= Math.round(desktopAuditWithMotion.scrollMotion.viewportHeight * 1.6) &&
+    !desktopAuditWithMotion.scrollMotion.passed
+  ) {
+    const sm = desktopAuditWithMotion.scrollMotion;
+    scrollMotionViolations.push({
+      code: "insufficient-scroll-motion",
+      message: `Scroll tímido/estático no desktop (${sm.changedNodes} nó(s) alterado(s) em ${sm.distinctBandsChanged} faixa(s) ao rolar ${sm.scrollHeight}px). Implemente coreografia de scroll autoral em ≥ 3 faixas distintas (ex.: @supports (animation-timeline: view()) + fallback JS leve com requestAnimationFrame/scroll mantendo opacity: 1 e prefers-reduced-motion).`,
+    });
+  }
+
   return {
-    violations: [...staticViolations, ...geometryViolations, ...objectiveDetectorViolations],
+    violations: [...staticViolations, ...geometryViolations, ...objectiveDetectorViolations, ...scrollMotionViolations],
     detector,
     cssValid: cssValidation.valid,
     cssErrors: cssValidation.errors,
@@ -1172,16 +1189,17 @@ async function ensureReviewScreenshotsOnDisk(
   const reviewDir = path.join(workspaceDir, ".impeccable", "review");
   await fs.mkdir(reviewDir, { recursive: true }).catch(() => {});
 
-  const map: Array<{ viewport: "desktop" | "mobile"; filename: string }> = [
-    { viewport: "desktop", filename: "desktop.png" },
-    { viewport: "mobile", filename: "mobile.png" },
+  const map: Array<{ viewport: "desktop" | "mobile"; filename: string; field: "screenshotBase64" | "midScrollScreenshotBase64" }> = [
+    { viewport: "desktop", filename: "desktop.png", field: "screenshotBase64" },
+    { viewport: "desktop", filename: "desktop-mid-scroll.png", field: "midScrollScreenshotBase64" },
+    { viewport: "mobile", filename: "mobile.png", field: "screenshotBase64" },
   ];
 
   const available: string[] = [];
   for (const item of map) {
     const targetAbs = path.join(reviewDir, item.filename);
     const audit = audits?.find((a) => a.viewport === item.viewport);
-    const b64 = audit?.screenshotBase64;
+    const b64 = audit?.[item.field];
     if (typeof b64 === "string" && b64.trim()) {
       const buf = decodeBase64Screenshot(b64);
       if (buf && buf.byteLength > 0) {
@@ -1213,6 +1231,12 @@ function buildFinishReviewSensorSummary(evaluation: SiteQualityEvaluation): stri
     lines.push(
       `Viewport ${audit.viewport}: ok=${audit.ok}, overflowHorizontal=${audit.hasHorizontalOverflow}, totalImages=${audit.totalImages}, brokenImages=${audit.brokenImages.length}, keyframes=${audit.keyframes}, violações=[${audit.violations.map((v) => v.code).join(", ") || "nenhuma"}]`
     );
+    if (audit.scrollMotion) {
+      const sm = audit.scrollMotion;
+      lines.push(
+        `Telemetria scrollMotion (${audit.viewport}): passed=${sm.passed}, scrollHeight=${sm.scrollHeight}px, scroll_nodes=${sm.changedNodes}/${sm.sampledNodes}, scroll_bands=${sm.distinctBandsChanged}, transform=${sm.transformChanges}, clip=${sm.clipChanges}, opacity=${sm.opacityChanges}, width=${sm.widthChanges}, class=${sm.classChanges}`
+      );
+    }
   }
   if (evaluation.violations.length > 0) {
     lines.push("Violações detectadas:");
@@ -1298,6 +1322,7 @@ export async function generateSiteWithAutoCorrection(
       mode,
       buildStage,
       learnedDesignGuidelines: opts.learnedDesignGuidelines,
+      recentSitesSummary: opts.recentSitesSummary,
       businessData: opts.businessData,
       contactSheets: opts.contactSheets,
       timeoutMs: mode === "repair" ? repairTimeoutMs : buildTimeoutMs,
@@ -1320,17 +1345,17 @@ export async function generateSiteWithAutoCorrection(
   let everSkillActivated = buildRun.skillActivated === true;
 
   let validHtmlAfterBuild = await hasValidHtmlOnDisk(htmlPath);
+  const TRANSIENT_BUILD_INFRA_ERROR_RE =
+    /timeout de inatividade|sem saída|upstream timeout|timed out|timeout|provider returned error|content safety|safety screening|degraded function|not found for account|"status"\s*:\s*404|http 404|temporarily rate-limited|temporarily unavailable|rate[- ]?limit|http 50[234]|http 429|upstream error|stream sse ocioso|no endpoints|connection reset|econnreset|fetch failed|overloaded/i;
+
   let buildTimedOutWithValidHtml =
     !opts.signal?.aborted &&
     !buildRun.success &&
     validHtmlAfterBuild &&
-    /timeout/i.test(buildRun.error || "");
+    TRANSIENT_BUILD_INFRA_ERROR_RE.test(buildRun.error || "");
 
   const initialBuildError = buildRun.error || "";
-  const isTransientBuildInfraError =
-    /timeout de inatividade|sem saída|upstream timeout|timed out|provider returned error|content safety|safety screening|degraded function|not found for account|"status"\s*:\s*404|http 404|temporarily rate-limited|temporarily unavailable|rate[- ]?limit|http 50[234]|http 429|upstream error|stream sse ocioso|no endpoints|connection reset|econnreset|fetch failed|overloaded/i.test(
-      initialBuildError
-    );
+  const isTransientBuildInfraError = TRANSIENT_BUILD_INFRA_ERROR_RE.test(initialBuildError);
   const initialBuildStalledOrMissing =
     /sem gerar index\.html/i.test(initialBuildError) || isTransientBuildInfraError;
   const initialBuildMissingHtmlOnly =
@@ -1380,7 +1405,7 @@ export async function generateSiteWithAutoCorrection(
       !opts.signal?.aborted &&
       !buildRun.success &&
       validHtmlAfterBuild &&
-      /timeout/i.test(buildRun.error || "");
+      TRANSIENT_BUILD_INFRA_ERROR_RE.test(buildRun.error || "");
   }
 
   const MANDATORY_SKILL_REBUILD_NOTE = [
@@ -1427,7 +1452,7 @@ export async function generateSiteWithAutoCorrection(
       !opts.signal?.aborted &&
       !buildRun.success &&
       validHtmlAfterBuild &&
-      /timeout/i.test(buildRun.error || "");
+      TRANSIENT_BUILD_INFRA_ERROR_RE.test(buildRun.error || "");
   }
 
   if (!everSkillActivated) {
@@ -1440,13 +1465,13 @@ export async function generateSiteWithAutoCorrection(
 
   if (buildTimedOutWithValidHtml) {
     opts.onLog?.(
-      "[Quality Gate] ⏱️ Build atingiu timeout, mas index.html completo já existe em disco — avançando para verificação objetiva e reparo cirúrgico."
+      `[Quality Gate] 🛟 Build encerrou com falha transitória (${(buildRun.error || "timeout/infra").slice(0, 120)}), mas index.html completo já existe em disco — avançando para verificação objetiva e reparo cirúrgico.`
     );
     emitGateStructuredLog(
       opts.onStructuredLog,
       "qa",
       "warn",
-      "Timeout no build com index.html completo em disco; avançando para verificação objetiva e reparo cirúrgico."
+      "Falha transitória no fim do build com index.html completo em disco; avançando para verificação objetiva e reparo cirúrgico."
     );
   } else if (opts.signal?.aborted || !buildRun.success) {
     return {
@@ -1576,7 +1601,7 @@ export async function generateSiteWithAutoCorrection(
           : "Finish Reviewer Impeccable: inspecionando prints e motion com olhos frescos..."
       );
 
-      const reviewRun = await runOpenCodeHeadless({
+      let reviewRun = await runOpenCodeHeadless({
         workspaceDir: opts.workspaceDir,
         leadName: opts.leadName,
         niche: opts.niche,
@@ -1586,6 +1611,7 @@ export async function generateSiteWithAutoCorrection(
         ...(opts.inactivityTimeoutMs !== undefined
           ? { inactivityTimeoutMs: opts.inactivityTimeoutMs }
           : {}),
+        reviewAttemptIndex: 1,
         reviewScreenshots,
         reviewIsVerdictPass: isVerdictPass,
         reviewSensorSummary: sensorSummary,
@@ -1598,6 +1624,49 @@ export async function generateSiteWithAutoCorrection(
       });
       attempts += 1;
       accumulateUsage(reviewRun);
+
+      // Failover resiliente: se o 1º Finish Reviewer cair por filtro de segurança, 404, 429 ou timeout,
+      // tenta 1x em nova sessão (`review-2`) para o bridge rotacionar para outro modelo multimodal saudável.
+      if (
+        !reviewRun.success &&
+        !opts.signal?.aborted &&
+        /content safety|safety screening|not found for account|404|429|rate[- ]?limit|timeout|temporarily unavailable|upstream/i.test(
+          reviewRun.error || ""
+        )
+      ) {
+        opts.onLog?.(
+          `[Finish Reviewer] 🔁 Tentativa 1 falhou (${(reviewRun.error || "").slice(0, 120)}) — rotacionando modelo em nova sessão (review-2)...`
+        );
+        emitGateStructuredLog(
+          opts.onStructuredLog,
+          "impeccable",
+          "warn",
+          "Finish Reviewer falhou na 1ª tentativa; rotacionando modelo para nova avaliação visual."
+        );
+        reviewRun = await runOpenCodeHeadless({
+          workspaceDir: opts.workspaceDir,
+          leadName: opts.leadName,
+          niche: opts.niche,
+          mode: "review",
+          buildStage,
+          timeoutMs: 0,
+          ...(opts.inactivityTimeoutMs !== undefined
+            ? { inactivityTimeoutMs: opts.inactivityTimeoutMs }
+            : {}),
+          reviewAttemptIndex: 2,
+          reviewScreenshots,
+          reviewIsVerdictPass: isVerdictPass,
+          reviewSensorSummary: sensorSummary,
+          reviewMotionSummary: motionSummary,
+          reviewPriorFixes: priorFixes,
+          bridge: opts.bridge,
+          signal: opts.signal,
+          onLog: opts.onLog,
+          onStructuredLog: opts.onStructuredLog,
+        });
+        attempts += 1;
+        accumulateUsage(reviewRun);
+      }
 
       // Finish Review é estritamente somente-leitura: garante que nenhum efeito colateral altere index.html.
       const diskAfterReview = await fs.readFile(htmlPath, "utf-8").catch(() => null);
@@ -1738,11 +1807,16 @@ export async function generateSiteWithAutoCorrection(
       // somente quando a skill é obrigatória e NUNCA foi ativada em nenhuma rodada anterior força reconstrução com a skill.
       const missingMandatorySkill = requireSkillActivation && !everSkillActivated;
       const nextMode: "build" | "repair" = missingMandatorySkill ? "build" : "repair";
+      const advisoryDetectorNotes = (evaluation.detector?.findings ?? [])
+        .filter((f) => f.rule && !evaluation.violations.some((v) => v.code === `detector-${f.rule}`))
+        .slice(0, 6)
+        .map((f) => `[${f.rule}] ${f.selector ? `${f.selector}: ` : ""}${f.message}`);
       const correctionPrompt = buildQualityCorrectionPrompt(
         evaluation.violations,
         repairCount,
         maxLoops,
-        prevHtml ?? undefined
+        prevHtml ?? undefined,
+        advisoryDetectorNotes
       );
       const repairRun = await runOnce(
         nextMode,
@@ -1850,7 +1924,14 @@ export async function generateSiteWithAutoCorrection(
         break;
       }
 
-      const isRegression = nextWeight > bestWeight;
+      const prevDetectorCount = bestEvaluation.detector?.issuesCount ?? 0;
+      const nextDetectorCount = nextEval.detector?.issuesCount ?? 0;
+      const isDetectorRegressionOnTie =
+        nextWeight === bestWeight &&
+        nextEval.violations.length === 0 &&
+        bestEvaluation.violations.length === 0 &&
+        nextDetectorCount > prevDetectorCount;
+      const isRegression = nextWeight > bestWeight || isDetectorRegressionOnTie;
       const isStagnation =
         nextEval.violations.length > 0 &&
         nextWeight >= prevWeight &&
@@ -2363,7 +2444,14 @@ export async function correctSiteQuality(opts: CorrectSiteQualityOptions): Promi
         break;
       }
 
-      const isRegression = nextWeight > bestWeight;
+      const prevDetectorCount = bestEvaluation.detector?.issuesCount ?? 0;
+      const nextDetectorCount = nextEval.detector?.issuesCount ?? 0;
+      const isDetectorRegressionOnTie =
+        nextWeight === bestWeight &&
+        nextEval.violations.length === 0 &&
+        bestEvaluation.violations.length === 0 &&
+        nextDetectorCount > prevDetectorCount;
+      const isRegression = nextWeight > bestWeight || isDetectorRegressionOnTie;
       const isStagnation =
         nextViolations.length > 0 &&
         nextWeight >= prevWeight &&

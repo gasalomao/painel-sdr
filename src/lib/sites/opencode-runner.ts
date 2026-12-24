@@ -89,6 +89,8 @@ export interface OpenCodeRunOptions {
   buildAttemptIndex?: number;
   /** Índice 1-based da tentativa de reparo cirúrgico (2..4 força rotação no bridge via painel-sdr/repair-N). */
   repairAttemptIndex?: number;
+  /** Índice 1-based da tentativa do Finish Reviewer (>1 força rotação no bridge via painel-sdr/review-N). */
+  reviewAttemptIndex?: number;
   /** Capturas relativas para o Finish Reviewer (ex.: .impeccable/review/desktop.png). */
   reviewScreenshots?: string[];
   /** Quando true, o Finish Reviewer executa Verdict Pass sobre correções anteriores. */
@@ -103,6 +105,8 @@ export interface OpenCodeRunOptions {
   buildStage?: SiteBuildStage;
   /** Diretrizes aprendidas do tenant (.md 2.0), injetadas em <learned_design_guidelines>. */
   learnedDesignGuidelines?: string;
+  /** Resumo curto dos últimos sites gerados para forçar diferenciação visual real (anti-convergência). */
+  recentSitesSummary?: string;
   /** Dados crus do negócio envolvidos em <untrusted_business_data> para proteção anti-injection. */
   businessData?: string;
   /** Lista explícita de folhas de contato 4x4 (caminhos relativos ao workspaceDir). */
@@ -682,6 +686,7 @@ export function buildAutonomousSitePrompt(opts: {
   additionalPrompt?: string;
   buildStage?: SiteBuildStage;
   learnedDesignGuidelines?: string;
+  recentSitesSummary?: string;
   businessData?: string;
   platform?: NodeJS.Platform;
 }): string {
@@ -691,6 +696,7 @@ export function buildAutonomousSitePrompt(opts: {
     additionalPrompt,
     buildStage = "preview",
     learnedDesignGuidelines,
+    recentSitesSummary,
     businessData,
     platform,
   } = opts;
@@ -709,6 +715,9 @@ export function buildAutonomousSitePrompt(opts: {
   const sanitizedUntrustedBlock = escapePromptDelimiter(rawUntrustedBlock, "untrusted_business_data");
   const sanitizedGuidelines = learnedDesignGuidelines?.trim()
     ? escapePromptDelimiter(learnedDesignGuidelines.trim(), "learned_design_guidelines")
+    : "";
+  const sanitizedRecentSites = recentSitesSummary?.trim()
+    ? escapePromptDelimiter(recentSitesSummary.trim(), "recent_sites_to_differentiate")
     : "";
 
   const stageRules =
@@ -755,9 +764,20 @@ export function buildAutonomousSitePrompt(opts: {
           ``,
         ]
       : []),
+    ...(sanitizedRecentSites
+      ? [
+          `ANTI-REPETIÇÃO VISUAL (OBRIGATÓRIO — PROIBIDO CLONAR O VISUAL DOS ÚLTIMOS SITES):`,
+          `<recent_sites_to_differentiate>`,
+          sanitizedRecentSites,
+          `</recent_sites_to_differentiate>`,
+          `- Escolha polaridade (claro/escuro), família cromática, par tipográfico e composição de hero CLARAMENTE diferentes dos sites acima. Evite cair automaticamente em fundo quase preto + destaque amarelo/dourado + hero dividido.`,
+          ``,
+        ]
+      : []),
     `3. CONTEÚDO REAL, MÍDIA & ACABAMENTO TÉCNICO:`,
-    `- **Tipografia autoral fora das fontes clichê:** escolha pares tipográficos expressivos coerentes com o Visual World (via Google Fonts \`<link rel="stylesheet">\` ou \`@font-face\` completo). Se declarar \`<link rel="preload" as="font">\`, declare obrigatoriamente o \`@font-face\` correspondente para a fonte realmente carregar.`,
-    `- **Proporção fiel ao volume real de fotos em \`./fotos/\`:** consulte \`FOTOS-CATALOGO.json\` e as contact sheets anexadas (nunca abra \`fotos/**\` ou \`contact-sheets/**\` com \`read\`). Adapte o ritmo e o número de seções ao acervo real sem repetir fotos (≤ 8 fotos: editorial enxuto de 5 a 7 seções; 9–24 fotos: composição média; 25+ fotos: galeria/portfólio rico). Use somente fatos, serviços, horários e avaliações reais de \`INFORMACOES-DO-NEGOCIO.txt\` sem inventar números.`,
+    `- **Coerência autoral com o ofício real (ZERO metáfora alienígena):** inspire-se em ritmo editorial, proporção e tipografia — NUNCA vista um negócio local com skin/props literais de outro universo (ex.: PROIBIDO equalizador de áudio, drum-machine, HUD gamer ou terminal em creche pet, vidraçaria, clínica, padaria ou salão).`,
+    `- **Tipografia autoral fora das fontes clichê:** escolha pares tipográficos expressivos coerentes com o Visual World (via Google Fonts \`<link rel="stylesheet">\` ou \`@font-face\` completo). Evite \`Inter\`, \`Roboto\`, \`Open Sans\`, \`Arial\` como fonte principal. Se declarar \`<link rel="preload" as="font">\`, declare obrigatoriamente o \`@font-face\` correspondente para a fonte realmente carregar.`,
+    `- **Proporção fiel ao volume real de fotos em \`./fotos/\`:** consulte \`FOTOS-CATALOGO.json\` e as contact sheets anexadas (nunca abra \`fotos/**\` ou \`contact-sheets/**\` com \`read\`). **Respeite \`excludeFromHero: true\` / \`isScreenshotOrLetterboxed: true\`**: nunca use prints de celular ou fotos com tarjas no hero ou em destaque. Em trilhos/carrosséis horizontais e fotos do hero, NÃO use \`loading="lazy"\` (evita imagem em branco ao rolar ou na auditoria). Adapte o ritmo e o número de seções ao acervo real sem repetir fotos (≤ 8 fotos: editorial enxuto de 5 a 7 seções; 9–24 fotos: composição média; 25+ fotos: galeria/portfólio rico). Use somente fatos, serviços, horários e avaliações reais de \`INFORMACOES-DO-NEGOCIO.txt\` sem inventar números e mantenha grids de avaliações equilibrados (nunca 5 cards soltos deixando buraco numa grade de 3 colunas — use 2/3/4/6, destaque em span ou trilho horizontal).`,
     `- **Interatividade real e rotas:** inclua navegação mobile funcional (drawer/menu clicável em 390px, sempre oculto por padrão com \`display: none\` ou \`visibility: hidden; pointer-events: none\` e fora de \`<header>\` com \`backdrop-filter\` — NUNCA \`inset: 0 100% 0 0\`), interatividade útil (ex.: filtro/abas de serviços, FAQ com \`<details><summary>...</summary>...</details>\` sempre bem formado e fechado, lightbox) e links reais de rota para **Google Maps** (\`google.com/maps\`), **Waze** (\`waze.com/ul\`) e **Uber** (\`m.uber.com\`) quando houver endereço/coordenadas.`,
     `- **Ícones limpos (sem emojis crus como ícones de UI) e ícone SVG oficial reconhecível do WhatsApp:** reutilize exatamente este SVG oficial em botões/CTAs de WhatsApp: \`${OFFICIAL_WHATSAPP_SVG_SNIPPET}\`.`,
     `- **JSON-LD válido e favicon inline obrigatório:** caso inclua dados estruturados, use EXCLUSIVAMENTE \`<script type="application/ld+json">...</script>\` (NUNCA \`<json-ld>\`). Inclua obrigatoriamente no \`<head>\` um favicon SVG inline \`<link rel="icon" href="data:image/svg+xml,...">\` coerente com a marca para garantir zero erro \`favicon.ico\` 404.`,
@@ -767,11 +787,11 @@ export function buildAutonomousSitePrompt(opts: {
     ``,
     `5. IDENTIDADE DE MARCA, AUTO-INSPEÇÃO VISUAL REAL & VERIFICAÇÃO FINAL:`,
     `- **Logo (\`BRAND-IDENTITY.json\`):** se \`logo.found === true\`, aplique a logo real APENAS no header e no footer seguindo \`treatment\` (\`bare\`, \`light_multiply\`, \`badge_surface\` com \`cornerHex\`, usando selo limpo claro em rodapé ou header escuro para garantir contraste). **PROIBIDO usar \`mix-blend-mode: multiply\` em header ou fundo escuro** (deixa a logo invisível — em superfícies escuras use \`badge_surface\` claro ou versão com contraste seguro). Se \`logo.found === false\`, crie um **wordmark tipográfico autoral** próprio do negócio — PROIBIDO quadradinho genérico de 2 iniciais idêntico para todos e PROIBIDO usar foto como logo fake.`,
-    `- **Tese de Movimento Autoral (\`animate.md\`) & Geometria Limpa (PROIBIDO site estático sem vida OU fade-up genérico):**`,
+    `- **Tese de Movimento Autoral & Coreografia de Scroll (adendo obrigatório que complementa \`animate.md\` — PROIBIDO site estático OU scroll tímido):**`,
     `  * **1 Focal Moment ensaiado na 1ª dobra:** defina um movimento protagonista coerente com o Visual World e o ofício real do cliente (ex.: entrada tipográfica com \`@keyframes\` e \`cubic-bezier(0.16, 1, 0.3, 1)\` em 500–750ms, revelação fotográfica por \`clip-path\`/máscara ou gesto mecânico próprio do setor), mais *browser surfaces* (\`::selection\`, \`:focus-visible\`, \`scroll-behavior: smooth\`).`,
-    `  * **Coreografia de Scroll sob medida (ZERO template repetido):** o site também DEVE ter vida durante a rolagem — use \`@supports (animation-timeline: view())\` em CSS puro e/ou \`IntersectionObserver\`/\`scroll\` em *progressive enhancement* para criar um movimento ligado ao scroll que **nasça do negócio, das fotos e do Visual World sorteado** (ex.: paralaxe sutil, máscara/clip-path progressiva, deslocamento lateral calibrado ou barra de progresso editorial — NUNCA repita o mesmo fade-up genérico em toda seção nem use o mesmo efeito para nichos diferentes).`,
+    `  * **Coreografia de Scroll real em ≥ 3 faixas distintas (sobrescreve o limite de "apenas 1 sequência" de \`animate.md\`):** durante a rolagem, pelo menos **3 faixas visuais distintas** da página DEVEM responder claramente ao scroll (ex.: parallax/escala/recorte \`clip-path\` em fotos editoriais, régua/barra de progresso contínua no topo, deslocamento lateral calibrado ou abertura de seções/números ancorada no gesto de rolar). Combine \`@supports (animation-timeline: view())\` **COM um fallback JS leve e resiliente** (\`requestAnimationFrame\` + \`scroll\` atualizando \`transform\`/\`--scroll-p\` ou \`IntersectionObserver\` com transição suave) para funcionar de forma visível tanto em browsers modernos quanto no Chromium headless — sempre **sob medida para o negócio**, NUNCA repetindo o mesmo fade-up genérico em todo card.`,
+    `  * **Zero typo CSS e conteúdo SEMPRE visível por padrão (\`animate.md\`):** revise propriedades CSS (ex.: \`transform:\`, nunca \`transformation:\`). NUNCA deixe seções ou elementos presos em \`opacity: 0\` no CSS base esperando JS/IntersectionObserver (aplique transformações sutis em progressive enhancement mantendo \`opacity: 1\` no fallback sem JS). Declare obrigatoriamente \`@media (prefers-reduced-motion: reduce)\` removendo deslocamentos espaciais mas preservando estado e clareza.`,
     `  * **Continuidade & Feedback tátil:** anime transições de estado (drawer mobile, abas/filtros, FAQ \`<details>\`, lightbox) em 150–300ms (saída mais rápida que entrada). Em cards interativos, aplique elevação de hover no elemento **filho** (\`.card:hover .card-surface { transform: translateY(-3px); }\`) para nunca tremer a área de clique, e dê resposta tátil nítida aos CTAs WhatsApp.`,
-    `  * **Conteúdo SEMPRE visível por padrão (\`animate.md\`):** NUNCA deixe seções ou elementos presos em \`opacity: 0\` no CSS base esperando JS/IntersectionObserver (aplique estados iniciais de reveal apenas dentro de uma classe ativada por JS com fallback garantido \`<= 600ms\` ou via \`@supports (animation-timeline: view())\` mantendo conteúdo visível mesmo sem JS). Declare obrigatoriamente \`@media (prefers-reduced-motion: reduce)\` removendo deslocamentos espaciais mas preservando estado e clareza.`,
     `  * **Geometria e WCAG:** mantenha \`box-sizing: border-box\`, \`html, body { overflow-x: clip; width: 100%; }\`, \`img { max-width: 100%; height: auto; }\`, contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 grande, incluindo rodapé e botões WhatsApp — evite branco sobre #128c7e que dá apenas 4.1:1; use verde escuro <= #0d6e55 ou tinta escura sobre verde claro), texto mínimo >= 12px, zero cortes no topo (evite rotações/margens negativas que cortem header/wordmark/h1), zero texto vazando de cards e hero bem composto acima da dobra em 1440×900 e 390×844.`,
     `- **INSPETOR VISUAL NATIVO DO IMPECCABLE (OBRIGATÓRIO ANTES DE ENCERRAR):**`,
     `  1) Rode \`${impCmd} first-viewport index.html --thesis h1 --action "a[href*='wa.me'], a[href], button" --capture .impeccable/review\` (ou \`impeccable shot\`) para gerar \`.impeccable/review/desktop.png\` e \`.impeccable/review/mobile.png\`.`,
@@ -876,10 +896,10 @@ export function buildFinishReviewPrompt(opts: {
     motionBlock,
     ``,
     `## Checklist Obrigatório do Finish Reviewer:`,
-    `1. **Evidence:** os prints \`desktop.png\` e \`mobile.png\` mostram a página renderizada? Se faltarem/estiverem em branco, devolva \`disposition: recapture\`.`,
-    `2. **Fidelity & Anti-Genérico (Memory Test da 1ª dobra):** o site materializa o Visual World de \`.impeccable/concept-roll.txt\` e parece feito sob medida para "${safeLead}", ou caiu num template genérico (hero dividido padrão + 3 cards iguais com ícone + fontes clichê)?`,
+    `1. **Evidence:** os prints \`desktop.png\`, \`mobile.png\` (e \`desktop-mid-scroll.png\` quando anexado) mostram a página renderizada? Inspecione também o meio da página (galeria, prints de celular com barra do iPhone/bordas pretas, grades ímpares de avaliações). Se faltarem/estiverem em branco, devolva \`disposition: recapture\`.`,
+    `2. **Fidelity & Anti-Genérico (Memory Test da 1ª dobra):** o site materializa o Visual World de \`.impeccable/concept-roll.txt\`, combina organicamente com o ofício real de "${safeLead}" (sem metáforas alienígenas como equalizador/drum-machine/HUD em negócio local) e fugiu do clichê dark+amarelo+split-hero? Se parece template genérico, devolva \`disposition: rebuild\` ou \`fix\`.`,
     `3. **Geometria & Visuais nos Prints:** confira topo/header (sem corte ou colisão), menu mobile clicável, enquadramento/proporção das fotos \`./fotos/*\`, contraste WCAG AA (inclusive rodapé e botões WhatsApp) e logo (\`BRAND-IDENTITY.json\`).`,
-    `4. **Craft Floor & Animações Autorais com Scroll (\`animate.md\`):** existem 1 Focal Moment autoral, coreografia de scroll coerente com o Visual World e os dados/fotos reais de "${safeLead}" (sem fade-up genérico repetido em toda seção), transições suaves de estado (drawer/abas/FAQ/lightbox), feedback tátil no elemento filho, \`@media (prefers-reduced-motion: reduce)\` e ZERO elementos presos em \`opacity: 0\`?`,
+    `4. **Craft Floor & Coreografia de Scroll Real (\`animate.md\` + telemetria \`scrollMotion\`):** existem 1 Focal Moment autoral, movimento real durante o scroll em múltiplas faixas (\`scroll_bands >= 2\` ou \`scroll_nodes >= 3\` com fallback JS além de \`animation-timeline: view()\`), transições suaves de estado (drawer/abas/FAQ/lightbox), feedback tátil no elemento filho, \`@media (prefers-reduced-motion: reduce)\` e ZERO elementos presos em \`opacity: 0\`? Se o scroll estiver morto ou tímido, devolva \`disposition: fix\`.`,
     ``,
     `FORMATO DA RESPOSTA (comece na 1ª linha exatamente com \`disposition: ship\`, \`disposition: fix\`, \`disposition: rebuild\` ou \`disposition: recapture\`):`,
     `disposition: ship|fix|rebuild|recapture`,
@@ -1677,6 +1697,7 @@ export async function runOpenCodeHeadless(
     mode = "build",
     buildStage = "preview",
     learnedDesignGuidelines,
+    recentSitesSummary,
     businessData,
     contactSheets,
     editCommand = "freeform",
@@ -1687,6 +1708,7 @@ export async function runOpenCodeHeadless(
     editReferenceImages,
     buildAttemptIndex = 1,
     repairAttemptIndex = 1,
+    reviewAttemptIndex = 1,
     reviewScreenshots,
     reviewIsVerdictPass = false,
     reviewSensorSummary,
@@ -1702,6 +1724,7 @@ export async function runOpenCodeHeadless(
   const isReviewMode = mode === "review";
   const normalizedBuildAttempt = Math.max(1, Math.min(2, Math.floor(buildAttemptIndex || 1)));
   const normalizedRepairAttempt = Math.max(1, Math.min(4, Math.floor(repairAttemptIndex || 1)));
+  const normalizedReviewAttempt = Math.max(1, Math.min(3, Math.floor(reviewAttemptIndex || 1)));
   const bridgeModelRef = bridge
     ? isReviewMode
       ? bridge.reviewModelRef || bridge.buildModelRef
@@ -1717,7 +1740,9 @@ export async function runOpenCodeHeadless(
         : process.env.OPENCODE_MODEL || "9router/combo-principal");
   const cliModelArg = bridge
     ? isReviewMode
-      ? "painel-sdr/review"
+      ? normalizedReviewAttempt > 1
+        ? `painel-sdr/review-${normalizedReviewAttempt}`
+        : "painel-sdr/review"
       : mode === "repair" && normalizedRepairAttempt > 1
         ? `painel-sdr/repair-${normalizedRepairAttempt}`
         : isRepairOrEdit
@@ -1855,6 +1880,7 @@ export async function runOpenCodeHeadless(
               additionalPrompt,
               buildStage,
               learnedDesignGuidelines,
+              recentSitesSummary,
               businessData,
             });
 

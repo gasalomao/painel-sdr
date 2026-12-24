@@ -122,6 +122,12 @@ export interface PhotoCatalogEntry {
   caption?: string;
   publishedAt?: string;
   permalink?: string;
+  /** Verdadeiro quando a análise de pixels detecta print de celular (barra iPhone/status) ou tarjas pretas/brancas. */
+  isScreenshotOrLetterboxed?: boolean;
+  /** Verdadeiro quando a foto deve ser evitada no hero (ex.: print ou tarjas). */
+  excludeFromHero?: boolean;
+  /** Alerta curto sobre problema visual detectado automaticamente antes da galeria. */
+  qualityWarning?: string;
 }
 
 export interface PhotosCatalogInstagramContext {
@@ -239,6 +245,9 @@ export interface DownloadedPhotoInfo {
   aspectRatioNumber?: number | null;
   orientation?: "landscape" | "portrait" | "square" | "unknown";
   optimized?: boolean;
+  isScreenshotOrLetterboxed?: boolean;
+  excludeFromHero?: boolean;
+  qualityWarning?: string;
 }
 
 export interface BuildLeadMapsKitResult {
@@ -4238,15 +4247,281 @@ const OPTIMIZE_AND_ROTATE_IMAGE_SCRIPT = `(async function(src, maxDim, keepPng, 
   return { outUrl: outUrl, width: targetW, height: targetH, png: hasAlpha };
 })`;
 
+export interface PhotoCanvasQualityMetrics {
+  width: number;
+  height: number;
+  topBarUniform: boolean;
+  topBarDark: boolean;
+  topBarWhite: boolean;
+  bottomBarUniform: boolean;
+  bottomBarDark: boolean;
+  bottomBarWhite: boolean;
+  leftBarUniform: boolean;
+  rightBarUniform: boolean;
+  leftRightExtreme: boolean;
+  /** Pill horizontal clara (barra home do iPhone) centralizada sobre faixa inferior escura uniforme (ou escura sobre clara). */
+  hasPhoneHomeIndicator: boolean;
+  /** Fração aproximada da altura ocupada por tarja uniforme superior + inferior (0..1). */
+  verticalLetterboxRatio: number;
+  /** Fração aproximada da largura ocupada por tarja uniforme esquerda + direita (0..1). */
+  horizontalLetterboxRatio: number;
+}
+
+export interface PhotoQualityClassification {
+  isScreenshotOrLetterboxed: boolean;
+  excludeFromHero: boolean;
+  reasons: string[];
+}
+
+/**
+ * Classificador puro para descartar/rebaixar prints de celular (iPhone/Android com barra home ou status bar)
+ * e fotos com tarjas pretas/brancas pesadas antes da galeria do site.
+ * Conservador: evita falsos positivos em fotos escuras ou com fundo branco limpo.
+ */
+export function classifyPhotoCanvasMetrics(
+  metrics: PhotoCanvasQualityMetrics
+): PhotoQualityClassification {
+  const reasons: string[] = [];
+  const ratio = metrics.height > 0 && metrics.width > 0 ? metrics.height / metrics.width : 1;
+  const isPhonePortrait = ratio >= 1.72 && ratio <= 2.4;
+
+  if (metrics.hasPhoneHomeIndicator && (metrics.bottomBarDark || metrics.bottomBarWhite)) {
+    reasons.push("print de celular detectado (barra home inferior)");
+  }
+
+  const hasDualVerticalBars =
+    metrics.topBarUniform &&
+    metrics.bottomBarUniform &&
+    ((metrics.topBarDark && metrics.bottomBarDark) || (metrics.topBarWhite && metrics.bottomBarWhite));
+
+  if (hasDualVerticalBars && metrics.verticalLetterboxRatio >= 0.14) {
+    reasons.push(
+      isPhonePortrait
+        ? "print de tela / tarjas verticais uniformes"
+        : "tarjas horizontais superiores/inferiores (letterbox)"
+    );
+  } else if (
+    isPhonePortrait &&
+    ((metrics.topBarUniform && (metrics.topBarDark || metrics.topBarWhite)) ||
+      (metrics.bottomBarUniform && (metrics.bottomBarDark || metrics.bottomBarWhite))) &&
+    metrics.verticalLetterboxRatio >= 0.08
+  ) {
+    reasons.push("proporção de print de celular com barra uniforme");
+  }
+
+  if (
+    metrics.leftBarUniform &&
+    metrics.rightBarUniform &&
+    metrics.leftRightExtreme &&
+    metrics.horizontalLetterboxRatio >= 0.16
+  ) {
+    reasons.push("tarjas laterais uniformes (pillarbox)");
+  }
+
+  const flagged = reasons.length > 0;
+  return {
+    isScreenshotOrLetterboxed: flagged,
+    excludeFromHero: flagged,
+    reasons,
+  };
+}
+
+const INSPECT_PHOTO_QUALITY_SCRIPT = `(async function(src) {
+  var img = new Image();
+  await new Promise(function(resolve, reject) {
+    img.onload = function() { resolve(); };
+    img.onerror = function() { reject(new Error("img load error")); };
+    img.src = src;
+  });
+  var nw = img.naturalWidth || 1;
+  var nh = img.naturalHeight || 1;
+  var maxSample = 180;
+  var scale = Math.min(1, maxSample / Math.max(nw, nh));
+  var sw = Math.max(24, Math.round(nw * scale));
+  var sh = Math.max(24, Math.round(nh * scale));
+  var canvas = document.createElement("canvas");
+  canvas.width = sw;
+  canvas.height = sh;
+  var ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, sw, sh);
+  var data = ctx.getImageData(0, 0, sw, sh).data;
+
+  function rowStats(y) {
+    var sum = 0, sumSq = 0, rSum = 0, gSum = 0, bSum = 0;
+    for (var x = 0; x < sw; x++) {
+      var idx = (y * sw + x) * 4;
+      var r = data[idx], g = data[idx + 1], b = data[idx + 2];
+      var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      sum += lum; sumSq += lum * lum;
+      rSum += r; gSum += g; bSum += b;
+    }
+    var avg = sum / sw;
+    var variance = Math.max(0, sumSq / sw - avg * avg);
+    return { avg: avg, std: Math.sqrt(variance), r: rSum / sw, g: gSum / sw, b: bSum / sw };
+  }
+
+  function colStats(x) {
+    var sum = 0, sumSq = 0;
+    for (var y = 0; y < sh; y++) {
+      var idx = (y * sw + x) * 4;
+      var lum = 0.2126 * data[idx] + 0.7152 * data[idx + 1] + 0.0722 * data[idx + 2];
+      sum += lum; sumSq += lum * lum;
+    }
+    var avg = sum / sh;
+    var variance = Math.max(0, sumSq / sh - avg * avg);
+    return { avg: avg, std: Math.sqrt(variance) };
+  }
+
+  var topBand = 0;
+  var topDarkCount = 0;
+  var topWhiteCount = 0;
+  for (var yt = 0; yt < Math.floor(sh * 0.22); yt++) {
+    var rs = rowStats(yt);
+    if (rs.std <= 9 && (rs.avg <= 24 || rs.avg >= 244)) {
+      topBand++;
+      if (rs.avg <= 24) topDarkCount++;
+      if (rs.avg >= 244) topWhiteCount++;
+    } else if (topBand > 0 || yt >= 2) {
+      break;
+    }
+  }
+
+  var botBand = 0;
+  var botDarkCount = 0;
+  var botWhiteCount = 0;
+  for (var yb = sh - 1; yb >= Math.ceil(sh * 0.78); yb--) {
+    var rb = rowStats(yb);
+    if (rb.std <= 14 && (rb.avg <= 26 || rb.avg >= 240)) {
+      botBand++;
+      if (rb.avg <= 26) botDarkCount++;
+      if (rb.avg >= 240) botWhiteCount++;
+    } else if (botBand > 0 || yb <= sh - 3) {
+      break;
+    }
+  }
+
+  // Detecta iPhone home indicator: risco horizontal fino centralizado dentro de uma faixa inferior uniforme
+  var hasHomeIndicator = false;
+  var botDark = botDarkCount >= Math.max(3, Math.floor(sh * 0.04));
+  var botWhite = botWhiteCount >= Math.max(3, Math.floor(sh * 0.04));
+  if (botDark || botWhite) {
+    var searchStart = Math.max(Math.floor(sh * 0.88), sh - Math.max(12, Math.floor(sh * 0.12)));
+    for (var yi = searchStart; yi < sh - 1; yi++) {
+      var contrastRun = 0;
+      var maxRun = 0;
+      var leftEdge = 0, rightEdge = 0, curLeft = -1;
+      var edgeNoise = 0;
+      for (var xi = 0; xi < sw; xi++) {
+        var idxI = (yi * sw + xi) * 4;
+        var lumI = 0.2126 * data[idxI] + 0.7152 * data[idxI + 1] + 0.0722 * data[idxI + 2];
+        var isPillPixel = botDark ? lumI >= 165 : lumI <= 90;
+        if (xi < sw * 0.2 || xi > sw * 0.8) {
+          if (isPillPixel) edgeNoise++;
+        }
+        if (isPillPixel) {
+          if (curLeft < 0) curLeft = xi;
+          contrastRun++;
+          if (contrastRun > maxRun) {
+            maxRun = contrastRun;
+            leftEdge = curLeft;
+            rightEdge = xi;
+          }
+        } else {
+          curLeft = -1;
+          contrastRun = 0;
+        }
+      }
+      var runFrac = maxRun / sw;
+      var centered = Math.abs(((leftEdge + rightEdge) / 2) - sw / 2) <= sw * 0.08;
+      if (runFrac >= 0.22 && runFrac <= 0.48 && centered && edgeNoise <= 1) {
+        hasHomeIndicator = true;
+        break;
+      }
+    }
+  }
+
+  var leftBand = 0, leftExtremeCount = 0;
+  for (var xl = 0; xl < Math.floor(sw * 0.22); xl++) {
+    var cl = colStats(xl);
+    if (cl.std <= 9 && (cl.avg <= 22 || cl.avg >= 246)) {
+      leftBand++; leftExtremeCount++;
+    } else if (leftBand > 0 || xl >= 2) {
+      break;
+    }
+  }
+  var rightBand = 0, rightExtremeCount = 0;
+  for (var xr = sw - 1; xr >= Math.ceil(sw * 0.78); xr--) {
+    var cr = colStats(xr);
+    if (cr.std <= 9 && (cr.avg <= 22 || cr.avg >= 246)) {
+      rightBand++; rightExtremeCount++;
+    } else if (rightBand > 0 || xr <= sw - 3) {
+      break;
+    }
+  }
+
+  var minBandH = Math.max(4, Math.floor(sh * 0.05));
+  var minBandW = Math.max(4, Math.floor(sw * 0.06));
+  return {
+    width: nw,
+    height: nh,
+    topBarUniform: topBand >= minBandH,
+    topBarDark: topDarkCount >= minBandH,
+    topBarWhite: topWhiteCount >= minBandH,
+    bottomBarUniform: botBand >= minBandH,
+    bottomBarDark: botDarkCount >= minBandH,
+    bottomBarWhite: botWhiteCount >= minBandH,
+    leftBarUniform: leftBand >= minBandW,
+    rightBarUniform: rightBand >= minBandW,
+    leftRightExtreme: leftExtremeCount >= minBandW && rightExtremeCount >= minBandW,
+    hasPhoneHomeIndicator: hasHomeIndicator,
+    verticalLetterboxRatio: (topBand + botBand) / sh,
+    horizontalLetterboxRatio: (leftBand + rightBand) / sw
+  };
+})`;
+
+/**
+ * Seleciona e reordena fotos garantindo que prints de celular/tarjas pesadas não poluam a galeria.
+ * Preserva sempre pelo menos `minCleanPhotos` (padrão 6) caso a filtragem deixasse o acervo vazio.
+ */
+export function filterOrDemoteLowQualityPhotos(
+  photos: DownloadedPhotoInfo[],
+  minCleanPhotos = 6
+): { photos: DownloadedPhotoInfo[]; excludedCount: number; demotedCount: number } {
+  const clean: DownloadedPhotoInfo[] = [];
+  const flagged: DownloadedPhotoInfo[] = [];
+  for (const photo of photos) {
+    // Nunca descarta avatar/logo do perfil no filtro de galeria
+    const isProfileOrigin =
+      photo.origin === "instagram_avatar" || photo.origin === "whatsapp_profile";
+    if (!isProfileOrigin && photo.isScreenshotOrLetterboxed) {
+      flagged.push(photo);
+    } else {
+      clean.push(photo);
+    }
+  }
+  if (flagged.length === 0) {
+    return { photos, excludedCount: 0, demotedCount: 0 };
+  }
+  if (clean.length >= minCleanPhotos) {
+    return { photos: clean, excludedCount: flagged.length, demotedCount: 0 };
+  }
+  // Acervo pequeno: rebaixa para o final mantendo aviso `excludeFromHero: true`
+  return { photos: [...clean, ...flagged], excludedCount: 0, demotedCount: flagged.length };
+}
+
 export async function optimizeOversizedPhotosWithChromium(
   photos: DownloadedPhotoInfo[],
   maxBytes: number,
-  maxDimension: number
+  maxDimension: number,
+  opts?: { inspectQuality?: boolean }
 ): Promise<DownloadedPhotoInfo[]> {
+  const inspectQuality = opts?.inspectQuality === true;
   const needsProcessing = photos.some((p) => {
     if (!hasRecognizableImageMagicBytes(p.data)) return false;
     const exifOrientation = parseJpegExifOrientation(p.data);
     return (
+      inspectQuality ||
       exifOrientation > 1 ||
       p.sizeBytes > maxBytes ||
       (p.width && p.width > maxDimension) ||
@@ -4277,54 +4552,75 @@ export async function optimizeOversizedPhotosWithChromium(
             (photo.width && photo.width > maxDimension) ||
             (photo.height && photo.height > maxDimension));
 
-        if (!needsExifRotation && !oversized) {
-          updated.push(photo);
-          continue;
-        }
+        let nextPhoto = photo;
 
-        try {
-          // Neutraliza a tag EXIF na entrada para impedir dupla rotação pelo Chromium
-          const inputBuf = needsExifRotation
-            ? neutralizeJpegExifOrientation(photo.data)
-            : photo.data;
-          const dataUri = `data:${photo.mimeType};base64,${inputBuf.toString("base64")}`;
-          const keepPng = photo.mimeType === "image/png" && !needsExifRotation;
-          const resized = (await page.evaluate(
-            `${OPTIMIZE_AND_ROTATE_IMAGE_SCRIPT}(${JSON.stringify(dataUri)}, ${JSON.stringify(maxDimension)}, ${JSON.stringify(keepPng)}, ${JSON.stringify(exifOrientation)})`
-          )) as { outUrl: string; width: number; height: number; png?: boolean } | null;
+        if (needsExifRotation || oversized) {
+          try {
+            // Neutraliza a tag EXIF na entrada para impedir dupla rotação pelo Chromium
+            const inputBuf = needsExifRotation
+              ? neutralizeJpegExifOrientation(photo.data)
+              : photo.data;
+            const dataUri = `data:${photo.mimeType};base64,${inputBuf.toString("base64")}`;
+            const keepPng = photo.mimeType === "image/png" && !needsExifRotation;
+            const resized = (await page.evaluate(
+              `${OPTIMIZE_AND_ROTATE_IMAGE_SCRIPT}(${JSON.stringify(dataUri)}, ${JSON.stringify(maxDimension)}, ${JSON.stringify(keepPng)}, ${JSON.stringify(exifOrientation)})`
+            )) as { outUrl: string; width: number; height: number; png?: boolean } | null;
 
-          if (resized?.outUrl) {
-            const base64Part = resized.outUrl.split(",")[1] || "";
-            const optBuf = Buffer.from(base64Part, "base64");
-            // Em rotação EXIF aceita o buffer re-encodado mesmo se maior que o original para garantir foto em pé
-            const acceptableSize = needsExifRotation
-              ? optBuf.byteLength >= 800
-              : optBuf.byteLength >= 800 && optBuf.byteLength < photo.sizeBytes;
-            if (acceptableSize) {
-              const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
-              updated.push({
-                ...photo,
-                mimeType: resized.png ? "image/png" : "image/jpeg",
-                sizeBytes: optBuf.byteLength,
-                data: optBuf,
-                sha256: computeBufferSha256(optBuf),
-                width: resized.width,
-                height: resized.height,
-                aspectRatio: ratioInfo.aspectRatio,
-                aspectRatioNumber: ratioInfo.aspectRatioNumber,
-                orientation: ratioInfo.orientation,
-                optimized: true,
-              });
-              continue;
+            if (resized?.outUrl) {
+              const base64Part = resized.outUrl.split(",")[1] || "";
+              const optBuf = Buffer.from(base64Part, "base64");
+              // Em rotação EXIF aceita o buffer re-encodado mesmo se maior que o original para garantir foto em pé
+              const acceptableSize = needsExifRotation
+                ? optBuf.byteLength >= 800
+                : optBuf.byteLength >= 800 && optBuf.byteLength < photo.sizeBytes;
+              if (acceptableSize) {
+                const ratioInfo = computeAspectRatioInfo(resized.width, resized.height);
+                nextPhoto = {
+                  ...photo,
+                  mimeType: resized.png ? "image/png" : "image/jpeg",
+                  sizeBytes: optBuf.byteLength,
+                  data: optBuf,
+                  sha256: computeBufferSha256(optBuf),
+                  width: resized.width,
+                  height: resized.height,
+                  aspectRatio: ratioInfo.aspectRatio,
+                  aspectRatioNumber: ratioInfo.aspectRatioNumber,
+                  orientation: ratioInfo.orientation,
+                  optimized: true,
+                };
+              }
             }
+          } catch (err) {
+            console.warn(
+              `[lead-maps-kit] Falha ao processar/rotacionar ${photo.fileName}:`,
+              err instanceof Error ? err.message : String(err)
+            );
           }
-        } catch (err) {
-          console.warn(
-            `[lead-maps-kit] Falha ao processar/rotacionar ${photo.fileName}:`,
-            err instanceof Error ? err.message : String(err)
-          );
         }
-        updated.push(photo);
+
+        if (inspectQuality && hasMagic && nextPhoto.origin !== "instagram_avatar" && nextPhoto.origin !== "whatsapp_profile") {
+          try {
+            const qaUri = `data:${nextPhoto.mimeType};base64,${nextPhoto.data.toString("base64")}`;
+            const metrics = (await page.evaluate(
+              `${INSPECT_PHOTO_QUALITY_SCRIPT}(${JSON.stringify(qaUri)})`
+            )) as PhotoCanvasQualityMetrics | null;
+            if (metrics) {
+              const cls = classifyPhotoCanvasMetrics(metrics);
+              if (cls.isScreenshotOrLetterboxed) {
+                nextPhoto = {
+                  ...nextPhoto,
+                  isScreenshotOrLetterboxed: true,
+                  excludeFromHero: true,
+                  qualityWarning: cls.reasons.join("; "),
+                };
+              }
+            }
+          } catch {
+            // Falha pontual no canvas nunca bloqueia a foto
+          }
+        }
+
+        updated.push(nextPhoto);
       }
       return updated;
     } catch (err) {
@@ -4389,13 +4685,23 @@ export async function downloadAllPlacePhotos(
 
   const shouldOptimize =
     opts?.optimize ?? (process.env.NODE_ENV !== "test");
-  const processed = shouldOptimize
+  const processedRaw = shouldOptimize
     ? await optimizeOversizedPhotosWithChromium(
         downloaded,
         opts?.maxPhotoBytes ?? 900 * 1024,
-        opts?.maxPhotoDimension ?? 1600
+        opts?.maxPhotoDimension ?? 1600,
+        { inspectQuality: true }
       )
     : downloaded;
+  const screened = shouldOptimize
+    ? filterOrDemoteLowQualityPhotos(processedRaw, 6)
+    : { photos: processedRaw, excludedCount: 0, demotedCount: 0 };
+  if (screened.excludedCount > 0 || screened.demotedCount > 0) {
+    console.info(
+      `[lead-maps-kit] Filtro pré-galeria: ${screened.excludedCount} print(s)/tarja(s) removido(s), ${screened.demotedCount} rebaixado(s).`
+    );
+  }
+  const processed = screened.photos;
 
   // Renumera sequencialmente caso alguma URL tenha falhado ou sido deduplicada
   return processed.map((item, idx) => {
@@ -4485,6 +4791,9 @@ export function buildPhotosCatalog(
       ...(caption ? { caption } : {}),
       ...(publishedAt ? { publishedAt } : {}),
       ...(permalink ? { permalink } : {}),
+      ...(p.isScreenshotOrLetterboxed ? { isScreenshotOrLetterboxed: true } : {}),
+      ...(p.excludeFromHero ? { excludeFromHero: true } : {}),
+      ...(p.qualityWarning ? { qualityWarning: p.qualityWarning } : {}),
     };
   });
 

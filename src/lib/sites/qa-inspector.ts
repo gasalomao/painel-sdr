@@ -17,6 +17,23 @@ export interface GeometryViolation {
   message: string;
 }
 
+export interface ScrollMotionProbeResult {
+  scrollHeight: number;
+  viewportHeight: number;
+  sampledNodes: number;
+  changedNodes: number;
+  transformChanges: number;
+  clipChanges: number;
+  opacityChanges: number;
+  filterChanges: number;
+  letterSpacingChanges: number;
+  widthChanges: number;
+  classChanges: number;
+  distinctBandsChanged: number;
+  /** Verdadeiro quando a página tem altura rolável suficiente e apresentou movimento real em múltiplas faixas ou nós. */
+  passed: boolean;
+}
+
 export interface ViewportAudit {
   viewport: QaViewport;
   ok: boolean;
@@ -29,6 +46,10 @@ export interface ViewportAudit {
   hasH1: boolean;
   keyframes: number;
   screenshotBase64?: string;
+  /** Print capturado próximo de 45% do scroll no desktop (para inspecionar galeria, meio da página e animações). */
+  midScrollScreenshotBase64?: string;
+  /** Telemetria real de movimento durante a rolagem no Chromium desktop (1440×900). */
+  scrollMotion?: ScrollMotionProbeResult;
   /** Avisos não bloqueantes coletados no viewport (ex.: /favicon.ico 404). */
   warnings?: string[];
 }
@@ -1792,6 +1813,146 @@ function shouldCaptureScreenshot(
   return screenshotFor === viewport;
 }
 
+/**
+ * Sonda real de movimento durante a rolagem (executada no desktop 1440×900 após o screenshot da 1ª dobra).
+ * Rola 0% → 25% → 50% → 75% → 92%, mede mudanças em propriedades visuais animáveis e agrupa por faixa vertical.
+ * Restaura o scroll para `y = 0` no final.
+ */
+export function buildScrollMotionProbeScript(vw: number, vh: number): string {
+  return `(async function() {
+  var docEl = document.documentElement;
+  var body = document.body;
+  var scrollHeight = Math.max(docEl ? docEl.scrollHeight : 0, body ? body.scrollHeight : 0);
+  var maxScroll = Math.max(0, scrollHeight - ${vh});
+  if (maxScroll < ${Math.round(vh * 0.45)}) {
+    return {
+      scrollHeight: scrollHeight,
+      viewportHeight: ${vh},
+      sampledNodes: 0,
+      changedNodes: 0,
+      transformChanges: 0,
+      clipChanges: 0,
+      opacityChanges: 0,
+      filterChanges: 0,
+      letterSpacingChanges: 0,
+      widthChanges: 0,
+      classChanges: 0,
+      distinctBandsChanged: 0,
+      passed: true
+    };
+  }
+
+  var selector = "section, section > *, article, figure, img, h1, h2, header, nav, [id*='prog'], [id*='scroll'], [id*='bar'], [data-scroll], [data-reveal], [data-parallax], [class*='prog'], [class*='parallax'], [class*='reveal'], [class*='progress'], [class*='scroll'], [class*='shot'], [class*='hero-'], [class*='sec-photo'], [class*='sec-head'] > *, [style*='--'], [style*='transform']";
+  var rawNodes = Array.prototype.slice.call(document.querySelectorAll(selector));
+  var seen = [];
+  var nodes = [];
+  for (var i = 0; i < rawNodes.length && nodes.length < 140; i++) {
+    var el = rawNodes[i];
+    if (!el || seen.indexOf(el) !== -1) continue;
+    var r = el.getBoundingClientRect();
+    if (r.width < 20 && r.height < 2) continue;
+    if (r.width === 0 && r.height === 0) continue;
+    seen.push(el);
+    nodes.push({
+      el: el,
+      band: Math.max(0, Math.floor((r.top + (window.scrollY || 0)) / Math.max(300, Math.round(${vh} * 0.7))))
+    });
+  }
+
+  function snapshot() {
+    var out = [];
+    for (var j = 0; j < nodes.length; j++) {
+      var cs = window.getComputedStyle(nodes[j].el);
+      out.push({
+        t: cs.transform || "",
+        c: cs.clipPath || "",
+        o: cs.opacity || "",
+        f: cs.filter || "",
+        l: cs.letterSpacing || "",
+        w: cs.width || "",
+        bp: cs.backgroundPosition || "",
+        cl: String(nodes[j].el.className || "")
+      });
+    }
+    return out;
+  }
+
+  function waitSettle() {
+    return new Promise(function(resolve) {
+      setTimeout(function() {
+        requestAnimationFrame(function() {
+          requestAnimationFrame(resolve);
+        });
+      }, 140);
+    });
+  }
+
+  window.scrollTo({ top: 0, behavior: "instant" });
+  await waitSettle();
+  var base = snapshot();
+
+  var stops = [0.25, 0.5, 0.75, 0.92];
+  var nodeChanged = {};
+  var transformChanges = 0;
+  var clipChanges = 0;
+  var opacityChanges = 0;
+  var filterChanges = 0;
+  var letterSpacingChanges = 0;
+  var widthChanges = 0;
+  var classChanges = 0;
+  var bandMap = {};
+
+  for (var s = 0; s < stops.length; s++) {
+    var y = Math.round(maxScroll * stops[s]);
+    window.scrollTo({ top: y, behavior: "instant" });
+    await waitSettle();
+    var cur = snapshot();
+    for (var k = 0; k < cur.length; k++) {
+      var b = base[k];
+      var c = cur[k];
+      var diff = false;
+      if (c.t !== b.t) { transformChanges++; diff = true; }
+      if (c.c !== b.c) { clipChanges++; diff = true; }
+      if (c.o !== b.o) { opacityChanges++; diff = true; }
+      if (c.f !== b.f) { filterChanges++; diff = true; }
+      if (c.l !== b.l) { letterSpacingChanges++; diff = true; }
+      if (c.bp !== b.bp) { diff = true; }
+      if (Math.abs((parseFloat(c.w) || 0) - (parseFloat(b.w) || 0)) >= 4 && nodes[k].el.getBoundingClientRect().height <= 24) {
+        widthChanges++;
+        diff = true;
+      }
+      if (c.cl !== b.cl) { classChanges++; diff = true; }
+      if (diff && !nodeChanged[k]) {
+        nodeChanged[k] = true;
+        bandMap[String(nodes[k].band)] = true;
+      }
+    }
+  }
+
+  window.scrollTo({ top: 0, behavior: "instant" });
+  await waitSettle();
+
+  var changedNodes = Object.keys(nodeChanged).length;
+  var distinctBandsChanged = Object.keys(bandMap).length;
+  var passed = distinctBandsChanged >= 2 || changedNodes >= 3;
+  return {
+    scrollHeight: scrollHeight,
+    viewportHeight: ${vh},
+    sampledNodes: nodes.length,
+    changedNodes: changedNodes,
+    transformChanges: transformChanges,
+    clipChanges: clipChanges,
+    opacityChanges: opacityChanges,
+    filterChanges: filterChanges,
+    letterSpacingChanges: letterSpacingChanges,
+    widthChanges: widthChanges,
+    classChanges: classChanges,
+    distinctBandsChanged: distinctBandsChanged,
+    passed: passed
+  };
+})()`;
+}
+
 export async function captureViewportThumbnail(
   page: QaPageLike,
   spec: { width: number; height: number }
@@ -1976,8 +2137,43 @@ export async function auditSingleViewportOnPage(
     }
 
     let screenshotBase64: string | undefined;
+    let midScrollScreenshotBase64: string | undefined;
+    let scrollMotion: ScrollMotionProbeResult | undefined;
     if (opts?.captureScreenshot) {
       screenshotBase64 = await captureViewportThumbnail(page, spec).catch(() => undefined);
+    }
+
+    // Sonda real de scroll-motion + print do meio da página no desktop (1440×900)
+    if (viewport === "desktop") {
+      if (opts?.captureScreenshot) {
+        try {
+          const midY = await page.evaluate<number>(
+            `(function(){ var sh = Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0); var maxS = Math.max(0, sh - ${spec.height}); if (maxS < ${Math.round(spec.height * 0.5)}) return 0; var y = Math.round(maxS * 0.45); window.scrollTo({ top: y, behavior: "instant" }); return y; })()`
+          );
+          if (typeof midY === "number" && midY > 0) {
+            await page.evaluate<void>(`new Promise(function(r){ setTimeout(function(){ requestAnimationFrame(function(){ requestAnimationFrame(r); }); }, 220); })`).catch(() => {});
+            midScrollScreenshotBase64 = await captureViewportThumbnail(page, spec).catch(() => undefined);
+            await page.evaluate<void>(`window.scrollTo({ top: 0, behavior: "instant" })`).catch(() => {});
+          }
+        } catch (err: unknown) {
+          if (opts?.signal?.aborted) throw err;
+        }
+      }
+      try {
+        const probe = await page.evaluate<ScrollMotionProbeResult>(
+          buildScrollMotionProbeScript(spec.width, spec.height)
+        );
+        if (
+          probe &&
+          typeof probe === "object" &&
+          typeof probe.changedNodes === "number" &&
+          typeof probe.distinctBandsChanged === "number"
+        ) {
+          scrollMotion = probe;
+        }
+      } catch (err: unknown) {
+        if (opts?.signal?.aborted) throw err;
+      }
     }
 
     // Teste interativo real do menu mobile (390×844) APÓS capturar o screenshot em repouso
@@ -2019,6 +2215,8 @@ export async function auditSingleViewportOnPage(
       hasH1: Boolean(result.hasH1),
       keyframes: result.keyframes ?? 0,
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
+      ...(midScrollScreenshotBase64 ? { midScrollScreenshotBase64 } : {}),
+      ...(scrollMotion ? { scrollMotion } : {}),
       ...(nonBlockingWarnings.length > 0 ? { warnings: nonBlockingWarnings } : {}),
     };
   } finally {

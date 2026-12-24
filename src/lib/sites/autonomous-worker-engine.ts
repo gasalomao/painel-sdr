@@ -947,6 +947,70 @@ export async function checkAndSendAutonomousFollowups(supabase = supabaseAdmin):
   }
 }
 
+async function loadRecentTenantSiteAesthetics(
+  db: typeof supabaseAdmin,
+  clientId: string | null | undefined,
+  excludeLeadId: string | number
+): Promise<Array<{ leadName?: string; niche?: string; paletteMode?: "light" | "dark"; seedHex?: string }>> {
+  try {
+    let query = db
+      .from("leads_extraidos")
+      .select("id, nome_negocio, ramo_negocio, link_previa, previa_status, business_details")
+      .order("updated_at", { ascending: false })
+      .limit(24);
+    if (clientId) {
+      query = query.eq("client_id", clientId);
+    }
+    const { data, error } = await query;
+    if (error || !Array.isArray(data)) return [];
+    const results: Array<{ leadName?: string; niche?: string; paletteMode?: "light" | "dark"; seedHex?: string }> = [];
+    for (const row of data) {
+      if (String(row.id) === String(excludeLeadId)) continue;
+      const bd =
+        row.business_details && typeof row.business_details === "object"
+          ? (row.business_details as Record<string, unknown>)
+          : {};
+      const brand =
+        bd.preview_brand && typeof bd.preview_brand === "object"
+          ? (bd.preview_brand as Record<string, unknown>)
+          : null;
+      const mode =
+        brand?.paletteMode === "dark" || brand?.mode === "dark"
+          ? "dark"
+          : brand?.paletteMode === "light" || brand?.mode === "light"
+            ? "light"
+            : undefined;
+      const paletteRec =
+        brand?.palette && typeof brand.palette === "object"
+          ? (brand.palette as Record<string, unknown>)
+          : null;
+      const rawSeed =
+        typeof brand?.seedHex === "string"
+          ? brand.seedHex
+          : typeof paletteRec?.seedHex === "string"
+            ? paletteRec.seedHex
+            : undefined;
+      const hasPreview = Boolean(
+        row.link_previa ||
+          row.previa_status === "pronta" ||
+          row.previa_status === "entregue" ||
+          brand
+      );
+      if (!hasPreview || (!mode && !rawSeed)) continue;
+      results.push({
+        leadName: typeof row.nome_negocio === "string" ? row.nome_negocio : undefined,
+        niche: typeof row.ramo_negocio === "string" ? row.ramo_negocio : undefined,
+        paletteMode: mode,
+        seedHex: rawSeed,
+      });
+      if (results.length >= 6) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
 export interface PreviewDeploymentMetadata {
   provider: "vercel";
   deploymentId: string | null;
@@ -2670,6 +2734,11 @@ export async function processSingleLeadPreview(
       await logAutonomousSiteEvent(lead, `[Site IA] 📁 Montando workspace temporário e baixando fotos do Google Maps...`, "info", undefined, db);
 
       // 2. Monta Workspace (download de fotos Maps + IG + WA + catálogo + contact sheets + marca/logo + WhatsApp + TXT)
+      const recentSiteAesthetics = await loadRecentTenantSiteAesthetics(db, policyClientId, leadIdKey);
+      const recentSitesSummary = recentSiteAesthetics
+        .slice(0, 4)
+        .map((s) => `${s.niche || s.leadName || "site"} (${s.paletteMode || "n/d"}${s.seedHex ? `, semente ${s.seedHex}` : ""})`)
+        .join("; ");
       const brandAnalysisModelRef = selectVisionBrandAnalysisModelRef(autonomousModels);
       const workspace = await provisionLeadWorkspace({
         lead,
@@ -2677,6 +2746,7 @@ export async function processSingleLeadPreview(
         brandAnalysisModelRef,
         themePreference: requestedThemePreference,
         extraNote: requestedExtraNote,
+        recentSiteAesthetics,
         signal: jobAbortController.signal,
         onStage: async (stage, status, detail, meta) => {
           await reportStage(stage, status, detail, meta);
@@ -2948,6 +3018,7 @@ export async function processSingleLeadPreview(
           ...(workspace.learnedDesignGuidelines
             ? { learnedDesignGuidelines: workspace.learnedDesignGuidelines }
             : {}),
+          ...(recentSitesSummary ? { recentSitesSummary } : {}),
           ...(Array.isArray(workspace.contactSheets) && workspace.contactSheets.length > 0
             ? { contactSheets: workspace.contactSheets }
             : {}),
