@@ -767,10 +767,11 @@ export function buildAutonomousSitePrompt(opts: {
     ``,
     `5. IDENTIDADE DE MARCA, AUTO-INSPEÇÃO VISUAL REAL & VERIFICAÇÃO FINAL:`,
     `- **Logo (\`BRAND-IDENTITY.json\`):** se \`logo.found === true\`, aplique a logo real APENAS no header e no footer seguindo \`treatment\` (\`bare\`, \`light_multiply\`, \`badge_surface\` com \`cornerHex\`, usando selo limpo claro em rodapé ou header escuro para garantir contraste). **PROIBIDO usar \`mix-blend-mode: multiply\` em header ou fundo escuro** (deixa a logo invisível — em superfícies escuras use \`badge_surface\` claro ou versão com contraste seguro). Se \`logo.found === false\`, crie um **wordmark tipográfico autoral** próprio do negócio — PROIBIDO quadradinho genérico de 2 iniciais idêntico para todos e PROIBIDO usar foto como logo fake.`,
-    `- **Tese de Movimento Autoral (\`animate.md\`) & Geometria Limpa (PROIBIDO site estático sem vida):**`,
-    `  * **1 Focal Moment ensaiado na 1ª dobra:** defina um movimento protagonista coerente com o Visual World (ex.: entrada tipográfica escalonada com \`@keyframes\` e \`cubic-bezier(0.16, 1, 0.3, 1)\` em 500–750ms, revelação fotográfica por \`clip-path\`/máscara ou contador de prova real), mais *browser surfaces* (\`::selection\`, \`:focus-visible\`, \`scroll-behavior: smooth\`).`,
+    `- **Tese de Movimento Autoral (\`animate.md\`) & Geometria Limpa (PROIBIDO site estático sem vida OU fade-up genérico):**`,
+    `  * **1 Focal Moment ensaiado na 1ª dobra:** defina um movimento protagonista coerente com o Visual World e o ofício real do cliente (ex.: entrada tipográfica com \`@keyframes\` e \`cubic-bezier(0.16, 1, 0.3, 1)\` em 500–750ms, revelação fotográfica por \`clip-path\`/máscara ou gesto mecânico próprio do setor), mais *browser surfaces* (\`::selection\`, \`:focus-visible\`, \`scroll-behavior: smooth\`).`,
+    `  * **Coreografia de Scroll sob medida (ZERO template repetido):** o site também DEVE ter vida durante a rolagem — use \`@supports (animation-timeline: view())\` em CSS puro e/ou \`IntersectionObserver\`/\`scroll\` em *progressive enhancement* para criar um movimento ligado ao scroll que **nasça do negócio, das fotos e do Visual World sorteado** (ex.: paralaxe sutil, máscara/clip-path progressiva, deslocamento lateral calibrado ou barra de progresso editorial — NUNCA repita o mesmo fade-up genérico em toda seção nem use o mesmo efeito para nichos diferentes).`,
     `  * **Continuidade & Feedback tátil:** anime transições de estado (drawer mobile, abas/filtros, FAQ \`<details>\`, lightbox) em 150–300ms (saída mais rápida que entrada). Em cards interativos, aplique elevação de hover no elemento **filho** (\`.card:hover .card-surface { transform: translateY(-3px); }\`) para nunca tremer a área de clique, e dê resposta tátil nítida aos CTAs WhatsApp.`,
-    `  * **Conteúdo SEMPRE visível por padrão (\`animate.md\`):** NUNCA deixe seções ou elementos presos em \`opacity: 0\` no CSS base esperando JS/IntersectionObserver. Prefira \`@keyframes\` que mantêm o conteúdo visível/alcançável (com fallback incondicional \`<= 600ms\` garantindo \`opacity: 1\` mesmo sem JS) e declare obrigatoriamente \`@media (prefers-reduced-motion: reduce)\` removendo deslocamentos espaciais mas preservando estado e clareza.`,
+    `  * **Conteúdo SEMPRE visível por padrão (\`animate.md\`):** NUNCA deixe seções ou elementos presos em \`opacity: 0\` no CSS base esperando JS/IntersectionObserver (aplique estados iniciais de reveal apenas dentro de uma classe ativada por JS com fallback garantido \`<= 600ms\` ou via \`@supports (animation-timeline: view())\` mantendo conteúdo visível mesmo sem JS). Declare obrigatoriamente \`@media (prefers-reduced-motion: reduce)\` removendo deslocamentos espaciais mas preservando estado e clareza.`,
     `  * **Geometria e WCAG:** mantenha \`box-sizing: border-box\`, \`html, body { overflow-x: clip; width: 100%; }\`, \`img { max-width: 100%; height: auto; }\`, contraste WCAG AA (>= 4.5:1 corpo, >= 3:1 grande, incluindo rodapé e botões WhatsApp — evite branco sobre #128c7e que dá apenas 4.1:1; use verde escuro <= #0d6e55 ou tinta escura sobre verde claro), texto mínimo >= 12px, zero cortes no topo (evite rotações/margens negativas que cortem header/wordmark/h1), zero texto vazando de cards e hero bem composto acima da dobra em 1440×900 e 390×844.`,
     `- **INSPETOR VISUAL NATIVO DO IMPECCABLE (OBRIGATÓRIO ANTES DE ENCERRAR):**`,
     `  1) Rode \`${impCmd} first-viewport index.html --thesis h1 --action "a[href*='wa.me'], a[href], button" --capture .impeccable/review\` (ou \`impeccable shot\`) para gerar \`.impeccable/review/desktop.png\` e \`.impeccable/review/mobile.png\`.`,
@@ -878,7 +879,7 @@ export function buildFinishReviewPrompt(opts: {
     `1. **Evidence:** os prints \`desktop.png\` e \`mobile.png\` mostram a página renderizada? Se faltarem/estiverem em branco, devolva \`disposition: recapture\`.`,
     `2. **Fidelity & Anti-Genérico (Memory Test da 1ª dobra):** o site materializa o Visual World de \`.impeccable/concept-roll.txt\` e parece feito sob medida para "${safeLead}", ou caiu num template genérico (hero dividido padrão + 3 cards iguais com ícone + fontes clichê)?`,
     `3. **Geometria & Visuais nos Prints:** confira topo/header (sem corte ou colisão), menu mobile clicável, enquadramento/proporção das fotos \`./fotos/*\`, contraste WCAG AA (inclusive rodapé e botões WhatsApp) e logo (\`BRAND-IDENTITY.json\`).`,
-    `4. **Craft Floor & Animações de Valor (\`animate.md\`):** existem 1 Focal Moment autoral, transições suaves de estado (drawer/abas/FAQ/lightbox), feedback tátil no elemento filho, \`@media (prefers-reduced-motion: reduce)\` e ZERO elementos presos em \`opacity: 0\`?`,
+    `4. **Craft Floor & Animações Autorais com Scroll (\`animate.md\`):** existem 1 Focal Moment autoral, coreografia de scroll coerente com o Visual World e os dados/fotos reais de "${safeLead}" (sem fade-up genérico repetido em toda seção), transições suaves de estado (drawer/abas/FAQ/lightbox), feedback tátil no elemento filho, \`@media (prefers-reduced-motion: reduce)\` e ZERO elementos presos em \`opacity: 0\`?`,
     ``,
     `FORMATO DA RESPOSTA (comece na 1ª linha exatamente com \`disposition: ship\`, \`disposition: fix\`, \`disposition: rebuild\` ou \`disposition: recapture\`):`,
     `disposition: ship|fix|rebuild|recapture`,
@@ -2320,8 +2321,17 @@ export async function runOpenCodeHeadless(
         `${stdout}\n${stderr}`
       );
       if (providerError) {
+        const rawMsgMatch = stdout.match(/"message"\s*:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+        let parsedStdoutMsg = rawMsgMatch || "";
+        if (rawMsgMatch) {
+          try {
+            parsedStdoutMsg = JSON.parse(`"${rawMsgMatch}"`) as string;
+          } catch {
+            parsedStdoutMsg = rawMsgMatch.replace(/\\"/g, '"');
+          }
+        }
         const msg =
-          stdout.match(/"message"\s*:\s*"([^"]+)"/)?.[1] ||
+          parsedStdoutMsg ||
           stderr.match(/Error:\s*(\[[^\n]+)/)?.[1] ||
           "Erro de provider no OpenCode";
         resolve({

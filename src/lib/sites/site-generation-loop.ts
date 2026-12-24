@@ -1328,7 +1328,7 @@ export async function generateSiteWithAutoCorrection(
 
   const initialBuildError = buildRun.error || "";
   const isTransientBuildInfraError =
-    /timeout de inatividade|sem saída|upstream timeout|timed out|provider returned error|content safety|safety screening|degraded function|temporarily rate-limited|temporarily unavailable|rate[- ]?limit|http 50[234]|http 429|upstream error|stream sse ocioso|no endpoints|connection reset|econnreset|fetch failed|overloaded/i.test(
+    /timeout de inatividade|sem saída|upstream timeout|timed out|provider returned error|content safety|safety screening|degraded function|not found for account|"status"\s*:\s*404|http 404|temporarily rate-limited|temporarily unavailable|rate[- ]?limit|http 50[234]|http 429|upstream error|stream sse ocioso|no endpoints|connection reset|econnreset|fetch failed|overloaded/i.test(
       initialBuildError
     );
   const initialBuildStalledOrMissing =

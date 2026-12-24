@@ -405,6 +405,7 @@ export interface HtmlMotionAudit {
   transitionCount: number;
   hasEaseOutBezier: boolean;
   hasReducedMotion: boolean;
+  hasScrollMotion: boolean;
   interactiveModulesCount: number;
   summary: string;
 }
@@ -460,12 +461,18 @@ export function auditHtmlMotionSignals(html: string, extraCss = ""): HtmlMotionA
   const transitionCount = transitionMatches.filter((decl) => !/:\s*none\b/i.test(decl)).length;
   const hasEaseOutBezier = hasValidEaseOutBezier(css);
   const hasReducedMotion = /@media\s*\([^)]*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(css);
+  const hasScrollMotion =
+    /(?:animation-timeline\s*:\s*(?:view|scroll)\(|scroll-timeline\s*:)/i.test(css) ||
+    /\bIntersectionObserver\b/.test(html) ||
+    /\baddEventListener\s*\(\s*["']scroll["']/i.test(html) ||
+    /\bonscroll\s*=/i.test(html);
   const interactiveModulesCount = countInteractiveModules(html);
 
   const summary = [
     `@keyframes=${keyframesCount}`,
     `transições=${transitionCount}`,
     `curva_ease_out=${hasEaseOutBezier ? "sim" : "não"}`,
+    `scroll_motion=${hasScrollMotion ? "sim" : "não"}`,
     `prefers_reduced_motion=${hasReducedMotion ? "sim" : "não"}`,
     `módulos_interativos=${interactiveModulesCount}`,
   ].join(" | ");
@@ -475,6 +482,7 @@ export function auditHtmlMotionSignals(html: string, extraCss = ""): HtmlMotionA
     transitionCount,
     hasEaseOutBezier,
     hasReducedMotion,
+    hasScrollMotion,
     interactiveModulesCount,
     summary,
   };

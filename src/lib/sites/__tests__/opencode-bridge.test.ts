@@ -1571,5 +1571,66 @@ describe("OpenCode Bridge Core", () => {
       expect(ranked[1]?.modelRef).toBe("openrouter:nvidia/nemotron-3-ultra-550b-a55b:free");
       clearOpenCodeBridgeSession("job-reason:build");
     });
+
+    it("memoriza modelo text-only em runtime na 1a chave e evita retry 400 repetido nas chaves seguintes", async () => {
+      resetSmartRouterHealth();
+      invalidateOpenRouterModelsCache();
+      mockGetAiKeys.mockResolvedValue(
+        makeKeys({
+          openrouter: "sk-or-a",
+          openrouterKeys: ["sk-or-a", "sk-or-b"],
+        }),
+      );
+
+      const seenHasImage: boolean[] = [];
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          messages?: Array<{ content?: Array<{ type?: string }> }>;
+        };
+        const hasImg = Boolean(
+          body.messages?.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "image_url")),
+        );
+        seenHasImage.push(hasImg);
+        if (hasImg) {
+          return new Response(
+            JSON.stringify({ error: { message: "No endpoints found that support image input" } }),
+            { status: 400 },
+          );
+        }
+        if (seenHasImage.length === 2) {
+          return new Response(JSON.stringify({ error: { message: "rate limit" } }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-memo-ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch;
+
+      const res = await executeOpenCodeBridgeChat(
+        {
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Teste memo" },
+                { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } },
+              ],
+            },
+          ],
+        },
+        {
+          resolvedModelRef: "openrouter:prime-intellect/intellect-4:free",
+          sessionKey: "memo-text:build",
+          allowFreeEmergencyFallback: false,
+        },
+      );
+      expect(res.ok).toBe(true);
+      // 1a chave: tenta imagem (400) -> remove e tenta texto (429). 2a chave: ja entra sem imagem!
+      expect(seenHasImage).toEqual([true, false, false]);
+      clearOpenCodeBridgeSession("memo-text:build");
+    });
   });
 });

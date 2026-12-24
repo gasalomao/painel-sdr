@@ -82,6 +82,7 @@ interface ModelLiveHealth {
   successCount: number;
   failureCount: number;
   consecutiveFailures: number;
+  lastFailureWasTimeout?: boolean;
   emptyResponseCount: number;
   siteSuccessCount: number;
   siteFailureCount: number;
@@ -484,6 +485,7 @@ function getOrCreateHealth(provider: string, rawModel: string): ModelLiveHealth 
       successCount: 0,
       failureCount: 0,
       consecutiveFailures: 0,
+      lastFailureWasTimeout: false,
       emptyResponseCount: 0,
       siteSuccessCount: 0,
       siteFailureCount: 0,
@@ -543,19 +545,33 @@ export function getModelHealthSnapshot(
   rawModel: string,
 ): {
   consecutiveFailures: number;
+  lastFailureWasTimeout: boolean;
   successCount: number;
   cooldownUntil: number;
   ewmaLatencyMs: number | null;
 } {
   if (!provider || !rawModel) {
-    return { consecutiveFailures: 0, successCount: 0, cooldownUntil: 0, ewmaLatencyMs: null };
+    return {
+      consecutiveFailures: 0,
+      lastFailureWasTimeout: false,
+      successCount: 0,
+      cooldownUntil: 0,
+      ewmaLatencyMs: null,
+    };
   }
   const h = MODEL_HEALTH.get(normalizeHealthKey(provider, rawModel));
   if (!h) {
-    return { consecutiveFailures: 0, successCount: 0, cooldownUntil: 0, ewmaLatencyMs: null };
+    return {
+      consecutiveFailures: 0,
+      lastFailureWasTimeout: false,
+      successCount: 0,
+      cooldownUntil: 0,
+      ewmaLatencyMs: null,
+    };
   }
   return {
     consecutiveFailures: h.consecutiveFailures,
+    lastFailureWasTimeout: Boolean(h.lastFailureWasTimeout),
     successCount: h.successCount,
     cooldownUntil: h.cooldownUntil,
     ewmaLatencyMs: h.ewmaLatencyMs,
@@ -572,6 +588,7 @@ export function recordModelSuccess(provider: string, rawModel: string, latencyMs
       : Math.round(h.ewmaLatencyMs * 0.65 + cleanLatency * 0.35);
   h.successCount += 1;
   h.consecutiveFailures = 0;
+  h.lastFailureWasTimeout = false;
   h.cooldownUntil = 0;
   h.lastUpdatedAt = Date.now();
 }
@@ -585,6 +602,7 @@ export function recordModelFailure(
   const h = getOrCreateHealth(provider, rawModel);
   h.failureCount += 1;
   h.consecutiveFailures += 1;
+  h.lastFailureWasTimeout = Boolean(opts?.isTimeout);
   if (opts?.isEmpty) h.emptyResponseCount += 1;
   h.lastUpdatedAt = Date.now();
 
